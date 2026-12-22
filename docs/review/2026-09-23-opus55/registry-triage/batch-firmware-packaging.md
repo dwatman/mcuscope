@@ -2,7 +2,6 @@
 
 Firmware monitor fixes, CI and packaging, the smoke harness, and `docs/REVIEW.md`.
 Owner-pick items use the recommended option in `decisions.md` unless the owner answered otherwise.
-The monitor is vendored by charger-test, charger_control and relay_control; the report lists the changed monitor files so the owner can re-copy them.
 ARM toolchain: STM32CubeIDE's arm-none-eabi-gcc 13.3 is not on PATH (see the memory note); pass its path to `make arm-check`.
 
 ## Files
@@ -106,5 +105,5 @@ ARM toolchain: STM32CubeIDE's arm-none-eabi-gcc 13.3 is not on PATH (see the mem
 
 ## Owner rulings 2026-09-25 (override the options above)
 
-- D-13 ruled differently: the monitor must never change hardware configuration the firmware relies on. `can filter` is software-only in every form; remove the call into the shim's hardware filter hook (`monitor_cmds.c:217`) and the hook itself from `monitor.h`, the port template and the fake shims; `INTEGRATION.md` and SPEC 5 say shims must not program CAN hardware filters for the monitor. Breaking the vendored shims' extra function is fine (it becomes unused).
+- D-13 ruled differently: the monitor must never change hardware configuration the firmware relies on. `can filter` is software-only in every form; remove the call into the shim's hardware filter hook (`monitor_cmds.c:217`) and the hook itself from `monitor.h`, the port template and the fake shims; `INTEGRATION.md` and SPEC 5 say shims must not program CAN hardware filters for the monitor. Breaking existing shims' extra function is fine (it becomes unused).
 - Over-long `!p` at high rate: one overflow notice per episode, with a count when the episode ends, instead of one per cut line.

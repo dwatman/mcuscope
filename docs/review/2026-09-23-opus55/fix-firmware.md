@@ -160,7 +160,7 @@ Marker tick rule for chrome (JS-6): the tick is `@<digits>` as the first token a
 - Least sure: the `!e event <type> overflow` form. It fits the `!e <subsystem> <detail>` grammar and mirrors `!e plot <sid> badarg <why>`, but it is not latched, so a firmware emitting an over-long `!p` at 100 Hz doubles its line count. I judged per-occurrence the honest reading of "nothing is lost silently".
 - The -O2 cost grew: +1.2 KB flash at M0+ -O2 with an app printf (inlined appender calls). The docs recommend `-Os` for the two files; I did not try to shape the code for -O2.
 - `monitor_eventf` builds cost more than before where the app has printf (+0.76 KB M0+ -Os), 0.19 KB of it `event_end`.
-- Not checked: on-target behaviour (all stack figures are static), IAR/Keil (the `MON_PRINTF` empty expansion is untested there), the vendoring projects' own `monitor_eventf` calls against the new format check, and Windows.
+- Not checked: on-target behaviour (all stack figures are static), IAR/Keil (the `MON_PRINTF` empty expansion is untested there), and Windows.
 - `test_cli.py` had two `follow` failures in one full-file run that passed alone and on rerun; the cli batch was editing those files at the time.
 
 ## Addendum: pjstream.py (orchestrator decision, 2026-09-23)

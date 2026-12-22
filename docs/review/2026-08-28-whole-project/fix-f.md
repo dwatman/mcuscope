@@ -92,5 +92,3 @@ Each fix reverted in place, both builds rerun, then restored (`/tmp/claude-1000/
   `static` in the same `monitor_port.c`, so an `extern` in the CAN snippet would be a conflicting declaration
   when both are copied.
 - **FW10 not touched** (SPEC 2.1/5.4 wording); it is not in this batch's list and 2.1 is another agent's section.
-- **Downstream**: `charger-test` vendors `monitor.c`, `monitor_cmds.c`, `monitor.h` and `INTEGRATION.md`; all four
-  changed, and `monitor_mark`'s signature is the one change a vendored copy will notice.

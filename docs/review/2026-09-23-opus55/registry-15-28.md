@@ -391,7 +391,7 @@ No other violations: every other frozen or held view snapshots its backing store
 ### Class 27
 
 - R27-1 MEDIUM, firmware/tests/fake_shims.c:244 `mon_i2c_xfer` (`(void)wr;` at :253). The write half of every I2C transfer is never looked at. The fake's own comment says 0x50 "returns A0 A1 ... from write offset", but it answers A0.. whatever the offset.
-  - Failure: the monitor could drop or corrupt the bytes of `i2c wr` and the register pointer of `i2c wrrd`, and every firmware check would stay green. On a real bus that write is lost, or the read comes from the wrong register. The monitor is vendored by three projects.
+  - Failure: the monitor could drop or corrupt the bytes of `i2c wr` and the register pointer of `i2c wrrd`, and every firmware check would stay green. On a real bus that write is lost, or the read comes from the wrong register.
   - Driven: in scratch copy-me, monitor_cmds.c:299 passed `wr_len` 0 and :345 passed `NULL, 0` for the write. `make -C firmware/tests run` gave `288/288 checks passed`.
   - Fix shape: record the last write (bytes and length) in the fake and assert it, or make 0x50 answer from the written offset as its comment says.
 - R27-2 LOW, fake_shims.c:222 `mon_can_filter`: records the bus only, `(void)id; (void)mask; (void)ext;`, and never drops a frame. The id, mask and ext the monitor programs into a hardware filter are unobserved.

@@ -90,7 +90,7 @@ It appears a few seconds after every command, which is precisely when the user i
 
 **Where.** `index.html:22` `#lineRate` (global, from the WebSocket, `api.js:59`), `statusbar.js:314` the per-port cell (from `lines_rx` deltas between status polls).
 
-**Today.** The daemon chip reads `mcuscoped 0.4.0  127.0.0.1:8558  up 5m33s  db 8.6 MB  78/s` and a port chip beside it reads `sim  /dev/ttyACM0  charger-test  78/s`.
+**Today.** The daemon chip reads `mcuscoped 0.4.0  127.0.0.1:8558  up 5m33s  db 8.6 MB  78/s` and a port chip beside it reads `sim  /dev/ttyACM0  board-a  78/s`.
 Two figures in the same typeface and colour, measured over different windows, from different sources, distinguishable only by which pill they sit in.
 
 **Why it hurts.** With one port they agree and nobody notices; with two ports they disagree and the reader has no way to know which is the total.
@@ -150,9 +150,9 @@ Also put two worked examples in the box's resting `title` (currently the bare "C
 
 **Where.** `statusbar.js:291-318` (alias, resolved device, target, rate), `style.css:78` `.chip .meta { color: var(--text-dim); }`.
 
-**Today.** `sim  /dev/ttyACM0  charger-test  78/s`.
+**Today.** `sim  /dev/ttyACM0  board-a  78/s`.
 Only the alias is distinguished (600 weight); the other three are the same colour, size and weight, separated by an 8 px gap.
-`charger-test` and `/dev/ttyACM0` read as two names for the same thing.
+`board-a` and `/dev/ttyACM0` read as two names for the same thing.
 
 **Why it hurts.** The target field was added specifically to answer "which board is behind this port", and it cannot be told apart from the port path beside it.
 The alias-versus-target distinction is subtle to begin with (the alias follows the cable, the target follows the board) and the rendering flattens it away.

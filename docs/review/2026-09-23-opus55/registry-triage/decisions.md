@@ -70,7 +70,7 @@ After about 3 h of pause at a steady board the per-port anchor store rotates and
 
 ### D-13 (R27-3) Firmware `can filter all` after a hardware mask filter
 `all`/`none` change only the software filter; a shim that programmed a hardware filter keeps discarding, while `can filter all` answers OK.
-- **A. `all` also calls `mon_can_filter(bus, 0, 0, false)`; the contract says a zero mask opens both id kinds.** The three vendoring projects then need their shims checked against that line.
+- **A. `all` also calls `mon_can_filter(bus, 0, 0, false)`; the contract says a zero mask opens both id kinds.** Existing shims then need checking against that line.
 - B. The contract forbids narrowing hardware filters (software filter only).
 
 ### D-14 (R36-1) `mcu-sim --flood` after a stall

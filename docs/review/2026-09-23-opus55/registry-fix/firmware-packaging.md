@@ -10,10 +10,6 @@ Files changed:
   - New: `test_webui_smoke.py`, `test_sim_shim.py`, `test_check_dist.py`, `test_config_example.py`, `test_sim_overflow_episode.py`.
 - Docs: `docs/SPEC.md` (2.3 and 2.5 overflow notices, 2.4 `can filter`, 5.2 `monitor_mark`/`monitor_eventf`, 5.3), `docs/REVIEW.md`.
 
-Monitor files the vendoring projects (charger-test, charger_control, relay_control) should re-copy: `monitor.c`, `monitor_cmds.c`, `monitor.h`, `INTEGRATION.md`, `port_template/monitor_port_template.c`.
-- charger-test's `monitor_port.c:83` defines `mon_can_filter` (a no-op); it is now unused and should be deleted.
-- None of the three defines `mon_i2c_xfer`, so their `i2c scan` changes from `OK` with an empty list to `ERR 7 nosup` (R16-4, intended).
-
 ## Findings
 
 Revert-verify, all in private copies under `~/tt-data/mcuscope-2026-09-25/fix-firmware-packaging/`:
@@ -122,7 +118,6 @@ Ruff: clean on every file I touched, and `ruff check .` in `host/` reports only 
   ```
 
   The current text also says `"!p @<tick>"`, but the monitor keeps `!p <tick>` (SPEC 2.3), so that part was already wrong.
-- Orchestrator: the three vendoring projects re-copy the monitor files listed at the top.
 
 ## Needs Windows
 
@@ -159,7 +154,7 @@ I ran `tools/webui_smoke.py --no-wait` once with no `MCUSCOPE_*` isolation, befo
 2. **What we had not thought about.**
    - The firmware skip guard in ci.yml had R15-8's pipefail shape too (fixed and driven).
    - A graceful `mcu daemon stop` leaves `mcuscoped` with status -15 on POSIX by design. Any CI step or tool that judges the daemon's exit status will fail on it.
-   - SPEC 2.4 contradicted the D-13 ruling. None of the vendoring projects implements `mon_i2c_xfer`, so R16-4 changes their `i2c scan` answer.
+   - SPEC 2.4 contradicted the D-13 ruling. R16-4 changes the `i2c scan` answer of a port with no `mon_i2c_xfer`.
    - The empty-pass blank line in the sim was reachable only once a cut could send nothing; the new test found it.
    - `docs/REVIEW.md` is 122 kB, four times the 30 kB split threshold in the owner's rules. I did not split it (see below).
 

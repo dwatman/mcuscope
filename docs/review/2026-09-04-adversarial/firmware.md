@@ -53,8 +53,6 @@ Test that fails without it: add a `fake_can_stat` mode that sets `*state = NULL`
 
 which today emits `state=(null)` on glibc and faults on a strict libc.
 
-**Requires re-vendoring** to charger-test, charger_control and relay_control.
-
 ### F2. The integration guide never tells the porter to clear the USART error flags (MED)
 
 `firmware/monitor/INTEGRATION.md:39-57` ("The three mandatory port callbacks", `uart_read`).
@@ -73,8 +71,6 @@ An uncleared `ORE` latches `RXNE` off on most STM32 parts, so one overrun (or a 
 ```
 
 Test: documentation only, no test.
-
-**Requires re-vendoring** (INTEGRATION.md is inside the vendored directory), though nothing downstream breaks by not taking it.
 
 ### F3. `monitor_mark` returns 0 for whitespace-only text the host will not store as a marker (LOW)
 
@@ -117,8 +113,6 @@ Test that fails without it (drop into `test_mark`):
 	check("mark whitespace-only emits nothing", fake_tx(), "");
 ```
 
-**Requires re-vendoring.**
-
 ### F4. `emit_hex_resp` clamps against the caller's buffer, not the wire budget (LOW, latent)
 
 `firmware/monitor/monitor_cmds.c:53-57`.
@@ -153,8 +147,6 @@ Test that fails without it (extends the existing `test_hex_resp_clamp`, which ca
 	check_int("hex clamp respects wire budget", strlen(big) <= MON_OK_PAYLOAD_MAX, 1);
 ```
 
-**Requires re-vendoring** if applied.
-
 ### F5. `ping`, `info` and `can stat` accept any argument count (LOW)
 
 `firmware/monitor/monitor_cmds.c:82-83`, `:90-91`, `:193-194`.
@@ -163,11 +155,9 @@ All three discard `argc`. `>1 ping extra args here`, `>1 info x y z` and `>1 can
 
 This is receiver leniency, which SPEC 2.4 endorses in general terms ("strict about what you send, lenient about what you accept"), so it is defensible as-is. It is filed because the inconsistency is invisible from the code: three `(void)argc` casts read as "this command takes no arguments", not as a deliberate tolerance, and the next handler added by copying one of them inherits it silently.
 
-Registry: no class. Either add the checks or add one line to each `(void)argc` saying the extra tokens are tolerated on purpose. My preference is the comment: tightening it is a behaviour change three downstream projects would have to re-vendor for a case no host sends.
+Registry: no class. Either add the checks or add one line to each `(void)argc` saying the extra tokens are tolerated on purpose. My preference is the comment: tightening it is a behaviour change for a case no host sends.
 
 Test if tightened: `expect_cmd("ping rejects extra args", ">1 ping x\n", "<1 ERR 2 badarg\n")`.
-
-**Requires re-vendoring** only if tightened.
 
 ---
 
@@ -266,6 +256,4 @@ F1's severity. My first draft called it HIGH on the strength of "printf `%s` wit
 
 **2. What should have been checked that nobody asked for.**
 
-The brief scoped me to the C and to SPEC sections 2 and 5, which means the whole question of whether the three downstream copies are still identical to upstream went unasked. `MEMORY.md` records them as identical as of 2026-09-02 and records that the `!e` change was vendored to all three, but nothing in this repo can verify that, and every finding above is written as "requires re-vendoring" against copies whose current state I did not confirm. A drifted copy makes the re-vendoring note actively misleading: it reads as "apply this patch" when the real instruction may be "reconcile first, then apply". The check is cheap and mechanical (strip comments and diff each of the three against `firmware/monitor/`), it is the check `MEMORY.md` already prescribes before copying, and it should run before any of F1, F3 or F4 is applied rather than after.
-
-The second thing nobody asked for: `make arm-check` is deliberately not wired into pytest, for a stated and good reason, which means SPEC 5.1's freestanding rules ("no HAL/LL/CMSIS, no floating point, C99, static buffers only") have no enforcement on any machine that lacks `arm-none-eabi-gcc`. Two of the constraints are greppable without a cross compiler and neither is grepped: no `#include` outside the six headers `INTEGRATION.md:22` lists, and no floating-point type in either `.c`. Both would be one-line pytest assertions that run everywhere, and the second one matters more than it looks, because `valid_plot_scale` parses a float grammar without a float type and the obvious "improvement" to it is to call `strtod`.
+`make arm-check` is deliberately not wired into pytest, for a stated and good reason, which means SPEC 5.1's freestanding rules ("no HAL/LL/CMSIS, no floating point, C99, static buffers only") have no enforcement on any machine that lacks `arm-none-eabi-gcc`. Two of the constraints are greppable without a cross compiler and neither is grepped: no `#include` outside the six headers `INTEGRATION.md:22` lists, and no floating-point type in either `.c`. Both would be one-line pytest assertions that run everywhere, and the second one matters more than it looks, because `valid_plot_scale` parses a float grammar without a float type and the obvious "improvement" to it is to call `strtod`.

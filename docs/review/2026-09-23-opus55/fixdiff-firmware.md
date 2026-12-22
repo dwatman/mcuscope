@@ -52,7 +52,7 @@ Scratch (copies, harnesses, mutation script): `~/tt-data/mcuscope-2026-09-24/fix
 - Where: `monitor.c:971` (`continue` for a bus above `MON_CAN_BUSES`); `INTEGRATION.md:304` now says "drop the frame without a trace".
 - Defect: the project rule is that every shed is counted or announced; this one is neither, and the round only documented it.
 - Scenario: a vendored ISR that copies an uninitialised frame loses `!can` events while `can stat rx` keeps climbing.
-- Confirmed: reasoned; the ruling was docs-only (triage), and the three vendored shims set every field, so the owner's boards are unaffected.
+- Confirmed: reasoned; the ruling was docs-only (triage).
 - Fix: a latched `!e can bus <n>` notice, or a drop counter reported in `can stat`; either costs a few bytes.
 
 ### F6 LOW: the standard-newlib `monitor_eventf` cost is stated against the wrong baseline
@@ -95,8 +95,6 @@ Scratch (copies, harnesses, mutation script): `~/tt-data/mcuscope-2026-09-24/fix
 - `monitor_eventf` builds cost more: confirmed +756 with app printf (6105 to 6861).
   - Not in the Doubts: +648 without app printf too (8864 to 9512, M0+ -Os). The changelog's "2.3 KB less flash on a board with no printf" holds only if the board never calls `monitor_eventf`.
 - IAR/Keil empty `MON_PRINTF`: reasoned only. `void f(const char *, ...) ;` with an empty trailing macro is valid C99. Not compiled on either toolchain.
-- Vendoring projects' `monitor_eventf` calls: none exist. A grep of `~/Syncthing/auto-charger/**/*.c` outside the vendored monitor finds no calls, so the new format attribute cannot break those builds.
-- The vendoring projects do link `snprintf` (`charger_control` and `charger-test` `monitor_port.c`), so the "app printf" footprint column is theirs (see Footprint).
 - On-target behaviour, stack figures and Windows: not verified (no ARM emulator installed; static figures only).
 - `test_cli.py` follow flake: outside this slice, not checked.
 
@@ -120,7 +118,7 @@ Linked flash/RAM the monitor adds (newlib-nano, `--gc-sections`, over an empty m
 | plot + mark + eventf, no app printf | 8864 / 1488 | 9512 / 1492 | | |
 | core, standard newlib, no app printf | 35400 / 3188 | 4520 / 1080 | | |
 
-- The owner's three boards link `snprintf` themselves, so for them this round is about +0.45 KB flash and +4 B RAM, not a saving (owner should pick whether that is acceptable).
+- A board that links `snprintf` itself pays about +0.45 KB flash and +4 B RAM for this round, not a saving.
   - Per-symbol breakdown (M0+):
     - FIRMWARE-2 event cut: about 310 B (`event_end` 188, `event_begin` 32, `monitor_mark` +40, `plot_reject` +52).
     - FIRMWARE-17: `family_match` 76 B.

@@ -17,7 +17,7 @@ There is no flag that fixes this; drive a real browser instead.
 ## Recipe
 
 1. **Run the demo against an isolated config**, never your own.
-   `mcuscoped --sim` with no `--config` picks up `~/.config/mcuscope/config.toml`, which on the owner's machine attaches a real `charger-board` port, and that port name then appears in a public image.
+   `mcuscoped --sim` with no `--config` picks up `~/.config/mcuscope/config.toml`, which may attach a real port, and its name then appears in a public image.
    Point `--config` at a throwaway TOML with its own `db_path`, `[server] port = 8799` (step 3 opens that port, and 8558 may be a live daemon), and no `[[ports]]`.
 
 2. **Let it accumulate.** The analog window is 30 s, so capture before that and the trace is a sliver against the right edge. Half a minute of run time is enough.
