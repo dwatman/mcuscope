@@ -58,7 +58,7 @@ test("the hint promises older lines only where a top hit can fetch them", () => 
   assert.equal(paneHint(pane), "dbl-click a line to copy");
   pane.autoscroll = false;
   assert.equal(paneHint(pane), "no older lines to load", "nothing captured: nothing to page from");
-  pane.frozenRows = [makeRow(50)];   // lines the filter hides: the capture may match further back
+  pane.frozenRows = [makeRow(50)]; pane.frozenId = 50;   // lines the filter hides: the capture may match further back
   assert.equal(paneHint(pane, false), "older lines not loaded");
   pane.rows = [makeRow(50)];
   assert.equal(paneHint(pane), "scroll to the top for older lines");

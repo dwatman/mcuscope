@@ -225,8 +225,14 @@ input.mini::placeholder { color: var(--text-faint); }
 /* a long marker ends in an ellipsis; text-overflow needs the text in its own box, not an anonymous flex item */
 .ln.marker .divider-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ln.marker .divider::before, .ln.marker .divider::after { content: ""; flex: 1; height: 1px; background: repeating-linear-gradient(90deg, var(--ch-marker) 0 6px, transparent 6px 11px); opacity: .5; }
-.term-footer { display: flex; align-items: center; gap: 10px; padding: 5px 12px; background: var(--panel); border-top: 1px solid var(--border); font-size: 11px; color: var(--text-dim); }
-.term-footer .older { padding-block: 0; }   /* no taller than the pill, so showing it does not resize the pane */
+.term-footer { min-width: 0; display: flex; align-items: center; gap: 10px; padding: 5px 12px; background: var(--panel); border-top: 1px solid var(--border); font-size: 11px; color: var(--text-dim); }
+/* One line high in every state: whether "search older" is offered depends on the pane's height
+   (terminal.js syncHint), so showing it must not change that height. */
+.term-footer > * { flex: none; white-space: nowrap; }
+.term-footer .spacer { flex: 1 1 0; }
+.term-footer .shown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.term-footer .hint { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* gives way first */
+.term-footer .older { padding-block: 0; }
 .pill { font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border-radius: 100px; border: 1px solid var(--border); cursor: pointer; user-select: none; background: transparent; }
 .pill:hover { border-color: var(--border-strong); }
 .pill.live { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); }

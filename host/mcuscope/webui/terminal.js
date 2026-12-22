@@ -200,7 +200,10 @@ function syncHint(pane) {
   const viewH = pane.viewH || pane.scrollEl.clientHeight || 300;
   const scrolls = (pane.rows.length - 1) * LINE_H >= viewH;
   const t = paneHint(pane, scrolls);
-  if (pane.hintEl.textContent !== t) pane.hintEl.textContent = t;
+  if (pane.hintEl.textContent !== t) {
+    pane.hintEl.textContent = t;
+    pane.hintEl.title = t;   // a narrow pane cuts it to an ellipsis
+  }
   if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls);
 }
 

@@ -19,8 +19,15 @@ Failed, fixed:
 - **A paused pane its filter emptied** said "no older lines to load" while the capture held a match (`pane.js` `historyIdTo` returned null for no rows). The walk now starts below the oldest line the freeze covers, or in the newest divider's hole when dividers are all the pane shows. `narrowGap` leaves alone a divider wholly below the page, which that second start reaches.
 - **The page was wider than the window from 861 to about 911 px** (885 px needed, 912 with the port select on `(offline)`), hiding the theme button. The command bar wraps at every width now, not only below 860 px.
 
-Tests: `terminal_history_stall.test.mjs` (2 new), `terminal_history.test.mjs`, `terminal_empty_state.test.mjs`, `style_layout_static.test.mjs`; nine mutants of the fixes, all killed.
+Tests: `terminal_history_stall.test.mjs` (2 new), `terminal_history.test.mjs`, `terminal_empty_state.test.mjs`, `style_layout_static.test.mjs`; mutants of each branch of the fixes, all killed.
 Re-driven in Chromium after the fixes: no overflow at 700, 861, 885, 911, 930, 1100 and 1600 px, healthy and refused; `search older` found the older lines from a short and from an empty pane.
+
+Independent review of the PR (a fresh agent given only the diff, CLAUDE.md and SPEC 9.1), fixed:
+
+- In a pane under about 380 px the footer wrapped once the button showed, which shrank the pane and could flip the decision at the next resize, back to the hint no scroll can honour. The footer is one line at every width now; the hint gives way first, then the count.
+- An empty pane's walk could start above the freeze when a fast stream had rotated the buffer past it (`historyIdTo` is bounded by `frozenId`).
+- Two tests did not pin what they claimed: the newest of two dividers, and the button after a walk that found nothing.
+- The divider tooltip and SPEC 9.1 now name `search older` beside the scroll.
 
 Suite: 3442 passed; the 6 failures (`test_cli_closed_output.py` 3, `test_cli_contract.py`, `test_server_regex_budget.py`, `test_pjstream_target.py`) are the same 6 on the unchanged 463332b in this root container. Ruff clean.
 
@@ -1181,7 +1188,7 @@ Done with the Windows leg of 2026-09-25:
 
 - [x] Full suite on Windows 10/11 (one test is inert on Linux: COM enumeration).
 - [x] `SO_EXCLUSIVEADDRUSE` half of the daemon port probe - only Windows can settle it.
-- [x] Class 8 and class 13 platform behaviour, currently emulated locally.
+- [x] Class 8 and class 13 platform behaviour, currently emulated locally. Class 13 has its own lines in that leg's `windows.md`; class 8 rests on its whole-suite run and the adapter unplugs.
 
 ## 2026-08-08 - Test-quality round (leg 6 and leg 4, run wide)
 

@@ -45,8 +45,9 @@ const older = pane.el.querySelector(".older");
 test("a walk its filter empties offers to search older, and that fetches the next page", async () => {
   T.applyRegex(pane, "wanted");
   T.rebuild(pane);
+  pane.viewH = 5 * 18;   // the ten rows overflow it, so only the walk's miss can show the button
   T.setAutoscroll(pane, false);
-  assert.equal(older.hidden, false, "ten rows do not fill the pane: no scroll can ask");
+  assert.equal(older.hidden, true, "positive control: nothing walked yet, no control");
   asked.length = 0;
   await T.loadHistory(pane);
   assert.equal(asked.length, HISTORY_HOPS);
@@ -57,6 +58,7 @@ test("a walk its filter empties offers to search older, and that fetches the nex
   assert.equal(asked[HISTORY_HOPS], asked[HISTORY_HOPS - 1] - HISTORY_PAGE, "the sixth page, below the fifth");
   await tick(10);
   assert.equal(pane.hintEl.textContent, `no match in the last ${2 * HISTORY_HOPS * HISTORY_PAGE} lines`);
+  pane.viewH = 0;
 });
 
 test("a page that lands rows ends the offer", async () => {

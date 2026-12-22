@@ -54,11 +54,16 @@ function freshPane(over = {}) {
 test("historyIdTo asks for the page below the oldest row, and not otherwise", () => {
   const pane = freshPane();
   assert.equal(historyIdTo(pane), null, "nothing captured: nothing to page from");
-  pane.frozenRows = [gapRow(makeRow(400), 3), makeRow(400), makeRow(401)];
+  pane.frozenRows = [gapRow(makeRow(400), 3), makeRow(400), makeRow(401)]; pane.frozenId = 401;
   assert.equal(historyIdTo(pane), 399, "filtered empty: below the oldest line the freeze covers");
   pane.clearId = 399;
   assert.equal(historyIdTo(pane), null, "nothing uncleared below it");
   pane.clearId = 0;
+  pane.frozenId = 300;   // the ring rotated past the freeze before the pause took its snapshot
+  assert.equal(historyIdTo(pane), 300, "never a line newer than the freeze");
+  pane.clearId = 300;
+  assert.equal(historyIdTo(pane), null, "nothing uncleared up to the freeze");
+  pane.clearId = 0; pane.frozenId = 401;
   pane.channels = new Set();
   assert.equal(historyIdTo(pane), null, "no channel ticked: no line of any age can match");
   pane.channels = new Set(["debug"]);
@@ -72,8 +77,8 @@ test("historyIdTo asks for the page below the oldest row, and not otherwise", ()
   pane.historyDone = false;
   pane.rows = [gapRow(makeRow(500), 3, "shed by the live stream"), makeRow(500)];
   assert.equal(historyIdTo(pane), 499, "paging is what fills the hole a leading divider names");
-  pane.rows = [gapRow(makeRow(500), 3), gapRow(makeRow(500), 3, "shed by the live stream")];
-  assert.equal(historyIdTo(pane), 499, "dividers alone: into the newest one's hole");
+  pane.rows = [gapRow(makeRow(500), 3), gapRow(makeRow(1500), 3, "shed by the live stream")];
+  assert.equal(historyIdTo(pane), 1499, "dividers alone: into the newest one's hole");
   pane.rows = [gapRow(makeRow(1), 0), makeRow(1)];
   assert.equal(historyIdTo(pane), null, "a divider ahead of the capture's first line has nothing below");
   pane.rows = [makeRow(1)];

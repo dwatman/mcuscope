@@ -214,7 +214,8 @@ export function gapTitle(g) {
   const n = lineCount(g.id - g.lo + 1);
   if (g.why === "not loaded") {
     return `${n} not loaded into this page, but kept in the capture unless retention or a purge `
-      + "has removed them since. Scrolling to the top of the pane loads them while this divider is "
+      + "has removed them since. Scrolling to the top of the pane, or its search older button, "
+      + "loads them while this divider is "
       + "its oldest row; an export includes them.";
   }
   return `${n} missing here because the page fell behind the live stream. They stay in the `
@@ -247,7 +248,8 @@ export const HISTORY_HOPS = 5;     // pages one top hit may walk when the filter
 // line when never cleared). A divider ahead of the oldest line (a shed or reconnect gap) names
 // rows the capture holds, so the page is bounded by that line and paging fills the hole.
 // A pane showing no line has only been filtered empty: the capture may match further back, so
-// the walk starts in the newest divider's hole, or else below the oldest line the freeze covers.
+// the walk starts in the newest divider's hole, or else below the oldest line of its snapshot.
+// The snapshot holds the buffer whole, so on a fast stream it can lie past the freeze entirely.
 export function historyIdTo(pane) {
   if (pane.historyBusy || pane.historyDone) return null;
   const floor = (pane.clearId || 0) + 1;
@@ -258,6 +260,7 @@ export function historyIdTo(pane) {
     if (!pane.channels.size) return null;   // no line of any age can match
     if (pane.rows.length) return pane.rows[pane.rows.length - 1].id;
     oldest = (pane.frozenRows || []).find(line);
+    if (oldest && oldest.id > pane.frozenId) return pane.frozenId >= floor ? pane.frozenId : null;
   }
   return oldest && oldest.id > floor ? oldest.id - 1 : null;
 }

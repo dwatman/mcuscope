@@ -58,3 +58,12 @@ test("the command bar wraps at every width, so it never widens the page", () => 
   const r = rules(css.slice(0, a) + css.slice(b)).find(([sel]) => sel === ".cmd-row");
   assert.match(r[1], /flex-wrap\s*:\s*wrap/, "between 861 and about 911 px its controls did not fit");
 });
+
+test("the pane footer stays one line, so offering search older does not resize the pane", () => {
+  const all = rules(css);
+  const decl = (sel) => (all.find(([s]) => s === sel) || [])[1] || "";
+  assert.match(decl(".term-footer"), /min-width\s*:\s*0/, "or the line widens the pane's grid and is cut off");
+  assert.match(decl(".term-footer > *"), /white-space\s*:\s*nowrap/);
+  assert.match(decl(".term-footer .hint"), /text-overflow\s*:\s*ellipsis/);
+  assert.match(decl(".term-footer .older"), /padding-block\s*:\s*0/, "no taller than the pill");
+});
