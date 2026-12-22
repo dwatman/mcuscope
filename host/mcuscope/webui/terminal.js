@@ -198,11 +198,13 @@ function scopedCount(pane) {
 function syncHint(pane) {
   // Under one row of overflow every scroll lands at the bottom, which resumes the pane.
   const viewH = pane.viewH || pane.scrollEl.clientHeight || 300;
-  const scrolls = (pane.rows.length - 1) * LINE_H >= viewH;
+  // At the top already (a filter change leaves the view there), no scroll event is coming either.
+  const scrolls = (pane.rows.length - 1) * LINE_H >= viewH && pane.scrollEl.scrollTop >= LINE_H;
   const t = paneHint(pane, scrolls);
   if (pane.hintEl.textContent !== t) {
     pane.hintEl.textContent = t;
-    pane.hintEl.title = t;   // a narrow pane cuts it to an ellipsis
+    pane.hintEl.title = t;   // a narrow pane cuts it to an ellipsis, or to nothing beside the button
+    if (pane.olderBtn) pane.olderBtn.title = `${t}: read the next pages of the capture for lines this pane's filter matches`;
   }
   if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls);
 }
@@ -326,10 +328,11 @@ function shiftWindow(pane, first, last) {
 // Coalesce scroll-driven re-virtualization into one render per frame per pane.
 let renderScheduled = false;
 const renderQueue = new Set();
-// Every path that changes pane geometry goes through scheduleResizeRedraw (window resize,
-// sidebar and CAN/plot divider drags), so the cached scrollback height is dropped there
-// rather than on window.resize alone.
-onResizeRedraw(() => panes.forEach((p) => { p.viewH = 0; scheduleRender(p); }));
+// The cached scrollback height is dropped on every shared resize (window, sidebar and CAN/plot
+// dividers) and, from createPane, whenever a scrollback itself changes size: adding or closing a
+// pane, or a bar that wraps, resizes it with no such event.
+const remeasure = (pane) => { pane.viewH = 0; scheduleRender(pane); };
+onResizeRedraw(() => panes.forEach(remeasure));
 
 function scheduleRender(pane) {
   renderQueue.add(pane);
@@ -837,6 +840,10 @@ function createPane(cfg) {
   pane.olderBtn.addEventListener("click", () => loadHistory(pane));
   pane.pill.addEventListener("click", () => setAutoscroll(pane, !pane.autoscroll));
   pane.jumpBtn.addEventListener("click", () => setAutoscroll(pane, true));
+  if (typeof ResizeObserver === "function") {
+    pane.sizeObs = new ResizeObserver(() => remeasure(pane));
+    pane.sizeObs.observe(pane.scrollEl);
+  }
 
   return pane;
 }
@@ -874,6 +881,7 @@ function closePane(pane) {
   // Cancel the debounced regex rebuild, or a pane closed within the debounce window
   // fires rebuild() on a pane that is no longer in `panes` and whose element is detached.
   clearTimeout(pane.regexTimer);
+  if (pane.sizeObs) pane.sizeObs.disconnect();
   pane.el.remove();
   showCanUnfilter(panes.some((p) => p.canFilter !== null));   // nothing left to restore: no button
   updateShared();   // closing the last live pane changes what the shared button should read

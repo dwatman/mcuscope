@@ -29,6 +29,12 @@ Independent review of the PR (a fresh agent given only the diff, CLAUDE.md and S
 - Two tests did not pin what they claimed: the newest of two dividers, and the button after a walk that found nothing.
 - The divider tooltip and SPEC 9.1 now name `search older` beside the scroll.
 
+A second fresh agent over the fixed change, fixed:
+
+- Closing or adding a pane resized the others without dropping their cached height, so the hint could be decided on the old one. Each scrollback has a `ResizeObserver` now.
+- Older than this change, same symptom: a paused pane whose filter was cleared sat at its top and was told to scroll there. It is offered `search older`.
+- The footer's CSS test now pins which parts shrink, and the button's tooltip repeats the hint, which a 240 px pane has no room for.
+
 Suite: 3442 passed; the 6 failures (`test_cli_closed_output.py` 3, `test_cli_contract.py`, `test_server_regex_budget.py`, `test_pjstream_target.py`) are the same 6 on the unchanged 463332b in this root container. Ruff clean.
 
 Not covered: Firefox, for anything above.

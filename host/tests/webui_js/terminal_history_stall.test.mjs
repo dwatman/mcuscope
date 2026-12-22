@@ -10,6 +10,13 @@ import { readFileSync } from "node:fs";
 import { installDom, webuiUrl, makeRow, FakeEl, tick } from "./dom_stub.mjs";
 
 const env = installDom();
+// A ResizeObserver whose callback the test fires, as the browser does after a layout.
+const observers = [];
+globalThis.ResizeObserver = class {
+  constructor(fn) { this.fn = fn; this.els = []; observers.push(this); }
+  observe(el) { this.els.push(el); }
+  disconnect() { this.els = []; }
+};
 const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
   .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
 const tplRoot = new FakeEl("div");
@@ -100,6 +107,13 @@ test("a pane its rows overflow is told to scroll, one they do not is offered the
   T.render(pane);
   assert.equal(pane.hintEl.textContent, "scroll to the top for older lines");
   assert.equal(older.hidden, true);
+  const at = pane.scrollEl.scrollTop;
+  pane.scrollEl.scrollTop = 17;
+  T.render(pane);
+  assert.equal(older.hidden, false, "already at the top: no scroll event is coming");
+  pane.scrollEl.scrollTop = at;
+  T.render(pane);
+  assert.equal(older.hidden, true);
   pane.viewH = 9 * 18 + 1;
   T.render(pane);
   assert.equal(older.hidden, false, "under one row of overflow every scroll resumes the pane");
@@ -119,4 +133,26 @@ test("a paused pane its filter empties finds the match older than the buffer", a
   assert.deepEqual(asked, [100000], "the page below the oldest buffered line");
   assert.equal(pane.rows.length, HISTORY_PAGE);
   assert.equal(older.hidden, true, "the pane scrolls now");
+});
+
+test("a scrollback that changes size on its own is measured again, until its pane closes", () => {
+  T.applyRegex(pane, "wanted");
+  T.setAutoscroll(pane, true);
+  pane.viewH = 5 * 18;   // as measured while other panes made this one's toolbar wrap
+  T.setAutoscroll(pane, false);
+  assert.equal(older.hidden, true, "setup: the ten rows overflowed the old height");
+  assert.equal(pane.hintEl.title, pane.hintEl.textContent);
+  const ro = observers.find((o) => o.els.includes(pane.scrollEl));
+  assert.ok(ro, "nothing watches the scrollback");
+  ro.fn();
+  env.runFrames();
+  assert.equal(pane.viewH, pane.scrollEl.clientHeight);
+  assert.equal(older.hidden, false, "decided on the height it had before");
+  assert.match(older.title, /^older lines not loaded: /, "a narrow pane has no room for the hint itself");
+  env.byId("addPaneBtn").emit("click");
+  const added = T.panes[1];
+  const ro2 = observers.find((o) => o.els.includes(added.scrollEl));
+  assert.ok(ro2);
+  added.el.querySelector(".closepane").emit("click");
+  assert.deepEqual(ro2.els, [], "a closed pane is still watched");
 });

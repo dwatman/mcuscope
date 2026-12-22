@@ -47,6 +47,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
     canFilterPrev: "",    // the pattern it replaced, which unfilter puts back
+    sizeObs: null,        // the ResizeObserver on its scrollback (terminal.js createPane)
     tsCol: null,          // timestamp column width {mode, ch} (see tsColumnWidth)
     tickZero: null,       // the state.anchorTick its tick stamps were drawn at (terminal.js render)
     scope: null,          // the regex readout's running in-scope count (terminal.js scopedCount)
@@ -175,8 +176,8 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
 // A walk that read HISTORY_HOPS pages its filter emptied stops with the view still at the top,
 // where no scroll event can ask again, so the hint then names what it read and the footer's
 // "search older" button (terminal.js) walks on.
-// `scrolls` is whether the pane's rows overflow it: a pane too short to scroll (an empty one
-// included) has no top to scroll to, so the button is its only way to older lines.
+// `scrolls` is whether the view can still be scrolled up to its top: a pane too short to scroll
+// (an empty one included), or already there, has only the button to ask with.
 export function paneHint(pane, scrolls = true) {
   if (pane.autoscroll) return "dbl-click a line to copy";
   if (pane.historyBusy) return "loading older lines...";

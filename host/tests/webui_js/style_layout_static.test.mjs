@@ -64,6 +64,11 @@ test("the pane footer stays one line, so offering search older does not resize t
   const decl = (sel) => (all.find(([s]) => s === sel) || [])[1] || "";
   assert.match(decl(".term-footer"), /min-width\s*:\s*0/, "or the line widens the pane's grid and is cut off");
   assert.match(decl(".term-footer > *"), /white-space\s*:\s*nowrap/);
-  assert.match(decl(".term-footer .hint"), /text-overflow\s*:\s*ellipsis/);
+  for (const sel of [".term-footer .shown", ".term-footer .hint"]) {   // these give way, never the button
+    assert.match(decl(sel), /flex\s*:\s*0\s+[1-9]\d*\s+auto/, sel);
+    assert.match(decl(sel), /min-width\s*:\s*0/, sel);
+    assert.match(decl(sel), /overflow\s*:\s*hidden/, sel);
+    assert.match(decl(sel), /text-overflow\s*:\s*ellipsis/, sel);
+  }
   assert.match(decl(".term-footer .older"), /padding-block\s*:\s*0/, "no taller than the pill");
 });
