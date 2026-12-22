@@ -9,6 +9,7 @@ import { anyLive, bornPaused, freezeChanged, onFreezeChanged, pauseAll,
 import { charts, clearZoom, scheduleResizeRedraw, onResizeRedraw, paneMouseMove, paneMouseLeave,
          clearAllCharts } from "./plots.js";
 import { markDigitalDirty, clearAllDigital } from "./digital.js";
+import { markerText } from "./markers.js";
 import { populateCmdPort } from "./cmdbar.js";
 import { openExportDialog } from "./exportdlg.js";
 import { setRadios, rovingRadios } from "./chrome.js";
@@ -113,15 +114,13 @@ function buildLine(pane, row, prev) {
     d.className = chan === "gap" ? "ln marker gap" : "ln marker";
     const div = document.createElement("span");
     div.className = "divider";
-    // A firmware marker's raw line is stored whole ("!m @123 boot done"), so strip the
-    // wire prefix here; its tick already shows in the timestamp column via lineTick. A host
-    // marker (dir "-") is the user's text as typed, prefix or not (state.js computeTick).
-    // The text sits in its own span so it can shrink and take the ellipsis (style.css).
+    // markerText strips a firmware marker's wire prefix; its tick already shows in the
+    // timestamp column via lineTick. The text sits in its own span so it can shrink and take
+    // the ellipsis (style.css).
     const text = document.createElement("span");
     text.className = "divider-text";
-    // Tokens split on spaces only (SPEC 2.1), and the tick word needs text after it (state.js).
     text.textContent = chan === "gap" ? row.raw
-      : "marker: " + (row.dir === "-" ? row.raw : row.raw.replace(/^!m +(@\d+ +(?=[^ ]))?/, ""));
+      : "marker: " + markerText(row);
     div.appendChild(text);
     // Clipped like a .msg line (see below), with the same escape; a gap explains itself.
     div.title = chan === "gap" ? gapTitle(row) : text.textContent;

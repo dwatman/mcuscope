@@ -306,6 +306,9 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
    on the left when the cursor is in the right half, so it never runs off the panel. */
 .dcursor::after { content: attr(data-t); position: absolute; top: 2px; left: 4px; padding: 0 4px; border-radius: 3px; font: 10px var(--font-mono); color: var(--warn); background: var(--panel); white-space: nowrap; }
 .dcursor.flip::after { left: auto; right: 4px; }
+/* The text of the marker under the cursor, beside its line, on the charts and the lanes alike. */
+.mk-tag { position: absolute; bottom: 2px; max-width: 48%; margin-left: 5px; padding: 1px 5px; border-radius: 3px; font: 10.5px var(--font-mono); color: var(--ch-marker); background: var(--panel); border: 1px solid var(--border); white-space: pre; overflow: hidden; text-overflow: ellipsis; pointer-events: none; z-index: 4; }
+.mk-tag.flip { transform: translateX(-100%); margin-left: -5px; }
 .dgroup { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-faint); padding: 5px 10px 2px; }
 .dlane { display: grid; grid-template-columns: 130px 1fr; height: 34px; border-bottom: 1px solid var(--border); }
 .dlane .gut { display: flex; align-items: center; gap: 8px; padding: 0 8px; border-right: 1px solid var(--border); overflow: hidden; }

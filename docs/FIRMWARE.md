@@ -47,7 +47,7 @@ If your firmware does have float `printf`, `%g` output is accepted as it is.
 
 ### Markers
 
-A marker annotates the timeline and draws as a full-width divider in the terminal:
+A marker annotates the timeline: it draws as a full-width divider in the terminal and as a vertical line on the charts:
 
 ```c
 printf("!m @%lu calibration start\n", tick_ms);
@@ -55,6 +55,7 @@ printf("!m boot done\n");                        // no timebase: leave the tick 
 ```
 
 The tick is optional and carries a literal `@`, so marker text that starts with a number (`!m 12 cells balanced`) keeps its first word.
+With the charts on MCU tick time, a marker that carries a tick sits exactly there; one without is placed by estimate and drawn dashed.
 `mcu mark 'text'` and the marker box in the web UI add markers from the host side.
 
 ## 3. The monitor module
