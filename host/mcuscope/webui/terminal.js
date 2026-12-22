@@ -1,7 +1,7 @@
 import { $, api, hooks, state, buffer, portColor, pad2, lineTick, noteRowTick,
          tickAnchors } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
-         planHistoryPage, narrowGap, emptyPaneText, paneHint, tsColumnWidth, paneCfgFromStorage,
+         planHistoryPage, narrowGap, emptyPaneText, paneHint, offersOlder, tsColumnWidth, paneCfgFromStorage,
          regexDialectIssue, asciiSpaces, gapTitle } from "./pane.js";
 import { estimateTick, fmtDelta, noteTickAnchor, TIME_AXIS_LABELS } from "./timewindow.js";
 import { anyLive, bornPaused, freezeChanged, onFreezeChanged, pauseAll,
@@ -197,11 +197,12 @@ function scopedCount(pane) {
 }
 
 function syncHint(pane) {
-  const t = paneHint(pane);
+  // Under one row of overflow every scroll lands at the bottom, which resumes the pane.
+  const viewH = pane.viewH || pane.scrollEl.clientHeight || 300;
+  const scrolls = (pane.rows.length - 1) * LINE_H >= viewH;
+  const t = paneHint(pane, scrolls);
   if (pane.hintEl.textContent !== t) pane.hintEl.textContent = t;
-  if (pane.olderBtn) {
-    pane.olderBtn.hidden = !(pane.historyMiss && historyIdTo(pane) !== null);
-  }
+  if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls);
 }
 
 function updateJump(pane) {

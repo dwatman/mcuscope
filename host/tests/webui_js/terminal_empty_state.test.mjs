@@ -57,9 +57,12 @@ test("the hint promises older lines only where a top hit can fetch them", () => 
   const pane = makePane();
   assert.equal(paneHint(pane), "dbl-click a line to copy");
   pane.autoscroll = false;
-  assert.equal(paneHint(pane), "no older lines to load", "an empty paused pane has nothing to page from");
+  assert.equal(paneHint(pane), "no older lines to load", "nothing captured: nothing to page from");
+  pane.frozenRows = [makeRow(50)];   // lines the filter hides: the capture may match further back
+  assert.equal(paneHint(pane, false), "older lines not loaded");
   pane.rows = [makeRow(50)];
   assert.equal(paneHint(pane), "scroll to the top for older lines");
+  assert.equal(paneHint(pane, false), "older lines not loaded", "a short pane has no top to scroll to");
   pane.historyBusy = true;
   assert.equal(paneHint(pane), "loading older lines...");
   pane.historyBusy = false;
@@ -121,7 +124,7 @@ test("a rendered empty pane shows its cause and follows the state it is in", asy
 
 test("pausing moves the hint to history, and resuming brings the copy hint back", () => {
   buffer.length = 0;
-  pushBuffer(makeRow(10, { port: "mcu" }));
+  for (let id = 10; id < 40; id++) pushBuffer(makeRow(id, { port: "mcu" }));   // overflows the pane
   const pane = makePane();
   panes.push(pane);
   rebuild(pane);

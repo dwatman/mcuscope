@@ -1766,6 +1766,8 @@ Panels:
   - The pane footer says that double-click copies a line; on a paused pane it says instead whether scrolling to the top will load older lines from the capture.
     - One top hit reads at most 5 pages of 200 lines for rows the pane's filter matches.
       A walk that found none says `no match in the last N lines` and offers `search older`, which reads the next 5 pages: the view is already at the top, where no scroll can ask again.
+    - A paused pane whose lines do not overflow it, or that its filter leaves empty, cannot be scrolled to its top.
+      Its footer says `older lines not loaded` and offers the same `search older`.
   - Lines are color-coded by channel (debug, cmd, resp, event, marker, sys) with `HH:MM:SS.mmm` timestamps.
     - When a pane's port filter is "all" and more than one port is attached, each line is prefixed with a small colored port tag.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.

@@ -53,7 +53,15 @@ function freshPane(over = {}) {
 
 test("historyIdTo asks for the page below the oldest row, and not otherwise", () => {
   const pane = freshPane();
-  assert.equal(historyIdTo(pane), null, "an empty pane has nothing to page from");
+  assert.equal(historyIdTo(pane), null, "nothing captured: nothing to page from");
+  pane.frozenRows = [gapRow(makeRow(400), 3), makeRow(400), makeRow(401)];
+  assert.equal(historyIdTo(pane), 399, "filtered empty: below the oldest line the freeze covers");
+  pane.clearId = 399;
+  assert.equal(historyIdTo(pane), null, "nothing uncleared below it");
+  pane.clearId = 0;
+  pane.channels = new Set();
+  assert.equal(historyIdTo(pane), null, "no channel ticked: no line of any age can match");
+  pane.channels = new Set(["debug"]);
   pane.rows = [makeRow(500), makeRow(501)];
   assert.equal(historyIdTo(pane), 499);
   pane.historyBusy = true;
@@ -65,7 +73,7 @@ test("historyIdTo asks for the page below the oldest row, and not otherwise", ()
   pane.rows = [gapRow(makeRow(500), 3, "shed by the live stream"), makeRow(500)];
   assert.equal(historyIdTo(pane), 499, "paging is what fills the hole a leading divider names");
   pane.rows = [gapRow(makeRow(500), 3), gapRow(makeRow(500), 3, "shed by the live stream")];
-  assert.equal(historyIdTo(pane), null, "dividers alone have no line to page below");
+  assert.equal(historyIdTo(pane), 499, "dividers alone: into the newest one's hole");
   pane.rows = [gapRow(makeRow(1), 0), makeRow(1)];
   assert.equal(historyIdTo(pane), null, "a divider ahead of the capture's first line has nothing below");
   pane.rows = [makeRow(1)];
@@ -357,6 +365,7 @@ test("narrowGap keeps what is left of a hole above the clear point", () => {
     "ids up to the clear point are not missing");
   assert.equal(narrowGap(g, 500, 0, 7), null, "the page reached the hole's bottom");
   assert.equal(narrowGap(g, 501, 0, 7).raw, "gap: 1 line shed by the live stream");
+  assert.equal(narrowGap(g, 1500, 0, 7), g, "a page that stops above the hole filled none of it");
 });
 
 test("a cleared pane does not refill with what it cleared", async () => {

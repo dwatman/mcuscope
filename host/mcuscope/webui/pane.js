@@ -175,12 +175,19 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
 // A walk that read HISTORY_HOPS pages its filter emptied stops with the view still at the top,
 // where no scroll event can ask again, so the hint then names what it read and the footer's
 // "search older" button (terminal.js) walks on.
-export function paneHint(pane) {
+// `scrolls` is whether the pane's rows overflow it: a pane too short to scroll (an empty one
+// included) has no top to scroll to, so the button is its only way to older lines.
+export function paneHint(pane, scrolls = true) {
   if (pane.autoscroll) return "dbl-click a line to copy";
   if (pane.historyBusy) return "loading older lines...";
   if (historyIdTo(pane) === null) return "no older lines to load";
-  return pane.historyMiss ? `no match in the last ${pane.historyMiss} lines`
-    : "scroll to the top for older lines";
+  if (pane.historyMiss) return `no match in the last ${pane.historyMiss} lines`;
+  return scrolls ? "scroll to the top for older lines" : "older lines not loaded";
+}
+
+// Whether the footer offers "search older": where scrolling cannot ask for the next page.
+export function offersOlder(pane, scrolls) {
+  return !pane.autoscroll && (pane.historyMiss > 0 || !scrolls) && historyIdTo(pane) !== null;
 }
 
 // A divider row standing in for lines deliberately not loaded. An ordinary row to the panes,
@@ -217,7 +224,9 @@ export function gapTitle(g) {
 // A leading divider once history paging has fetched every id from `oldestServedId` up to it:
 // what is left of its hole (above the clear point `floor`), as a divider for ahead of the page
 // with the page's oldest `ts`, or null once the page reached the hole's bottom.
+// A divider wholly below the page (a second one, with no line shown between them) stands as it is.
 export function narrowGap(g, oldestServedId, floor, ts) {
+  if (g.id < oldestServedId - 1) return g;
   const n = oldestServedId - Math.max(g.lo, floor + 1);
   return n > 0 ? gapRow({ id: oldestServedId, ts, port: g.port }, n, g.why) : null;
 }
@@ -233,17 +242,24 @@ export const HISTORY_MAX = 5000;   // rows a pane may hold from the capture past
 export const HISTORY_HOPS = 5;     // pages one top hit may walk when the filter empties them
 
 // The upper bound (inclusive) for the next page, or null when there is nothing to ask for:
-// no rows yet, a fetch in flight, the walk finished, or the oldest line is the first past the
+// no lines yet, a fetch in flight, the walk finished, or the oldest line is the first past the
 // pane's clear point (a cleared pane must not refill with what it cleared; the capture's first
 // line when never cleared). A divider ahead of the oldest line (a shed or reconnect gap) names
 // rows the capture holds, so the page is bounded by that line and paging fills the hole.
+// A pane showing no line has only been filtered empty: the capture may match further back, so
+// the walk starts in the newest divider's hole, or else below the oldest line the freeze covers.
 export function historyIdTo(pane) {
-  if (pane.historyBusy || pane.historyDone || !pane.rows.length) return null;
+  if (pane.historyBusy || pane.historyDone) return null;
   const floor = (pane.clearId || 0) + 1;
   if (pane.historyNext != null) return pane.historyNext >= floor ? pane.historyNext : null;
-  const oldest = pane.rows.find((r) => r.chan !== "gap");
-  if (!oldest || !(oldest.id > floor)) return null;
-  return oldest.id - 1;
+  const line = (r) => r.chan !== "gap";
+  let oldest = pane.rows.find(line);
+  if (!oldest) {
+    if (!pane.channels.size) return null;   // no line of any age can match
+    if (pane.rows.length) return pane.rows[pane.rows.length - 1].id;
+    oldest = (pane.frozenRows || []).find(line);
+  }
+  return oldest && oldest.id > floor ? oldest.id - 1 : null;
 }
 
 // What a fetched page does to the pane. `lines` is the page as served (newest first) after

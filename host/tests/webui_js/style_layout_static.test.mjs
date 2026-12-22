@@ -52,3 +52,9 @@ test("D-11: the marker divider can shrink and its text ends in an ellipsis", () 
   assert.match(text, /overflow\s*:\s*hidden/);
   assert.match(text, /text-overflow\s*:\s*ellipsis/);
 });
+
+test("the command bar wraps at every width, so it never widens the page", () => {
+  const [a, b] = mediaBody("(max-width: 860px)");
+  const r = rules(css.slice(0, a) + css.slice(b)).find(([sel]) => sel === ".cmd-row");
+  assert.match(r[1], /flex-wrap\s*:\s*wrap/, "between 861 and about 911 px its controls did not fit");
+});

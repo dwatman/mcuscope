@@ -45,7 +45,7 @@ Owner rulings:
 - [x] Host base, board reset mid-stream (scripted, browser-reset.md): the trace and the lanes break there too.
 - [x] 64 lanes live with one stream quiet (scripted, browser-edges.md): script time about 2x the 8-lane run; every lane repaints each tick, off-screen ones too. Owner ruling: leave it.
 - [x] Two boards on one port under the tick base (scripted, browser-edges.md): charts unaffected; the lower-uptime board's lanes show a held level. Owner ruling: SPEC 9.2 now says so.
-- [ ] Host wall clock stepped back (`timedatectl set-time`) with charts, lanes and the CAN table live: a glued edge and stale CAN ages, as SPEC 9.2 now documents. Needs sudo and moves this machine's clock.
+- [x] Host wall clock stepped back with charts, lanes and the CAN table live (scripted 2026-12-22 in Chromium): a 1 h step, simulated by shifting the timestamps on their way to the page rather than moving the machine's clock, against the behaviour SPEC 9.2 documents since 2026-11-19.
 - [x] A 2^32 tick wrap (scripted, browser-edges.md): the axis continues and the trace breaks once.
 - [x] Clear-all during a backfill (scripted with `page.route` holding `/lines`, browser-charts.md): failed, pre-clear seed samples and staged live rows came back; fixed (fix-browser-clear.md), rerun passes in both modes.
 - [x] FD2-1: fields held while loading. Passed 2026-09-15.

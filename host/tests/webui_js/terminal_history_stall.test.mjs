@@ -1,7 +1,8 @@
 // terminal.js loadHistory: one top hit walks at most HISTORY_HOPS pages. A walk whose filter
 // empties all of them stops with the view still at the top, where no scroll event can ask
 // again, and the hint told the user to scroll to the top. The footer now names what the walk
-// read and offers "search older", which walks on.
+// read and offers "search older", which walks on. A pane too short to scroll, or filtered empty,
+// has no scroll event at all, so it is offered the button from the pause.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -45,7 +46,7 @@ test("a walk its filter empties offers to search older, and that fetches the nex
   T.applyRegex(pane, "wanted");
   T.rebuild(pane);
   T.setAutoscroll(pane, false);
-  assert.equal(older.hidden, true, "positive control: nothing walked yet, no control");
+  assert.equal(older.hidden, false, "ten rows do not fill the pane: no scroll can ask");
   asked.length = 0;
   await T.loadHistory(pane);
   assert.equal(asked.length, HISTORY_HOPS);
@@ -83,4 +84,37 @@ test("a walk that reaches the capture's start with no match offers nothing more"
   } finally {
     start = 1;
   }
+});
+
+test("a pane its rows overflow is told to scroll, one they do not is offered the button", () => {
+  T.applyRegex(pane, "wanted");
+  T.setAutoscroll(pane, true);
+  assert.equal(older.hidden, true, "a live pane is not offered it");
+  T.setAutoscroll(pane, false);
+  assert.equal(pane.hintEl.textContent, "older lines not loaded");
+  assert.equal(older.hidden, false);
+  // Each row is 18 px. One spare row is the least that scrolls without landing at the bottom.
+  pane.viewH = 9 * 18;
+  T.render(pane);
+  assert.equal(pane.hintEl.textContent, "scroll to the top for older lines");
+  assert.equal(older.hidden, true);
+  pane.viewH = 9 * 18 + 1;
+  T.render(pane);
+  assert.equal(older.hidden, false, "under one row of overflow every scroll resumes the pane");
+  pane.viewH = 0;
+});
+
+test("a paused pane its filter empties finds the match older than the buffer", async () => {
+  T.applyRegex(pane, "noise");
+  T.setAutoscroll(pane, true);
+  T.setAutoscroll(pane, false);
+  assert.equal(pane.rows.length, 0, "setup: nothing loaded matches");
+  assert.equal(pane.hintEl.textContent, "older lines not loaded");
+  assert.equal(older.hidden, false);
+  asked.length = 0;
+  older.emit("click");
+  await tick(10);
+  assert.deepEqual(asked, [100000], "the page below the oldest buffered line");
+  assert.equal(pane.rows.length, HISTORY_PAGE);
+  assert.equal(older.hidden, true, "the pane scrolls now");
 });

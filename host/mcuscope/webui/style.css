@@ -226,6 +226,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .ln.marker .divider-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ln.marker .divider::before, .ln.marker .divider::after { content: ""; flex: 1; height: 1px; background: repeating-linear-gradient(90deg, var(--ch-marker) 0 6px, transparent 6px 11px); opacity: .5; }
 .term-footer { display: flex; align-items: center; gap: 10px; padding: 5px 12px; background: var(--panel); border-top: 1px solid var(--border); font-size: 11px; color: var(--text-dim); }
+.term-footer .older { padding-block: 0; }   /* no taller than the pill, so showing it does not resize the pane */
 .pill { font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border-radius: 100px; border: 1px solid var(--border); cursor: pointer; user-select: none; background: transparent; }
 .pill:hover { border-color: var(--border-strong); }
 .pill.live { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); }
@@ -370,7 +371,8 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
 
 /* ---------- command bar ---------- */
 .cmdbar { display: flex; flex-direction: column; gap: 0; padding: 0; background: var(--panel); border-top: 1px solid var(--border); }
-.cmd-row { display: flex; align-items: center; gap: 10px; padding: 9px 14px; }
+/* wraps when its controls do not fit, or the row would widen the page past the window */
+.cmd-row { display: flex; align-items: center; gap: 10px; padding: 9px 14px; flex-wrap: wrap; }
 .cmd-prompt { color: var(--accent); font-family: var(--font-mono); font-weight: 700; }
 input.cmd { flex: 1 1 auto; font-family: var(--font-mono); font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px 12px; }
 input.cmd:focus { outline: none; border-color: var(--accent); }
@@ -457,8 +459,6 @@ table.cfg-ports td:last-child { width: 70px; }
   .statusbar::after { content: ""; order: 1; flex-basis: 100%; }
   .brand .ver { display: none; }
   .sidebar { border-top: 1px solid var(--border); }
-  /* keep the marker and timeout controls reachable: wrap them onto a second row instead of hiding */
-  .cmd-row { flex-wrap: wrap; }
   input.cmd { min-width: 180px; }
   .marker-group input { width: 110px; }
 }
