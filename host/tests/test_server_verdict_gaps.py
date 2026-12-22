@@ -543,7 +543,8 @@ def test_a_loss_row_stored_after_its_port_stopped_is_the_only_one(c, monkeypatch
         await c.app.state.ports.attach("b", "sim://x", identify=False)
 
     with monkeypatch.context() as mp:
-        _hold_commits(c, mp, 3.3)
+        mp.setattr(serial_link, "STOP_BURST_S", 0.1)
+        _hold_commits(c, mp, 2.3)
         on_loop(c, feed(), timeout=20)
     on_loop(c, _bytes(c, b"hello\n"))
     rows = c.get("/lines", params={"chan": "sys", "port": "b", "match": "dropped"}).json()["lines"]
@@ -668,3 +669,47 @@ async def test_the_highest_id_a_queued_row_can_get(tmp_path) -> None:
         assert seen[0][1] > 0 and {n for n, _queued in seen} == {last}
     finally:
         await store.stop()
+
+
+def test_a_live_window_opened_while_a_port_stops_counts_its_waiting_loss(c) -> None:
+    ports = c.app.state.ports
+    port = ports.get("b")
+
+    async def check() -> None:
+        port._rx_in += 1                            # a line ahead of it, not stored yet
+        port._on_bytes(time.time(), LONG)
+        ports._stopping["b"] = ports._ports.pop("b")
+        try:
+            assert ports.rx_dropped() == {"b": 1, "other": 0}
+            assert ports.rx_dropped_before() == {"b": 0, "other": 0}
+        finally:
+            ports._ports["b"] = ports._stopping.pop("b")
+            port._rx_out += 1
+
+    on_loop(c, check())
+
+
+def test_an_evicted_alias_keeps_the_losses_of_its_attached_port(c, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "CARRIED_MAX", 2)
+    ports, store = c.app.state.ports, c.app.state.store
+
+    async def churn() -> None:
+        await ports.detach("b")
+        await ports.attach("b", "sim://x", identify=False)
+        for i in range(3):                          # pushes "b" out of the carried counters
+            await ports.attach(f"p{i}", "sim://x", identify=False)
+            await ports.detach(f"p{i}")
+
+    on_loop(c, churn())
+
+    async def refuse(**kw):
+        raise StoreError("disk I/O error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "add_line", refuse)
+        on_loop(c, _bytes(c, LONG))
+        on_loop(c, ports.detach("b"))
+    assert ports.unrecorded_loss("b")["b"]
+    on_loop(c, ports.attach("b", "sim://x", identify=False))
+    on_loop(c, _bytes(c, b"hello\n"))
+    assert _assert(c, port="b", forbid=["PANIC"])["status"] == "incomplete"

@@ -601,8 +601,8 @@ class SerialPort:
         # so no task dies pending at loop close.
         if self._bg_tasks:
             _done, still_pending = await asyncio.wait(set(self._bg_tasks), timeout=2.0)
-            # A loss row is left to finish: it is queued already, and its ledger must learn
-            # whether it was stored. The store resolves it at the latest when it stops.
+            # A loss row is left to finish, since its ledger must learn whether it was stored.
+            # A stopping store resolves it, unless it still waits for room in a full queue.
             for task in still_pending - self.ledger.rows.keys():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1790,6 +1790,7 @@ class PortManager:
                 port.plot_undecodable,
             )
             del self._stopping[alias]
+            self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile
             for loss in port.unrecorded_loss():
                 if loss not in port.ledger.pending():   # its reader outlived the stop
                     port.ledger.add(loss)
