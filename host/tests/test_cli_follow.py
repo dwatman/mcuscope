@@ -575,3 +575,10 @@ def test_can_dump_and_its_follow_send_every_filter(monkeypatch, capsys) -> None:
     assert len(asked) == 4, asked
     for q in asked:
         assert want.items() <= q.items(), q
+
+
+def test_a_follow_takes_several_channels(monkeypatch, capsys) -> None:
+    frames = [[{**_row(1), "chan": "debug"}, {**_row(2), "chan": "event"},
+               {**_row(3), "chan": "sys"}]]
+    rc, out, err = _tail_follow(monkeypatch, capsys, frames, "--chan", "debug", "--chan", "sys")
+    assert "row 1" in out and "row 3" in out and "row 2" not in out, out + err

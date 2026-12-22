@@ -11,6 +11,14 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
+- `mcu status` shows the web UI address, the capture's size (and what counts against its cap), config warnings, and lines that could not be saved.
+- `mcu daemon start --open` opens the web UI when the daemon is already running, exit 0; exit 1 if `--sim` or `--config` asked for a different daemon.
+- `mcu session stop NAME` refuses when another session is the running one, and `mcu session start` names the session it ended (`closed` under `--json`).
+- `--chan` (on `lines`, `tail`, `log export`), `--names` and `--deadband` can be repeated.
+- `mcu lines` and `mcu log export` take `-n` for `--limit`.
+- `can tx`, `i2c wr` and `spi xfer` take data bytes with spaces: `mcu can tx 123 01 02`.
+- `mcu --help` groups its commands, and a guessed name (`mcu grep`, `mcu connect`, `mcu tail --last-ms`) is answered with the command to use.
+- A `--decode --match` query that finds nothing says that `--match` reads the captured line, not the decoded text.
 
 ### Fixed
 
@@ -18,9 +26,12 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+- **Upgrade:** a single-value option given twice is refused, exit 1. The CLI kept the last and dropped the others: `--chan debug --chan sys` returned no debug lines, and `wait --match a --match b` waited for `b` only.
 
 ### Changed
 
+- **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
+- `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
 
 ## [0.5.0] - 2026-11-25
