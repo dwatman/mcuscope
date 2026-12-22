@@ -360,6 +360,7 @@ PASS  47 lines checked in 573 ms
 - Every `--expect` must match at least once and no `--forbid` may match. Both can be repeated.
 - Exit 0 is a pass and 1 is a fail.
 - A window with no lines at all fails as `EMPTY`, because a `--forbid` over nothing proves nothing. `--allow-empty` accepts it.
+- A `PASS` followed by a `note:` about the tick going back means the board may have reset during the window. The verdict stays a pass. This needs firmware that sends ticks, as the monitor does.
 - Both commands judge only lines the board sent. Your own command text, markers and daemon notices never match.
 
 ## Scripting

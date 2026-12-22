@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import sys
@@ -33,6 +34,8 @@ from . import pjstream
 from . import protocol as p
 from .link import Link, is_url_device, open_link
 from .store import (
+    RESET_MORE,
+    RESET_ROW,
     RX_CUT,
     RX_DROPPED,
     RX_MORE,
@@ -285,6 +288,35 @@ def _hms(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
+# A tick this far below the last one of its line type is a reset (as in the web UI, SPEC 9.2);
+# less is lines printed out of order.
+TICK_BACK_MS = 100
+# Unless the counter can have wrapped since: the monitor's is 32 bits, a hand-written one may
+# be 16. The slack is for lines the host stamps late.
+TICK_WRAPS = (2**16, 2**32)
+TICK_WRAP_SLACK_MS = 1000
+TICK_DRIFT = 0.01   # of the elapsed time: an MCU on its internal RC oscillator
+RESET_ROW_GAP_S = 1.0   # at most one sys row per port in this time
+
+
+def tick_went_back(prev: int, tick: int, elapsed_s: float) -> bool:
+    """Whether `tick`, `elapsed_s` of host time after `prev`, means the target restarted.
+
+    Not when a wrap explains it: the counter had time to reach its end, and stands about where
+    it would after that time. The second half is what tells a board flashed within its first
+    minute from a 16-bit counter that wrapped.
+    """
+    if prev - tick <= TICK_BACK_MS:
+        return False
+    elapsed = max(0.0, elapsed_s) * 1000
+    for wrap in TICK_WRAPS:
+        if prev < wrap <= prev + elapsed + TICK_WRAP_SLACK_MS:
+            off = (tick - prev - elapsed) % wrap
+            if min(off, wrap - off) <= TICK_WRAP_SLACK_MS + elapsed * TICK_DRIFT:
+                return False
+    return True
+
+
 def _discard_pending_future(fut: asyncio.Future) -> None:
     """Consume a registered response future nobody is going to await.
 
@@ -490,6 +522,12 @@ class SerialPort:
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
         self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
         self.plot_name_refused = 0   # `!p` lines refused past the ad-hoc name cap (still stored)
+        self.resets = 0              # times a tick went back: the target may have restarted
+        # Line type -> its last (tick, host time). Apart, because `!can` ticks are stamped at
+        # reception and printed later, and a hand-written `!p` may use another counter.
+        self.ticks: dict[str, tuple[int, float]] = {}
+        self._reset_row_at = -math.inf   # monotonic
+        self._resets_unsaid = 0          # since that row, with none of their own
         # Write health (SPEC 3.2): a port whose RX still flows while every write times out
         # reads as connected on every other counter. One immutable value, swapped in one
         # store: _write_bytes runs on a worker thread and status() reads on the loop, so
@@ -1237,6 +1275,8 @@ class SerialPort:
             tag = parts[0]
             if p.parse_can_family(tag, "!can") is not None:   # `!can`, `!can1`..`!can9`
                 can = self._decode_can(parts)
+                if can is not None:
+                    self._note_tick(tag, can["tick_ms"], ts)
             elif tag in ("!p", "!pd", "!ps"):
                 # A sample with no known def, or a width mismatch, yields None and is
                 # stored as a plain event (SPEC 2.5).
@@ -1245,6 +1285,7 @@ class SerialPort:
                 except p.ProtocolError as exc:
                     self._plot_undecodable(tag, exc)
                 if plot:
+                    self._note_tick(tag, plot[0][0], ts)
                     fresh = frozenset(pt[2] for pt in plot) - self.plot_names
                     if len(self.plot_names) + len(fresh) > p.ADHOC_NAMES_MAX:
                         # The whole line: a part-plotted sample would misalign its channels.
@@ -1260,7 +1301,9 @@ class SerialPort:
                         ))
                 if plot and self._pj is not None:
                     self._pj.send(self.alias, ts, plot)   # fire-and-forget (SPEC 3.7)
-            elif tag == "!m" and p.parse_marker(line) is not None:
+            elif tag == "!m" and (marker := p.parse_marker(line)) is not None:
+                if marker.tick_ms is not None:
+                    self._note_tick(tag, marker.tick_ms, ts)
                 # A firmware marker files under chan "marker", so it lands in the same
                 # filter and the same full-width divider as `mcu mark` and the session
                 # boundaries. An unparseable one stays a generic event, as with !can.
@@ -1304,6 +1347,24 @@ class SerialPort:
     async def _store_rx_line(self, ts: float, line: str) -> dict[str, Any]:
         """Store one received line: the single-line form of the batch path above."""
         return await self._settle_rx_line(await self._submit_rx_line(ts, line))
+
+    def _note_tick(self, kind: str, tick: int, ts: float) -> None:
+        """Count a restart of the target seen in its own clock, and say so in a sys row."""
+        prev = self.ticks.get(kind)
+        self.ticks[kind] = (tick, ts)
+        if prev is None or not tick_went_back(prev[0], tick, ts - prev[1]):
+            return
+        # One restart, one count: every other line type starts again from its next line.
+        self.ticks = {kind: (tick, ts)}
+        self.resets += 1
+        now = time.monotonic()
+        if now - self._reset_row_at < RESET_ROW_GAP_S:
+            self._resets_unsaid += 1
+            return
+        more = RESET_MORE.format(n=self._resets_unsaid) if self._resets_unsaid else ""
+        self._reset_row_at, self._resets_unsaid = now, 0
+        self._spawn_sys(
+            f"{RESET_ROW.format(port=self.alias)}{prev[0]} -> {tick} (target reset?){more}")
 
     def _decode_can(self, parts: list[str]) -> dict[str, Any] | None:
         try:
@@ -1693,6 +1754,7 @@ class SerialPort:
             "rx_replaced": self.rx_replaced,
             "plot_name_refused": self.plot_name_refused,
             "plot_undecodable": self.plot_undecodable,
+            "resets": self.resets,
         }
 
 
@@ -1728,10 +1790,11 @@ class PortManager:
         # logged, not delivered). The last write error rides along too (SPEC 3.4 keeps it on
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
-        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, what answered as a
-        # monitor).
+        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, rx_bytes, what
+        # answered as a monitor, resets, the last ticks, and the board they came from).
         self._carried: dict[
-            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, _Binding | None]
+            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, int,
+                       _Binding | None, int, dict[str, tuple[int, float]], _Binding]
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
@@ -1816,7 +1879,12 @@ class PortManager:
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
-                 port.plot_undecodable, port.rx_bytes, answered) = carried
+                 port.plot_undecodable, port.rx_bytes, answered,
+                 port.resets, ticks, ticked) = carried
+                # A flash is a release and a reconnect, so the clock before it is kept; another
+                # board under the alias has a clock of its own.
+                if ticked == (port.device, port.serial_number):
+                    port.ticks = ticks
                 # The alias may name another board now, which has answered nothing yet.
                 port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
@@ -1861,6 +1929,7 @@ class PortManager:
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
                 port.plot_undecodable, port.rx_bytes,
                 (port.device, port.serial_number) if port.answered else None,
+                port.resets, port.ticks, (port.device, port.serial_number),
             )
             del self._stopping[alias]
             self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile
@@ -1889,6 +1958,13 @@ class PortManager:
         totals.update((a, pt.rx_dropped) for a, pt in self._stopping.items())
         totals.update((a, pt.rx_dropped) for a, pt in self._ports.items())
         return totals if alias is None else {alias: totals.get(alias, 0)}
+
+    def resets(self, alias: str | None = None) -> int:
+        """Times a tick went back so far, on `alias` or on every port, detached ones included."""
+        totals = {a: c[11] for a, c in self._carried.items()}
+        totals.update((a, pt.resets) for a, pt in self._stopping.items())
+        totals.update((a, pt.resets) for a, pt in self._ports.items())
+        return sum(totals.values()) if alias is None else totals.get(alias, 0)
 
     def rx_dropped_before(self, alias: str | None = None) -> dict[str, int]:
         """rx_dropped as a live window opens: without the losses it will still reach, since
