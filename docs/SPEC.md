@@ -1851,12 +1851,13 @@ Panels:
     - A jump lands on the line asked for, or on the first one after it that the pane's filters let through (the last one, where none follows), highlights it and puts it mid-pane.
     - It pauses the pane and reads the capture up to the line the pane is frozen at. A jump to something newer first moves the freeze to the newest line.
     - Scrolling to the top loads older lines as above, and to the bottom newer ones: 200 lines a page, at most about 5000 each way.
-      A walk down whose filter matches nothing stops after 5 pages with `no match in the next N lines` and offers `search newer`. Reaching the bottom does not resume the pane.
+      A walk down whose filter matches nothing stops after 5 pages with `no match in the next N lines` and offers `search newer`, as does a view too short to scroll. Reaching the bottom does not resume the pane.
     - A jump shows lines from before the pane's clear point too, since it names them.
+    - Data lines left out of a jump are named in the footer (`data lines hidden`) without a count.
     - A filter changed during a jump asks the capture again around the same line.
-    - The footer's `back` returns to the view the jump replaced: its lines, scroll offset and filters, live again if it was live.
+    - The footer's `back` returns to the view the jump replaced: its lines, scroll offset and filters, live again if it was live and nothing has paused it since. A jump that fails goes back the same way.
       Resuming, by the pill or the jump-to-latest control, ends the jump too; the filters `show around` took off come back, less any the user has set since.
-      So does clearing the pane, which stays paused. The page stores the pane's own filters, never the ones a jump took off.
+      So do clearing the pane and a CAN id click, which both leave it paused. The page stores the pane's own filters, never the ones a jump took off.
   - Lines are color-coded by channel (debug, cmd, resp, event, marker, sys) with `HH:MM:SS.mmm` timestamps.
     - When a pane's port filter is "all" and more than one port is attached, or its lines come from more than one, each line is prefixed with a small colored port tag.
     - The firmware's own colours are shown: SGR foreground codes 30 to 37 and 90 to 97 (and the first 16 of `38;5;n`) in the theme's palette, a reset or 39 ending them.

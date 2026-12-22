@@ -60,6 +60,7 @@ function setup({ regex = "", channels = ALL_CHANS, max = 10000 } = {}) {
   const pane = T.panes[0];
   T.resetHistory(pane);
   pane.autoscroll = true; pane.clearId = 0; pane.frozenRows = null; pane.queue.length = 0;
+  pane.canFilter = null; pane.canFilterPort = null; pane.canFilterPrev = null;
   pane.port = "all"; pane.data = true; pane.channels = new Set(channels);
   pane.matchInput.value = regex;
   T.applyRegex(pane, regex);
@@ -77,6 +78,9 @@ test("show around this shows the unfiltered neighbours of a filtered hit, and pa
   const row = await T.seekPane(pane, { id: 5000 }, true);
   assert.equal(row.id, 5000);
   assert.equal(pane.markId, 5000, "and it is marked");
+  const marked = pane.vlist.children.filter((ln) => ln.classList.contains("sought"));
+  assert.deepEqual(marked.map((ln) => ln.__row.id), [5000], "that line and no other");
+  assert.equal(pane.scrollEl.scrollTop, (HISTORY_PAGE + 0.5) * 18 - 150, "in the middle of a 300 px view");
   assert.equal(pane.matchInput.value, "", "the regex is off, and the box says so");
   assert.deepEqual(span(pane), [5000 - HISTORY_PAGE, 5000 + HISTORY_PAGE - 1]);
   assert.ok(contiguous(pane), "every neighbour, no hole");
@@ -122,6 +126,8 @@ test("back undoes a filter set during the jump, while latest keeps it", async ()
     T.rebuild(pane);
     await tick();
     leave(pane);
+    assert.equal(pane.seek, null);
+    assert.equal(pane.markId, null);
     assert.equal(pane.regexSrc, regex);
     assert.ok(pane.rows.every((r) => r.raw.startsWith(regex)));
   }
@@ -207,6 +213,75 @@ test("a jump past the pause moves the pause to now, and back keeps the lines bet
   assert.equal(pane.pending, 0);
 });
 
+// A stream that went on after the pause: 500 more lines in the capture and the shared buffer.
+function arrive() {
+  for (let id = 10001; id <= 10500; id++) buffer.push(captured(id));
+  dbMax = 10500; state.maxId = 10500;
+}
+
+test("moving the pause in a second jump keeps the lines the pane had loaded, and its place", async () => {
+  const pane = setup({ regex: "needle" });
+  T.setAutoscroll(pane, false);
+  await T.loadHistory(pane);
+  assert.deepEqual(span(pane), [1000, 10000], "paged down to the start of the capture");
+  pane.scrollEl.scrollTop = 36;
+  await T.seekPane(pane, { id: 400 });
+  arrive();
+  await T.seekPane(pane, { id: 10400 });
+  assert.equal(pane.frozenId, 10500);
+  T.seekBack(pane);
+  assert.deepEqual(span(pane), [1000, 10000]);
+  assert.equal(pane.scrollEl.scrollTop, 36);
+});
+
+test("a time decides whether the pause moves: only one past the newest line drawn does it", async () => {
+  const pane = setup();
+  T.setAutoscroll(pane, false);
+  arrive();
+  await T.seekPane(pane, { ts: captured(9990).ts });
+  assert.equal(pane.frozenId, 10000);
+  assert.equal(pane.pending, 500, "what arrived since is still counted as new");
+  assert.equal((await T.seekPane(pane, { ts: captured(10200).ts })).id, 10200);
+  assert.equal(pane.frozenId, 10500);
+});
+
+test("a jump back in time from a cleared pane leaves its pause alone", async () => {
+  const pane = setup();
+  pane.clearId = 10000;
+  T.rebuild(pane);
+  T.setAutoscroll(pane, false);
+  arrive();
+  await T.seekPane(pane, { ts: captured(5000).ts });
+  assert.equal(pane.frozenId, 10000);
+  T.seekBack(pane);
+  assert.equal(pane.rows.length, 0);
+  assert.equal(pane.pending, 500);
+});
+
+test("the lines counted as new follow the filters shown", async () => {
+  const pane = setup({ channels: ["debug"] });
+  T.setAutoscroll(pane, false);
+  arrive();
+  await T.seekPane(pane, { id: 5000 }, true);
+  assert.equal(pane.pending, 500);
+  T.seekBack(pane);
+  assert.equal(pane.pending, 250);
+});
+
+test("a daemon that refuses the pattern still lands on the first match after the time", async () => {
+  const pane = setup();
+  T.applyRegex(pane, "line (4990|5600)$");
+  const real = globalThis.fetch;
+  globalThis.fetch = (url) => (url.includes("match=")
+    ? Promise.resolve({ ok: false, status: 400, headers: { get: () => null }, json: async () => ({ error: "bad match regex" }) })
+    : real(url));
+  try {
+    assert.equal((await T.seekPane(pane, { id: 5000 })).id, 5600);
+    assert.deepEqual(ids(pane), [4990, 5600]);
+    assert.equal(pane.newerBtn.hidden, false, "two rows do not scroll: the button is the only way down");
+  } finally { globalThis.fetch = real; }
+});
+
 test("a walk down that matches nothing stops, says so, and goes on when asked", async () => {
   const pane = setup({ max: 10000 });
   T.applyRegex(pane, "line 5001$");
@@ -274,6 +349,210 @@ test("a jump that fails says so and leaves the pane where it was", async () => {
   assert.deepEqual(ids(pane), before);
   assert.equal(pane.regexSrc, "needle");
   assert.match(errors[0], /^jump failed: .*disk gone/);
+});
+
+test("a failed jump puts a live pane back live, and a jumping one back in its place", async () => {
+  const pane = setup();
+  fail = true;
+  await T.seekPane(pane, { id: 5000 });
+  assert.equal(pane.autoscroll, true);
+
+  T.setAutoscroll(pane, false);
+  pane.scrollEl.scrollTop = 1800;
+  fail = false;
+  await T.seekPane(pane, { id: 5000 });
+  fail = true;
+  await T.seekPane(pane, { id: 6000 });
+  assert.equal(pane.seek, null);
+  assert.equal(pane.scrollEl.scrollTop, 1800);
+});
+
+test("a late answer does not write over what was typed in the go-to box since", async () => {
+  setup();
+  const box = env.byId("gotoTime");
+  let release;
+  hold = new Promise((r) => { release = r; });
+  box.value = "#5000";
+  const p = T.goTo(box);
+  box.value = "14:0";
+  release(); hold = null;
+  await p;
+  assert.equal(box.value, "14:0");
+});
+
+test("pause-all during a jump is kept by back", async () => {
+  const pane = setup();
+  await T.seekPane(pane, { id: 5000 });
+  await T.seekPane(pane, { id: 6000 });
+  T.setAutoscroll(pane, false);   // what pause-all calls on every pane
+  T.seekBack(pane);
+  assert.equal(pane.autoscroll, false);
+});
+
+test("DATA ticked during a jump is kept on resume", async () => {
+  const pane = setup({ channels: ["debug"] });
+  pane.data = false;
+  await T.seekPane(pane, { id: 5000 }, true);
+  assert.equal(pane.dataEl.hidden, false, "the data lines left out between the neighbours are announced");
+  pane.data = true;
+  T.setAutoscroll(pane, true);
+  assert.equal(pane.data, true);
+  assert.deepEqual([...pane.channels].sort(), ["debug", "event"]);
+});
+
+test("a pattern typed just before a jump is in force on the way back", async () => {
+  const pane = setup();
+  pane.matchInput.value = "needle";
+  pane.matchInput.emit("input");
+  await T.seekPane(pane, { id: 5000 });
+  T.seekBack(pane);
+  assert.ok(pane.rows.length && pane.rows.every((r) => r.raw.startsWith("needle")));
+});
+
+test("a port picked during a jump is undone by back", async () => {
+  const pane = setup();
+  await T.seekPane(pane, { id: 5000 });
+  pane.port = "p1";
+  T.rebuild(pane);
+  await tick();
+  T.seekBack(pane);
+  assert.equal(pane.port, "all");
+});
+
+test("a CAN id click ends the jump, and unfilter does when it has something to undo", async () => {
+  const pane = setup({ regex: "needle" });
+  await T.seekPane(pane, { id: 5000 }, true);
+  T.filterPaneTo("^!can");
+  assert.equal(pane.seek, null);
+  assert.equal(pane.canFilterPrev.regex, "needle", "what unfilter returns to is the pane's own");
+
+  await T.seekPane(pane, { id: 5000 }, true);
+  T.filterPaneTo("");
+  assert.equal(pane.seek, null);
+  assert.equal(pane.regexSrc, "needle");
+
+  T.filterPaneTo("^!can");
+  await T.seekPane(pane, { id: 5000 }, true);
+  T.applyRegex(pane, "line 5");
+  T.rebuild(pane);
+  await tick();
+  T.filterPaneTo("");
+  assert.notEqual(pane.seek, null, "the user's own pattern stands, and the jump with it");
+  assert.equal(pane.regexSrc, "line 5");
+});
+
+test("a repaint from the shared buffer leaves a jump's rows alone, cleared ones too", async () => {
+  const pane = setup();
+  pane.clearId = 9500;
+  T.rebuild(pane);
+  await T.seekPane(pane, { id: 5000 });
+  const before = ids(pane);
+  T.refresh(pane);
+  assert.deepEqual(ids(pane), before);
+});
+
+test("a clear stores the filters it puts back", async () => {
+  const pane = setup({ regex: "needle" });
+  for (const clear of [() => pane.el.querySelector(".clear").emit("click"), () => env.byId("clearAllBtn").emit("click")]) {
+    pane.clearId = 0;
+    await T.seekPane(pane, { id: 5000 }, true);
+    T.applyRegex(pane, "mine");
+    clear();
+    assert.equal(pane.seek, null);
+    assert.equal(stored().regex, "mine");
+    T.applyRegex(pane, "needle");
+  }
+});
+
+test("a pane added during a jump gets the pane's own filters", async () => {
+  const pane = setup({ regex: "needle", channels: ["debug"] });
+  await T.seekPane(pane, { id: 5000 }, true);
+  const n = T.panes.length;
+  env.byId("addPaneBtn").emit("click");
+  const added = T.panes[n];
+  assert.equal(added.regexSrc, "needle");
+  assert.deepEqual([...added.channels], ["debug"]);
+  added.el.querySelector(".closepane").emit("click");
+  assert.equal(T.panes.length, n);
+});
+
+test("Enter in the go-to box and a click on show around both jump", async () => {
+  const pane = setup({ regex: "needle" });
+  const box = env.byId("gotoTime");
+  box.value = "#5000";
+  box.emit("keydown", { key: "Enter", preventDefault() {} });
+  await tick();
+  assert.equal(pane.markId, 5000);
+  assert.equal(pane.regexSrc, "needle");
+  const ln = pane.vlist.children.find((l) => l.__row && l.__row.id === 6000);
+  pane.scrollEl.emit("mousemove", { target: ln, clientX: 0, clientY: 0 });
+  pane.aroundBtn.emit("click");
+  await tick();
+  assert.equal(pane.markId, 6000);
+  assert.equal(pane.regexSrc, "");
+});
+
+test("a page down that answers after the jump is left is dropped", async () => {
+  const pane = setup();
+  T.setAutoscroll(pane, false);
+  const before = ids(pane);
+  await T.seekPane(pane, { id: 5000 });
+  let release;
+  hold = new Promise((r) => { release = r; });
+  const p = T.loadNewer(pane);
+  await tick();
+  T.seekBack(pane);
+  release(); hold = null;
+  await p;
+  assert.deepEqual(ids(pane), before);
+});
+
+test("an answer for one jump does not land in the next", async () => {
+  const pane = setup();
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  hold = slow;
+  const first = T.seekPane(pane, { id: 3000 });
+  await tick();
+  hold = null;
+  await T.seekPane(pane, { id: 5000 });
+  hold = slow;
+  const down = T.loadNewer(pane);
+  await tick();
+  hold = null;
+  await T.seekPane(pane, { id: 7000 });
+  release();
+  await Promise.all([first, down]);
+  assert.equal(pane.markId, 7000);
+  assert.deepEqual(span(pane), [7000 - HISTORY_PAGE, 7000 + HISTORY_PAGE - 1]);
+});
+
+test("back never joins lines across a stretch the page no longer holds", async () => {
+  const pane = setup();
+  T.setAutoscroll(pane, false);
+  buffer.length = 0;   // the ring turned over during the pause
+  for (let id = 11001; id <= 12000; id++) buffer.push(captured(id));
+  dbMax = 12000; state.maxId = 12000;
+  await T.seekPane(pane, { id: 11500 });
+  T.seekBack(pane);
+  assert.deepEqual(span(pane), [11001, 12000]);
+  assert.ok(contiguous(pane));
+});
+
+test("the pages of a jump and of the pane's history keep their tick estimates when the pause moves", async () => {
+  const pane = setup();
+  T.setAutoscroll(pane, false);
+  const { map } = pane.frozenAnchors;
+  map.set("p1", [{ id: 8000, ts: 1008, tick: 77 }]);   // as a history page leaves one
+  arrive();
+  await T.seekPane(pane, { id: 10400 });
+  assert.deepEqual((pane.frozenAnchors.map.get("p1") || []).map((x) => x.tick), [77]);
+});
+
+test("the footer of a jump counts its own lines, not the page's", async () => {
+  const pane = setup({ regex: "needle" });
+  await T.seekPane(pane, { id: 5000 });
+  assert.equal(pane.shownEl.textContent, "10 lines");
 });
 
 test("the hover button is offered on a captured line of a pane that leaves lines out, and nowhere else", () => {

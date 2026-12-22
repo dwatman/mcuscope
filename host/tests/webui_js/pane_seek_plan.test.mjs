@@ -27,7 +27,7 @@ test("a time of day still to come today is yesterday's", () => {
 });
 
 test("anything else in the go-to box is refused", () => {
-  for (const bad of ["", "nope", "#", "#12x", "1234", "24:00", "12:60", "12:00:60", "14", "-5m",
+  for (const bad of ["", "nope", "#", "#0", "#12x", "1234", "24:00", "12:60", "12:00:60", "14", "-5m",
                      "2026-02-31 10:00", "2026-13-01 10:00", "2026-01-31", "12:00:00.1234567"]) {
     assert.equal(parseMoment(bad, NOW), null, bad);
   }
@@ -70,6 +70,10 @@ test("the footer of a jump says which way there is more", () => {
 test("search newer is offered only where a walk down stopped on nothing", () => {
   assert.equal(offersNewer(jump({ newerMiss: 1000 })), true);
   assert.equal(offersNewer(jump()), false, "scrolling asks");
+  assert.equal(offersNewer(jump(), false), true, "no scroll event can");
+  assert.equal(offersNewer(jump({ newerNext: null }), false), false);
+  assert.equal(paneHint(jump(), false), "older and newer lines not loaded");
+  assert.equal(paneHint(jump({}, { historyDone: true }), false), "newer lines not loaded");
   assert.equal(offersNewer(jump({ newerMiss: 1000, newerNext: null })), false, "nothing further down");
   assert.equal(offersNewer(jump({ newerMiss: 1000, newerBusy: true })), false);
   assert.equal(offersNewer(makePane({ autoscroll: false })), false, "not in a jump");

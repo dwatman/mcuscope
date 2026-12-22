@@ -213,6 +213,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .ln.copied { background: var(--accent-soft); }   /* brief flash after a double-click copy */
 .ln.sought { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }   /* where a jump landed */
 .ln .around { position: absolute; z-index: 1; background: var(--panel); right: 6px; top: 0; height: 18px; padding: 0 6px; line-height: 16px; font-size: 10.5px; user-select: none; }
+.ln .around::before { content: "show around"; }
 .ln .msg mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: inherit; border-radius: 2px; }
 /* --ts-ch: the widest stamp the pane has drawn in this time base (terminal.js), right-aligned
    so digits line up as a stamp grows from 9.901s to 11.901s */

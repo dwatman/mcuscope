@@ -58,7 +58,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyGen: 0,        // bumped when the rows are replaced; a page fetched before that is dropped
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
     seek: null,           // the jump the pane is showing, not its own newest lines (terminal.js seekPane)
-    markId: null,         // the line a jump or a chart click landed on, drawn highlighted
+    markId: null,         // the line a jump landed on, drawn highlighted
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
     canFilterPort: null,  // the port it applied
     canFilterPrev: null,  // {regex, port, event, data} it replaced, which unfilter puts back
@@ -232,7 +232,7 @@ export function paneHint(pane, scrolls = true, loaded = []) {
   if (pane.seek && pane.seek.loading) return "loading lines...";
   if (pane.seek && pane.seek.newerBusy) return "loading newer lines...";
   if (pane.historyBusy) return "loading older lines...";
-  if (scrolls && pane.seek) return seekHint(pane);
+  if (pane.seek && (scrolls || offersNewer(pane, scrolls))) return seekHint(pane, scrolls);
   if (pane.historySpent) return `view limit reached (${HISTORY_MAX} lines); older lines are in the capture`;
   if (historyIdTo(pane) === null) return "no older lines to load";
   if (pane.historyMiss) return `no match in the last ${pane.historyMiss} lines`;
@@ -240,18 +240,19 @@ export function paneHint(pane, scrolls = true, loaded = []) {
 }
 
 // The hint of a pane showing a jump, which pages both ways, away from its top.
-function seekHint(pane) {
+function seekHint(pane, scrolls) {
   const s = pane.seek;
   if (offersNewer(pane)) return `no match in the next ${s.newerMiss} lines`;
+  if (!scrolls) return historyIdTo(pane) === null ? "newer lines not loaded" : "older and newer lines not loaded";
   if (s.newerSpent) return `view limit reached (${HISTORY_MAX} lines); go to a later time for more`;
   return s.newerNext === null ? "scroll up for older lines, latest for newer" : "scroll up or down for more lines";
 }
 
-// Whether the footer offers "search newer": a walk down that its filter emptied stops with the view
-// at the bottom, where no scroll event can ask again.
-export function offersNewer(pane) {
+// Whether the footer offers "search newer": where no scroll event can ask for the next page down.
+// The rows do not overflow the pane, or its filter emptied the last walk with the view at the bottom.
+export function offersNewer(pane, scrolls = true) {
   const s = pane.seek;
-  return !!s && !s.loading && !s.newerBusy && s.newerMiss > 0 && s.newerNext !== null;
+  return !!s && !s.loading && !s.newerBusy && s.newerNext !== null && (!scrolls || s.newerMiss > 0);
 }
 
 // Whether the footer offers "search older": where scrolling cannot ask for the next page. On a
@@ -384,7 +385,7 @@ const CLOCK_RE = /^(?:(\d{4})-(\d\d)-(\d\d)[T ]+)?(\d\d?):(\d\d)(?::(\d\d)(?:\.(
 // so 23:50 typed after midnight is last night's.
 export function parseMoment(text, now) {
   const s = text.trim();
-  if (/^#\d{1,15}$/.test(s)) return { id: Number(s.slice(1)) };
+  if (/^#[1-9]\d{0,14}$/.test(s)) return { id: Number(s.slice(1)) };
   const m = CLOCK_RE.exec(s);
   if (!m) return null;
   const [y, mo, d, h, mi, sec] = m.slice(1, 7).map((v) => (v === undefined ? 0 : Number(v)));
