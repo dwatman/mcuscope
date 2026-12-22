@@ -28,6 +28,7 @@ import zipfile
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
 from urllib.parse import parse_qs
@@ -67,6 +68,7 @@ from .config import (
     ConfigConflict,
     ConfigError,
     PortConfig,
+    ServerConfig,
     StorageConfig,
     check_host,
     config_dir,
@@ -82,7 +84,7 @@ from .config import (
     save_update,
 )
 from .link import Link
-from .render import fmt_line
+from .render import fmt_line, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
     PortError,
@@ -465,6 +467,7 @@ def create_app(
     open_link_fn: Callable[[str, int], Link] | None = None,
     config_warnings: list[str] | None = None,
     start_id: str | None = None,
+    saved_server: ServerConfig | None = None,
 ) -> FastAPI:
     """Build the app. `shutdown_cb`, when given, makes POST /shutdown live: the real
     daemon passes a callback that ends the process; without one (tests, embedding)
@@ -473,6 +476,10 @@ def create_app(
     `open_link_fn` is how every port obtains its transport, defaulting to opening the
     device with pyserial. `mcuscoped --sim` passes the simulator's, so the demo needs no
     loopback socket; the test harness passes one for the same reason.
+
+    `saved_server` is `[server]` as the config file held it, before `--host`/`--port`
+    overrode it for this run (default: `config.server`, nothing overridden); see
+    `_server_restart_required`.
 
     `start_id`, the id `mcu daemon start` handed this daemon, is echoed on every response.
     """
@@ -523,6 +530,7 @@ def create_app(
             app.state.store = store
             app.state.ports = ports
             app.state.config = config
+            app.state.saved_server = saved_server or replace(config.server)
             app.state.config_path = (
                 Path(config_path) if config_path else default_config_path()
             )
@@ -1221,6 +1229,16 @@ def _update_status(request: Request) -> dict | None:
     return checker.status()
 
 
+def _server_restart_required(request: Request, host: str, port: int) -> bool:
+    """Whether a saved `[server]` waits for a restart: a value changed in the file since the
+    daemon started, and not to the one already running. A `--host`/`--port` override differs
+    from the file from the start, and restarting the same way would not change that."""
+    at_start: ServerConfig = request.app.state.saved_server
+    running: ServerConfig = request.app.state.config.server
+    return (host not in (at_start.host, running.host)
+            or port not in (at_start.port, running.port))
+
+
 def _db_realpath(db_path: str) -> str:
     """The file a capture path names (`realpath`, as the capture lock keys it); `:memory:`
     as is. Blocking (symlinks are read): call from a worker thread."""
@@ -1504,8 +1522,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             _same_path, resolve_db_path(saved), request.app.state.db_realpath
         )
         restart_required = (
-            saved.server.host != running.server.host
-            or saved.server.port != running.server.port
+            _server_restart_required(request, saved.server.host, saved.server.port)
             or not same_db
         )
         return {
@@ -1557,8 +1574,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 )
         except (ConfigConflict, ConfigError, OSError) as exc:
             return _save_error(exc)
-        running: Config = request.app.state.config
-        restart = host != running.server.host or body.port != running.server.port
+        restart = _server_restart_required(request, host, body.port)
         return {"ok": True, "restart_required": restart, "revision": revision}
 
     @app.put("/config/storage")
@@ -1742,7 +1758,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             if session is not None:
                 lo, hi = store.session_span(session)
                 lines = await store.count_lines_safe(id_from=lo, id_to=hi)
-                sessions = [dict(session, lines=lines)]
+                sessions = [dict(session, lines=lines, trimmed=store.session_trimmed(session))]
             return {"sessions": sessions, "active": store.active_session()}
         # Off the loop: the per-session count steps every id in that session's range, so the
         # cost follows the capture and `limit` reaches 1000.
@@ -2666,6 +2682,27 @@ def _match_timeout(deadline: float) -> float:
     return min(MATCH_TIMEOUT_S, remaining)
 
 
+def _line_matches(pattern: Any, text: str, deadline: float) -> bool:
+    """Whether a user pattern matches a line as captured, or without its colour codes.
+
+    The live half of the rule store._make_regexp applies in SQL (SPEC 3.4): either, not
+    stripped only, so a pattern that names an escape still matches. Each search has its own
+    per-call ceiling.
+    """
+    try:
+        if pattern.search(text, timeout=_match_timeout(deadline)) is not None:
+            return True
+        plain = without_sgr(text)
+        return (plain is not None
+                and pattern.search(plain, timeout=_match_timeout(deadline)) is not None)
+    except TimeoutError:
+        # regex raises the builtin TimeoutError when a single search is interrupted.
+        # Translate it here, or it escapes the executor and becomes an opaque 500.
+        raise MatchBudgetExceeded(
+            "match pattern exceeded the matching time budget; simplify the regex"
+        ) from None
+
+
 def _search_batch(pattern, texts: list[str]) -> int | None:
     """Return the index of the first text matching `pattern`, or None.
 
@@ -2679,15 +2716,7 @@ def _search_batch(pattern, texts: list[str]) -> int | None:
     """
     deadline = time.monotonic() + MATCH_BUDGET_S
     for i, text in enumerate(texts):
-        try:
-            hit = pattern.search(text, timeout=_match_timeout(deadline))
-        except TimeoutError:
-            # regex raises the builtin TimeoutError when a single search is interrupted.
-            # Translate it here, or it escapes the executor and becomes an opaque 500.
-            raise MatchBudgetExceeded(
-                "match pattern exceeded the matching time budget; simplify the regex"
-            ) from None
-        if hit is not None:
+        if _line_matches(pattern, text, deadline):
             return i
     return None
 
@@ -3367,13 +3396,7 @@ def _scan_batch(patterns: list[Any], texts: list[str]) -> list[tuple[int, int]]:
     deadline = time.monotonic() + MATCH_BUDGET_S   # one budget across all patterns x texts
     for pi, pattern in enumerate(patterns):
         for ti, text in enumerate(texts):
-            try:
-                hit = pattern.search(text, timeout=_match_timeout(deadline))
-            except TimeoutError:
-                raise MatchBudgetExceeded(
-                    "match pattern exceeded the matching time budget; simplify the regex"
-                ) from None
-            if hit is not None:
+            if _line_matches(pattern, text, deadline):
                 hits.append((pi, ti))
                 break
     return hits
@@ -3460,8 +3483,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
 
     def verdict(
         checked: int, elapsed_ms: float, dropped: int = 0,
-        cmd_result: dict[str, Any] | None = None,
+        cmd_result: dict[str, Any] | None = None, gaps: list[str] | None = None,
     ) -> dict[str, Any]:
+        gaps = gaps or []
         ok = all(h is not None for h in expect_hits) and all(h is None for h in forbid_hits)
         status, reason = ("pass" if ok else "fail"), None
         if cmd_result is not None and cmd_result["status"] != "ok":
@@ -3471,16 +3495,20 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # Lines came and none was judged (shed, or a scan cut at the deadline): that is
             # not the quiet window allow_empty accepts.
             status, reason = "empty", f"no lines were judged: {dropped} dropped unjudged"
+        elif checked == 0 and gaps and not body.allow_dropped:
+            # Lines came and the capture lost them all: not a quiet window either.
+            status, reason = "incomplete", "; ".join(gaps)
         elif checked == 0 and not body.allow_empty:
             # Every forbid holds vacuously over no lines: a silent board and a mistyped
             # scope would both read as a pass.
             status, reason = "empty", "no lines were checked in the window"
-        elif (dropped and not body.allow_dropped and all(h is None for h in forbid_hits)
+        elif ((dropped or gaps) and not body.allow_dropped and all(h is None for h in forbid_hits)
               and not (ok and not body.forbid)):
-            # The shed rows may have held a forbidden line or the expected one. Decided over
+            # The lost rows may have held a forbidden line or the expected one. Decided over
             # a window with holes: a forbid that matched, or no forbids and every expect met.
             status = "incomplete"
-            reason = f"{dropped} lines were dropped unjudged; retry, or set allow_dropped"
+            shed = [f"{dropped} lines were dropped unjudged; retry, or set allow_dropped"]
+            reason = "; ".join([*gaps, *(shed if dropped else [])])
         return {
             "status": status,
             "reason": reason,
@@ -3497,9 +3525,13 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # Rows the feed shed while a scan ran: a forbid that "did not match" over a
             # window with holes in it has not been judged over that window (class 12).
             "dropped": dropped,
+            # Holes in the capture itself, which no retry of a stored window fills.
+            "gaps": gaps,
             "cmd_result": cmd_result,
         }
 
+    # A lost line came from the board, so it cannot have been a row only the host writes.
+    from_board = body.chan not in ("cmd", "sys")
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
@@ -3534,7 +3566,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         # `mcu assert`, and counting how many lines were looked at must not undo the
         # containment that looking at them was given.
         checked = await store.count_lines_safe(**scope)
-        return verdict(checked, (time.monotonic() - started) * 1000.0)
+        gaps = await _stored_gaps(request, body, win) if from_board else []
+        return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps)
 
     # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
     # the two calls is judged rather than missed.
@@ -3553,6 +3586,17 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         watch.open()
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
+    lost_before = ports.rx_dropped(port_filter)
+
+    def live_gaps() -> list[str]:
+        """From the counters, not the sys rows: an episode writes no row per lost line."""
+        if not from_board:
+            return []
+        lost = {alias: n - lost_before.get(alias, 0)
+                for alias, n in ports.rx_dropped(port_filter).items()}
+        return [f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
+                "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0]
+
     started = loop.time()
     checked = 0
     unjudged = 0
@@ -3570,7 +3614,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 return _bad_request(str(exc))
             if cmd_result is not None and cmd_result["status"] != "ok":
                 return verdict(
-                    0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result
+                    0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result,
+                    live_gaps(),
                 )
 
         deadline = started + body.timeout_ms / 1000.0
@@ -3625,10 +3670,29 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 break
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result,
+            cmd_result, live_gaps(),
         )
     finally:
         watch.close()
+
+
+async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list[str]:
+    """What the capture lost inside a retrospective /assert's window, one text per cause."""
+    store, ports = _store(request), _ports(request)
+    gaps: list[str] = []
+    if body.session is not None:
+        session = store.resolve_session(body.session)
+        if session is not None and store.session_trimmed(session):
+            gaps.append(f"session {session['name']} lost its oldest lines to retention or a purge")
+    window = {k: win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")}
+    found, open_ended = await store.rx_loss_safe(port=body.port, **window)
+    gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
+             for raw, n in found.values()]
+    for alias in open_ended:
+        n = ports.unrecorded_loss(alias)
+        if n and alias not in found:
+            gaps.append(f"port {alias} is losing received lines ({n} not yet in a sys row)")
+    return gaps
 
 
 def _send_failure(cmd_result: dict[str, Any], timeout_ms: int) -> str:

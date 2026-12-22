@@ -4,6 +4,7 @@ lines shed at disconnect and detach (SPEC 2.1, SPEC 3.2 rx_dropped)."""
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 from mcuscope import serial_link
@@ -241,3 +242,46 @@ def test_rx_queue_overflow_drops_oldest(tmp_path) -> None:
             await store.stop()
 
     asyncio.run(run())
+
+
+LONG = b"x" * (RX_SAFETY_CAP + 1)
+
+
+async def test_a_loss_episode_closes_with_what_its_opening_row_did_not_count(tmp_path) -> None:
+    """The sys rows are a stored verdict's only record of a loss (SPEC 3.4): an episode used
+    to leave its opening row alone, whatever it lost after it."""
+    store, port = await _port(tmp_path)
+    try:
+        port._on_bytes(time.time(), LONG + b"\n" + LONG + b"\n")
+        assert port.unrecorded_loss() == 0          # the opening row counts both
+        port._on_bytes(time.time(), LONG + b"\n")
+        port._on_bytes(time.time(), LONG + b"\n")
+        assert port.unrecorded_loss() == 2
+        port._on_bytes(time.time(), b"ok\n")
+        assert port.unrecorded_loss() == 0 and port.rx_dropped == 4
+        await _settle(port)
+        rows = _sys_rows(store)
+        assert len(rows) == 2, rows
+        assert rows[0].startswith("port board: dropped 2 received lines longer than")
+        assert re.fullmatch(r"port board: dropped 2 more received lines between "
+                            r"\d\d:\d\d:\d\d and \d\d:\d\d:\d\d", rows[1]), rows
+        # One loss is one row: nothing is left to close.
+        port._on_bytes(time.time(), LONG + b"\n")
+        port._on_bytes(time.time(), b"ok\n")
+        await _settle(port)
+        assert len(_sys_rows(store)) == 3
+    finally:
+        await store.stop()
+
+
+async def test_an_open_loss_episode_is_closed_at_stop(tmp_path) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        port._on_bytes(time.time(), LONG + b"\n")
+        port._on_bytes(time.time(), LONG + b"\n")
+        await port.stop()
+        rows = _sys_rows(store)
+        assert rows[1].startswith("port board: dropped 1 more received line between "), rows
+        assert rows[-1] == "port board detached", rows
+    finally:
+        await store.stop()

@@ -1455,6 +1455,6 @@ async def test_a_port_with_no_device_says_so(tmp_path) -> None:
             await asyncio.sleep(0.01)
         await port.stop()
         rows = _sys_rows(store)
-        assert rows == ["port board: no device configured"], rows
+        assert rows == ["port board: no device configured", "port board detached"], rows
     finally:
         await store.stop()

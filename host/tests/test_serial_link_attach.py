@@ -571,3 +571,40 @@ def test_sys_row_on_a_stopped_store_is_not_an_orphaned_task(tmp_path) -> None:
 def test_the_orphan_recorder_sees_a_sys_task_that_raises(tmp_path) -> None:
     unhandled = _unhandled_after_a_sys_row_on_a_stopped_store(tmp_path, reraise=True)
     assert any(isinstance(ctx.get("exception"), StoreError) for ctx in unhandled), unhandled
+
+
+async def test_only_a_detach_writes_the_detached_row(mgr) -> None:
+    """A detached board's lines simply stop, which reads later as a hung board."""
+    def rows() -> list[str]:
+        found, _more = mgr._store.query_lines(chans=["sys"], limit=100, order="asc")
+        return [r["raw"] for r in found if r["raw"].endswith("detached")]
+
+    await mgr.attach("a", OLD, identify=False)
+    await mgr.attach("a", NEW, identify=False)      # a re-attach is not a detach
+    assert rows() == []
+    assert await mgr.detach("a")
+    assert rows() == ["port a detached"]
+    await mgr.attach("b", OLD, identify=False)
+    await mgr.stop_all()                            # `daemon stop` records this one
+    assert rows() == ["port a detached"]
+
+
+async def test_the_loss_count_follows_an_alias_through_a_detach(mgr) -> None:
+    port = await mgr.attach("a", OLD, identify=False)
+    port.rx_dropped = 3
+    port.plot_undecodable = 2
+    assert mgr.rx_dropped() == {"a": 3} and mgr.rx_dropped("b") == {"b": 0}
+    seen: list[dict[str, int]] = []
+    real = port.stop
+
+    async def stop(cause: str = "detach") -> None:
+        port.rx_dropped += 1                        # stranded lines are counted in here
+        seen.append(mgr.rx_dropped("a"))
+        await real(cause)
+
+    port.stop = stop
+    await mgr.detach("a")
+    assert seen == [{"a": 4}], "a verdict closing mid-detach missed the loss"
+    assert mgr.rx_dropped("a") == {"a": 4}
+    again = await mgr.attach("a", OLD, identify=False)
+    assert mgr.rx_dropped() == {"a": 4} and again.plot_undecodable == 2

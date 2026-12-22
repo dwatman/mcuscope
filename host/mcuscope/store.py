@@ -37,6 +37,7 @@ import regex
 
 from . import dirs
 from . import protocol as p
+from .render import without_sgr
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lines(
@@ -250,6 +251,21 @@ _BUSY_BACKOFF_S = (0.01, 0.5)   # first and longest pause between retries of a l
 DAEMON_START_ROW = "daemon start"
 DAEMON_STOP_ROW = "daemon stop"
 
+# The port's sys rows a verdict reads back (SPEC 3.2): for a stored window they are the only
+# record that received lines were lost, so their opening words are an interface. The writer
+# (serial_link) and rx_loss read these constants; test_store_rx_loss.py pins the text.
+# `{port}` is an alias, whose grammar holds no GLOB metacharacter.
+RX_DROPPED = "port {port}: dropped "                     # + what, and why
+RX_OVERFLOW = "port {port}: rx queue overflow"
+RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
+RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
+# Closes an episode whose later losses the opening row did not count: "dropped N more
+# received lines between A and B".
+RX_MORE = " more received line"
+_RX_LOSS_GLOBS = (
+    RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
+)
+
 # How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
 # stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
 # _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
@@ -357,7 +373,8 @@ SESSION_LIST_SQL = (
     "SELECT s.id, s.name, s.note, s.started_ts, s.ended_ts, s.start_id, s.end_id, "
     "  s.auto, "
     "  (SELECT COUNT(*) FROM lines l WHERE l.id >= s.start_id "
-    f"     AND l.id <= COALESCE(s.end_id, {_MAX_LINE_ID})) AS lines "
+    f"     AND l.id <= COALESCE(s.end_id, {_MAX_LINE_ID})) AS lines, "
+    "  NOT EXISTS (SELECT 1 FROM lines f WHERE f.id = s.start_id) AS trimmed "
     "FROM sessions s ORDER BY s.id DESC LIMIT ?"
 )
 
@@ -733,7 +750,15 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
             regexp.timed_out = regexp.window_spent = True
             raise TimeoutError("match budget exceeded")
         try:
-            return pat.search(value, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None
+            if pat.search(value, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None:
+                return True
+            plain = without_sgr(value)
+            if plain is None:
+                return False
+            # Raw or colour-stripped (SPEC 3.4), the second search under its own ceiling.
+            # max: a spent budget would hand `regex` a negative timeout.
+            remaining = max(deadline[0] - time.monotonic(), 1e-6)
+            return pat.search(plain, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None
         except TimeoutError:
             regexp.timed_out = True
             regexp.window_spent = remaining < MATCH_TIMEOUT_S
@@ -1992,6 +2017,8 @@ class Store:
             return None
         out = dict(row)
         out["auto"] = bool(out.get("auto"))   # SQLite has no bool; clients get a real one
+        if "trimmed" in out:
+            out["trimmed"] = bool(out["trimmed"])
         return out
 
     def active_session(self) -> dict[str, Any] | None:
@@ -2049,6 +2076,18 @@ class Store:
             (ref,),
         ).fetchone()
         return self._session_dict(row)
+
+    def session_trimmed(self, session: dict[str, Any]) -> bool:
+        """Whether retention, the size cap or a purge took this session's oldest lines.
+
+        Its first line is its start marker, so a missing one is the test. Not "the capture's
+        lowest id is above it": age expiry deletes around the protected sessions, so an older
+        protected run can outlive the start of a newer one.
+        """
+        assert self._conn is not None
+        return self._conn.execute(
+            "SELECT 1 FROM lines WHERE id = ?", (session["start_id"],)
+        ).fetchone() is None
 
     def list_sessions(
         self, limit: int = 50, conn: sqlite3.Connection | None = None
@@ -2696,6 +2735,53 @@ class Store:
                    f"WHERE {host})")
             params = params * 2
         return int(c.execute(sql, params).fetchone()[0])
+
+    def rx_loss(
+        self, *, port: str | None, conn: sqlite3.Connection | None = None, **window: Any
+    ) -> tuple[dict[str, tuple[str, int]], list[str]]:
+        """What the sys rows say was lost of `port`'s received lines (every port when None)
+        in a stored window: ({port: (its first loss row, how many)}, the ports with no loss
+        row after the window).
+
+        An episode's later losses are recorded only by its closing row, so a window that lies
+        inside an episode holds no row of its own: the first loss row after the window being
+        a closing one says so, and is returned with the others. An episode still open has no
+        such row yet; the caller asks the live port (PortManager.unrecorded_loss) for each
+        port returned second.
+        """
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        found: dict[str, tuple[str, int]] = {}
+        open_ended: list[str] = []
+        hi = window["id_to"]
+        for name in [port] if port is not None else self.stored_ports(conn=c):
+            globs = [g.format(port=name) for g in _RX_LOSS_GLOBS]
+            any_glob = "(" + " OR ".join("raw GLOB ?" for _ in globs) + ")"
+            clauses, params = self._window_terms(port=name, chans=["sys"], conn=conn, **window)
+            source = f"FROM lines{_lines_index(name, ['sys'])} WHERE"
+            # SQLite takes the bare `raw` from the row MIN(id) names.
+            count, _first, raw = c.execute(
+                f"SELECT COUNT(*), MIN(id), raw {source} {' AND '.join(clauses)} "
+                f"AND {any_glob}", [*params, *globs],
+            ).fetchone()
+            if count:
+                found[name] = (raw, count)
+            after = None if hi is None else c.execute(
+                f"SELECT raw {source} port = ? AND chan = 'sys' AND id > ? AND {any_glob} "
+                "ORDER BY id LIMIT 1",
+                [name, hi, *globs],
+            ).fetchone()
+            if after is None:
+                open_ended.append(name)
+            elif not count and RX_MORE in after[0]:
+                found[name] = (after[0], 1)
+        return found, open_ended
+
+    async def rx_loss_safe(
+        self, **kwargs: Any
+    ) -> tuple[dict[str, tuple[str, int]], list[str]]:
+        """rx_loss, off the loop (see _offload)."""
+        return await self._offload(self.rx_loss, **kwargs)
 
     def has_port_rows(self, port: str, conn: sqlite3.Connection | None = None) -> bool:
         """Whether any stored line carries `port`. One idx_lines_port_id seek."""
