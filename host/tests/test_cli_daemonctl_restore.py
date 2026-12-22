@@ -8,8 +8,9 @@ import subprocess
 import httpx
 import pytest
 
-from mcuscope import cli, cli_daemonctl
+from mcuscope import cli, cli_daemonctl, daemon
 from mcuscope.cli_client import Settings
+from mcuscope.config import PortConfig
 from tests.support import Stack, free_port, recorder
 from tests.test_cli import run_mcu
 
@@ -36,7 +37,7 @@ def test_every_kind_of_port_comes_back_as_it_was(stack: Stack) -> None:
     httpx.post(f"{url}/ports/lent/disconnect")
     before = _ports(url)
     restore = cli_daemonctl.PortRestore(_settings(url))
-    assert {"lent", "sim://l"} <= set(restore.held) and "plain" not in restore.held
+    assert json.loads(restore.held_env())["aliases"] == ["lent"]
     for alias in ("plain", "sn", "lent"):       # a new daemon, whose config attached `board`
         httpx.delete(f"{url}/ports/{alias}")
     results = restore.run(_settings(url))
@@ -54,6 +55,8 @@ def _canned_restore(monkeypatch, old: list[dict], new: list[dict] | None, post=N
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        if request.url.path == "/devices":
+            return httpx.Response(200, json={"devices": _DEVICES})
         if request.method == "GET":
             return httpx.Response(200, json=listed.pop(0) if len(listed) > 1 else listed[0])
         return post or httpx.Response(200, json={"port": {}})
@@ -74,7 +77,7 @@ def test_a_config_entry_that_differs_wins_and_is_named(monkeypatch) -> None:
         monkeypatch, [_OLD], [{**_OLD, "baud": 115200, "identify": True}])
     assert lines == ["b -> /dev/x: attached from the config, as /dev/x --baud 115200 "
                      "(was /dev/x --baud 9600)"]
-    assert [r.method for r in seen] == ["GET", "GET"], "nothing is attached over the config"
+    assert [r.method for r in seen] == ["GET", "GET", "GET"], "nothing is attached over the config"
 
 
 def test_an_older_daemon_that_lists_no_identify_is_not_a_difference(monkeypatch) -> None:
@@ -82,10 +85,18 @@ def test_an_older_daemon_that_lists_no_identify_is_not_a_difference(monkeypatch)
     assert lines == ["b -> /dev/x: attached from the config"]
 
 
+_SN = {"device": "SN1", "serial_number": "SN1"}
+_DEVICES = [{"device": "/dev/x", "by_id": "/dev/by-id/x", "serial_number": "SN1"},
+            {"device": "/dev/p", "by_id": None, "serial_number": "0001"},
+            {"device": "/dev/q", "by_id": None, "serial_number": "0001"}]
+
+
 @pytest.mark.parametrize(("old", "new"), [
     ({}, {}),
-    ({"device": "/dev/by-id/x", "resolved_device": "/dev/x"}, {}),
-    ({"serial_number": "SN1"}, {"device": "/dev/y", "serial_number": "SN1"}),
+    ({"device": "/dev/by-id/x"}, {}),
+    (_SN, {"device": "/dev/y", "serial_number": "SN1"}),
+    ({}, _SN),
+    (_SN, {}),
 ])
 def test_a_port_the_config_renamed_is_not_opened_twice(monkeypatch, old, new) -> None:
     """Attached under both names, two readers took each other's bytes."""
@@ -93,6 +104,53 @@ def test_a_port_the_config_renamed_is_not_opened_twice(monkeypatch, old, new) ->
         monkeypatch, [{**_OLD, **old, "held": True}], [{**_OLD, **new, "alias": "c", "held": True}])
     assert len(lines) == 1 and lines[0].endswith(": the config attached it as c, still released")
     assert {r.method for r in seen} == {"GET"} and not restore.failed
+
+
+def test_an_alias_the_config_moved_onto_the_device_is_a_rename_too(monkeypatch) -> None:
+    c = {**_OLD, "alias": "c", "device": "/dev/y"}
+    _, lines, seen = _canned_restore(monkeypatch, [c, _OLD], [{**c, "device": "/dev/x"}])
+    assert lines[1] == "b -> /dev/x: the config attached it as c"
+    assert {r.method for r in seen} == {"GET"}
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    # Unplugged since; another board has the name it last had.
+    ({**_SN, "resolved_device": "/dev/ttyUSB0"}, {"device": "/dev/ttyUSB0"}),
+    # One serial number on both adapters.
+    ({"device": "/dev/p"}, {"device": "/dev/q"}),
+])
+def test_another_boards_port_is_not_taken_for_a_rename(monkeypatch, old, new) -> None:
+    _, lines, seen = _canned_restore(
+        monkeypatch, [{**_OLD, **old}], [{**_OLD, **new, "alias": "c"}])
+    assert lines[0].endswith(": attached again") and "attached by the new daemon" in lines[1]
+    assert [r.method for r in seen].count("POST") == 1
+
+
+def test_two_aliases_that_shared_a_device_both_come_back(monkeypatch) -> None:
+    c = {**_OLD, "alias": "c"}
+    _, lines, _ = _canned_restore(monkeypatch, [c, _OLD], [c])
+    assert lines == ["c -> /dev/x: attached from the config", "b -> /dev/x: attached again"]
+
+
+@pytest.mark.parametrize(("pc", "held"), [
+    (PortConfig("lent", "/dev/elsewhere"), True),
+    (PortConfig("new", "/dev/x"), True),
+    (PortConfig("new", None, serial_number="SN1"), True),
+    (PortConfig("live", "/dev/x"), False),
+    (PortConfig("new", "/dev/p"), False),
+])
+def test_the_new_daemon_holds_what_was_released_and_nothing_else(monkeypatch, pc, held) -> None:
+    recorder(monkeypatch, devices={"devices": _DEVICES}, ports={"ports": [
+        {**_OLD, "alias": "lent", "held": True}, {**_OLD, "alias": "live"}]})
+    monkeypatch.setenv("MCUSCOPED_HELD_PORTS",
+                       cli_daemonctl.PortRestore(_settings("http://127.0.0.1:1")).held_env())
+    assert (pc in daemon._held_ports()) is held
+
+
+@pytest.mark.parametrize("raw", ["", "lent", "[1]", '{"names": 3}'])
+def test_an_unreadable_held_list_holds_nothing(monkeypatch, raw) -> None:
+    monkeypatch.setenv("MCUSCOPED_HELD_PORTS", raw)
+    assert PortConfig("lent", "/dev/x") not in daemon._held_ports()
 
 
 def test_a_port_the_new_daemon_refuses_is_named(monkeypatch, capsys) -> None:
@@ -160,7 +218,8 @@ def test_a_new_daemon_that_lists_nothing_is_not_attached_to_blind(monkeypatch, c
 def test_one_unanswered_listing_is_asked_again(monkeypatch) -> None:
     monkeypatch.setattr(cli_daemonctl.time, "sleep", lambda s: None)
     answers = [None, {"ports": [_OLD]}]
-    monkeypatch.setattr(cli_daemonctl.Client, "probe", lambda self, m, p: answers.pop(0))
+    monkeypatch.setattr(cli_daemonctl.Client, "probe",
+                        lambda self, m, p: answers.pop(0) if p == "/ports" else None)
     assert cli_daemonctl.PortRestore(_settings("http://127.0.0.1:1")).ports == [_OLD]
 
 

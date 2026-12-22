@@ -812,7 +812,7 @@ Returns `{"port": {...}}` like attach; 400 for an unknown alias, and 400 when th
 
 `POST /ports/{alias}/disconnect` : Close the port and stop retrying, keeping the attachment: its status reads `connected: false, held: true`, and `reconnect` resumes it with the same parameters.
 Held is in memory only: a daemon started afresh opens every configured port.
-`mcu daemon restart` keeps it, passing the held ports' aliases, devices and serial numbers to the new daemon in `MCUSCOPED_HELD_PORTS` (a JSON list) so that a configured one is not opened either, under its old alias or a new one.
+`mcu daemon restart` keeps it, passing the held ports to the new daemon in `MCUSCOPED_HELD_PORTS` (JSON: `aliases`; `names`, their devices and serial numbers; `open`, aliases that shared one of those and were not held) so that a configured one is not opened either, under its old alias or a new one.
 One `sys` row records the disconnect.
 Returns `{"port": {...}}`; 400 for an unknown alias.
 

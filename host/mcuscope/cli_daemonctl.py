@@ -9,6 +9,7 @@ side of the pid record lives in pidfile.py.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -520,11 +521,52 @@ class PortRestore:
         if ports is None:
             err("warning: could not read which ports are attached, so none is attached again and "
                 "a released one the config names is opened; check 'mcu ports' after the restart")
-        # Passed to the new daemon, which must not open these even once.
-        # By device too: the config may have given the port another alias since.
-        self.held = sorted({name for pt in self.ports if pt.get("held")
-                            for name in {str(pt["alias"])} | _device_names(pt)})
         self.failed: list[dict[str, Any]] = []
+        # Read before the stop, while the boards are where they were.
+        body = Client(s).probe("GET", "/devices") if self.ports else None
+        listed = body.get("devices") if isinstance(body, dict) else None
+        self._devices = [d for d in listed if isinstance(d, dict)] \
+            if isinstance(listed, list) else []
+        self._names = {str(pt["alias"]): self._names_of(pt) for pt in self.ports}
+
+    def _names_of(self, pt: dict[str, Any]) -> set[str]:
+        """Every name for the board or port a /ports entry is bound to. Where a serial number
+        last connected is not one: another board can have that name by now."""
+        from .config import device_names  # imports tomlkit: not for every command
+
+        serial = pt.get("serial_number")
+        names = {f"serial {serial}"} if serial else device_names(pt.get("device"))
+        for dev in self._devices:
+            sn = dev.get("serial_number")
+            group = device_names(dev.get("device")) | device_names(dev.get("by_id"))
+            # Some adapters all carry one serial number, which then names none of them.
+            if sn and sum(d.get("serial_number") == sn for d in self._devices) == 1:
+                group.add(f"serial {sn}")
+            if group & names:
+                names |= group
+        return names
+
+    def held_env(self) -> str:
+        """MCUSCOPED_HELD_PORTS for the new daemon (SPEC 3.4), "" when nothing was released.
+
+        `names` finds a released port the config has renamed; `open` are the ports that were
+        capturing on such a device, which it must not hold.
+        """
+        held = [str(pt["alias"]) for pt in self.ports if pt.get("held")]
+        if not held:
+            return ""
+        names = set().union(*(self._names[alias] for alias in held))
+        return json.dumps({
+            "aliases": held, "names": sorted(names),
+            "open": [alias for alias, own in self._names.items()
+                     if alias not in held and own & names]})
+
+    def _renamed_to(self, alias: str, now: dict[Any, dict[str, Any]]) -> Any:
+        """The alias under which the new daemon's config attached `alias`'s device, if any. Two
+        that shared it before the restart are not a rename."""
+        own = self._names[alias]
+        return next((a for a, pt in now.items() if self._names_of(pt) & own
+                     and not self._names.get(a, set()) & own), None)
 
     def run(self, s: Settings) -> list[dict[str, Any]]:
         """Attach what the new daemon at `s` lacks. One result per port: `result` is attached,
@@ -542,7 +584,7 @@ class PortRestore:
             new = now.get(old["alias"])
             # The same device under an alias of the config's: attached beside it, two readers
             # would take each other's bytes.
-            moved = next((a for a in added if _device_names(now[a]) & _device_names(old)), None)
+            moved = self._renamed_to(str(old["alias"]), now) if new is None else None
             if listed is None:
                 # Attached blind, a port could override the config's own entry.
                 self.failed.append(old)
@@ -603,14 +645,6 @@ def _listed_ports(s: Settings) -> list[dict[str, Any]] | None:
 def _port_target(pt: dict[str, Any]) -> str:
     serial = pt.get("serial_number")
     return f"--serial {serial}" if serial else str(pt.get("device"))
-
-
-def _device_names(pt: dict[str, Any]) -> set[str]:
-    """Every name a /ports entry gives its device, a link's target (a by-id path) included."""
-    device = pt.get("device")
-    names = (device, pt.get("resolved_device"), pt.get("serial_number"),
-             device and os.path.realpath(device))
-    return {str(name) for name in names if name}
 
 
 def _port_setup(pt: dict[str, Any]) -> str:

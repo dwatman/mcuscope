@@ -3143,8 +3143,8 @@ def _start_daemon(
     # here is this start's own daemon, whatever launcher chain sits in between.
     start_id = secrets.token_hex(16)
     kwargs["env"] = {**os.environ, "MCUSCOPED_START_ID": start_id}
-    if restore is not None and restore.held:
-        kwargs["env"]["MCUSCOPED_HELD_PORTS"] = json.dumps(restore.held)
+    if restore is not None:
+        kwargs["env"]["MCUSCOPED_HELD_PORTS"] = restore.held_env()
     if s.token:
         # Via the environment, not argv: the token must not show in the process list.
         kwargs["env"]["MCUSCOPED_TOKEN"] = s.token
@@ -3811,7 +3811,9 @@ DAEMON CONTROL
                                      sim port unless overridden. Attached ports are attached
                                      again, one line each ("ports" in --json: alias, device,
                                      result attached|released|config|renamed|new|failed); a
-                                     released one stays released; exit 1 if one could not be
+                                     released one stays released; renamed: the config has the
+                                     same device under "now_alias"; exit 1 ("ok": false) if
+                                     one failed, with its `mcu attach` line on stderr
   A daemon refusing with 401/403/429 is running: exit 1 naming it, no spawn. `start`
   knows its own daemon by the id it hands it (X-Mcuscope-Start-Id, on refusals too):
   one refusing is started, exit 0 with a note that it wants a token

@@ -67,6 +67,7 @@ from .config import (
     Config,
     ConfigConflict,
     ConfigError,
+    HeldPorts,
     PortConfig,
     ServerConfig,
     StorageConfig,
@@ -477,7 +478,7 @@ def create_app(
     config_warnings: list[str] | None = None,
     start_id: str | None = None,
     saved_server: ServerConfig | None = None,
-    held_ports: frozenset[str] = frozenset(),
+    held_ports: HeldPorts = HeldPorts(),  # noqa: B008 - frozen
 ) -> FastAPI:
     """Build the app. `shutdown_cb`, when given, makes POST /shutdown live: the real
     daemon passes a callback that ends the process; without one (tests, embedding)
@@ -491,8 +492,8 @@ def create_app(
     overrode it for this run (default: `config.server`, nothing overridden); see
     `_server_restart_required`.
 
-    `held_ports` names configured ports to attach without opening, by alias, device or serial
-    number: those `mcu daemon restart` found released (SPEC 3.4).
+    `held_ports` are the configured ports to attach without opening: those `mcu daemon restart`
+    found released (SPEC 3.4).
 
     `start_id`, the id `mcu daemon start` handed this daemon, is echoed on every response.
     """
@@ -590,12 +591,10 @@ def create_app(
                 await store.start_session(auto_session_name(), auto=True)
             for pc in config.ports:
                 if pc.autoconnect:
-                    names = {pc.alias, pc.device, pc.serial_number,
-                             pc.device and os.path.realpath(pc.device)}
                     try:
                         await ports.attach(
                             pc.alias, pc.device, pc.baud, pc.serial_number,
-                            pc.identify, pc.eol, held=not held_ports.isdisjoint(names),
+                            pc.identify, pc.eol, held=pc in held_ports,
                         )
                     except PortError as exc:
                         # One bad config entry must not abort startup: log it, record a

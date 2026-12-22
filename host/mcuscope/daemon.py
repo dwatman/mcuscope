@@ -29,6 +29,7 @@ from . import __version__, _stdio, pidfile, pjstream
 from .config import (
     Config,
     ConfigError,
+    HeldPorts,
     PortConfig,
     check_host,
     default_config_path,
@@ -440,15 +441,13 @@ def _start_id() -> str | None:
     return None
 
 
-def _held_ports() -> frozenset[str]:
-    """What `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, a JSON list of
-    aliases, devices and serial numbers): a configured port matching one is attached without
-    opening its device."""
+def _held_ports() -> HeldPorts:
+    """What `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, PortRestore.held_env)."""
     try:
-        names = json.loads(os.environ.get("MCUSCOPED_HELD_PORTS", "[]"))
-    except ValueError:
-        return frozenset()
-    return frozenset(map(str, names)) if isinstance(names, list) else frozenset()
+        body = json.loads(os.environ.get("MCUSCOPED_HELD_PORTS") or "{}")
+        return HeldPorts(*(frozenset(body.get(k, ())) for k in ("aliases", "names", "open")))
+    except (ValueError, TypeError, AttributeError):
+        return HeldPorts()
 
 
 def main(argv: list[str] | None = None) -> int:

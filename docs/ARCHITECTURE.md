@@ -168,7 +168,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - A start answered with its id rewrites the pid record to name its own child (`_record_own_daemon`): a racing loser's record can land last, and its reap would leave the winner unrecorded.
   - `_stop_child` is the one terminate, grace (`DAEMON_STOP_GRACE_S`), kill sequence, shared with `_abandon_daemon`. On Windows terminating the launcher ends the interpreter through the launcher's kill-on-close job.
   - `PortRestore` carries the attached ports over a restart. The new daemon's own `/ports` says which ones the config attached, so the CLI never reads the config to decide.
-    Released aliases go to the daemon in the environment, not in a request after the start: by then autoconnect would have opened a port a flasher is using.
+    A port is recognised under a new alias by its device or serial number, joined through the `/devices` read before the stop; a serial-bound port's last known device is not used, since another board can have that name by now.
+    Released ports go to the daemon in the environment, not in a request after the start: by then autoconnect would have opened a port a flasher is using.
   The commands themselves stay in `cli.py`; the daemon's own side of the pid record lives in `pidfile.py`.
   `daemon start` keys its readiness wait on the store's `building index`/`built index` notices in the daemon's stderr file, matched as whole log lines and capped at 600 s, duplicated as literals (a test holds them equal) because importing `store.py` is heavy.
 
