@@ -391,6 +391,24 @@ async function seedChannelList() {
   }
 }
 
+// The markers over the widest window the seed asks a channel for, the newest LINES_LIMIT_MAX of
+// them. A failure leaves the charts without their older markers, nothing else.
+async function fetchMarkers(channels, anchor) {
+  const q = new URLSearchParams({
+    chan: "marker",
+    last_ms: String(Math.max(...channels.map((c) => seedLastMs(c.last_ts, anchor.ts)))),
+    id_to: String(anchor.id),
+    limit: String(LINES_LIMIT_MAX),
+  });
+  try {
+    const body = await api("GET", "/lines?" + q.toString(), ...BG);
+    return (body && body.lines) || [];
+  } catch (e) {
+    console.error("marker history seed failed:", e);
+    return [];
+  }
+}
+
 // Seed the charts and digital lanes from stored history, over the window the UI comes up
 // showing. `gen` is checked the same way seedPlotDefs checks it, and again after the awaits.
 //
@@ -417,6 +435,7 @@ async function seedPlotHistory(gen, anchor, cleared, rows) {
     // the drain of live rows waiting in `staging` is held up until this resolves. Per-request
     // catch, not Promise.all: one channel's failure must not discard every other channel's
     // history and leave the charts empty.
+    const markersPending = fetchMarkers(channels, anchor);
     const entries = await Promise.all(channels.map(async (channel) => {
       const q = new URLSearchParams({
         name: channel.name,
@@ -435,8 +454,9 @@ async function seedPlotHistory(gen, anchor, cleared, rows) {
         return { channel, points: [] };
       }
     }));
+    const markers = await markersPending;
     if ((gen !== undefined && gen !== wsGen) || cleared !== plotSeedGen()) return;
-    plotSeed(entries, rows);
+    plotSeed(entries, rows, markers);
   } catch (e) {
     // Non-fatal, exactly as the definition seed above: this only adds history the live
     // stream would eventually redraw anyway, so a failure must leave the backfill running.

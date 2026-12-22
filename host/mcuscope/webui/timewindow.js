@@ -338,6 +338,21 @@ export function tickOffsetAt(clocks, port, host) {
   return e ? e.offset : 0;
 }
 
+// The offset a marker's own `tick` is drawn with: the one in force at `host`, the one before it or
+// the next to open, whichever lands it nearest `est`, the tick its receive time alone suggests. A
+// read burst shares one host time, so a line from before a reset can carry the new epoch's.
+export function tickOffsetNear(clocks, port, host, tick, est) {
+  const list = clocks.get(port) || [];
+  const i = list.findLastIndex((e) => e.host <= host);
+  const at = (k) => (k < 0 ? 0 : list[k].offset);
+  let best = at(i);
+  for (const k of [i - 1, i + 1]) {
+    if (k < -1 || k >= list.length) continue;
+    if (Math.abs(tick + at(k) - est) < Math.abs(tick + best - est)) best = at(k);
+  }
+  return best;
+}
+
 // One sample's drawn tick. `prev` is what this returned for the member's previous sample, or
 // null. Returns {tick, host, offset, epoch, x, restart}; `restart` says the offset moved, so
 // the member breaks its line before this sample.
@@ -381,6 +396,13 @@ const HOST_EPOCH_CAP = 1000;   // a clock stepping back again and again must not
 
 // epochs {id, offset, x (the drawn x it starts at)}, ascending by id; top: the newest row seen.
 export function newHostClock() { return { epochs: [], top: null }; }
+
+// Both clocks as they stand, for a surface that freezes: an epoch opened later must not move
+// what it shows.
+export function snapshotClocks({ hostClock, tickClocks }) {
+  return { hostClock: { epochs: hostClock.epochs.slice(), top: hostClock.top },
+           tickClocks: new Map([...tickClocks].map(([port, list]) => [port, list.slice()])) };
+}
 
 // The epoch in force for line `id`, or null.
 export function hostEpochAt(clock, id) {

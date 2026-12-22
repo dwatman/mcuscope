@@ -3,10 +3,11 @@ import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg
 import { buildWindowButtons, colorFor, exitZoom, leaveZoom, openColorPicker, rgbToHex, saveColor,
          soloShow, PLOT_WINDOW_DEFAULT } from "./chrome.js";
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
-         fmtTime, hostEpochAt, hostTsAt, newHostClock, newTickClocks, spanFor, tickOffsetAt,
+         fmtTime, hostEpochAt, hostTsAt, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
          windowFor, zoomFor,
          TIME_AXIS_LABELS } from "./timewindow.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
+import { drawMarkerLines, heldMarkers, lineNear, markerLines, paintTag, placeMarker } from "./markers.js";
 
 // ---- digital / enum panel: canvas lanes below the analog charts ---------------------
 //
@@ -34,6 +35,8 @@ let digitalLast = null;             // {host, tick} newest sample seen, transiti
                                      // level stores no vertex, so a constant signal would freeze
 let digitalFrozen = null;           // {host, tick} right-edge captured at pause; each lane also
                                      // snapshots its vertices then (lane.frozen, see anchorDigitalFreeze)
+let digitalFrozenMarkers = null;    // {rows, clocks}: the markers held at pause and what places
+                                     // them, drawn while frozen
 let digitalFrozenId = null;         // line-id watermark at pause, for the export's id_to
 let digitalCursorX = null;          // time value the digital panel is currently driving the analog cursor to
 let chartHoverX = null;             // time under the pointer while it rests over an analog chart
@@ -179,6 +182,7 @@ function anchorDigitalFreeze() {
   // The drawn freeze is a time, but the export needs an id (see exportDigital); rows arrive
   // in id order, so state.maxId is exact here. Same shape as terminal.js's pane.frozenId.
   digitalFrozenId = state.maxId;
+  digitalFrozenMarkers = { rows: heldMarkers().slice(), clocks: snapshotClocks({ hostClock, tickClocks }) };
 }
 
 // The vertex arrays a redraw (and the cursor/readout paths) must consume: the pause-time
@@ -460,28 +464,47 @@ function digitalShownWindow(port) {
   return idTo === null ? null : { sinceId, idTo };
 }
 
-// The host time `port`'s lanes put at drawn tick `t`: interpolated between the nearest held
-// samples either side of it, from the lane vertices and the id index alike. Called only with a
-// trimmed index whose oldest sample is after `t`, so one always lies above it; with none below,
-// nothing earlier is drawn, and that sample's time is the edge.
-function hostAtTick(port, t) {
-  let below = null, above = null;   // [tick, host]
+// The held samples of `port`'s lanes nearest `v` either side, from the lane vertices and the id
+// index alike: {below, above}, each [v, other axis] or null. `byTick` searches the drawn ticks
+// and answers host times, else the other way round.
+function laneNeighbours(port, v, byTick) {
+  let below = null, above = null;
   const near = (ticks, hosts) => {
-    const n = ticks.length, i = firstAtOrAfter(ticks, t, n);
-    if (i < n && (!above || ticks[i] < above[0])) above = [ticks[i], hosts[i]];
-    if (i > 0 && (!below || ticks[i - 1] > below[0])) below = [ticks[i - 1], hosts[i - 1]];
+    const xs = byTick ? ticks : hosts, ys = byTick ? hosts : ticks;
+    const n = xs.length, i = firstAtOrAfter(xs, v, n);
+    if (i < n && (!above || xs[i] < above[0])) above = [xs[i], ys[i]];
+    const j = i < n && xs[i] === v ? i : i - 1;   // a sample at `v` is on both sides
+    if (j >= 0 && (!below || xs[j] > below[0])) below = [xs[j], ys[j]];
   };
-  for (const l of digitalLanes.values()) {
-    if (l.port !== port) continue;
-    const s = digitalPaused && l.frozen ? l.frozen : l;
-    near(s.xsTick, s.xsHost);
-  }
   for (const ix of laneIds.values()) {
     if (ix.port !== port) continue;
     const s = digitalPaused && ix.frozen ? ix.frozen : ix;
     near(s.ticks, s.hosts);
   }
-  if (!below) return above[1];
+  // The index holds every sample, so a marker (2000 of them a redraw) reads the lanes only where
+  // a trim has taken the index's older ones.
+  if (byTick || !below) for (const l of digitalLanes.values()) {
+    if (l.port !== port) continue;
+    const s = digitalPaused && l.frozen ? l.frozen : l;
+    near(s.xsTick, s.xsHost);
+  }
+  return { below, above };
+}
+
+// The marker lines `port`'s lanes draw over `win`.
+function laneMarkerLines(port, win) {
+  const { rows, clocks } = (digitalPaused && digitalFrozenMarkers)
+    || { rows: heldMarkers(), clocks: { hostClock, tickClocks } };
+  return markerLines(rows, (row) => placeMarker(row, port, (h) => laneNeighbours(port, h, false),
+                                                state.timeMode, clocks), win);
+}
+
+// The host time `port`'s lanes put at drawn tick `t`, interpolated. Called only with a
+// trimmed index whose oldest sample is after `t`, so one always lies above it; with none below,
+// nothing earlier is drawn, and that sample's time is the edge.
+function hostAtTick(port, t) {
+  const { below, above } = laneNeighbours(port, t, true);
+  if (!below || above[0] === below[0]) return above[1];
   return below[1] + (above[1] - below[1]) * (t - below[0]) / (above[0] - below[0]);
 }
 
@@ -544,7 +567,8 @@ function redrawDigital() {
       const cs = getComputedStyle(root);
       axis = { win, ...fitAxisTicks(state, win, w, (s) => s.length * RULER_CHAR_PX),
                grid: cs.getPropertyValue("--border").trim() || "#333",
-               label: cs.getPropertyValue("--text-faint").trim() || "#889" };
+               label: cs.getPropertyValue("--text-faint").trim() || "#889",
+               marker: cs.getPropertyValue("--ch-marker").trim() || "#e0a458", lines: new Map() };
     }
     return axis;
   };
@@ -641,6 +665,10 @@ function drawDigitalLane(lane, winSec, xmax, w, axis) {
   // The window object carries the whole projection (span/xmin/xmax/width/toPx), so the
   // draw functions take it as one argument instead of its unpacked fields.
   LANE_KINDS[lane.kind].draw(g, lane, data, laneWindow(winSec, edge, w), h);
+  if (!axis) return;
+  let lines = axis.lines.get(lane.port);   // one placement per port per redraw
+  if (!lines) axis.lines.set(lane.port, lines = laneMarkerLines(lane.port, axis.win));
+  drawMarkerLines(g, lines, { top: 0, bottom: h, color: axis.marker });
 }
 
 // Segments narrower than this, two or more in a row, draw as one "busy" block (timewindow.js
@@ -732,9 +760,12 @@ function initDigitalCursorSync() {
   const sync = uPlot.sync("plots");
   sync.sub({
     pub(type, self, x) {
-      if (type === "mouseleave") { chartHoverX = null; pendingCursorX = null; $("dCursor").hidden = true; return; }
+      if (type === "mouseleave") { chartHoverX = null; pendingCursorX = null; hideDigitalCursor(); return; }
       if (type !== "mousemove") return;
-      if (x == null || x < 0 || !self || typeof self.posToVal !== "function") { pendingCursorX = null; $("dCursor").hidden = true; return; }
+      // uPlot says the pointer left a chart with a mousemove at -10, not with a mouseleave.
+      if (x == null || x < 0 || !self || typeof self.posToVal !== "function") {
+        chartHoverX = null; pendingCursorX = null; hideDigitalCursor(); return;
+      }
       const tval = self.posToVal(x, "x");
       if (!Number.isFinite(tval)) return;
       chartHoverX = tval;   // remember the time so applyHoverCursor re-pins it while the pointer rests
@@ -811,6 +842,28 @@ function setDigitalCursorAt(tval) {
   return snapped;
 }
 
+// The text of the marker at time `tval` on the shown lanes: their ports differ in where they
+// draw one under the tick base, so the nearest line of any port answers.
+function paintDigitalTag(tval) {
+  const el = $("dMarkTag"), xmax = digitalRightEdge();
+  const shown = [...digitalLanes.values()].filter((l) => l.show && l.canvas.clientWidth > 0);
+  if (tval == null || xmax === null || !shown.length) { el.hidden = true; return; }
+  const cw = shown[0].canvas.clientWidth, win = laneWindow(currentWindowSec(), xmax, cw);
+  const px = win.toPx(tval);
+  let line = null;
+  for (const port of new Set(shown.map((l) => l.port))) {
+    const l = lineNear(laneMarkerLines(port, win), px);
+    if (l && (!line || Math.abs(l.px - px) < Math.abs(line.px - px))) line = l;
+  }
+  const gut = $("digitalWrap").clientWidth - cw;
+  paintTag(el, line, line && gut + line.px, !!line && line.px > cw / 2);
+}
+
+function hideDigitalCursor() {
+  $("dCursor").hidden = true;
+  $("dMarkTag").hidden = true;
+}
+
 // The projection below binary-searches every lane, rewrites every readout and reads layout,
 // so a 120 Hz pointer stream is coalesced to one pass per displayed frame (as plots.js does
 // for the terminal hit-test). Only the latest position matters.
@@ -829,7 +882,7 @@ function scheduleCursorFrame() {
   cursorRaf = requestAnimationFrame(() => {
     cursorRaf = 0;
     if (pendingClientX >= 0) digitalHoverAt(pendingClientX);
-    else if (pendingCursorX != null) setDigitalCursorAt(pendingCursorX);
+    else if (pendingCursorX != null) { setDigitalCursorAt(pendingCursorX); paintDigitalTag(pendingCursorX); }
   });
 }
 
@@ -854,6 +907,7 @@ function digitalHoverAt(clientX) {
   const tval = laneWindow(winSec, xmax, rect.width).fromPx(px);
   digitalCursorX = tval;
   setDigitalCursorAt(tval);
+  paintDigitalTag(tval);
   hooks.reapplyCursor();   // project onto the analog charts (respects a terminal hover if present)
 }
 
@@ -861,7 +915,7 @@ function onDigitalLeave() {
   digitalCursorX = null;
   pendingClientX = -1;
   pendingCursorX = null;   // a queued frame must not redraw the cursor the pointer just left
-  $("dCursor").hidden = true;
+  hideDigitalCursor();
   hooks.reapplyCursor();   // clears the analog cursor unless a terminal row is still hovered
 }
 
@@ -875,6 +929,7 @@ function setDigitalPaused(paused) {
   } else {
     digitalFrozen = null;
     digitalFrozenId = null;
+    digitalFrozenMarkers = null;
     // Back to the live rings, which kept every sample that arrived while frozen. The readout
     // cache was not fed while paused; the ring's newest vertex is the newest value.
     for (const l of digitalLanes.values()) {
@@ -929,6 +984,7 @@ export function clearAllDigital() {
     digitalFrozen = null;
     digitalLast = null;
     digitalFrozenId = digitalPaused ? state.maxId : null;
+    digitalFrozenMarkers = digitalPaused ? { rows: [], clocks: { hostClock, tickClocks } } : null;
     digitalLanes.clear();
     laneIds.clear();
     laneGroups.clear();
@@ -940,7 +996,7 @@ export function clearAllDigital() {
     pendingClientX = -1;
     digitalShown = false;
     laneCapWarned = false;
-    $("dCursor").hidden = true;
+    hideDigitalCursor();
     $("digitalWrap").hidden = true;
     $("digitalHead").hidden = true;
     updateDigitalCount();
@@ -952,4 +1008,5 @@ export function clearAllDigital() {
 export { digitalIngest, digitalLanes, breakLanes, setDigitalPaused, exportDigital, markDigitalDirty,
          redrawDigital, setDigitalCursorAt, refreshDigitalReadouts, buildDigitalHead, initDigitalCursorSync,
          makeSpanButton, laneDrawData, digitalRightEdge, laneKey, onLanesChanged, onSeedBump,
-         setLanePortTags, tickClocks, hostClock };
+         setLanePortTags, tickClocks, hostClock,
+         laneMarkerLines, paintDigitalTag, hideDigitalCursor };

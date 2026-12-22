@@ -7,6 +7,15 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ## [Unreleased]
 
+### Added
+
+- Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
+  Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
+
+### Fixed
+
+- Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
+
 ### Changed
 
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
