@@ -3602,9 +3602,53 @@ def config_path(ctx: typer.Context) -> None:
 AI_GUIDE = """\
 mcu: hardware debug bridge CLI (talks to the mcuscoped daemon over 127.0.0.1)
 
+RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
+  The patterns ("app: ready", PANIC), the names (state, vbus) and the alias board are
+  examples: use your firmware's own. With several boards attached add -p ALIAS.
+
+  1. AFTER FLASHING: did the new firmware boot, and stay up?
+       mcu release board
+     only when the flasher uses this same UART. Then, just before flashing:
+       mcu mark "flashing"
+     prints "marker N". Flash, and if you released the port:
+       mcu reconnect board
+     and reset the board once more, since nothing it printed before that was captured. Then:
+       mcu assert --since-id N --expect "app: ready" --forbid "PANIC|HardFault" \
+--min-window 3000 --timeout 10000
+     Exit 0: it came up and nothing forbidden was seen for at least 3 s. A line already
+     printed since N counts, so a fast boot is not missed. Exit 1: read what it did say:
+       mcu lines --since-id N --no-data --limit 500
+
+  2. "IT SOMETIMES CRASHES": what comes before each reset?
+       mcu session start soak
+     Let it run until it has crashed a few times, then:
+       mcu session stop soak
+       mcu lines --session soak --match "target reset|PANIC|HardFault" -C 10 --no-data
+     shows each reset or fault (">") with the 10 lines on both sides. "target reset" is the
+     daemon's own row, written when the board's tick goes back; firmware that sends no
+     ticks (!p, !ps, !can, !m @tick) gets none, so add its boot banner to the pattern.
+     What the plotted values did just before one of them, with its time in --from and --to:
+       mcu lines --session soak --from 14:02:10 --to 14:02:20 --no-data \
+--names state,vbus --changes --deadband vbus=1 --limit 5000
+     One crash shows a candidate, not a cause: look for what precedes every reset and is
+     absent elsewhere. To check a fix, soak again; exit 0 means no reset was seen, which
+     proves something only for a board that sends ticks:
+       mcu assert --session soak --chan sys --forbid "target reset" --allow-empty
+
+  3. A NOISY BOARD: read it without the plot and CAN lines
+       mcu lines --no-data
+     is everything but those. What they carry, one row per plot value and per CAN id:
+       mcu plot channels
+       mcu can ids
+     The text plus the values that matter, printed only when they change:
+       mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus \
+--changes --deadband vbus=1
+
 WHAT IT IS
   mcuscoped owns the serial link to an MCU running the "monitor" firmware and logs
-  every line to SQLite. `mcu` is a thin client. Prefer --json for machine parsing.
+  every line to SQLite. `mcu` is a thin client.
+  Use --json for an answer you parse or branch on (status, ports, cmd, wait, assert). Read
+  log lines (lines, tail, log export) as text: --json is about three times the size.
   Who is on the other end: mcu cmd ping (prints "monitor 1 <board name>"), mcu cmd info
   (uptime, can=N buses, firmware tokens). gpio/adc/spi names (led, vbat, imu below) are
   the firmware's own; they are examples, not a list.
@@ -3615,7 +3659,7 @@ EXIT CODES (contract)
   A closed or full stdout/stderr never changes the code; unwritable output (a full disk, a
   stdout closed at start) turns 0 into 1.
 
-PITFALLS (read these first)
+PITFALLS (read before writing your own commands)
   - Writes need -p when more than one port is attached (cmd, send, break, sysrq, can tx,
     wait/assert --send): refused, exit 1, listing the aliases. Reads without -p (lines,
     tail, wait, log export, can dump) span EVERY port; their text rows then carry [port]
@@ -3967,7 +4011,7 @@ TYPICAL AGENT PATTERN
   2. mcu -p board cmd "..." --json            (act; check "status": ok|err|timeout)
   3. mcu -p board wait --send "..." --match "..." --json   (send-and-wait for the effect;
                                               "status": match|timeout|send_failed)
-  4. mcu -p board lines --last-ms N --json    (inspect what happened)
+  4. mcu -p board lines --last-ms N --no-data (inspect what happened, as text)
   5. mcu -p board assert --last-ms N --expect ... --forbid ...   (pass/fail on an exit code)
 
 TIMING-CRITICAL WORK (anything faster than about 1 Hz)
