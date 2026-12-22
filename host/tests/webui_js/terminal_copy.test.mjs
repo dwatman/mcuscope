@@ -71,6 +71,14 @@ test("words inside one message, and an empty selection, are left to the browser"
   assert.deepEqual(copy(), { text: null, prevented: false });
 });
 
+test("words of a marker, or a selection reaching into another pane, are the browser's too", () => {
+  const cell = pane.vlist.children[0].children[0].appendChild(new FakeEl("span"));
+  select({ 0: "x" }, cell);
+  assert.equal(copy().text, null, "any one cell, not the message alone");
+  select({ 0: "line 1", 1: "line 2" }, new FakeEl("div"));
+  assert.deepEqual(copy(), { text: null, prevented: false }, "half of it would be lost without a word");
+});
+
 test("a double-click copies the message without its colour codes", async () => {
   let clip = null;
   Object.defineProperty(globalThis, "navigator", { configurable: true,

@@ -4,7 +4,7 @@ import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
-import { VIEW_MAX, panes, matches, rebuild, refill, render, updateJump,
+import { VIEW_MAX, panes, matches, refill, catchUp, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
 import { preferSession } from "./exportrange.js";
@@ -107,9 +107,9 @@ function tickRate() {
   setLineRate(lineRate);
   if (lineRate >= HIGH_RATE_ON) setHighRate(true);
   else if (lineRate <= HIGH_RATE_OFF) setHighRate(false);
-  // A paused pane stays frozen; a live one shows the newest lines, rebuilt from the bounded
-  // shared buffer, which costs a screenful of DOM a second instead of every row's.
-  if (highRate) panes.forEach((p) => { if (p.autoscroll) rebuild(p); });
+  // A paused pane stays frozen; a live one takes in the second's rows at once, which costs a
+  // screenful of DOM a second instead of every row's.
+  if (highRate) panes.forEach((p) => { if (p.autoscroll) catchUp(p); });
   renderRate();
 }
 // Nobody is reading the readout in a hidden tab, and rows keep arriving; skip the work and

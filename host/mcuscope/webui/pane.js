@@ -202,6 +202,7 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
         : `None of the ${total} loaded lines are on a ticked channel`, OLDER_TITLE);
   }
   if (!regex) return null;
+  if (hidden) return say(`No match; ${hidden} data ${hidden === 1 ? "line" : "lines"} not searched: tick data above`, DATA_TITLE);
   return say(scoped === 1 ? "The 1 loaded line does not match"
     : `None of the ${scoped} loaded lines match`, OLDER_TITLE);
 }

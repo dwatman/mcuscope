@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
 import httpx
@@ -124,6 +125,8 @@ def test_a_follow_takes_the_same_filters(monkeypatch, capsys) -> None:
     assert follow() == [r["raw"] for r in RUN], "positive control"
     assert follow("--no-data") == ["boot ok", "!e notice", "stopping"]
     assert follow(*QUIET) == QUIET_TEXT
+    for decoding in (["--decode"], ["--changes"], ["--changes", "--deadband", "vbus=1"]):
+        assert follow("--no-data", *decoding) == ["boot ok", "!e notice", "stopping"], decoding
 
 
 @pytest.mark.parametrize("spec,says", [
@@ -193,5 +196,6 @@ def test_the_quiet_view_against_a_real_daemon(stack: Stack, capsys) -> None:
                    "--limit", "1000", *QUIET])
     out, err = capsys.readouterr()
     assert rc == 0, err
-    assert [t for t in _texts(out) if t in QUIET_TEXT] == QUIET_TEXT, out
-    assert "!p " not in out and "!can" not in out
+    # The daemon's own rows (session starts and notices) belong to every -p read.
+    board = [ln for ln in out.splitlines() if not re.search(r" (sys|marker)\| ", ln)]
+    assert _texts("\n".join(board)) == QUIET_TEXT, out

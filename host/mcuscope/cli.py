@@ -997,12 +997,14 @@ def _decoded_row(
 ) -> dict[str, Any] | None:
     """`row` with its raw text decoded (in `raw`, and `decoded` for --json); None to drop.
 
-    `data` False drops a plot or CAN line that decoding left as it was (--no-data).
+    `data` False (--no-data) drops a plot or CAN line, unless --names picked fields from it.
     """
     if dec is None:
         return row if data or not is_data_row(row) else None
     text = dec.decode(row["raw"], row.get("port"))
-    if text is None or (not data and text == row["raw"] and is_data_row(row)):
+    if text is None:
+        return None
+    if not data and is_data_row(row) and (dec.names is None or text == row["raw"]):
         return None
     return {**row, "raw": text, "decoded": text}
 

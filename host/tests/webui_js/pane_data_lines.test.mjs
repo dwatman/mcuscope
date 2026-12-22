@@ -21,7 +21,9 @@ test("a pane whose every line is hidden data says so, and how to see it", () => 
   assert.equal(emptyPaneText({ ...base, hidden: 9 }).text, "9 data lines hidden: tick data above to show them");
   assert.ok(emptyPaneText({ ...base, hidden: 99999 }).text.length <= 56, "one line in a narrow pane");
   assert.equal(hiddenDataText(1), "1 data line hidden");
-  assert.equal(emptyPaneText({ ...base, scoped: 3, regex: true, hidden: 6 }).text, "None of the 3 loaded lines match",
-    "text the pattern refused is the cause, not the data lines");
+  assert.equal(emptyPaneText({ ...base, scoped: 3, regex: true, hidden: 6 }).text,
+    "No match; 6 data lines not searched: tick data above", "a !can pattern finds nothing until DATA is on");
+  assert.ok(emptyPaneText({ ...base, scoped: 3, regex: true, hidden: 99999 }).text.length <= 56);
+  assert.equal(emptyPaneText({ ...base, scoped: 3, regex: true }).text, "None of the 3 loaded lines match");
   assert.match(emptyPaneText({ ...base, channels: 0, hidden: 0 }).text, /^No channels ticked/);
 });

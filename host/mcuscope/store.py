@@ -2712,11 +2712,19 @@ class Store:
         c = conn if conn is not None else self._conn
         assert c is not None
         limit = max(0, min(int(limit), 1000))
+        # Without `data`, one arm per channel: each seeks its own (chan, id) index range, so
+        # a page of text behind a million samples costs a page. Not with `match`: each arm
+        # would run the pattern until it had a page of its own, so a channel that never
+        # matches was searched to the end of the capture (6 ms against 5 s at 2M rows).
+        per_chan = not data and not match
         clauses, params = self._window_terms(
-            id_from=id_from, id_to=id_to, chans=chans if data else None, dir=dir, last_ms=last_ms,
-            since_ts=since_ts, until_ts=until_ts, floor_ts=floor_ts, ceil_ts=ceil_ts, conn=conn,
+            id_from=id_from, id_to=id_to, chans=None if per_chan else chans, dir=dir,
+            last_ms=last_ms, since_ts=since_ts, until_ts=until_ts, floor_ts=floor_ts,
+            ceil_ts=ceil_ts, conn=conn,
         )
         if match:
+            if not data:   # ahead of the pattern, which then runs on no sample
+                clauses.append(f"(chan <> 'event' OR ({NOT_DATA_SQL}))")
             clauses.append("raw REGEXP ?")
             params.append(match)
         if since_id is not None:
@@ -2727,7 +2735,7 @@ class Store:
         def select(port_value: str | None, chan: str | None = None) -> tuple[str, list[Any]]:
             terms, args = list(clauses), list(params)
             index = _lines_index(port_value, chans if chan is None else [chan])
-            if chan == "event":   # only without `data`; the text that makes the index usable
+            if chan == "event":   # only `per_chan`; the text that makes the index usable
                 terms.insert(0, NOT_DATA_SQL)
                 index = " INDEXED BY idx_lines_plain_event"
             elif chan is not None:
@@ -2744,10 +2752,8 @@ class Store:
             )
 
         ports = [port, ""] if _port_rows(port, own_rows) else [port]
-        # Without `data`, one arm per channel: each seeks its own (chan, id) index range, so
-        # a page of text behind a million samples costs a page.
         arms = [select(pt, ch) for pt in ports
-                for ch in ([None] if data else dict.fromkeys(chans or CHANS))]
+                for ch in (dict.fromkeys(chans or CHANS) if per_chan else [None])]
         if len(arms) == 1:
             sql, args = arms[0]
         else:

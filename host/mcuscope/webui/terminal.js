@@ -539,6 +539,25 @@ function filters(pane) {
   return pane.port !== "all" || pane.channels.size < ALL_CHANS.length || !pane.data || !!pane.regex;
 }
 
+// A live pane under the high-rate guard, brought up to date once a second (api.js tickRate): the
+// rows the page took in since it was last fed, added to those it has. A rebuild would drop the page
+// fillPane loaded, and with data lines filling the buffer that was most of the pane's text. It is
+// the fallback once the buffer no longer reaches back to the last fed row, where adding would
+// leave a hole.
+function catchUp(pane) {
+  const from = pane.fedId;
+  if (!buffer.length || buffer[0].id > from) { rebuild(pane); return; }
+  refillRegexBudget(pane);
+  const hadRegex = pane.regex !== null;
+  let i = buffer.length;
+  while (i > 0 && buffer[i - 1].id > from) i--;
+  const fresh = buffer.slice(i).filter((row) => row.id > pane.clearId && matches(pane, row));
+  if (hadRegex && pane.regex === null) { rebuild(pane); return; }   // dropped part-way: unfiltered now
+  pane.fedId = state.maxId;
+  for (const row of fresh) pane.queue.push(row);
+  drain(pane);
+}
+
 // A throttled flush drains each pane's queue. Live panes append the new lines and re-render
 // their (bounded) visible window. Paused panes are frozen: the view and scrollbar stay put,
 // the lines are only counted for the "N new" jump button (they remain in the shared buffer,
@@ -564,22 +583,26 @@ function flush() {
       updateJump(pane);
       continue;
     }
-    if (!pane.queue.length) continue;
-    for (const r of pane.queue) pane.rows.push(r);
-    notePorts(pane, pane.queue);
-    pane.queue.length = 0;
-    if (pane.rows.length > VIEW_MAX) {
-      const cut = pane.rows.length - VIEW_MAX;
-      pane.rows.splice(0, cut);
-      // The rendered window names the same rows at their new indices, so the append path
-      // below still applies; left alone, every flush at VIEW_MAX rebuilt the whole window.
-      pane.winFirst -= cut; pane.winLast -= cut;
-      // A page a fill loaded ended below the rows just dropped: the next one starts from the
-      // oldest row left, and there is something older to load again.
-      pane.historyNext = null; pane.historyDone = false; pane.historySpent = false;
-    }
-    render(pane, true);   // append-only where the window merely slid forward
+    if (pane.queue.length) drain(pane);
   }
+}
+
+// Append a live pane's queued rows, trim it to VIEW_MAX and draw.
+function drain(pane) {
+  for (const r of pane.queue) pane.rows.push(r);
+  notePorts(pane, pane.queue);
+  pane.queue.length = 0;
+  if (pane.rows.length > VIEW_MAX) {
+    const cut = pane.rows.length - VIEW_MAX;
+    pane.rows.splice(0, cut);
+    // The rendered window names the same rows at their new indices, so the append path
+    // below still applies; left alone, every flush at VIEW_MAX rebuilt the whole window.
+    pane.winFirst -= cut; pane.winLast -= cut;
+    // A page a fill loaded ended below the rows just dropped: the next one starts from the
+    // oldest row left, and there is something older to load again.
+    pane.historyNext = null; pane.historyDone = false; pane.historySpent = false;
+  }
+  render(pane, true);   // append-only where the window merely slid forward
 }
 
 // Cap the pattern length (mirrors the daemon's MAX_MATCH_LEN) so a pathological pattern can
@@ -595,7 +618,7 @@ const MAX_MATCH_LEN = 200;
 // (the view below it is unfiltered, and must never read as filtered), and that source is
 // never run again. One bounded hiccup instead of an unrecoverable freeze.
 const REGEX_TITLE = "Regex filter (JavaScript syntax, case-sensitive; press / outside a text box "
-  + "to get here), e.g. ERR|WARN or ^!can \\S+ \\S+ 321 ";
+  + "to get here), e.g. ERR|WARN, or with DATA on ^!can \\S+ \\S+ 321 ";
 const SLOW_MSG = `pattern dropped: it spent over ${REGEX_BUDGET_MS} ms matching (catastrophic `
   + "backtracking). The lines below are UNFILTERED - edit the pattern to filter again.";
 
@@ -972,14 +995,16 @@ function createPane(cfg) {
 
 // A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
 // text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
-// selection touches are copied whole; a selection inside one message is the user's own few words.
+// selection touches are copied whole. A selection inside one cell is the user's own few words, and
+// one that leaves this pane covers text this pane does not have: both stay the browser's.
 function copyRows(pane, e) {
   const sel = document.getSelection && document.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount || !e.clipboardData) return;
   const range = sel.getRangeAt(0);
   const inside = range.commonAncestorContainer;
   const at = inside.closest ? inside : inside.parentElement;
-  if (at && at.closest(".msg")) return;
+  const ln = at && at.closest(".ln");
+  if ((ln && ln !== at) || !pane.scrollEl.contains(inside)) return;
   const rows = (pane.domEls || []).filter((el) => selects(range, el)).map((el) => el.__row);
   if (!rows.length) return;
   e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
@@ -1221,6 +1246,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, refill, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
+         panes, matches, rebuild, refill, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

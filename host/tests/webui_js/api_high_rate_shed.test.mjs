@@ -2,7 +2,7 @@
 //
 // The rate is rows over the larger of the window's wall time and the capture-time span of its
 // rows, so a backlog delivered at once after a stalled page reads as the rate it was captured
-// at. While shedding, a live pane is rebuilt from the shared buffer once per window; a paused
+// at. While shedding, a live pane takes in the shared buffer's new rows once per window; a paused
 // pane stays frozen.
 
 import test from "node:test";
@@ -29,9 +29,9 @@ let live = null;
 let paused = null;
 
 // `count` rows captured `stepS` seconds apart, delivered in one frame.
-function feed(count, stepS) {
+function feed(count, stepS, over = () => ({})) {
   const rows = [];
-  for (let i = 0; i < count; i++) rows.push(makeRow(nextId++, { ts: (clock += stepS) }));
+  for (let i = 0; i < count; i++) rows.push(makeRow(nextId, { ts: (clock += stepS), ...over(nextId++) }));
   sock.onmessage({ data: JSON.stringify(rows) });
 }
 
@@ -133,4 +133,33 @@ test("a frame carrying non-row elements still measures and delivers its rows", a
   assert.ok(buffer.length >= 3000, "an element without a ts threw and lost the frame");
   rateTick();
   assert.equal(warn.hidden, false, "the rows beside the gap object were not measured");
+});
+
+test("while shed, a pane keeps the lines it loaded from the capture, each once and in order", async () => {
+  await stream();
+  live.data = false;
+  feed(10, 0.01);
+  rateTick();
+  live.rows.unshift(makeRow(-2), makeRow(-1));   // a page terminal.js fillPane loaded
+  // One line of text to every hundred samples, which push the oldest text out of the buffer.
+  const busy = (id) => (id % 100 ? { chan: "event", raw: "!p v=1" } : {});
+  for (let w = 0; w < 3; w++) { feed(3000, 0.0001, busy); rateTick(); }
+  assert.equal(warn.hidden, false, "setup: the shed did not trip");
+  const ids = [...live.rows, ...live.queue].map((r) => r.id);
+  assert.deepEqual(ids.slice(0, 3), [-2, -1, 1]);
+  assert.ok(buffer[0].id > 1, "setup: the buffer was trimmed");
+  assert.equal(ids.length, 2 + 10 + 90);
+  assert.equal(ids.at(-1), 9000);
+  assert.ok(ids.every((id, i) => !i || id > ids[i - 1]));
+});
+
+test("a second that outruns the buffer shows the newest lines with no hole in them", async () => {
+  await stream();
+  feed(3000, 0.0001);
+  rateTick();
+  feed(20000, 0.00001);
+  rateTick();
+  const ids = live.rows.map((r) => r.id);
+  assert.equal(ids.at(-1), 23000);
+  assert.equal(ids.at(-1) - ids[0], ids.length - 1);
 });

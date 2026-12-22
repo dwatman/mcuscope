@@ -134,6 +134,22 @@ async def test_every_channel_has_an_arm_without_data_lines() -> None:
     assert set(CHANS) == set(get_args(Chan))
 
 
+async def test_a_pattern_without_data_lines_stops_at_a_full_page(store) -> None:
+    """One arm per channel ran the pattern to the end of every channel that never matches."""
+    for i in range(300):
+        for chan, raw in (("debug", f"temp {i}"), ("cmd", "scan"), ("event", f"!p temp={i}")):
+            await store.add_line(ts=time.time(), port="busy", dir="rx", chan=chan, seq=None,
+                                 raw=raw)
+    for port in (None, "busy"):
+        tried: list[str] = []
+        store._conn.create_function(
+            "REGEXP", 2, lambda pattern, raw, t=tried: (t.append(raw), pattern in raw)[1])
+        page, more = store.query_lines(limit=5, data=False, match="temp", port=port)
+        assert [r["raw"] for r in page] == [f"temp {i}" for i in range(299, 294, -1)] and more
+        assert len(tried) < 40, f"{port}: {len(tried)} lines searched for a page of 5"
+        assert not any(raw.startswith("!p") for raw in tried), "a sample reached the pattern"
+
+
 async def test_a_page_without_data_lines_is_the_filtered_page(store) -> None:
     async def add(chan, raw, port="busy"):
         await store.add_line(ts=time.time(), port=port, dir="rx", chan=chan, seq=None, raw=raw)

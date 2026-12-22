@@ -1830,7 +1830,7 @@ Panels:
     Scrolling to the top of a pane whose oldest row is a divider (or `search older`, where it cannot scroll) loads the lines below its oldest line, which is what fills the hole the divider names.
     Once a page reaches the bottom of that hole, or the walk ends, the divider goes; a partly filled hole keeps its divider ahead of the page, counting only the lines still missing.
   - A pane with no lines says why in one line.
-    The reasons: no ports attached, waiting for the first line, cleared, no channels ticked, only data lines loaded (`N data lines hidden: tick data above to show them`), no loaded line on the ticked channels or port, or `None of the N loaded lines match` the regex.
+    The reasons: no ports attached, waiting for the first line, cleared, no channels ticked, only data lines loaded (`N data lines hidden: tick data above to show them`, or with a regex `No match; N data lines not searched: tick data above`), no loaded line on the ticked channels or port, or `None of the N loaded lines match` the regex.
     N counts the loaded lines the other filters let through, never the capture, which may hold a match further back.
     Any longer explanation (the attach and `--sim` routes, that clearing keeps the capture) is the line's tooltip, as for every empty state (CAN, plots).
   - The pane footer says that double-click copies a line; on a paused pane it says instead whether scrolling to the top will load older lines from the capture.
@@ -1850,7 +1850,7 @@ Panels:
       Warning: `WARNING WARN WRN`, `[W]`, `<wrn>`, or a leading `W (<digits>)`.
       The list is fixed. It is a reading aid only: it filters nothing and no verdict uses it.
     - Copying a selection across lines gives each selected line whole, as `mcu lines` prints it (host time, `[port]` while the tag shows, channel, text), without colour codes.
-      A selection inside one line's text copies those characters, and a double-click copies the line's text without colour codes.
+      A selection inside one cell of a line (its text, a marker's label, a timestamp) copies those characters, one that reaches outside the pane is left to the browser, and a double-click copies the line's text without colour codes.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
       - The estimate is the tick of the nearest earlier line from the same port that carries one, plus the host-time gap in ms.
       - With no such line loaded it shows `~-`.
@@ -1877,7 +1877,8 @@ Panels:
 - **Busy stream**: from 200 lines/s a live pane repaints 4 times a second instead of ~30; below that, a new line shows at once.
   - Each repaint at that rate replaces a whole screenful, so the repaint rate sets the browser's CPU cost.
 - **High-rate guard**: the status bar shows a live lines/s readout, and above 2000 lines/s the panes stop being fed row by row.
-  - A live pane is rebuilt from the shared buffer once a second instead, so it still shows the newest lines; a paused pane stays frozen.
+  - A live pane takes in the second's new lines at once instead, keeping those it had; a paused pane stays frozen.
+    When more arrived than the shared buffer holds, the pane is rebuilt from that buffer, so it shows the newest lines with no hole.
   - The rate is measured over the larger of the window's wall time and the capture-time span of its rows, so a backlog delivered after a stalled page does not read as a flood.
   - Hysteresis at 800, and a refill from the shared buffer when the flood subsides.
   - The terminal is the only unbounded consumer: CAN and plots are bounded aggregations and keep updating throughout.
