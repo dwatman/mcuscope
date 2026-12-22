@@ -1,10 +1,13 @@
-// ---- what the sidebar layout and the chart titles remember per browser ----------------
+// ---- what the sidebar layout and the charts remember per browser ----------------------
 //
 // DOM-free, so the read-side validation is testable: localStorage is hand-editable and
 // outlives the window size it was saved under. app.js and plots.js do the DOM half.
 
 export const LAYOUT_KEY = "mcuscope.layout";
 export const TITLES_KEY = "mcuscope.plotTitles";
+export const WINDOWS_KEY = "mcuscope.plotWindows";
+export const HIDDEN_KEY = "mcuscope.hidden";
+const VIEWS = ["can", "plots", "both"];
 export const SIDE_W_DEFAULT = 360;
 const SIDE_W_MIN = 300;          // the CAN table's five columns fit from here
 const TERMINAL_MIN = 326;          // the terminal's 320 px column plus the 6 px divider
@@ -12,10 +15,10 @@ const EXPANDED_SHARE = 0.6;        // the expand toggle's share of the workspace
 export const CAN_CAP_MIN = 5, CAN_CAP_MAX = 95, CAN_CAP_DEFAULT = 45;   // percent of the sidebar body
 const TITLE_MAX = 32;
 
-// {sideW: px or null, expanded, hidden, canCap: percent or null}; anything unreadable or out
+// {sideW: px or null, expanded, hidden, canCap: percent or null, view}; anything unreadable or out
 // of range falls back to its default, field by field.
 export function parseLayout(raw) {
-  const out = { sideW: null, expanded: false, hidden: false, canCap: null };
+  const out = { sideW: null, expanded: false, hidden: false, canCap: null, view: "both" };
   let v;
   try { v = JSON.parse(raw); } catch { return out; }
   if (!v || typeof v !== "object") return out;
@@ -23,6 +26,33 @@ export function parseLayout(raw) {
   out.expanded = v.expanded === true;
   out.hidden = v.hidden === true;
   if (Number.isFinite(v.canCap) && v.canCap >= CAN_CAP_MIN && v.canCap <= CAN_CAP_MAX) out.canCap = v.canCap;
+  if (VIEWS.includes(v.view)) out.view = v.view;
+  return out;
+}
+
+// The time windows picked, in seconds: `group` for every panel (a shift-click) and `own` per
+// panel key (a plain click). Only spans the selector offers load.
+export function parseWindows(raw, spans, fallback) {
+  const out = { group: fallback, own: Object.create(null) };   // keys hold device-supplied names
+  let v;
+  try { v = JSON.parse(raw); } catch { return out; }
+  if (!v || typeof v !== "object") return out;
+  if (spans.includes(v.group)) out.group = v.group;
+  if (v.own && typeof v.own === "object") {
+    for (const k of Object.keys(v.own)) if (spans.includes(v.own[k])) out.own[k] = v.own[k];
+  }
+  return out;
+}
+
+// The channels and lanes switched off, as sets of keys, oldest choice first.
+export function parseHidden(raw) {
+  const out = { charts: new Set(), lanes: new Set() };
+  let v;
+  try { v = JSON.parse(raw); } catch { return out; }
+  if (!v || typeof v !== "object") return out;
+  for (const kind of Object.keys(out)) {
+    if (Array.isArray(v[kind])) out[kind] = new Set(v[kind].filter((k) => typeof k === "string"));
+  }
   return out;
 }
 

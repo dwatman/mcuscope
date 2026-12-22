@@ -7,7 +7,7 @@ import { installDom, webuiUrl } from "./dom_stub.mjs";
 
 const env = installDom();
 globalThis.fetch = async () => { throw new Error("offline in tests"); };
-env.store.set("mcuscope.layout", JSON.stringify({ sideW: 500, hidden: true, canCap: 30 }));
+env.store.set("mcuscope.layout", JSON.stringify({ sideW: 500, hidden: true, canCap: 30, view: "plots" }));
 env.byId("workspace").clientWidth = 1600;
 await import(webuiUrl("app.js"));
 
@@ -19,6 +19,7 @@ test("boot applies the stored width, hidden state and CAN cap", () => {
   assert.equal(ws.classList.contains("collapsed"), true);
   assert.equal(env.byId("sidebar").style["--can-h"], "30%");
   assert.equal(env.byId("popoutBtn").textContent, "↔ expand");
+  assert.equal(env.byId("sidebar").getAttribute("data-view"), "plots");
 });
 
 test("reopen, expand, restore and the divider double-click are each remembered", () => {

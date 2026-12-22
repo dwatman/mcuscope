@@ -40,7 +40,7 @@ globalThis.fetch = async (url) => {
 };
 
 const { state, buffer } = await import(webuiUrl("state.js"));
-const { loadHistory, applyRegex } = await import(webuiUrl("terminal.js"));
+const { loadHistory, searchOlder, rebuild, applyRegex } = await import(webuiUrl("terminal.js"));
 
 const ids = (rows) => rows.map((r) => r.id);
 
@@ -191,6 +191,7 @@ test("the walk ends at the first line of the capture", async () => {
   await loadHistory(pane);
   assert.equal(pane.rows[0].id, 1);
   assert.equal(pane.historyDone, true, "a short page means nothing older exists");
+  assert.equal(pane.historySpent, false, "the capture ran out, not the budget");
   await loadHistory(pane);
   assert.equal(queries.length, 1, "a finished walk must not fetch again");
 });
@@ -219,7 +220,7 @@ test("a rebuild drops the capture pages and restarts the walk from the buffer", 
   buffer.length = 0;
   for (let i = 951; i <= 1000; i++) buffer.push(makeRow(i));
   state.maxId = 1000;
-  const { rebuild, setAutoscroll } = await import(webuiUrl("terminal.js"));
+  const { setAutoscroll } = await import(webuiUrl("terminal.js"));
   const pane = freshPane({ autoscroll: true });
   rebuild(pane);
   setAutoscroll(pane, false);   // as a scroll-up does: the pane freezes at maxId
@@ -331,7 +332,11 @@ test("a divider goes when the walk's own divider replaces it", async () => {
   await loadHistory(pane);
   assert.equal(pane.historyDone, true);
   assert.deepEqual(pane.rows.filter((r) => r.chan === "gap").map((r) => r.raw), ["gap: 4789 lines not loaded"]);
+  assert.equal(pane.hintEl.textContent, "view limit reached (5000 lines); older lines are in the capture",
+    "the footer said there was nothing older under a divider counting what is");
   assert.equal(pane.rows[1].id, 4790);
+  rebuild(pane);
+  assert.equal(pane.historySpent, false, "a rebuild starts the walk over");
 });
 
 // Pages the pane's own filter empties still fetch the ids they span: the divider narrows, and
@@ -390,4 +395,21 @@ test("a cleared pane does not refill with what it cleared", async () => {
   done.clearId = 950;
   done.rows = [makeRow(951)];
   assert.equal(historyIdTo(done), null, "the oldest row sits right on the clear point");
+});
+
+// The live pane of a rare filter: nothing loaded matches, and it had no way to look further back.
+test("searchOlder pauses a live empty pane and finds a match far back in the capture", async () => {
+  dbMax = 1000; queries = [];
+  chanOf = (id) => (id === 40 ? "resp" : "debug");
+  buffer.length = 0;
+  for (let i = 951; i <= 1000; i++) buffer.push(makeRow(i));
+  state.maxId = 1000;
+  const pane = freshPane({ autoscroll: true, channels: new Set(["resp"]) });
+  rebuild(pane);
+  assert.equal(pane.rows.length, 0, "setup: nothing loaded matches");
+  await searchOlder(pane);
+  assert.equal(pane.autoscroll, false, "the pages join a frozen view");
+  assert.equal(new URL(queries[0], "http://x").searchParams.get("id_to"), "950");
+  assert.deepEqual(ids(pane.rows), [40]);
+  chanOf = () => "debug";
 });

@@ -1,8 +1,8 @@
 import { $, root, state, hooks, nearestX, lineTick, tickAnchors, sidebar, isDecimalToken, portColor,
          splitTokens, PLOT_CAP, PLOT_SLACK } from "./state.js";
 import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg.js";
-import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, groupWindow, onZoomControls,
-         openColorPicker, paintWindowGroups, rgbToHex, saveColor, showZoom,
+import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, onZoomControls,
+         openColorPicker, paintWindowGroups, panelWindow, rgbToHex, saveColor, saveShown, showZoom,
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
@@ -485,7 +485,7 @@ function ensureChart(key, port, sid) {
   chart = {
     key, port, sid, xsHost: [], xsTick: [], ids: [], lastHost: null, lastTick: null, prevTick: null,
     names: [], ys: new Map(), unit: new Map(), show: new Map(), isInt: new Map(),
-    window: groupWindow(), paused: false, frozen: null, frozenMaxId: null,
+    window: panelWindow(key), paused: false, frozen: null, frozenMaxId: null,
     collapsed: false, uplot: null, dirty: false, theme: null,
   };
   buildChartDom(chart);
@@ -681,12 +681,17 @@ function breakChart(chart) {
 
 function breakCharts() { for (const chart of charts.values()) breakChart(chart); }
 
+const hiddenKey = (chart, name) => chart.key + "|" + name;
+function rememberShown(chart) {
+  saveShown("charts", chart.names.map((n) => [hiddenKey(chart, n), chart.show.get(n)]));
+}
+
 function addChannel(chart, name, unit, isInt) {
   const backfill = new Array(chart.xsHost.length - 1).fill(null);
   chart.ys.set(name, backfill);
   chart.names.push(name);
   chart.unit.set(name, unit || null);
-  chart.show.set(name, true);
+  chart.show.set(name, !isHidden("charts", hiddenKey(chart, name)));
   chart.isInt.set(name, isInt);
   plotChannelMeta.set(chart.key + "|" + name, chart);   // for the total-channel count
 }
@@ -736,7 +741,7 @@ function buildChartDom(chart) {
 
   // applies even while paused (redraw honours the freeze slice)
   const win = buildWindowButtons(chart.window, (secs) => { chart.window = secs; chart.dirty = true; },
-                                 () => chart.paused);   // chartZoom: only a paused chart draws it
+                                 () => chart.paused, chart.key);   // chartZoom: only a paused chart draws it
   chart.winEl = win;
   const pause = document.createElement("button");
   pause.className = "iconbtn"; pause.textContent = "pause";
@@ -819,6 +824,7 @@ function renderChans(chart) {
       // Alt-click (Shift+Enter from makeSpanButton) solos instead of toggling.
       if (e && (e.altKey || e.shiftKey)) {
         chart.show = soloShow(chart.names, chart.show, name);
+        rememberShown(chart);
         chart.dirty = true;
         renderChans(chart);   // every row's state moved, not just this one
         buildUplot(chart);    // the shown count crossed the single-trace y-axis boundary
@@ -826,6 +832,7 @@ function renderChans(chart) {
       }
       const on = !chart.show.get(name);
       chart.show.set(name, on);
+      rememberShown(chart);
       lab.classList.toggle("off", !on);
       txt.setAttribute("aria-pressed", on ? "true" : "false");
       syncExportBtn(chart);   // above the uplot guard: a collapsed chart still has a button
@@ -858,17 +865,21 @@ function paintChanValues(chart) {
     const el = chart.valEls.get(name);
     const arr = u.data[i + 1];
     if (!el || !arr) return;
-    let v = idx === null ? null : arr[idx];
+    let v = idx === null || idx < 0 ? null : arr[idx];
     if (idx === null) for (let j = arr.length - 1; j >= 0 && v == null; j--) v = arr[j];
     const text = fmtPlotVal(drawnValue(chart, i, v), chart.isInt.get(name));
     if (el.textContent !== text) el.textContent = text;
   });
 }
 
-// The data index under a chart's cursor, or null while the cursor is off the chart.
+// The data index under a chart's cursor, null while the cursor is off the chart, or -1 where it is
+// on the chart but before the first sample or past the last: no sample's value or time is under it.
 function cursorIdx(u) {
   const left = u.cursor ? u.cursor.left : -1;
   if (!(left >= 0) || typeof u.posToIdx !== "function") return null;
+  const xs = u.data[0];
+  if (xs.length && (left < u.valToPos(xs[0], "x") - 0.5
+                    || left > u.valToPos(xs[xs.length - 1], "x") + 0.5)) return -1;
   const idx = u.posToIdx(left);
   return Number.isInteger(idx) && idx >= 0 && idx < u.data[0].length ? idx : null;
 }
@@ -883,7 +894,7 @@ function onChartCursor(chart, u, xval = null) {
   if (!cx) return;
   const idx = cursorIdx(u);
   if (idx === null) { cx.removeAttribute("data-t"); return; }
-  cx.setAttribute("data-t", fmtTime(state, u.data[0][idx]));
+  cx.setAttribute("data-t", fmtTime(state, idx < 0 ? u.posToVal(u.cursor.left, "x") : u.data[0][idx]));
   cx.classList.toggle("flip", u.cursor.left > u.width / 2);
 }
 
@@ -1377,20 +1388,25 @@ function applyHoverCursor() {
     return;
   }
   // xval is in the same units the digital X() mapping uses (host seconds for host/rel, tick ms
-  // for tick - the reference digitalRightEdge() returns), so a terminal hover snaps #dCursor too.
+  // for tick - the reference digitalRightEdge() returns), so a terminal hover places #dCursor too.
   setDigitalCursorAt(xval);
   paintDigitalTag(xval);
   for (const chart of charts.values()) {
     const u = chart.uplot;
     if (!u) continue;
     const sx = u.scales.x;
-    const snap = (sx.min == null || xval < sx.min || xval > sx.max) ? null : nearestX(u.data[0], xval);
+    const xs = u.data[0];
+    const off = sx.min == null || xval < sx.min || xval > sx.max || !xs.length;
+    // Before the first sample or past the last, the nearest one is at another time: a terminal line
+    // gets no cursor there, and a pointer over a panel keeps its own place, with no values.
+    const bare = !off && (xval < xs[0] || xval > xs[xs.length - 1]);
+    const at = off || (bare && hoverRow) ? null : bare ? xval : nearestX(xs, xval);
     // setCursor(opts, _fire, _pub): _pub=false so we do not re-publish through the cursor-sync
     // group (we set every chart ourselves). left off-canvas hides the cursor where the time is
     // outside that chart's window.
     // _fire=false skips the setCursor hook, so the readouts and time tag are applied here.
-    if (snap == null) u.setCursor({ left: -10, top: -10 }, false, false);
-    else u.setCursor({ left: u.valToPos(snap, "x"), top: (u.over.clientHeight || 100) / 2 }, false, false);
+    if (at == null) u.setCursor({ left: -10, top: -10 }, false, false);
+    else u.setCursor({ left: u.valToPos(at, "x"), top: (u.over.clientHeight || 100) / 2 }, false, false);
     onChartCursor(chart, u, xval);
   }
   cursorShown = true;

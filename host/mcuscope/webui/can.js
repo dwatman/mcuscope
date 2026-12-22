@@ -9,8 +9,8 @@ import { HOST_STEP_S } from "./timewindow.js";
 // Classic CAN-tool view: one row per (port, bus, id), showing the latest payload, an EWMA of
 // the inter-arrival period and the age since the frame was last seen; the running message
 // count is in the row's hover, since a sixth column does not fit the 360 px sidebar.
-// Fed from the same rows as the terminal (backfill + one /ws), so
-// it costs nothing extra on the wire; a small timer re-renders to keep ages ticking.
+// Fed from the same rows as the terminal (backfill + one /ws) after one /can/ids request
+// at load (canSeed); a small timer re-renders to keep ages ticking.
 // Rows are grouped by (port, bus) under a clickable divider once there is more than one
 // group (SPEC 9.1); a single group is the plain table.
 
@@ -18,7 +18,7 @@ const CAN_ALPHA = 0.3;         // EWMA weight on the newest inter-arrival sample
 const CAN_STALE_MIN_S = 0.25;  // floor under 5 periods: browser and WebSocket delivery jitter
 const CAN_PERIODIC_GAPS = 3;   // gaps measured before an id can count as periodic
 const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the period, still periodic
-const MAX_CAN_IDS = 256;       // cap on distinct (port, bus, id) rows, so a device emitting
+export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
 // key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastId}; `moved` is a
@@ -149,44 +149,68 @@ function hostStepBack(ts) {
   canDirty = true;
 }
 
-function canIngest(row) {
-  if (typeof row.ts === "number") {
-    // Behind the newest row by more than the daemon's stamp-order slack: a step back, not a
-    // burst reordered across ports (the slack continueHost uses). Rows reach here in id order,
-    // so this row is the newer one.
-    if (newestRowTs !== null && row.ts < newestRowTs - HOST_STEP_S) {
-      hostStepBack(row.ts);
-      newestRowTs = row.ts;
-    } else if (newestRowTs === null || row.ts > newestRowTs) newestRowTs = row.ts;
-    if (!tsAnchor || row.ts > tsAnchor.ts) tsAnchor = { ts: row.ts, at: performance.now() };
+// A stamp from the capture, in id order: it moves the age clock.
+function noteRowTs(ts) {
+  if (typeof ts !== "number") return;
+  // Behind the newest row by more than the daemon's stamp-order slack: a step back, not a
+  // burst reordered across ports (the slack continueHost uses). Rows reach here in id order,
+  // so this row is the newer one.
+  if (newestRowTs !== null && ts < newestRowTs - HOST_STEP_S) {
+    hostStepBack(ts);
+    newestRowTs = ts;
+  } else if (newestRowTs === null || ts > newestRowTs) newestRowTs = ts;
+  if (!tsAnchor || ts > tsAnchor.ts) tsAnchor = { ts, at: performance.now() };
+}
+
+// The table's entry for one (port, bus, id, standard/extended), made on first sight.
+function canEntry(port, bus, id, ext) {
+  const key = port + "|" + bus + "|" + (ext ? "x" : "s") + id;
+  let e = canRows.get(key);
+  if (e) return e;
+  if (canRows.size >= MAX_CAN_IDS) {
+    // Evict the least-recently-seen row so live traffic stays visible under the cap.
+    let oldKey = null, oldTs = Infinity;
+    for (const [k, r] of canRows) {
+      const ts = r.lastTs == null ? -Infinity : r.lastTs;
+      if (ts < oldTs) { oldTs = ts; oldKey = k; }
+    }
+    canRows.delete(oldKey);
+    canRowsVersion += 1;
+    if (!canCapWarned) {
+      canCapWarned = true;
+      console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
+    }
   }
+  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null };
+  canRows.set(key, e);
+  canRowsVersion += 1;
+  if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
+  return e;
+}
+
+// Fill the table from /can/ids rows (api.js), all older than any row ingested after them: the
+// ids too slow to show in the page's first lines. `gaps` stays 0, so the period is shown but no
+// age is coloured until this page has measured a few of its own.
+export function canSeed(ids) {
+  for (const r of [...ids].sort((a, b) => a.last_id - b.last_id)) {
+    noteRowTs(r.last_ts);
+    const e = canEntry(r.port || "-", r.bus, r.can_id, r.ext);
+    e.ext = r.ext; e.rtr = r.rtr; e.dlc = r.dlc; e.hex = r.data_hex;
+    if (!r.rtr) e.base = r.data_hex;
+    e.period = r.period_ms;
+    e.count = r.count;
+    e.lastTs = r.last_ts;
+    e.lastId = r.last_id;
+    canDirty = true;
+  }
+}
+
+function canIngest(row) {
+  noteRowTs(row.ts);
   if (row.chan !== "event" || !row.raw.startsWith("!can")) return;
   const f = canOnce(row.raw);
   if (!f) return;
-  const port = row.port || "-";
-  const key = port + "|" + f.bus + "|" + (f.ext ? "x" : "s") + f.id;
-  let e = canRows.get(key);
-  if (!e) {
-    if (canRows.size >= MAX_CAN_IDS) {
-      // Evict the least-recently-seen row so live traffic stays visible under the cap.
-      let oldKey = null, oldTs = Infinity;
-      for (const [k, r] of canRows) {
-        const ts = r.lastTs == null ? -Infinity : r.lastTs;
-        if (ts < oldTs) { oldTs = ts; oldKey = k; }
-      }
-      canRows.delete(oldKey);
-      canRowsVersion += 1;
-      if (!canCapWarned) {
-        canCapWarned = true;
-        console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
-      }
-    }
-    e = { port, bus: f.bus, id: f.id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0,
-          lastTs: null };
-    canRows.set(key, e);
-    canRowsVersion += 1;
-    if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
-  }
+  const e = canEntry(row.port || "-", f.bus, f.id, f.ext);
   if (e.lastTs !== null) {
     const dt = (row.ts - e.lastTs) * 1000;   // inter-arrival in ms
     if (dt >= 0) {
@@ -469,7 +493,7 @@ export function setPaneFilter(fn) { paneFilter = fn; }
 
 function filterPaneToId(e) {
   if (!paneFilter) return;
-  paneFilter(canFilterPattern(e));
+  paneFilter(canFilterPattern(e), e.port === "-" ? "all" : e.port);
   const btn = $("canFilterClear");
   if (btn) btn.hidden = false;   // the way back out, shown only once there is one
 }
@@ -529,7 +553,7 @@ function updateCanRow(r, e, now) {
   if (mask) canLit = true;
   if (!canPaused) e.moved = 0;
   if (L.count !== e.count) {
-    r.tr.title = `${e.count} frame${e.count === 1 ? "" : "s"} since clear`;
+    r.tr.title = `${e.count} frame${e.count === 1 ? "" : "s"} counted`;
     L.count = e.count;
   }
   if (L.periodRaw !== e.period) {

@@ -81,6 +81,7 @@ from .cli_output import (
     error_object,
     finite_option,
     fmt_age,
+    fmt_can_id,
     fmt_datetime,
     fmt_frame,
     fmt_line,
@@ -2406,6 +2407,44 @@ def can_dump(
         _dump_follow(client, s, ",".join(can_id) or None, bus, session)
 
 
+@can_app.command("ids")
+def can_ids(
+    ctx: typer.Context,
+    bus: int | None = typer.Option(
+        None, "--bus", min=p.CAN_BUS_MIN, max=p.CAN_BUS_MAX, help="Only this bus."
+    ),
+    last_ms: int | None = LAST_MS_OPTION,
+    from_: str | None = FROM_OPTION,
+    to: str | None = TO_OPTION,
+    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+) -> None:
+    """List every CAN id seen: how many frames, how often, and when last.
+
+    One line per port, bus and id. An id that stopped arriving shows an old last-seen time.
+    """
+    s = settings_of(ctx)
+    params = _can_params(s, None, bus, session)
+    since_ts, until_ts = _clock_bounds(from_, to)
+    for name, value in (("last_ms", last_ms), ("since_ts", since_ts), ("until_ts", until_ts)):
+        if value is not None:
+            params[name] = value
+    body = Client(s).get("/can/ids", params=params)
+    rows = _list_field(body, "ids")
+    if s.json_out:
+        out_json(body)
+        return
+    rows.sort(key=lambda r: (r["port"], r["bus"], r["can_id"], r["ext"]))
+    show_port = bool(rows) and _port_column(s, rows)
+    now = time.time()
+    for row in rows:
+        print(fmt_can_id(row, now, show_port))
+    if not rows:
+        print("no CAN frames in this window")
+    if body.get("truncated"):
+        err(f"note: {len(rows)} ids listed, the most recently seen; more exist "
+            "(narrow with -p or --bus)")
+
+
 def _can_params(
     s: Settings, can_id: str | None, bus: int | None, session: str | None,
 ) -> dict[str, Any]:
@@ -3532,6 +3571,11 @@ BUS SUGAR (all wrap `cmd`)
                                   -i/--id repeatable; --csv streams every matching frame
                                   (no -n, no follow); --last-ms, --session bound it too;
                                   --to is refused with -f (--follow)
+  mcu can ids [--session S]       which ids are on the bus: one line per port, bus and id
+                                  with n= frames, period=, last= seen, age= and the newest
+                                  data; an old age= is a node that went quiet. --bus,
+                                  --last-ms, --from, --to narrow it; --json: {"ids": [...],
+                                  "truncated"}, where can_id is decimal
   mcu can stat / mcu can filter all           both take --bus N
   DATA is hex, together or spaced (AABB or AA BB), two digits a byte: `1 2` is refused
   mcu i2c scan / mcu i2c rd 48 2 --reg 00 (wrrd) / mcu i2c wr 50 0011AA

@@ -1,7 +1,7 @@
-import { $, root, state, hooks, nearestX, portColor, PLOT_CAP, PLOT_SLACK } from "./state.js";
+import { $, root, state, hooks, portColor, PLOT_CAP, PLOT_SLACK } from "./state.js";
 import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg.js";
-import { buildWindowButtons, colorFor, exitZoom, leaveZoom, openColorPicker, rgbToHex, saveColor,
-         soloShow, PLOT_WINDOW_DEFAULT } from "./chrome.js";
+import { buildWindowButtons, colorFor, exitZoom, isHidden, leaveZoom, openColorPicker, panelWindow,
+         rgbToHex, saveColor, saveShown, soloShow } from "./chrome.js";
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
          fmtTime, hostEpochAt, hostTsAt, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
          windowFor, zoomFor,
@@ -41,7 +41,7 @@ let digitalFrozenId = null;         // line-id watermark at pause, for the expor
 let digitalCursorX = null;          // time value the digital panel is currently driving the analog cursor to
 let chartHoverX = null;             // time under the pointer while it rests over an analog chart
 let cursorReadout = false;          // gutter readouts show the value at the cursor, not the live edge
-let digitalWindow = PLOT_WINDOW_DEFAULT;   // seconds shown; the panel has its OWN window (like each chart)
+let digitalWindow = panelWindow("lanes");   // seconds shown; the panel has its OWN window (like each chart)
 // Per-port reset offsets for the tick axis, shared with the charts (plots.js imports it).
 const tickClocks = newTickClocks();
 // Backward steps of the host wall clock (timewindow.js continueHost), shared the same way.
@@ -70,7 +70,7 @@ function onSeedBump(fn) { bumpPlotSeed = fn; }
 function digitalIngest(port, points, x, stream) {
   // The same class-6 gate addSample has, at this producer's own boundary: one non-finite x
   // is permanent here, because the monotonic bump below is `hx <= xsHost[n-1]` and
-  // `hx <= NaN` is false, so no later sample is ever bumped again. valueAt/nearestX then
+  // `hx <= NaN` is false, so no later sample is ever bumped again. valueAt then
   // binary-search a non-monotonic array and anchorDigitalFreeze takes a max over it.
   if (!Number.isFinite(x.host) || !Number.isFinite(x.tick)) return;
   const hostEpoch = Number.isInteger(x.id) ? hostEpochAt(hostClock, x.id) : undefined;
@@ -121,7 +121,7 @@ function digitalIngest(port, points, x, stream) {
   }
 }
 
-// Append one vertex, keeping BOTH arrays strictly increasing: valueAt/nearestX/digitalRightEdge
+// Append one vertex, keeping BOTH arrays strictly increasing: valueAt/digitalRightEdge
 // binary-search and take a max, which need monotonic x in whichever array the time mode reads.
 function pushVertex(lane, host, tick, val) {
   const n = lane.vs.length;
@@ -261,6 +261,7 @@ function addDigitalLane(port, name, ch) {
   lane.nameEl = nm;
   lane.portEl = pt;
   digitalLanes.set(lane.key, lane);
+  if (isHidden("lanes", lane.key)) applyLaneShow(lane, false);
   wireLaneColor(lane);
   updateDigitalCount();
   syncDigitalExportBtn();
@@ -333,6 +334,7 @@ function wireLaneColor(lane) {
     } else {
       applyLaneShow(lane, !lane.show);
     }
+    saveShown("lanes", [...digitalLanes.values()].map((l) => [l.key, l.show]));
     syncDigitalExportBtn();
     redrawDigital();
   };
@@ -400,7 +402,8 @@ function buildDigitalHead() {
   const spacer = document.createElement("div"); spacer.className = "spacer";
 
   // No zoom predicate: a zoom pauses the lanes, and only a resume, which drops it, thaws them.
-  const win = buildWindowButtons(digitalWindow, (secs) => { digitalWindow = secs; markDigitalDirty(); });
+  const win = buildWindowButtons(digitalWindow, (secs) => { digitalWindow = secs; markDigitalDirty(); },
+                                 undefined, "lanes");
 
   const pause = document.createElement("button");
   pause.className = "iconbtn"; pause.textContent = digitalPaused ? "resume" : "pause";
@@ -804,42 +807,39 @@ function valueAt(lane, t) {
     const mid = (lo + hi) >> 1;
     if (xs[mid] <= t) { idx = mid; lo = mid + 1; } else hi = mid - 1;
   }
-  const v = vs[idx];
+  // A break is stored at the time of the last sample before it, which still held the level.
+  const v = vs[idx] === null && xs[idx] === t && idx > 0 ? vs[idx - 1] : vs[idx];
   if (v == null) return "";
   return LANE_KINDS[lane.kind].fmt(lane, v);
 }
 
-// Place #dCursor at the time `tval`, snapped to the nearest transition across all lanes, and
-// refresh each lane's readout to the held value there. The overlay left accounts for the gutter
-// (waveform area = canvas, offset by the fixed name/value gutter). Returns the snapped time.
+// Place #dCursor at the time `tval` and refresh each lane's readout to the held value there.
+// Never snapped to a transition: the nearest one can be any distance away, and the readouts would
+// then give a state the board was not in at the time pointed at. The overlay left accounts for the
+// gutter (waveform area = canvas, offset by the fixed name/value gutter).
 function setDigitalCursorAt(tval) {
   const cur = $("dCursor");
-  if (!digitalLanes.size) { cur.hidden = true; return null; }
+  if (!digitalLanes.size) { cur.hidden = true; return; }
   const winSec = currentWindowSec();
   const xmax = digitalRightEdge();
-  if (xmax === null) { cur.hidden = true; return null; }
-  // Snap to the nearest transition across every lane (edges are dense enough on live bits).
-  let snapped = tval, best = Infinity, ref = null;
+  if (xmax === null) { cur.hidden = true; return; }
+  let ref = null;   // first visible lane; every width is read before the readouts are written
   for (const l of digitalLanes.values()) {
-    const { xs } = laneDrawData(l);   // snap to drawn transitions, not to post-freeze ones
-    const c = nearestX(xs, tval);
-    if (c != null) { const d = Math.abs(c - tval); if (d < best) { best = d; snapped = c; } }
-    if (!ref && l.canvas && l.canvas.clientWidth > 0) ref = l;   // first visible lane, no spread/find
+    if (l.canvas && l.canvas.clientWidth > 0) { ref = l; break; }
   }
-  for (const l of digitalLanes.values()) setLaneVal(l, valueAt(l, snapped));
+  for (const l of digitalLanes.values()) setLaneVal(l, valueAt(l, tval));
   cursorReadout = true;   // the readouts now show the cursor's time, not the live edge
-  if (!ref) { cur.hidden = true; return snapped; }
+  if (!ref) { cur.hidden = true; return; }
   const cw = ref.canvas.clientWidth;
   const gut = $("digitalWrap").clientWidth - cw;   // fixed name/value gutter width
-  const px = gut + laneWindow(winSec, xmax, cw).toPx(snapped);
+  const px = gut + laneWindow(winSec, xmax, cw).toPx(tval);
   if (px < gut - 0.5 || px > gut + cw + 0.5) { cur.hidden = true; }
   else {
     cur.style.left = px + "px";
-    cur.dataset.t = fmtTime(state, snapped);        // time tag, drawn by .dcursor::after
+    cur.dataset.t = fmtTime(state, tval);           // time tag, drawn by .dcursor::after
     cur.classList.toggle("flip", px > gut + cw / 2);   // tag on the side with room for it
     cur.hidden = false;
   }
-  return snapped;
 }
 
 // The text of the marker at time `tval` on the shown lanes: their ports differ in where they

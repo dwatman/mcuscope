@@ -62,6 +62,7 @@ WINDOWED = [
     ["log", "export"],
     ["plot", "export", "--names", "vbat"],
     ["can", "dump"],
+    ["can", "ids"],
 ]
 
 
