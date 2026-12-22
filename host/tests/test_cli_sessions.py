@@ -94,8 +94,9 @@ def test_a_json_start_carries_the_closed_session(stack: Stack, capsys) -> None:
         assert cli.main(["--json", "session", "start", name, *url]) == 0
         body = json.loads(capsys.readouterr().out)
         assert body["session"]["name"] == name
-        closed.append(body["closed"] and body["closed"]["name"])
-    assert closed == [None, "one"]
+        closed.append(body["closed"])
+        started = body["session"]["id"]
+    assert closed == [None, {"id": started - 1, "name": "one"}], "no stale open-ended row"
 
 
 def test_a_named_stop_leaves_someone_elses_session_running(stack: Stack, capsys) -> None:

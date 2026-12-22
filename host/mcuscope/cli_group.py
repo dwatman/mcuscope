@@ -138,6 +138,8 @@ class McuGroup(AsciiNumbersGroup):
             todo.extend(getattr(cmd, "commands", {}).values())
 
     def resolve_command(self, ctx: Any, args: list[str]) -> Any:
-        if args and args[0] in COMMAND_HINTS and args[0] not in self.commands:
+        # Not while completing: an error there lands on the user's half-typed line.
+        if (args and args[0] in COMMAND_HINTS and args[0] not in self.commands
+                and not ctx.resilient_parsing):
             ctx.fail(f"No such command {args[0]!r}. Use {COMMAND_HINTS[args[0]]}.")
         return super().resolve_command(ctx, args)

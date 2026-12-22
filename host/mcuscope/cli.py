@@ -682,8 +682,10 @@ def _lines_params(
     params: dict[str, Any] = {"limit": limit}
     if s.port:
         params["port"] = s.port
-    if chan:
-        params["chan"] = chan   # a list goes out as one chan= per entry
+    # A list goes out as one chan= per entry; an empty one (an unset shell variable) is none.
+    chans = [c for c in ([chan] if isinstance(chan, str) else chan or []) if c]
+    if chans:
+        params["chan"] = chans
     if match:
         params["match"] = match
     if since_id is not None:
@@ -1134,6 +1136,7 @@ def tail(
 ) -> None:
     """Show recent lines, optionally following live."""
     s = settings_of(ctx)
+    chan = [c for c in chan if c]   # as _lines_params: the follow and its notes read it too
     dec = _make_decoder(s, decode, changes, joined(names))
     if not follow:
         _tail_snapshot(s, chan, match, n, dec, final=True)
@@ -1777,7 +1780,9 @@ def session_start(
     if closed is not None:
         err(f"note: this ended the running session {closed['id']} ({closed['name']})")
     if s.json_out:
-        out_json({**res, "closed": closed})
+        # Only what the read above still holds true for: its end is not in it.
+        brief = None if closed is None else {"id": closed["id"], "name": closed["name"]}
+        out_json({**res, "closed": brief})
     else:
         sess = _field(res, "session")
         print(f"session {sess['id']} started: {sess['name']}")
@@ -3409,7 +3414,7 @@ READING THE CAPTURE (lines, tail and log export)
     another day (2026-09-01T19:53:35); --from after --to is refused. Bounds intersect.
   Size: `lines` gives the newest --limit/-n (default 100; --limit 0 returns no rows, only
     `truncated`); `log export` gives EVERY row (--limit N = the newest N). tail takes -n.
-    A stderr note says when more rows exist.
+    A stderr note says when more rows exist (from tail only with --json).
   Polling: mcu lines --since-id N --limit 500   the next 500 rows ABOVE id N; when the note
     (or --json "truncated") says more exist, call again with the newest id returned
   Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
@@ -3471,7 +3476,7 @@ SESSIONS (name a run, then query just that run)
   one session, and its lines older than retention_days expire (counted as expired=).
   mcu session start boot-test [--note "..."]     everything captured from now belongs to it;
                                   a named session it ends is named on stderr and in "closed"
-                                  (--json, else null)
+                                  (--json: {"id", "name"}, else null)
   mcu session stop [boot-test]    close it; with a name or id, refused (exit 1) when another
                                   session is the running one. Name yours when the board is
                                   shared: a bare stop ends whichever runs

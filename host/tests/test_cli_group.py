@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 import typer
 
 from mcuscope import cli, cli_group
-from tests.support import UNREACHABLE, recorder
+from tests.support import CHILD_TEXT, UNREACHABLE, child_env, recorder
+from tests.test_cli import MCU
 
 
 def _commands():
@@ -245,3 +247,23 @@ def test_data_that_is_not_whole_bytes_is_refused(monkeypatch, capsys, head, data
     assert cli.main([*head, *data, *UNREACHABLE]) == 1
     assert "not whole hex bytes" in " ".join(capsys.readouterr().err.split())
     assert not seen
+
+
+@pytest.mark.parametrize("argv", [["lines"], ["tail"], ["log", "export", "-n", "5"],
+                                  ["log", "export"]])
+def test_an_empty_chan_is_no_filter(monkeypatch, capsys, argv) -> None:
+    """`--chan "$CHAN"` with the variable unset."""
+    seen = recorder(monkeypatch, lines={"lines": [], "truncated": False}, lines_export="")
+    assert cli.main([*argv, "--chan", "", *UNREACHABLE]) == 0
+    assert not [r for r in seen if "chan" in r.url.params]
+
+
+# -- shell completion parses a half-typed line, so nothing above may refuse one -------------
+
+
+@pytest.mark.parametrize("words", ["mcu grep ", "mcu lines --match a --match b --"])
+def test_completion_prints_no_refusal(words) -> None:
+    r = subprocess.run(MCU, capture_output=True, **CHILD_TEXT, timeout=60, env=child_env(
+        _MCU_COMPLETE="complete_bash", COMP_WORDS=words, COMP_CWORD=str(words.count(" "))))
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    assert r.stdout.strip(), "it still offers something"
