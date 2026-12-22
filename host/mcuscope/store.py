@@ -262,6 +262,11 @@ RX_CUT = "port {port} disconnected (dropped "            # a partial line lost w
 # Closes an episode whose later losses the opening row did not count: "dropped N more
 # received lines between A and B".
 RX_MORE = " more received line"
+# A row written once its episode is over (RX_MORE, RX_UNSTORABLE) can land well after the
+# loss, so it names the newest stored line at the first and the last one. The other rows are
+# placed by their own id.
+RX_SPAN = " (after lines {first} to {last})"
+_RX_SPAN_RE = re.compile(r" \(after lines ([0-9]{1,19}) to ([0-9]{1,19})\)")
 _RX_LOSS_GLOBS = (
     RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
 )
@@ -2737,49 +2742,56 @@ class Store:
         return int(c.execute(sql, params).fetchone()[0])
 
     def rx_loss(
-        self, *, port: str | None, conn: sqlite3.Connection | None = None, **window: Any
-    ) -> tuple[dict[str, tuple[str, int]], list[str]]:
+        self, *, port: str | None, ended: bool = False,
+        conn: sqlite3.Connection | None = None, **window: Any,
+    ) -> tuple[dict[str, tuple[str, int]], int, float]:
         """What the sys rows say was lost of `port`'s received lines (every port when None)
-        in a stored window: ({port: (its first loss row, how many)}, the ports with no loss
-        row after the window).
+        in a stored window: ({port: (its first loss row, how many)}, and the window as the
+        inclusive range of "newest stored line" positions a loss inside it can have).
 
-        An episode's later losses are recorded only by its closing row, so a window that lies
-        inside an episode holds no row of its own: the first loss row after the window being
-        a closing one says so, and is returned with the others. An episode still open has no
-        such row yet; the caller asks the live port (PortManager.unrecorded_loss) for each
-        port returned second.
+        A row naming its span is placed by that, wherever it was written; any other by its
+        own id. `ended`: `id_to` is the end marker of a closed session, so a loss after it
+        is outside.
         """
         c = conn if conn is not None else self._conn
         assert c is not None
+        id_from, id_to, floor_ts = window["id_from"], window["id_to"], window["floor_ts"]
+        lo, hi = id_from or 0, math.inf if id_to is None else id_to - ended
+        if floor_ts is not None:
+            # The line before the first one inside: a loss can precede every line of the
+            # window, and counting one just before the floor errs towards incomplete.
+            first = c.execute(
+                "SELECT id FROM lines WHERE id >= ? AND ts >= ? ORDER BY id LIMIT 1",
+                (max(lo, self._window_id_floor(floor_ts, conn)), floor_ts),
+            ).fetchone()
+            lo = max(lo, first[0] - 1 if first is not None else self.max_id(conn))
         found: dict[str, tuple[str, int]] = {}
-        open_ended: list[str] = []
-        hi = window["id_to"]
         for name in [port] if port is not None else self.stored_ports(conn=c):
             globs = [g.format(port=name) for g in _RX_LOSS_GLOBS]
-            any_glob = "(" + " OR ".join("raw GLOB ?" for _ in globs) + ")"
-            clauses, params = self._window_terms(port=name, chans=["sys"], conn=conn, **window)
-            source = f"FROM lines{_lines_index(name, ['sys'])} WHERE"
-            # SQLite takes the bare `raw` from the row MIN(id) names.
-            count, _first, raw = c.execute(
-                f"SELECT COUNT(*), MIN(id), raw {source} {' AND '.join(clauses)} "
-                f"AND {any_glob}", [*params, *globs],
-            ).fetchone()
+            # To the end of the capture, not of the window: see RX_SPAN.
+            rows = c.execute(
+                f"SELECT id, ts, raw FROM lines{_lines_index(name, ['sys'])} WHERE port = ? "
+                f"AND chan = 'sys' AND id >= ? AND ({' OR '.join(['raw GLOB ?'] * len(globs))})"
+                " ORDER BY id", [name, lo, *globs],
+            )
+            count, first_raw = 0, ""
+            for line_id, ts, raw in rows:
+                span = _RX_SPAN_RE.search(raw)
+                if span is not None:
+                    inside = int(span[1]) <= hi and int(span[2]) >= lo
+                else:
+                    inside = (line_id <= (math.inf if id_to is None else id_to)
+                              and (floor_ts is None or ts >= floor_ts))
+                if inside:
+                    count += 1
+                    first_raw = first_raw or raw
             if count:
-                found[name] = (raw, count)
-            after = None if hi is None else c.execute(
-                f"SELECT raw {source} port = ? AND chan = 'sys' AND id > ? AND {any_glob} "
-                "ORDER BY id LIMIT 1",
-                [name, hi, *globs],
-            ).fetchone()
-            if after is None:
-                open_ended.append(name)
-            elif not count and RX_MORE in after[0]:
-                found[name] = (after[0], 1)
-        return found, open_ended
+                found[name] = (first_raw, count)
+        return found, lo, hi
 
     async def rx_loss_safe(
         self, **kwargs: Any
-    ) -> tuple[dict[str, tuple[str, int]], list[str]]:
+    ) -> tuple[dict[str, tuple[str, int]], int, float]:
         """rx_loss, off the loop (see _offload)."""
         return await self._offload(self.rx_loss, **kwargs)
 

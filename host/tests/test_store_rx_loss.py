@@ -22,10 +22,10 @@ def _window(lo: int | None = None, hi: int | None = None) -> dict:
 def test_the_row_texts_are_an_interface() -> None:
     """A capture made by one version is judged by the next: these words may not drift."""
     assert (store_mod.RX_DROPPED, store_mod.RX_OVERFLOW, store_mod.RX_UNSTORABLE,
-            store_mod.RX_CUT, store_mod.RX_MORE) == (
+            store_mod.RX_CUT, store_mod.RX_MORE, store_mod.RX_SPAN) == (
         "port {port}: dropped ", "port {port}: rx queue overflow",
         " could not be stored between ", "port {port} disconnected (dropped ",
-        " more received line")
+        " more received line", " (after lines {first} to {last})")
 
 
 LOSSES = [
@@ -53,13 +53,11 @@ async def test_every_loss_row_is_found_in_its_window_only(tmp_path, raw) -> None
         at = await _sys(store, raw)
         last = (await add_row(store, time.time(), "b"))["id"]
         for port in ("board", None):
-            assert store.rx_loss(port=port, **_window()) == ({"board": (raw, 1)}, ["board"])
+            assert store.rx_loss(port=port, **_window())[0] == {"board": (raw, 1)}
             assert store.rx_loss(port=port, **_window(at, at))[0] == {"board": (raw, 1)}
-            assert store.rx_loss(port=port, **_window(last, last)) == ({}, ["board"])
-        # The row after the window: only a closing one speaks for the window before it.
-        found, open_ended = store.rx_loss(port="board", **_window(first, first))
-        assert found == ({"board": (raw, 1)} if "more" in raw else {}) and open_ended == []
-        assert store.rx_loss(port="other", **_window()) == ({}, ["other"])
+            assert store.rx_loss(port=port, **_window(last, last))[0] == {}
+            assert store.rx_loss(port=port, **_window(first, first))[0] == {}
+        assert store.rx_loss(port="other", **_window())[0] == {}
     finally:
         await store.stop()
 
@@ -70,7 +68,7 @@ async def test_other_rows_are_not_losses(tmp_path) -> None:
         for raw in NOT_LOSSES:
             await _sys(store, raw)
         await add_row(store, time.time(), LOSSES[0])     # the board printing the same words
-        assert store.rx_loss(port="board", **_window()) == ({}, ["board"])
+        assert store.rx_loss(port="board", **_window())[0] == {}
     finally:
         await store.stop()
 
@@ -82,7 +80,34 @@ async def test_the_first_row_and_the_count_are_kept_per_port(tmp_path) -> None:
         await _sys(store, LOSSES[0])
         other = LOSSES[0].replace("board", "b.2")
         await _sys(store, other, port="b.2")
-        found, _ = await store.rx_loss_safe(port=None, **_window())
+        found, *_ = await store.rx_loss_safe(port=None, **_window())
         assert found == {"board": (LOSSES[4], 2), "b.2": (other, 1)}
+    finally:
+        await store.stop()
+
+
+@pytest.mark.parametrize("text", [
+    "port board: dropped 2 more received lines between 10:00:00 and 10:00:01"
+    " (after lines {} to {})",
+    "port board: 3 rx lines could not be stored between 10:00:00 and 10:00:01"
+    " (after lines {} to {}): disk is full",
+])
+@pytest.mark.parametrize(("first", "last", "inside"), [
+    (1, 9, False), (1, 10, True), (12, 14, True), (1, 99, True), (19, 25, True),
+    (20, 25, False),            # `ended`: line 20 is the session's end marker
+])
+async def test_a_row_naming_its_span_is_placed_by_it(tmp_path, text, first, last, inside) -> None:
+    """Written long after the loss, behind another loss row: neither hides it."""
+    store = await started_store(tmp_path / "s.db")
+    try:
+        for i in range(30):
+            await add_row(store, time.time(), str(i))
+        await _sys(store, "port board disconnected (dropped a 4-byte partial line)")
+        raw = text.format(first, last)
+        await _sys(store, raw)
+        found, *_ = store.rx_loss(port="board", ended=True, **_window(10, 20))
+        assert found == ({"board": (raw, 1)} if inside else {})
+        if first == 20:
+            assert store.rx_loss(port="board", **_window(10, 20))[0], "a running window"
     finally:
         await store.stop()

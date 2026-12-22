@@ -1674,8 +1674,10 @@ def assert_(
             lost = [f"{res['dropped']} lines were shed unjudged"] if res.get("dropped") else []
             if gaps:
                 lost.append("the capture lost lines of the window (see the warning)")
+            # A stored window's gap is there on every retry.
+            retry = "retry, or " if timeout or res.get("dropped") else ""
             print(f"INCOMPLETE  {' and '.join(lost)}, so a clean "
-                  "result is unproven; retry, or --allow-dropped judges it anyway")
+                  f"result is unproven; {retry}--allow-dropped judges it anyway")
         else:
             verdict = "PASS" if res["status"] == "pass" else "FAIL"
             print(f"{verdict}  {res['checked_lines']} lines checked in "

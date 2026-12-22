@@ -1769,6 +1769,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.post("/sessions")
     async def start_session(request: Request, body: SessionBody):
+        await _ports(request).settle_loss_rows()
         return {"session": await _store(request).start_session(body.name.strip(), body.note)}
 
     @app.post("/sessions/stop")
@@ -1787,6 +1788,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Reopened under the same lock hold, so the automatic session abuts the named
             # run and the retention floor keeps protecting everything after it.
             reopen = auto_session_name() if request.app.state.config.storage.auto_session else None
+            await _ports(request).settle_loss_rows()
             session = await store.stop_session(reopen_auto=reopen)
             if session is None:
                 return _bad_request("no session is running")
@@ -3680,18 +3682,21 @@ async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list
     """What the capture lost inside a retrospective /assert's window, one text per cause."""
     store, ports = _store(request), _ports(request)
     gaps: list[str] = []
+    ended = False
     if body.session is not None:
         session = store.resolve_session(body.session)
+        ended = session is not None and session["end_id"] == win.scope["id_to"]
         if session is not None and store.session_trimmed(session):
             gaps.append(f"session {session['name']} lost its oldest lines to retention or a purge")
     window = {k: win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")}
-    found, open_ended = await store.rx_loss_safe(port=body.port, **window)
+    # Before the query: a row committing in between is then seen by at least one of them.
+    pending = ports.unrecorded_loss(body.port)
+    found, lo, hi = await store.rx_loss_safe(port=body.port, ended=ended, **window)
     gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
-    for alias in open_ended:
-        n = ports.unrecorded_loss(alias)
-        if n and alias not in found:
-            gaps.append(f"port {alias} is losing received lines ({n} not yet in a sys row)")
+    gaps += [f"port {alias} lost received lines not yet in a sys row"
+             for alias, losses in pending.items()
+             if alias not in found and any(x.first_id <= hi and x.last_id >= lo for x in losses)]
     return gaps
 
 

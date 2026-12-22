@@ -106,7 +106,7 @@ def test_a_session_inside_an_open_loss_episode_is_incomplete(c) -> None:
     c.post("/sessions/stop", json={})
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
-    assert body["gaps"] == ["port b is losing received lines (2 not yet in a sys row)"]
+    assert body["gaps"] == ["port b lost received lines not yet in a sys row"]
     on_loop(c, _bytes(c, b"clean\n"))              # ends the episode, after the session
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
@@ -159,3 +159,90 @@ def test_a_disconnect_alone_does_not_change_the_verdict(c) -> None:
 
     on_loop(c, cut())
     assert _assert(c, port="b", forbid=["PANIC"])["status"] == "pass"
+
+
+def _status(c: TestClient, session: str, **body) -> str:
+    return _assert(c, session=session, port="b", forbid=["PANIC"], **body)["status"]
+
+
+def _refuse_one(c: TestClient, monkeypatch, line: bytes) -> None:
+    """`line` arrives while the store refuses it (a full disk)."""
+    port, store = c.app.state.ports.get("b"), c.app.state.store
+
+    async def feed() -> None:
+        dropped = port.rx_dropped
+        with monkeypatch.context() as mp:
+            def full(**kw):
+                raise RuntimeError("disk full")
+            mp.setattr(store, "submit_line_nowait", full)
+            port._on_bytes(time.time(), line)
+            while port.rx_dropped == dropped:
+                await asyncio.sleep(0.005)
+
+    on_loop(c, feed())
+
+
+def test_a_refused_line_stays_a_gap_when_its_row_lands_after_the_session(c, monkeypatch) -> None:
+    c.post("/sessions", json={"name": "before"})
+    on_loop(c, _bytes(c, b"hello\n"))
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _bytes(c, b"hello\n"))
+    _refuse_one(c, monkeypatch, b"PANIC\n")
+    c.post("/sessions/stop", json={})
+    assert _status(c, "s") == "incomplete"
+    assert _status(c, "before") == "pass"           # ended before the store failed
+    on_loop(c, _bytes(c, b"clean\n"))               # writes the notice, after the session
+    assert _status(c, "s") == "incomplete" and _status(c, "before") == "pass"
+
+
+def test_another_loss_row_does_not_hide_an_open_episode(c) -> None:
+    on_loop(c, _bytes(c, LONG))
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _bytes(c, b"hello\n" + LONG))
+    on_loop(c, _bytes(c, LONG))
+    c.post("/sessions/stop", json={})
+    port = c.app.state.ports.get("b")
+
+    async def cut() -> None:
+        port._on_bytes(time.time(), b"part")
+        port._on_disconnect()
+        while port._bg_tasks:
+            await asyncio.sleep(0.005)
+
+    on_loop(c, cut())
+    assert _status(c, "s") == "incomplete"
+    on_loop(c, _bytes(c, b"ok\n"))
+    assert _status(c, "s") == "incomplete"
+
+
+def test_a_loss_row_on_its_way_to_the_store_is_not_missed(c, monkeypatch) -> None:
+    c.post("/sessions", json={"name": "s"})
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    real = store.add_line
+
+    async def held(**kw):
+        if kw["chan"] == "sys":
+            await asyncio.sleep(0.4)
+        return await real(**kw)
+
+    monkeypatch.setattr(store, "add_line", held)
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"hello\n" + LONG)
+
+    on_loop(c, feed())
+    assert _status(c, "s") == "incomplete"          # no row yet
+    c.post("/sessions/stop", json={})               # waits for it, so it is inside
+    assert _status(c, "s") == "incomplete"
+
+
+def test_a_session_started_after_the_last_loss_is_whole(c) -> None:
+    """The episode's closing row lands in the new session, but names the lines before it."""
+    on_loop(c, _bytes(c, LONG))
+    on_loop(c, _bytes(c, LONG))
+    c.post("/sessions", json={"name": "clean"})
+    assert _status(c, "clean", allow_empty=True) == "pass"
+    on_loop(c, _bytes(c, b"hello\n"))
+    c.post("/sessions/stop", json={})
+    rows = [r["raw"] for r in c.get("/lines", params={"session": "clean"}).json().get("lines", [])]
+    assert _status(c, "clean") == "pass", rows

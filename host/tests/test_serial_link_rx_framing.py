@@ -186,6 +186,8 @@ class _StalledStore:
     async def submit_line(self, **kw):
         await asyncio.Event().wait()
 
+    writer_alive = False
+
     async def add_line(self, **kw):
         self.sys.append(kw["raw"])
         return {"id": 0, **kw}
@@ -253,18 +255,20 @@ async def test_a_loss_episode_closes_with_what_its_opening_row_did_not_count(tmp
     store, port = await _port(tmp_path)
     try:
         port._on_bytes(time.time(), LONG + b"\n" + LONG + b"\n")
-        assert port.unrecorded_loss() == 0          # the opening row counts both
+        assert not port._oversized.more               # the opening row counts both
         port._on_bytes(time.time(), LONG + b"\n")
         port._on_bytes(time.time(), LONG + b"\n")
-        assert port.unrecorded_loss() == 2
+        assert port._oversized.more.n == 2
         port._on_bytes(time.time(), b"ok\n")
-        assert port.unrecorded_loss() == 0 and port.rx_dropped == 4
+        assert port.rx_dropped == 4 and port.unrecorded_loss()   # rows on their way
         await _settle(port)
+        assert port.unrecorded_loss() == []
         rows = _sys_rows(store)
         assert len(rows) == 2, rows
         assert rows[0].startswith("port board: dropped 2 received lines longer than")
         assert re.fullmatch(r"port board: dropped 2 more received lines between "
-                            r"\d\d:\d\d:\d\d and \d\d:\d\d:\d\d", rows[1]), rows
+                            r"\d\d:\d\d:\d\d and \d\d:\d\d:\d\d "
+                            r"\(after lines \d+ to \d+\)", rows[1]), rows
         # One loss is one row: nothing is left to close.
         port._on_bytes(time.time(), LONG + b"\n")
         port._on_bytes(time.time(), b"ok\n")
