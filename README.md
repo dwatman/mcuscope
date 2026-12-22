@@ -96,10 +96,10 @@ The [user guide](docs/USAGE.md) covers the rest: sessions, exports, plots, CAN, 
 | 2. Plot lines | one `printf` format | realtime plots and timeline markers |
 | 3. Monitor module | three C files and a small port file | commands and responses, CAN/I2C/SPI/GPIO/ADC access, typed plot streams |
 
-A plot line looks like this:
+A plot line looks like this, with `temp_x100` holding the temperature in hundredths of a degree:
 
 ```c
-printf("!p %lu temp=%d.%02d rpm=%d\n", tick_ms, whole, frac, rpm);
+printf("!p %lu temp=%de-2 rpm=%d\n", (unsigned long)tick_ms, temp_x100, rpm);
 ```
 
 [What your firmware needs to send](docs/FIRMWARE.md) explains each level, and the [integration guide](firmware/monitor/INTEGRATION.md) covers the monitor module.
