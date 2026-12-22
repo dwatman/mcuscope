@@ -78,7 +78,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     - Lost lines go through `SerialPort._lose`: every one is counted, placed and on record until a committed row holds it. A loss with lines still queued ahead of it waits as a `_Hole`, since its place is known only once they are stored.
     - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
       `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
-    - `stop()` lets the burst already handed to the store finish (`STOP_BURST_S`) before it counts and places what is stranded, so a refusal in that burst is counted too.
+    - `stop()` lets the burst already handed to the store finish (`STOP_BURST_S`) before it counts and places what is stranded, so a refusal within that time is counted too.
+      A loss row it cannot wait for is followed in the alias's `_LossLedger`, which outlives the attachment.
   - A line that fails to store costs that line only: batching them into one comprehension once let a single malformed line discard the rest of the burst.
   - Counters carry across detach and reattach in `_carried`, keyed by alias, because the alias is the port slot.
 - **`server.py`** - `create_app(config)` builds the FastAPI app.

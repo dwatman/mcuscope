@@ -14,7 +14,7 @@ from mcuscope import store as store_mod
 from mcuscope.link import SourceLink
 from mcuscope.serial_link import RX_SAFETY_CAP
 from mcuscope.store import StoreError
-from tests.support import mk_app, on_loop, on_subscribe
+from tests.support import mk_app, on_loop, on_subscribe, started_store
 
 LONG = b"x" * (RX_SAFETY_CAP + 1) + b"\n"
 
@@ -34,6 +34,10 @@ def c(tmp_path):
         ports._open_link_fn = lambda dev, baud: SourceLink(_Quiet())
         for alias in ("b", "other"):
             on_loop(client, ports.attach(alias, "sim://x", identify=False))
+        deadline = time.monotonic() + 5
+        while not all(pt.connected and not pt._bg_tasks for pt in ports.list()):
+            assert time.monotonic() < deadline, "the ports never connected"
+            time.sleep(0.01)
         yield client
 
 
@@ -359,7 +363,7 @@ def test_a_loss_no_row_could_record_outlives_the_detach(c, monkeypatch, caplog) 
         mp.setattr(store, "add_line", refuse)
         on_loop(c, _bytes(c, b"hello\n" + LONG))
         c.delete("/ports/b")
-    assert "row not confirmed stored: port b: dropped 1 " in caplog.text
+    assert "row not stored: port b: dropped 1 " in caplog.text
     c.post("/sessions/stop", json={})
     c.post("/sessions", json={"name": "next"})
     assert _status(c, "s") == "incomplete"
@@ -522,6 +526,31 @@ def _hold_commits(c: TestClient, monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(store, "_insert_when_unlocked", held)
 
 
+def test_a_loss_row_stored_after_its_port_stopped_is_the_only_one(c, monkeypatch) -> None:
+    """stop() gives up waiting for it; it was queued already, so it still lands."""
+    port, store = c.app.state.ports.get("b"), c.app.state.store
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"in hand\n")
+        while port._rx_lines:
+            await asyncio.sleep(0)
+        port._on_bytes(time.time(), b"PANIC\n")
+        await c.app.state.ports.detach("b")
+        assert c.app.state.ports.unrecorded_loss("b")["b"]
+        while c.app.state.ports.unrecorded_loss("b")["b"]:
+            await asyncio.sleep(0.02)
+        await store.start_session("clean")
+        await c.app.state.ports.attach("b", "sim://x", identify=False)
+
+    with monkeypatch.context() as mp:
+        _hold_commits(c, mp, 3.3)
+        on_loop(c, feed(), timeout=20)
+    on_loop(c, _bytes(c, b"hello\n"))
+    rows = c.get("/lines", params={"chan": "sys", "port": "b", "match": "dropped"}).json()["lines"]
+    assert len(rows) == 1, rows
+    assert _status(c, "clean") == "pass"
+
+
 @pytest.mark.parametrize("stall", [0.3, 1.5])
 def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
     c, monkeypatch, stall
@@ -543,7 +572,7 @@ def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
     (row,) = c.get("/lines", params={"port": "b", "match": "stranded|not yet stored"}).json()[
         "lines"]
     span = store_mod._RX_SPAN_RE.search(row["raw"])
-    assert int(span[2] or span[1]) >= kept["id"], (row["raw"], kept["id"])
+    assert int(span[2] or span[1]) == kept["id"], (row["raw"], kept["id"])
     assert _assert(c, last_ms=60_000, port="b", forbid=["PANIC"])["status"] == "incomplete"
 
 
@@ -580,7 +609,7 @@ def test_a_cut_line_is_announced_before_the_reconnect(c, monkeypatch) -> None:
     rows = [r["raw"] for r in sorted(lines, key=lambda r: r["id"])][-3:]
     assert rows[0].startswith("port b disconnected (dropped a 4-byte partial line)"), rows
     assert rows[1] == "port b connected: /dev/x", rows
-    assert rows[2].startswith("port b: dropped 1 more received line "), rows
+    assert rows[2].startswith("port b: dropped the partial line cut off above (after "), rows
 
 
 def test_a_stalled_overflow_gets_one_closing_row(c, monkeypatch) -> None:
@@ -596,3 +625,46 @@ def test_a_stalled_overflow_gets_one_closing_row(c, monkeypatch) -> None:
     on_loop(c, feed())
     rows = c.get("/lines", params={"chan": "sys", "port": "b", "match": "more received"}).json()
     assert [r["raw"][:17] for r in rows["lines"]] == ["port b: dropped 7"], rows
+
+
+def test_a_discarded_line_silent_since_before_the_session_is_outside_it(c) -> None:
+    port = c.app.state.ports.get("b")
+    on_loop(c, _bytes(c, LONG[:-1]))
+    c.post("/sessions", json={"name": "during"})
+    on_loop(c, _bytes(c, b"PANIC"))
+    assert _status(c, "during", allow_empty=True) == "incomplete", "more of it arrived"
+    c.post("/sessions", json={"name": "after"})
+
+    async def cut() -> None:
+        port._on_disconnect()                       # ends the line; none of it came in "after"
+        await _stored(port)
+
+    on_loop(c, cut())
+    assert _status(c, "after", allow_empty=True) == "pass"
+    assert _status(c, "during", allow_empty=True) == "incomplete"
+
+
+def test_a_line_discarded_on_another_port_is_not_a_live_gap(c, monkeypatch) -> None:
+    on_loop(c, _bytes(c, LONG[:-1], alias="other"))
+    body = _live(c, monkeypatch, b"PANIC", alias="other", port="b", forbid=["x"], allow_empty=True)
+    assert body["status"] == "pass", body
+
+
+async def test_the_highest_id_a_queued_row_can_get(tmp_path) -> None:
+    store = await started_store(tmp_path / "q.db")
+    try:
+        assert store.max_queued_id() == store.max_id()
+        real, seen = store._insert_when_unlocked, []
+
+        async def insert(batch) -> None:
+            seen.append((store.max_queued_id(), store._queue.qsize()))
+            await real(batch)
+
+        store._insert_when_unlocked = insert
+        futs = [await store.submit_line(ts=time.time(), port="b", dir="rx", chan="debug",
+                                        seq=None, raw=str(i)) for i in range(1200)]
+        assert store.max_queued_id() == store.max_id() + 1200
+        last = (await asyncio.gather(*futs))[-1]["id"]
+        assert seen[0][1] > 0 and {n for n, _queued in seen} == {last}
+    finally:
+        await store.stop()

@@ -796,6 +796,7 @@ class Store:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
         self._queue: asyncio.Queue[_WriteReq | _Drain | None] | None = None
+        self._in_hand = 0   # rows the writer has taken off the queue and not yet committed
         self._writer_task: asyncio.Task | None = None
         self._retention_task: asyncio.Task | None = None
         self._initial_sweep_task: asyncio.Task | None = None
@@ -1418,9 +1419,11 @@ class Store:
         """
         assert self._queue is not None
         while True:
+            self._in_hand = 0
             req = await self._queue.get()
             if req is None:
                 return
+            self._in_hand = 1
             if isinstance(req, _Drain):
                 _resolve_drain(req)   # nothing is in flight: the last batch is committed
                 continue
@@ -1458,6 +1461,7 @@ class Store:
             notice = self._check_stamp_order(batch)
             if notice is not None:
                 batch.append(notice)
+            self._in_hand = len(batch)
             assert self._conn is not None
             try:
                 try:
@@ -2416,7 +2420,7 @@ class Store:
     def max_queued_id(self) -> int:
         """The highest id a row already handed to the writer can be given."""
         queued = self._queue.qsize() if self._queue is not None else 0
-        return self.max_id() + queued + _MAX_BATCH_ROWS   # the batch in the writer's hand
+        return self.max_id() + queued + self._in_hand
 
     @staticmethod
     def _max_id_sql(c: sqlite3.Connection | None) -> int:

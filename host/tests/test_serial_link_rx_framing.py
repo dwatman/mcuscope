@@ -265,10 +265,10 @@ async def test_a_loss_episode_closes_with_what_its_opening_row_did_not_count(tmp
     store, port = await _port(tmp_path)
     try:
         port._on_bytes(time.time(), LONG + b"\n" + LONG + b"\n")
-        assert port._lost is None                     # the opening row counts both
+        assert port.ledger.lost is None                     # the opening row counts both
         port._on_bytes(time.time(), LONG + b"\n")
         port._on_bytes(time.time(), LONG + b"\n")
-        assert port._lost.n == 2
+        assert port.ledger.lost.n == 2
         port._on_bytes(time.time(), b"ok\n")
         assert port.rx_dropped == 4 and port.unrecorded_loss()   # rows on their way
         await _settle(port)

@@ -350,6 +350,32 @@ class _Loss:
         return rx_span(self.first_id, self.last_id)
 
 
+class _LossLedger:
+    """An alias's placed losses that no committed sys row records yet. It belongs to the alias
+    and not to one attachment: a row can still be on its way when its port has stopped."""
+
+    def __init__(self) -> None:
+        self.lost: _Loss | None = None               # no row yet, or it was refused
+        self.rows: dict[asyncio.Task, _Loss] = {}    # filed, and not yet committed
+
+    def add(self, loss: _Loss) -> None:
+        self.lost = loss if self.lost is None else self.lost + loss
+
+    def follow(self, task: asyncio.Task, loss: _Loss, text: str) -> None:
+        """`task` stores the row of `loss`; if that fails, the loss is back without one."""
+        def done(t: asyncio.Task) -> None:
+            del self.rows[t]
+            if t.cancelled() or t.exception() is not None or not t.result():
+                log.warning("row not stored: %s", text)   # the record if no later one lands
+                self.add(loss)
+
+        self.rows[task] = loss
+        task.add_done_callback(done)
+
+    def pending(self) -> list[_Loss]:
+        return [*([self.lost] if self.lost is not None else []), *self.rows.values()]
+
+
 class _Hole(NamedTuple):
     """A loss with received lines still ahead of it: its place is known once they are stored."""
 
@@ -471,11 +497,8 @@ class SerialPort:
         # since the store that refused the lines would refuse the notice too.
         self._unstorable: _Loss | None = None
         self._unstorable_why = ""
-        # Placed losses with no row yet: unannounced ones, and those whose row was refused.
-        self._lost: _Loss | None = None
+        self.ledger = _LossLedger()   # PortManager passes on the alias's own
         self._newest = 0
-        # Loss rows filed and not yet committed: a verdict must not miss the loss meanwhile.
-        self._loss_rows: dict[asyncio.Task, _Loss] = {}
         # Per-episode failure bookkeeping, all loop-side (see _on_error): reasons already
         # recorded, notices withheld as repeats, and failed open attempts, which the next
         # successful connect reports as a single count.
@@ -537,7 +560,9 @@ class SerialPort:
             # then counted, and the losses below are placed after its lines.
             self._last_burst = True
             self._rx_wake.set()
-            await asyncio.wait({self._consumer_task}, timeout=STOP_BURST_S)
+            await asyncio.wait(
+                {self._consumer_task},
+                timeout=STOP_BURST_S if cause != "shutdown" else STOP_BURST_S / 5)
             behind = not self._consumer_task.done()
             self._consumer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -576,7 +601,9 @@ class SerialPort:
         # so no task dies pending at loop close.
         if self._bg_tasks:
             _done, still_pending = await asyncio.wait(set(self._bg_tasks), timeout=2.0)
-            for task in still_pending:
+            # A loss row is left to finish: it is queued already, and its ledger must learn
+            # whether it was stored. The store resolves it at the latest when it stops.
+            for task in still_pending - self.ledger.rows.keys():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -782,23 +809,9 @@ class SerialPort:
         """_spawn_sys for a row recording `loss`, which is kept if the row is not stored."""
         task = self._spawn_sys(text, stopping)
         if task is None:
-            self._lost = loss if self._lost is None else self._lost + loss
-            return
-
-        def done(t: asyncio.Task) -> None:
-            del self._loss_rows[t]
-            if t.cancelled() or t.exception() is not None or not t.result():
-                # The record if no later row lands. A cancelled one can still be stored.
-                log.warning("row not confirmed stored: %s", text)
-                self._lost = loss if self._lost is None else self._lost + loss
-
-        self._loss_rows[task] = loss
-        task.add_done_callback(done)
-
-    def adopt_loss(self, loss: _Loss | None) -> None:
-        """Take over what this alias's last attachment could not record: the closing row
-        goes in with the first lines stored."""
-        self._lost = loss
+            self.ledger.add(loss)
+        else:
+            self.ledger.follow(task, loss, text)
 
     def _newest_line(self) -> int:
         if self._store.writer_alive:
@@ -834,11 +847,11 @@ class SerialPort:
             if text is not None:
                 self._spawn_loss(text + loss.where(), loss, stopping)
             else:
-                self._lost = loss if self._lost is None else self._lost + loss
+                self.ledger.add(loss)
         over = self._unstorable is None and not self._holes and not any(
             n.triggered for n in (self._unterminated, self._oversized, self._queue_overflow))
-        if self._lost is not None and (over or stopping):
-            loss, self._lost = self._lost, None
+        if self.ledger.lost is not None and (over or stopping):
+            loss, self.ledger.lost = self.ledger.lost, None
             self._spawn_loss(
                 f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
                 f"{'s' if loss.n != 1 else ''} between {loss.times()}{loss.where()}",
@@ -847,10 +860,8 @@ class SerialPort:
     def unrecorded_loss(self) -> list[_Loss]:
         """Lost lines in no committed sys row yet."""
         now, newest = time.time(), self._newest_line()
-        placed = [x for x in (self._unstorable, self._lost) if x is not None]
-        if self._rx_discarding is not None:
-            placed.append(self._rx_discarding)
-        return [*placed, *self._loss_rows.values(),
+        open_ = [x for x in (self._unstorable, self._rx_discarding) if x is not None]
+        return [*open_, *self.ledger.pending(),
                 *(replace(h.loss, last_ts=now, last_id=newest) for h in self._holes)]
 
     @property
@@ -860,12 +871,15 @@ class SerialPort:
 
     def _announce_cut_now(self) -> None:
         """The row of a line cut by a disconnect waits for its place (see _Hole), but not past
-        the row of the next connect: it goes out as it stands, and a closing row places it."""
+        the row of the next connect: it goes out as it stands, and a second row places it."""
+        if self._stop.is_set():
+            return
         cut = RX_CUT.format(port=self.alias)
         for i, hole in enumerate(self._holes):
             if hole.text is not None and hole.text.startswith(cut):
                 self._spawn_loss(hole.text + hole.loss.where(), hole.loss)
-                self._holes[i] = hole._replace(text=None)
+                self._holes[i] = hole._replace(
+                    text=f"{RX_DROPPED.format(port=self.alias)}the partial line cut off above")
 
     def _on_connect(self, dev: str, short: str | None = None,
                     description: str | None = None) -> None:
@@ -928,9 +942,14 @@ class SerialPort:
         head, self._rx_discarding = self._rx_discarding, None
         if head is None:
             return
-        own_row = self._discard_announced and not self._loss_rows and not self._holes
+        own_row = self._discard_announced and not self.ledger.rows and not self._holes
         if head.last_id > head.first_id + own_row:
             text = f"{RX_DROPPED.format(port=self.alias)}the rest of an unterminated line"
+            if self._discard_announced and self._rx_out == self._rx_in:
+                # Nothing is ahead of it, so its place is where its last bytes came: a
+                # disconnect can end it much later.
+                self._spawn_loss(text + head.where(), head, self._stop.is_set())
+                return
             self._holes.append(_Hole(
                 self._rx_in, head, text if self._discard_announced else None))
             self._record_losses()
@@ -1653,9 +1672,9 @@ class PortManager:
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
-        # Losses a detached port could not get into a sys row (its store was refusing or
-        # stalled): the next attach of the alias writes them, and a verdict reads them here.
-        self._unrecorded: dict[str, _Loss] = {}
+        # A loss a detached port could not get into a sys row (its store was refusing) stays
+        # here: the next attach of the alias writes it, and a verdict reads it meanwhile.
+        self._ledgers: dict[str, _LossLedger] = {}
         # Set by stop_all(): the manager is shutting down and takes no new ports. Checked
         # under the lock in attach, because priming now runs before the lock is taken.
         self._closed = False
@@ -1732,7 +1751,7 @@ class PortManager:
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
                  port.plot_undecodable) = carried
                 port._write_health = health
-            port.adopt_loss(self._unrecorded.pop(alias, None))
+            port.ledger = self._ledgers.setdefault(alias, port.ledger)
             port.start()
             self._ports[alias] = port
             return port
@@ -1772,12 +1791,12 @@ class PortManager:
             )
             del self._stopping[alias]
             for loss in port.unrecorded_loss():
-                known = self._unrecorded.get(alias)
-                self._unrecorded[alias] = loss if known is None else known + loss
+                if loss not in port.ledger.pending():   # its reader outlived the stop
+                    port.ledger.add(loss)
             while len(self._carried) > CARRIED_MAX:
                 gone = next(iter(self._carried))
                 del self._carried[gone]
-                self._unrecorded.pop(gone, None)
+                self._ledgers.pop(gone, None)
                 self.carried_evicted += 1
                 if self.carried_evicted == 1:   # once: a client looping aliases must not flood
                     log.warning(
@@ -1801,7 +1820,7 @@ class PortManager:
         """rx_dropped as a live window opens: without the losses it will still reach, since
         the lines around them are judged inside it."""
         totals = self.rx_dropped(alias)
-        for a, pt in self._ports.items():
+        for a, pt in (*self._stopping.items(), *self._ports.items()):
             if a in totals:
                 totals[a] -= pt.rx_loss_ahead
         return totals
@@ -1809,9 +1828,9 @@ class PortManager:
     def unrecorded_loss(self, alias: str | None = None) -> dict[str, list[_Loss]]:
         """Lost lines in no committed sys row, per alias (just `alias` when given), detached
         ones included."""
-        out = {a: [loss] for a, loss in self._unrecorded.items()}
+        out = {a: ledger.pending() for a, ledger in self._ledgers.items()}
         for a, pt in (*self._stopping.items(), *self._ports.items()):
-            out[a] = out.get(a, []) + pt.unrecorded_loss()
+            out[a] = pt.unrecorded_loss()
         return out if alias is None else {alias: out.get(alias, [])}
 
     def list(self) -> list[SerialPort]:
