@@ -199,7 +199,9 @@ function syncHint(pane) {
   // Under one row of overflow every scroll lands at the bottom, which resumes the pane.
   const viewH = pane.viewH || pane.scrollEl.clientHeight || 300;
   // At the top already (a filter change leaves the view there), no scroll event is coming either.
-  const scrolls = (pane.rows.length - 1) * LINE_H >= viewH && pane.scrollEl.scrollTop >= LINE_H;
+  // A live pane asks neither, and reading scrollTop here would force a layout on every flush.
+  const scrolls = pane.autoscroll
+    || ((pane.rows.length - 1) * LINE_H >= viewH && pane.scrollEl.scrollTop >= LINE_H);
   const t = paneHint(pane, scrolls);
   if (pane.hintEl.textContent !== t) {
     pane.hintEl.textContent = t;

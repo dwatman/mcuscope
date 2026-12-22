@@ -156,3 +156,18 @@ test("a scrollback that changes size on its own is measured again, until its pan
   added.el.querySelector(".closepane").emit("click");
   assert.deepEqual(ro2.els, [], "a closed pane is still watched");
 });
+
+test("a live render never reads scrollTop before its own write, which would force a layout", () => {
+  T.setAutoscroll(pane, true);
+  pane.viewH = 5 * 18;   // the rows overflow it, so only the live check stands before the read
+  const log = [];
+  let top = pane.scrollEl.scrollTop;
+  Object.defineProperty(pane.scrollEl, "scrollTop", { configurable: true,
+    get() { log.push("read"); return top; }, set(v) { log.push("write"); top = v; } });
+  try {
+    T.render(pane);
+  } finally {
+    Object.defineProperty(pane.scrollEl, "scrollTop", { configurable: true, writable: true, value: top });
+  }
+  assert.equal(log[0], "write", log.join(","));
+});
