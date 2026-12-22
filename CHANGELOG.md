@@ -9,6 +9,8 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Added
 
+- `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.
+- `mcu lines --match RE -C N` shows N lines before and after each match (`context` on `/lines`).
 - Web UI: a pane shows the firmware's own colours, and tints a line that names an error or a warning (a fixed list of words and logger prefixes).
 - Web UI: each channel chip says in its tooltip what its channel holds.
 - `--no-data` on `mcu lines`, `tail` and `log export` leaves out plot and CAN data lines, and `data=0` on `/lines` and `/lines/export`.

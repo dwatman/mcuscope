@@ -315,6 +315,8 @@ class WaitBody(_Body):
     eol: Eol | None = None   # applies to `send`; None is the port default
     chan: Chan | None = None
     since: str = "now"  # only "now" is defined (SPEC 3.4); anything else is rejected
+    # Look through the stored lines above this id first, then go on live.
+    since_id: int | None = Field(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID)
     # Resend `send` every N ms until the match. Deliberately not a Field bound: an
     # out-of-range value gets a 400 naming the bound it broke (the ceiling is timeout_ms,
     # which a Field cannot see), not a 422 the caller has to decode.
@@ -336,6 +338,8 @@ class AssertBody(_Body):
     chan: Chan | None = None
     session: str | None = None   # retrospective scope
     last_ms: int | None = Field(default=None, gt=0, le=MAX_MS)
+    # Judge from the line after this id, in either mode: stored lines first, then live ones.
+    since_id: int | None = Field(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID)
     # A window that checked no lines answers `empty`, not a vacuous `pass`; true restores it.
     allow_empty: bool = False
     # A window the feed shed rows from answers `incomplete`; true judges it anyway.
@@ -2166,11 +2170,16 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         limit: Annotated[UrlUInt, Query(ge=0)] = 100,  # noqa: B008 - 0 is the no-backfill probe
         order: Literal["desc", "asc"] = "desc",
         data: UrlBool = True,
+        context: Annotated[UrlUInt, Query(ge=0, le=p.CONTEXT_MAX)] = 0,
     ) -> dict[str, Any]:
         bad = (
             await _check_match(match) or _check_window(since_ts, until_ts)
             or _unknown_port(request, port)
         )
+        if bad is None and context and (
+            refusal := p.context_refusal(context, limit, has_match=bool(match))
+        ):
+            bad = _bad_request(refusal)
         if bad is not None:
             return bad
         store = _store(request)
@@ -2178,7 +2187,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         try:
             rows, truncated = await store.query_lines_safe(
                 port=port, chans=chan, match=match, since_id=since_id, limit=limit,
-                order=order, data=data, **win.scope,
+                order=order, data=data, context=context, **win.scope,
             )
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
@@ -2889,6 +2898,11 @@ class CaptureWatch:
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self._port, maxsize=self._maxsize, own_rows=False)
 
+    def stored_scope(self, since_id: int) -> dict[str, Any]:
+        """The rows above `since_id` that were stored when the watch opened, as store filter
+        terms: with next_batch's rows, every candidate above it, once each."""
+        return {"port": self._port, **self._rows, "id_from": since_id + 1, "id_to": self._start_id}
+
     def close(self) -> None:
         if self._q is not None:
             self._store.unsubscribe(self._q)
@@ -3021,6 +3035,21 @@ def _send_only_fields(body: WaitBody | AssertBody) -> str | None:
     return None
 
 
+def _since_id_refusal(store: Store, body: WaitBody | AssertBody) -> str | None:
+    """Why this `since_id` is unacceptable, or None if it is fine or not given."""
+    if body.since_id is None:
+        return None
+    if body.send is not None:
+        # A line older than the send would answer for it.
+        return ("since_id does not combine with send; send first, then use the line_id of "
+                "that send as since_id")
+    newest = store.max_id()
+    if body.since_id > newest:
+        # A purge of the newest lines frees their ids, so no line may pass this one for hours.
+        return f"since_id {body.since_id} is past the newest line ({newest}); was it purged?"
+    return None
+
+
 async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
     store = _store(request)
     ports = _ports(request)
@@ -3036,8 +3065,10 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
             return _bad_request(str(exc))
 
     if body.since != "now":
-        return _bad_request('only since="now" is supported')
-    if refusal := _send_only_fields(body):
+        return _bad_request('only since="now" is supported; since_id names a line')
+    if body.since_id is not None and "since" in body.model_fields_set:
+        return _bad_request('since="now" and since_id contradict each other; give one')
+    if refusal := _send_only_fields(body) or _since_id_refusal(store, body):
         return _bad_request(refusal)
     if body.repeat_ms is not None:
         refusal = p.repeat_refusal(
@@ -3058,8 +3089,24 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
     started = loop.time()
     repeater: asyncio.Task | None = None
     tally = _SendTally()
+    trimmed = False
     try:
         cmd_result = None
+        if body.since_id is not None:
+            trimmed = store.trimmed_above(body.since_id)
+            stored, _ = await watch.until_stopped(store.query_lines_safe(
+                match=body.match, limit=1, order="asc", **watch.stored_scope(body.since_id)))
+            if stored:
+                return {
+                    "status": "match",
+                    "line": stored[0],
+                    "waited_ms": (loop.time() - started) * 1000.0,
+                    "cmd_result": None,
+                    "dropped": 0,   # nothing the feed shed is older than this line
+                    "trimmed": trimmed,
+                    "sends": 0,
+                    "send_failures": 0,
+                }
         if body.send is not None and port_obj is not None:
             if body.repeat_ms is not None:
                 # A body the wire encoder refuses (embedded newline, non-ASCII, too long)
@@ -3097,6 +3144,7 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                         "waited_ms": (loop.time() - started) * 1000.0,
                         "cmd_result": cmd_result,
                         "dropped": watch.dropped_total(),
+                        "trimmed": trimmed,
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
@@ -3120,6 +3168,7 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                         "waited_ms": (loop.time() - started) * 1000.0,
                         "cmd_result": cmd_result,
                         "dropped": watch.dropped_total(),
+                        "trimmed": trimmed,
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
@@ -3132,6 +3181,7 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
             "waited_ms": (loop.time() - started) * 1000.0,
             "cmd_result": cmd_result,
             "dropped": watch.dropped_total() + unjudged,
+            "trimmed": trimmed,
             "sends": tally.sends,
             "send_failures": tally.failures,
         }
@@ -3524,7 +3574,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         # Only the live branch sends, so a retrospective assert was quietly judging a board
         # that had never been given the command it was being judged on.
         return _bad_request("send needs a live window (set timeout_ms too; --timeout on the CLI)")
-    if refusal := _send_only_fields(body):
+    if refusal := _send_only_fields(body) or _since_id_refusal(store, body):
         return _bad_request(refusal)
     expect_pats, err_msg = await _compile_patterns(body.expect)
     if expect_pats is None:
@@ -3585,16 +3635,29 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             "cmd_result": cmd_result,
         }
 
+    async def judge_stored(scope: dict[str, Any]) -> int:
+        """Judge the stored rows of `scope`, and count them.
+
+        One bounded query per pattern rather than pulling the window into memory and
+        scanning it here. Each is `raw REGEXP ?` over an id range, offloaded by
+        query_lines_safe, and stops at the first hit.
+        """
+        for patterns, hits in ((body.expect, expect_hits), (body.forbid, forbid_hits)):
+            for i, pat in enumerate(patterns):
+                rows, _ = await store.query_lines_safe(match=pat, limit=1, order="asc", **scope)
+                hits[i] = rows[0] if rows else None
+        # Off the loop like the match queries above: this is the default invocation of
+        # `mcu assert`, and counting how many lines were looked at must not undo the
+        # containment that looking at them was given.
+        return await store.count_lines_safe(**scope)
+
     # A lost line came from the board, so it cannot have been a row only the host writes.
     from_board = body.chan not in ("cmd", "sys")
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
-        # Retrospective: one bounded query per pattern rather than pulling the window into
-        # memory and scanning it here. Each is `raw REGEXP ?` over an id range, offloaded
-        # by query_lines_safe, and stops at the first hit.
-        # One window for every pattern and the count: each query would otherwise re-anchor
-        # at its own now, and the verdict spans them all.
+        # Retrospective. One window for every pattern and the count: each query would
+        # otherwise re-anchor at its own now, and the verdict spans them all.
         win = await _resolve_window(
             store, body.session, None, None, None, body.last_ms,
             freeze=body.last_ms is not None,
@@ -3602,6 +3665,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         id_from, id_to, floor_ts, ceil_ts = (
             win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")
         )
+        if body.since_id is not None:
+            id_from = max(id_from or MIN_LINE_ID, body.since_id + 1)
         scope = {
             "port": body.port,
             **_verdict_rows(body.chan),
@@ -3611,16 +3676,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             "ceil_ts": ceil_ts,
         }
         started = time.monotonic()
-        for i, pat in enumerate(body.expect):
-            rows, _ = await store.query_lines_safe(match=pat, limit=1, order="asc", **scope)
-            expect_hits[i] = rows[0] if rows else None
-        for i, pat in enumerate(body.forbid):
-            rows, _ = await store.query_lines_safe(match=pat, limit=1, order="asc", **scope)
-            forbid_hits[i] = rows[0] if rows else None
-        # Off the loop like the match queries above: this is the default invocation of
-        # `mcu assert`, and counting how many lines were looked at must not undo the
-        # containment that looking at them was given.
-        checked = await store.count_lines_safe(**scope)
+        checked = await judge_stored(scope)
         gaps = await _stored_gaps(request, body, win) if from_board else []
         return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps)
 
@@ -3661,7 +3717,17 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     checked = 0
     unjudged = 0
     cmd_result = None
+    stored_gaps: list[str] = []
     try:
+        if body.since_id is not None:
+            scope = watch.stored_scope(body.since_id)
+            if from_board:
+                stored_gaps = await _stored_gaps(request, body, _Window(
+                    {"id_from": None, "id_to": scope["id_to"], "floor_ts": None, "ceil_ts": None},
+                    None, None, None))
+            checked = await watch.until_stopped(judge_stored(scope))
+            if any(h is not None for h in forbid_hits):
+                return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps)
         if body.send is not None and port_obj is not None:
             try:
                 if body.send_mode == "raw":
@@ -3730,14 +3796,14 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 break
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, live_gaps(),
+            cmd_result, [*stored_gaps, *live_gaps()],
         )
     finally:
         watch.close()
 
 
 async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list[str]:
-    """What the capture lost inside a retrospective /assert's window, one text per cause."""
+    """What the capture lost inside an /assert's stored window, one text per cause."""
     store, ports = _store(request), _ports(request)
     gaps: list[str] = []
     ended = False
@@ -3747,6 +3813,11 @@ async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list
         if session is not None and store.session_trimmed(session):
             gaps.append(f"session {session['name']} lost its oldest lines to retention or a purge")
     window = {k: win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")}
+    if body.since_id is not None and body.since_id >= (window["id_from"] or 0):
+        # The cursor itself, not the line after it: a loss straight after line N is placed at N.
+        window["id_from"] = body.since_id
+        if store.trimmed_above(body.since_id):
+            gaps.append(f"the lines after line {body.since_id} were lost to retention or a purge")
     # After the window is frozen and before the query: a row committing in between is then
     # seen by at least one of them.
     pending = ports.unrecorded_loss(body.port)

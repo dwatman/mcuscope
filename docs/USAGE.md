@@ -125,6 +125,7 @@ mcu lines --last-ms 2000                      # everything in the last two secon
 mcu lines --chan debug --match 'state:'       # filter by channel and regex
 mcu lines --chan debug --chan sys             # two channels
 mcu lines --from 19:53:00 --to 19:54:30       # a clock-time window today
+mcu lines --match 'ERR' -C 5                  # each match with the 5 lines before and after it
 ```
 
 A filtered line looks like this:
@@ -136,6 +137,7 @@ A filtered line looks like this:
 - `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`. It reads the line as captured, not the text `--decode` shows.
 - A time window is `--last-ms N`, or `--from` and `--to` (`HH:MM[:SS[.mmm]]` today, or an ISO date-time), or `--session NAME`.
 - `mcu lines` returns 100 rows unless you raise `--limit` (or `-n`), and says so when it cut the result.
+- With `-C N`, `>` marks the matching lines and `--` separates groups. The other filters apply to the surrounding lines too, and `--limit` counts matches.
 
 ### Decoded samples
 
@@ -327,6 +329,18 @@ mcu wait --match 'monitor 1' --send ping --timeout 2000     # send a command, th
 ```
 
 It prints the matching line and exits 0, or exits 2 on a timeout.
+
+A board can finish booting before `mcu wait` has started.
+Take a line id first, and look from there:
+
+```bash
+mcu mark 'flashing'                                         # prints: marker 48211
+# ... flash the board ...
+mcu wait --since-id 48211 --match 'boot ok' --timeout 10000
+```
+
+`--since-id` searches the lines stored after that one, then goes on waiting.
+`mcu assert` takes it too.
 
 `mcu assert` judges a whole window and gives one pass or fail answer:
 
