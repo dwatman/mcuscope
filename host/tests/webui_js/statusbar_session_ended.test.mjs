@@ -105,6 +105,15 @@ test("a run started by another client ends the offer, dismissed or not", async (
   }
 });
 
+test("exporting the offered run does not hold Export to it once another run starts", async () => {
+  await endRun();
+  saveRange(loadRange());   // the dialog's Export, with what it preselected
+  assert.equal(loadRange().session, "3");
+  status = { ...status, session: { id: 6, name: "cli-run", auto: false } };
+  await refreshStatus();
+  assert.equal(loadRange().session, null);
+});
+
 test("an Export of another choice, and a late poll naming an older run, are left alone", async () => {
   await endRun();
   status = { ...status, session: { id: 2, name: "older", auto: false } };

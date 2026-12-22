@@ -89,3 +89,16 @@ test("what another tab stored since is kept by the next write", () => {
   charts.get("p9|adhoc").el.querySelectorAll("button").find((b) => b.dataset.secs === "300").emit("click", {});
   assert.deepEqual(stored("mcuscope.plotWindows").own, { "other|adhoc": 5, "p9|adhoc": 300 });
 });
+
+test("a write the browser refuses keeps this page's toggles, and the next one that works stores them", () => {
+  const ls = globalThis.localStorage, set = ls.setItem;
+  ls.setItem = () => { throw new Error("quota"); };
+  try {
+    saveShown("charts", [["q|adhoc|1", false]]);
+    saveShown("charts", [["q|adhoc|2", false]]);
+  } finally { ls.setItem = set; }
+  assert.equal(isHidden("charts", "q|adhoc|1"), true);
+  saveShown("charts", [["q|adhoc|3", false]]);
+  assert.deepEqual(stored("mcuscope.hidden").charts.filter((k) => k.startsWith("q|")),
+    ["q|adhoc|1", "q|adhoc|2", "q|adhoc|3"]);
+});
