@@ -466,8 +466,8 @@ class SerialPort:
 
         self.connected = False
         # Closed on request (POST /ports/{alias}/disconnect) and not retrying; the attachment
-        # stays so reconnect resumes it with the same parameters. Memory only: a restart
-        # attaches every configured port afresh.
+        # stays so reconnect resumes it with the same parameters. Memory only: `mcu daemon
+        # restart` carries it to the next daemon, a stop and start does not.
         self.held = False
         # Why the port is down (SPEC 3.4), null while connected. Loop-side only: the reader
         # thread passes its reason through _post like every other state change it observes.

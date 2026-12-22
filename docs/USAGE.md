@@ -71,6 +71,7 @@ It keeps retrying either way, so a board can be attached before it has power.
 
 A port attached from the shell stays until you detach it or the daemon stops.
 `mcu daemon restart` attaches it again; a stop and a start, or a crash, does not.
+That includes a port whose entry you removed from the config file: `mcu detach` it too.
 To have it reattach at every daemon start, pass `--save`, tick **Save to config** in the attach dialog, or add it to the [config file](CONFIGURATION.md#reattach-a-board-at-every-start).
 
 Device names can change when a board is replugged.

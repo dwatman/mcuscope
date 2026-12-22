@@ -3144,7 +3144,7 @@ def _start_daemon(
     start_id = secrets.token_hex(16)
     kwargs["env"] = {**os.environ, "MCUSCOPED_START_ID": start_id}
     if restore is not None and restore.held:
-        kwargs["env"]["MCUSCOPED_HELD_PORTS"] = ",".join(restore.held)
+        kwargs["env"]["MCUSCOPED_HELD_PORTS"] = json.dumps(restore.held)
     if s.token:
         # Via the environment, not argv: the token must not show in the process list.
         kwargs["env"]["MCUSCOPED_TOKEN"] = s.token
@@ -3269,7 +3269,7 @@ def _await_spawned(
     if s.json_out:
         res: dict[str, Any] = {"ok": True, "pid": pid, "ui_url": ui_url}
         if restore is not None:
-            res["ports"] = ports
+            res["ok"], res["ports"] = not restore.failed, ports
         if pid != proc.pid:
             res["launcher_pid"] = proc.pid
         out_json(res)
@@ -3810,8 +3810,8 @@ DAEMON CONTROL
   mcu daemon restart [start options] stop if running, then start on the same config and
                                      sim port unless overridden. Attached ports are attached
                                      again, one line each ("ports" in --json: alias, device,
-                                     result attached|released|config|new|failed); a released
-                                     one stays released; exit 1 if one could not be
+                                     result attached|released|config|renamed|new|failed); a
+                                     released one stays released; exit 1 if one could not be
   A daemon refusing with 401/403/429 is running: exit 1 naming it, no spawn. `start`
   knows its own daemon by the id it hands it (X-Mcuscope-Start-Id, on refusals too):
   one refusing is started, exit 0 with a note that it wants a token

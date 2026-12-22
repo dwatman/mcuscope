@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -440,10 +441,14 @@ def _start_id() -> str | None:
 
 
 def _held_ports() -> frozenset[str]:
-    """Aliases `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, comma separated,
-    which no alias can contain): a configured one is attached without opening its device."""
-    raw = os.environ.get("MCUSCOPED_HELD_PORTS", "")
-    return frozenset(alias for alias in raw.split(",") if alias)
+    """What `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, a JSON list of
+    aliases, devices and serial numbers): a configured port matching one is attached without
+    opening its device."""
+    try:
+        names = json.loads(os.environ.get("MCUSCOPED_HELD_PORTS", "[]"))
+    except ValueError:
+        return frozenset()
+    return frozenset(map(str, names)) if isinstance(names, list) else frozenset()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -491,8 +491,8 @@ def create_app(
     overrode it for this run (default: `config.server`, nothing overridden); see
     `_server_restart_required`.
 
-    `held_ports` names configured ports to attach without opening: those `mcu daemon restart`
-    found released (SPEC 3.4).
+    `held_ports` names configured ports to attach without opening, by alias, device or serial
+    number: those `mcu daemon restart` found released (SPEC 3.4).
 
     `start_id`, the id `mcu daemon start` handed this daemon, is echoed on every response.
     """
@@ -590,10 +590,12 @@ def create_app(
                 await store.start_session(auto_session_name(), auto=True)
             for pc in config.ports:
                 if pc.autoconnect:
+                    names = {pc.alias, pc.device, pc.serial_number,
+                             pc.device and os.path.realpath(pc.device)}
                     try:
                         await ports.attach(
                             pc.alias, pc.device, pc.baud, pc.serial_number,
-                            pc.identify, pc.eol, held=pc.alias in held_ports,
+                            pc.identify, pc.eol, held=not held_ports.isdisjoint(names),
                         )
                     except PortError as exc:
                         # One bad config entry must not abort startup: log it, record a

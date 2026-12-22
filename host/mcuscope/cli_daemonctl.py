@@ -510,7 +510,8 @@ class PortRestore:
 
     A runtime attachment lives in the daemon alone (SPEC 3.3), so a restart lost every port
     attached by hand and the run it was recording. The config's own autoconnect ports are left
-    to it: an edited entry is what a restart is there to apply.
+    to it: an edited entry is what a restart is there to apply. An entry that was removed reads
+    like a port attached by hand, so that one is attached again.
     """
 
     def __init__(self, s: Settings) -> None:
@@ -520,24 +521,31 @@ class PortRestore:
             err("warning: could not read which ports are attached, so none is attached again and "
                 "a released one the config names is opened; check 'mcu ports' after the restart")
         # Passed to the new daemon, which must not open these even once.
-        self.held = [str(pt["alias"]) for pt in self.ports if pt.get("held")]
-        self.failed = False
+        # By device too: the config may have given the port another alias since.
+        self.held = sorted({name for pt in self.ports if pt.get("held")
+                            for name in {str(pt["alias"])} | _device_names(pt)})
+        self.failed: list[dict[str, Any]] = []
 
     def run(self, s: Settings) -> list[dict[str, Any]]:
         """Attach what the new daemon at `s` lacks. One result per port: `result` is attached,
-        released (attached, not opened), config (the config attached it), new (the daemon
-        attached it and it was not attached before) or failed."""
+        released (attached, not opened), config (the config attached it), renamed (the config
+        attached its device under the alias `now_alias`), new (the daemon attached it and it was
+        not attached before) or failed."""
         listed = _listed_ports(s)
         now = {pt.get("alias"): pt for pt in listed or []}
         added = [alias for alias in now if alias not in {pt["alias"] for pt in self.ports}]
+        renamed: set[Any] = set()
         out = []
         while self.ports:
             old = self.ports[0]
             res: dict[str, Any] = {"alias": old["alias"], "device": _port_target(old)}
             new = now.get(old["alias"])
+            # The same device under an alias of the config's: attached beside it, two readers
+            # would take each other's bytes.
+            moved = next((a for a in added if _device_names(now[a]) & _device_names(old)), None)
             if listed is None:
                 # Attached blind, a port could override the config's own entry.
-                self.failed = True
+                self.failed.append(old)
                 res["result"], res["error"] = "failed", "the new daemon did not list its ports"
             elif new is not None:
                 res["result"] = "released" if new.get("held") else "config"
@@ -546,29 +554,35 @@ class PortRestore:
                 if _port_setup(new) != _port_setup(old):
                     res["device"], res["was"] = _port_target(new), _port_setup(old)
                     res["now"] = _port_setup(new)
+            elif moved is not None:
+                renamed.add(moved)
+                res["result"], res["now_alias"] = "renamed", moved
+                res["held"] = bool(now[moved].get("held"))
             else:
                 status, answer, _ = Client(s).probe_status(
                     "POST", "/ports", timeout=10.0, body=_attach_body(old))
                 if status == 200:
                     res["result"] = "released" if old.get("held") else "attached"
                 else:
-                    self.failed = True
+                    self.failed.append(old)
                     res["result"] = "failed"
                     why = answer.get("error") if isinstance(answer, dict) else None
                     res["error"] = str(why or "the daemon gave no usable answer")
             out.append(res)
             self.ports.pop(0)       # only now: report_unfinished names what is left
         out += [{"alias": alias, "device": _port_target(now[alias]), "result": "new"}
-                for alias in added]
+                for alias in added if alias not in renamed]
         return out
 
     def report_unfinished(self) -> None:
-        """Name the ports not dealt with, for a restart that failed or was interrupted: this
-        list exists nowhere else by then. Which are attached now depends on how far it got."""
-        if not self.ports:
+        """Name the ports not attached or not reached, for a restart that failed or was
+        interrupted: this list exists nowhere else by then. Which are attached now depends on
+        how far it got."""
+        left = self.failed + [pt for pt in self.ports if pt not in self.failed]
+        if not left:
             return
         err("attached before this restart; compare 'mcu ports', and attach what is missing with:")
-        for pt in self.ports:
+        for pt in left:
             err(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}"
                 + ("   (was released)" if pt.get("held") else ""))
 
@@ -589,6 +603,14 @@ def _listed_ports(s: Settings) -> list[dict[str, Any]] | None:
 def _port_target(pt: dict[str, Any]) -> str:
     serial = pt.get("serial_number")
     return f"--serial {serial}" if serial else str(pt.get("device"))
+
+
+def _device_names(pt: dict[str, Any]) -> set[str]:
+    """Every name a /ports entry gives its device, a link's target (a by-id path) included."""
+    device = pt.get("device")
+    names = (device, pt.get("resolved_device"), pt.get("serial_number"),
+             device and os.path.realpath(device))
+    return {str(name) for name in names if name}
 
 
 def _port_setup(pt: dict[str, Any]) -> str:
@@ -618,6 +640,8 @@ def port_restore_line(res: dict[str, Any]) -> str:
     said = {"attached": "attached again", "config": "attached from the config",
             "new": "attached by the new daemon; it was not attached before the restart",
             "released": f"still released ('mcu reconnect {res['alias']}' opens it)",
+            "renamed": f"the config attached it as {res.get('now_alias')}"
+                       + (", still released" if res.get("held") else ""),
             }[res["result"]]
     if "was" in res:
         said += f", as {res['now']} (was {res['was']})"

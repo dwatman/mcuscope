@@ -36,7 +36,7 @@ def test_every_kind_of_port_comes_back_as_it_was(stack: Stack) -> None:
     httpx.post(f"{url}/ports/lent/disconnect")
     before = _ports(url)
     restore = cli_daemonctl.PortRestore(_settings(url))
-    assert restore.held == ["lent"]
+    assert {"lent", "sim://l"} <= set(restore.held) and "plain" not in restore.held
     for alias in ("plain", "sn", "lent"):       # a new daemon, whose config attached `board`
         httpx.delete(f"{url}/ports/{alias}")
     results = restore.run(_settings(url))
@@ -82,11 +82,45 @@ def test_an_older_daemon_that_lists_no_identify_is_not_a_difference(monkeypatch)
     assert lines == ["b -> /dev/x: attached from the config"]
 
 
-def test_a_port_the_new_daemon_refuses_is_named(monkeypatch) -> None:
+@pytest.mark.parametrize(("old", "new"), [
+    ({}, {}),
+    ({"device": "/dev/by-id/x", "resolved_device": "/dev/x"}, {}),
+    ({"serial_number": "SN1"}, {"device": "/dev/y", "serial_number": "SN1"}),
+])
+def test_a_port_the_config_renamed_is_not_opened_twice(monkeypatch, old, new) -> None:
+    """Attached under both names, two readers took each other's bytes."""
+    restore, lines, seen = _canned_restore(
+        monkeypatch, [{**_OLD, **old, "held": True}], [{**_OLD, **new, "alias": "c", "held": True}])
+    assert len(lines) == 1 and lines[0].endswith(": the config attached it as c, still released")
+    assert {r.method for r in seen} == {"GET"} and not restore.failed
+
+
+def test_a_port_the_new_daemon_refuses_is_named(monkeypatch, capsys) -> None:
     restore, lines, _ = _canned_restore(
         monkeypatch, [_OLD], [], httpx.Response(400, json={"error": "too many ports"}))
     assert restore.failed
     assert lines == ["b -> /dev/x: NOT attached again: too many ports"]
+    restore.report_unfinished()
+    assert "  mcu attach /dev/x --baud 9600 --alias b\n" in capsys.readouterr().err
+
+
+def test_an_interrupted_restore_names_the_port_that_had_failed_too(monkeypatch, capsys) -> None:
+    recorder(monkeypatch, ports={"ports": [_OLD, {**_OLD, "alias": "d", "device": "/dev/z"}]})
+    restore = cli_daemonctl.PortRestore(_settings("http://127.0.0.1:1"))
+    answers = [(400, {"error": "no"}, {})]
+
+    def probe(self, *a, **kw):
+        if not answers:
+            raise KeyboardInterrupt
+        return answers.pop()
+
+    monkeypatch.setattr(cli_daemonctl.Client, "probe_status", probe)
+    monkeypatch.setattr(cli_daemonctl, "_listed_ports", lambda s: [])
+    with pytest.raises(KeyboardInterrupt):
+        restore.run(_settings("http://127.0.0.1:1"))
+    restore.report_unfinished()
+    said = capsys.readouterr().err
+    assert "--alias b\n" in said and "--alias d\n" in said
 
 
 def test_a_start_that_fails_names_the_ports_it_lost(monkeypatch, capsys) -> None:
@@ -144,10 +178,11 @@ def test_a_real_restart_keeps_runtime_and_released_ports(tmp_path, as_json) -> N
     port, gone = free_port(), f"socket://127.0.0.1:{free_port()}"
     url = f"http://127.0.0.1:{port}"
     cfg = tmp_path / "c.toml"
-    entry = '[[ports]]\nalias = "{}"\ndevice = "' + gone + '"\n'
+    lent = f"socket://127.0.0.1:{free_port()}"
+    entry = '[[ports]]\nalias = "{}"\ndevice = "{}"\n'
     cfg.write_text(f'[server]\nport = {port}\n[storage]\n'
                    f'db_path = "{(tmp_path / "c.db").as_posix()}"\n'
-                   + entry.format("conf") + entry.format("lent"),
+                   + entry.format("conf", gone) + entry.format("lent", lent),
                    encoding="utf-8", newline="\n")
 
     def mcu(*args: str) -> subprocess.CompletedProcess:
@@ -175,5 +210,29 @@ def test_a_real_restart_keeps_runtime_and_released_ports(tmp_path, as_json) -> N
             f"{url}/lines", params={"chan": "sys", "port": "lent", "order": "asc"}).json()["lines"]]
         last = rows.index(next(r for r in reversed(rows) if "attached, still" in r))
         assert not any("failed" in r for r in rows[last:]), "the released port was not opened"
+    finally:
+        run_mcu(None, "daemon", "stop", url=url, timeout=60)
+
+
+def test_a_released_port_renamed_in_the_config_is_not_opened(tmp_path) -> None:
+    port, gone = free_port(), f"socket://127.0.0.1:{free_port()}"
+    url, cfg = f"http://127.0.0.1:{port}", tmp_path / "c.toml"
+
+    def configure(alias: str) -> None:
+        cfg.write_text(f'[server]\nport = {port}\n[storage]\n'
+                       f'db_path = "{(tmp_path / "c.db").as_posix()}"\n'
+                       f'[[ports]]\nalias = "{alias}"\ndevice = "{gone}"\n',
+                       encoding="utf-8", newline="\n")
+
+    configure("old")
+    try:
+        assert run_mcu(None, "daemon", "start", "-c", str(cfg), url=url, timeout=60).returncode == 0
+        run_mcu(None, "release", "old", url=url, timeout=60)
+        configure("new")
+        r = run_mcu(None, "daemon", "restart", url=url, timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert f"  old -> {gone}: the config attached it as new, still released\n" in r.stdout
+        ports = _ports(url)
+        assert set(ports) == {"new"} and ports["new"]["held"]
     finally:
         run_mcu(None, "daemon", "stop", url=url, timeout=60)
