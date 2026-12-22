@@ -3617,7 +3617,9 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
        mcu wait --since-id N --match "app: ready" --timeout 10000 --json
      Exit 0: it booted, however fast; note the "id" in "line" as L. Best match a text only the
      new build prints, such as its version: the old firmware's lines after N count too.
-     Exit 2: it did not boot; go to the last command. Now watch for 5 s more:
+     Exit 2: the line was not seen; go to the last command. (A board whose own USB is the
+     serial port drops it at reset, so its first lines can be lost: try `mcu cmd ping`.)
+     After exit 0 watch for 5 s more:
        mcu assert --since-id N --forbid "PANIC|HardFault" --timeout 5000
        mcu assert --since-id L --forbid "app: ready" --allow-empty
        mcu cmd ping
