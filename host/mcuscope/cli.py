@@ -3610,13 +3610,19 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
        mcu release board
      only when the flasher uses this same UART. Then, just before flashing:
        mcu mark "flashing"
-     prints "marker N". Flash, and if you released the port:
+     prints "marker N". Flash (check the flasher's own exit code), and if you released the port:
        mcu reconnect board
      and reset the board once more, since nothing it printed before that was captured. Then:
-       mcu assert --since-id N --expect "app: ready" --forbid "PANIC|HardFault" \
---min-window 3000 --timeout 10000
-     Exit 0: it came up and nothing forbidden was seen for at least 3 s. A line already
-     printed since N counts, so a fast boot is not missed. Exit 1: read what it did say:
+       mcu wait --since-id N --match "app: ready" --timeout 10000
+     Exit 0: it booted, however fast. Best match a text only the new build prints, such as its
+     version: the old firmware's lines after N count too. Exit 2: it did not; go to the last
+     command. Now mark again (prints M), watch for 5 s more, and see whether it booted twice:
+       mcu mark "up"
+       mcu assert --since-id N --forbid "PANIC|HardFault" --timeout 5000
+       mcu assert --since-id M --forbid "app: ready" --allow-empty
+     Both exit 0: no fault since N, and no second boot (a reset loop fails the last one if it
+     comes round within the 5 s). The first one's note that the tick went back is the flash's
+     own reset. On any failure read what the board said:
        mcu lines --since-id N --no-data --limit 500
 
   2. "IT SOMETIMES CRASHES": what comes before each reset?
@@ -3627,22 +3633,30 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
      shows each reset or fault (">") with the 10 lines on both sides. "target reset" is the
      daemon's own row, written when the board's tick goes back; firmware that sends no
      ticks (!p, !ps, !can, !m @tick) gets none, so add its boot banner to the pattern.
-     What the plotted values did just before one of them, with its time in --from and --to:
-       mcu lines --session soak --from 14:02:10 --to 14:02:20 --no-data \
---names state,vbus --changes --deadband vbus=1 --limit 5000
+     What the plotted values did just before one of them, with its time in --from and --to
+     (today's; for another day 2026-09-01T14:02:10):
+       mcu lines --session soak --from 14:02:10 --to 14:02:20 --no-data --names state \
+--names vbus --changes --deadband vbus=1 --limit 5000
      One crash shows a candidate, not a cause: look for what precedes every reset and is
-     absent elsewhere. To check a fix, soak again; exit 0 means no reset was seen, which
-     proves something only for a board that sends ticks:
+     absent elsewhere. To check a fix, soak again; all three must hold:
+       mcu assert --session soak --forbid "PANIC|HardFault"
        mcu assert --session soak --chan sys --forbid "target reset" --allow-empty
+       mcu status
+     The first fails a fault, or a board that said nothing. The second passes any board that
+     sends no ticks: forbid its boot banner in the first instead. A port that status calls
+     "silent" (no byte for 10 s) or not connected has hung or gone, which neither assert sees.
 
   3. A NOISY BOARD: read it without the plot and CAN lines
        mcu lines --no-data
-     is everything but those. What they carry, one row per plot value and per CAN id:
+     is the newest 100 of the other lines (--limit N for more). What the hidden ones carry,
+     one row per plot value and per CAN id:
        mcu plot channels
        mcu can ids
      The text plus the values that matter, printed only when they change:
-       mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus \
+       mcu lines --last-ms 60000 --limit 5000 --no-data --names state --names vbus \
 --changes --deadband vbus=1
+     Here the plot and CAN lines count towards --limit: "results truncated" on stderr means
+     the 60 s were not all read, so raise it.
 
 WHAT IT IS
   mcuscoped owns the serial link to an MCU running the "monitor" firmware and logs
@@ -3694,6 +3708,8 @@ PITFALLS (read before writing your own commands)
     list marks it "(trimmed)"), so a stored window stays incomplete and only
     --allow-dropped judges it anyway. A retrospective
     assert with no --session or --last-ms judges the whole capture.
+  - PowerShell splits an unquoted a,b into two arguments: quote it (--names "state,vbat") or
+    repeat the option.
   - An option taking one value is refused when given twice (exit 1). Repeatable: --chan (on
     lines, tail, log export), --names, --deadband, --expect, --forbid and can dump --id.
   - `lines` returns the newest 100 by default and --limit (or -n) counts raw rows before

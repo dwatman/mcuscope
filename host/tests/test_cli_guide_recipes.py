@@ -16,11 +16,12 @@ import httpx
 import pytest
 
 from mcuscope import cli
-from tests.support import Stack
+from tests.support import Stack, on_loop
 from tests.test_cli import run_mcu
 
 READY = "vbat="            # the simulator's first line of text, 2 s after it starts
 RESET = "target reset?"
+BOOTED = "state: IDLE -> ARMED"      # once per boot, 6 s after it, then not for 36 s
 # Keyword to the example it stands for, where that is no identifier.
 EXAMPLES = {"ready": "app: ready", "id": "N", "start": "14:02:10", "end": "14:02:20"}
 
@@ -56,42 +57,71 @@ def demo(make_stack) -> Stack:
     return make_stack(["--demo"])
 
 
+def _say(stack: Stack, text: str) -> None:
+    """A line from the board that the simulator does not print itself."""
+    on_loop(stack, stack.app.state.store.add_line(
+        ts=time.time(), port="board", dir="rx", chan="debug", seq=None, raw=text))
+
+
+def _restart(stack: Stack) -> None:
+    """The board goes away and starts again from tick 0."""
+    stack.stop_sim()
+    assert stack.wait_connected(False)
+    stack.restart_sim()
+    assert stack.wait_connected(True)
+
+
+def _marker(out: str) -> str:
+    return re.fullmatch(r"marker (\d+)\n", out).group(1)
+
+
 def test_the_guide_opens_with_three_recipes() -> None:
     assert cli.AI_GUIDE.split("\n\n")[1].startswith("RECIPES")
-    assert [len(_recipe(n)) for n in (1, 2, 3)] == [5, 5, 4]
+    assert [len(_recipe(n)) for n in (1, 2, 3)] == [8, 7, 4]
 
 
 def test_after_flashing(demo: Stack) -> None:
-    release, mark, reconnect, verdict, read = _recipe(1)
+    release, mark, reconnect, booted, mark_up, no_fault, one_boot, read = _recipe(1)
     _run(demo, release)
-    n = re.fullmatch(r"marker (\d+)\n", _run(demo, mark)).group(1)
+    n = _marker(_run(demo, mark))
+    # Not up yet: the wait ends with the timeout code, not a pass.
+    _run(demo, booted.replace("--timeout 10000", "--timeout 200"), expect_rc=2, id=n, ready=BOOTED)
     _run(demo, reconnect)          # a new link is a freshly started simulator
-    _wait(demo, "--since-id", n, "--match", READY)
-    # The ready line is already stored: only --since-id can still see it.
-    out = _run(demo, verdict, id=n, ready=READY)
-    assert "PASS" in out and READY in out
+    _wait(demo, "--since-id", n, "--match", BOOTED)
+    # The line is already stored: only --since-id can still see it.
+    assert BOOTED in _run(demo, booted, id=n, ready=BOOTED)
+    m = _marker(_run(demo, mark_up))
+    began = time.monotonic()
+    assert "PASS" in _run(demo, no_fault, id=n)
+    assert time.monotonic() - began >= 5          # it watched, and did not just look back
+    assert "PASS" in _run(demo, one_boot, M=m, ready=BOOTED)
     out = _run(demo, read, id=n)
-    assert READY in out and "!ps" not in out and "!can" not in out
-    # The other half: firmware that never says it is ready.
-    short = verdict.replace("--timeout 10000", "--timeout 3000")
-    assert "FAIL" in _run(demo, short, expect_rc=1, id=n)
+    assert BOOTED in out and "!ps" not in out and "!can" not in out
+
+    # The failing side: a second boot, then each fault the recipe names.
+    _say(demo, BOOTED)
+    assert "FAILED" in _run(demo, one_boot, expect_rc=1, M=m, ready=BOOTED)
+    for fault in ("PANIC at 0x08001234", "HardFault"):
+        since = _marker(_run(demo, mark))
+        _say(demo, fault)
+        assert fault in _run(demo, no_fault, expect_rc=1, id=since)
 
 
 def test_it_sometimes_crashes(demo: Stack) -> None:
-    start, stop, context, before, verdict = _recipe(2)
+    start, stop, context, before, no_fault, no_reset, status = _recipe(2)
     _run(demo, start)
     _wait(demo, "--match", READY)
-    demo.stop_sim()                # the board goes away and starts again from tick 0
-    assert demo.wait_connected(False)
-    demo.restart_sim()
-    assert demo.wait_connected(True)
+    _say(demo, "PANIC at 0x08001234")
+    _say(demo, "HardFault")
+    _restart(demo)
     _wait(demo, "--match", READY)
     _run(demo, stop)
 
     out = _run(demo, context)
     hits = [line for line in out.splitlines() if line.startswith(">")]
-    assert len(hits) == 1 and RESET in hits[0], out
-    assert READY in out.split(hits[0])[0] and READY in out.split(hits[0])[1], out
+    assert len(hits) == 3 and "PANIC" in hits[0] and "HardFault" in hits[1], out
+    assert RESET in hits[2], out
+    assert READY in out.split(hits[0])[0] and READY in out.split(hits[2])[1], out
     assert "!ps" not in out and "!can" not in out
 
     at = datetime.datetime.fromtimestamp(_reset_ts(demo))
@@ -99,23 +129,43 @@ def test_it_sometimes_crashes(demo: Stack) -> None:
               "end": (at + datetime.timedelta(seconds=1)).isoformat(timespec="seconds")}
     out = _run(demo, before, vbus="tri", **window)
     assert "state=IDLE" in out and "tri=" in out and RESET in out, out
+    _assert_only_moves(out)
 
+    assert "PANIC" in _run(demo, no_fault, expect_rc=1)
     assert "FAILED  forbid 'target reset': port board: tick went back" in _run(
-        demo, verdict, expect_rc=1)
+        demo, no_reset, expect_rc=1)
     # With several boards the guide says to add -p: the reset row is the board's, not the daemon's.
-    assert "tick went back" in _run(demo, f"-p board {verdict}", expect_rc=1)
+    assert "tick went back" in _run(demo, f"-p board {no_reset}", expect_rc=1)
     assert RESET in _run(demo, f"-p board {context}")
-    # A soak with no reset passes the same command.
+
+    # The soak of a fixed board passes the same commands.
     _run(demo, start)
-    time.sleep(0.3)
+    _wait(demo, "--match", READY)
     _run(demo, stop)
-    assert "PASS" in _run(demo, verdict)
+    assert "PASS" in _run(demo, no_fault)
+    assert "PASS" in _run(demo, no_reset)
+    assert re.search(r"board .* connected", _run(demo, status))
+    # A board that said nothing is no pass.
+    demo.stop_sim()
+    assert demo.wait_connected(False)
+    _run(demo, start)
+    _run(demo, stop)
+    _run(demo, no_fault, expect_rc=1)
+    assert "disconnected" in _run(demo, status)
 
 
 def _reset_ts(stack: Stack) -> float:
     rows = httpx.get(f"{stack.base_url}/lines", params={"chan": "sys", "match": "target reset"},
                      timeout=10).json()["lines"]
     return rows[0]["ts"]
+
+
+def _assert_only_moves(out: str) -> None:
+    """--changes --deadband vbus=1: no sample within 1 V of the one printed before it."""
+    boots = re.split(re.escape(RESET), out)       # a restarted simulator starts its wave again
+    for part in boots:
+        samples = [float(v) for v in re.findall(r"tri=(-?[\d.]+)V", part)]
+        assert all(abs(a - b) > 0.99 for a, b in zip(samples, samples[1:], strict=False)), samples
 
 
 def test_a_noisy_board(demo: Stack) -> None:
@@ -127,10 +177,10 @@ def test_a_noisy_board(demo: Stack) -> None:
     assert re.search(r"^id=100 .*period=", _run(demo, ids), flags=re.M)
     out = _run(demo, quiet, vbus="tri")
     assert READY in out and "state=IDLE" in out and "!can" not in out
-    # Changes only: 20 samples a second for 2 s came down to a few moves of 1 V.
-    samples = [float(v) for v in re.findall(r"tri=(-?[\d.]+)V", out)]
-    assert 1 < len(samples) < 40
-    assert all(abs(a - b) > 0.99 for a, b in zip(samples, samples[1:], strict=False)), samples
+    assert out.count("tri=") > 1
+    _assert_only_moves(out)
+    # The note the guide says to look for when --limit was too small.
+    assert "results truncated" in _run(demo, quiet.replace("5000", "20"), vbus="tri")
 
 
 def test_text_is_much_smaller_than_json_for_reading_lines(demo: Stack) -> None:
