@@ -171,4 +171,8 @@ test("preferSession points the remembered range at a run, and null back at the o
   preferSession(null);
   assert.deepEqual(loadRange(), { mode: "clock", session: null, fromTs: 10, toTs: 20 },
     "a run starting must not drop a clock range");
+  preferSession(9);
+  saveRange({ mode: "clock", session: "9", fromTs: 10, toTs: 20 });
+  assert.deepEqual(loadRange(), { mode: "clock", session: null, fromTs: 10, toTs: 20 },
+    "a clock export must not store the preferred run under it");
 });

@@ -90,15 +90,25 @@ test("what another tab stored since is kept by the next write", () => {
   assert.deepEqual(stored("mcuscope.plotWindows").own, { "other|adhoc": 5, "p9|adhoc": 300 });
 });
 
-test("a write the browser refuses keeps this page's toggles, and the next one that works stores them", () => {
+test("a refused write keeps this page's toggles, and holds back that key alone until one works", () => {
   const ls = globalThis.localStorage, set = ls.setItem;
+  const mine = () => stored("mcuscope.hidden").charts;
   ls.setItem = () => { throw new Error("quota"); };
   try {
     saveShown("charts", [["q|adhoc|1", false]]);
     saveShown("charts", [["q|adhoc|2", false]]);
   } finally { ls.setItem = set; }
-  assert.equal(isHidden("charts", "q|adhoc|1"), true);
+  assert.deepEqual([isHidden("charts", "q|adhoc|1"), isHidden("charts", "q|adhoc|2")], [true, true]);
+
+  env.store.set("mcuscope.plotWindows", JSON.stringify({ group: 30, own: { "other|adhoc": 5 } }));
+  ingest("!p 1000 a=1", "p8");
+  charts.get("p8|adhoc").el.querySelectorAll("button").find((b) => b.dataset.secs === "300").emit("click", {});
+  assert.deepEqual(stored("mcuscope.plotWindows").own, { "other|adhoc": 5, "p8|adhoc": 300 },
+    "the windows were never refused, so another tab's still count");
+
   saveShown("charts", [["q|adhoc|3", false]]);
-  assert.deepEqual(stored("mcuscope.hidden").charts.filter((k) => k.startsWith("q|")),
-    ["q|adhoc|1", "q|adhoc|2", "q|adhoc|3"]);
+  assert.deepEqual(mine().filter((k) => k.startsWith("q|")), ["q|adhoc|1", "q|adhoc|2", "q|adhoc|3"]);
+  env.store.set("mcuscope.hidden", JSON.stringify({ charts: [...mine(), "tab2|adhoc|x"], lanes: [] }));
+  saveShown("charts", [["q|adhoc|4", false]]);
+  assert.ok(mine().includes("tab2|adhoc|x"), "a write that worked reads the other tab's again");
 });

@@ -1902,7 +1902,8 @@ Panels:
     - It is kept in localStorage, validated on read so a hand-edited value cannot export a span nobody picked.
     - Ending a named run from the status bar points it at that run, and starting one points it back at the open session, so Export never lands on the automatic session that follows a run.
       A run started by any other client counts too, once a status poll shows it.
-      The page alone holds this, until a reload or an Export of another choice.
+      The page alone holds this, until a reload or an Export of another choice; exporting that run stores the open session as the remembered range.
+      A remembered clock range that no Export has replaced since comes back when it ends.
       A capture reset drops it, and a remembered session with it, since its id then names another run.
     - A `reset range` control returns it to the default, which preselects the open session.
   - A paused panel's freeze watermark rides along as `id_to` in **every** mode, not just the shown window: the daemon intersects every bound it is given, so no range can export past what a frozen surface shows.

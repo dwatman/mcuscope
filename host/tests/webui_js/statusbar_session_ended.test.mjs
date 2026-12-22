@@ -27,7 +27,7 @@ globalThis.fetch = async (url, opt = {}) => {
 
 const { state } = await import(webuiUrl("state.js"));
 const { initStatusbar, refreshStatus } = await import(webuiUrl("statusbar.js"));
-const { loadRange, saveRange } = await import(webuiUrl("exportrange.js"));
+const { loadRange, saveRange, preferSession } = await import(webuiUrl("exportrange.js"));
 initStatusbar();
 env.byId("sessionDone").hidden = true;   // as index.html has it
 async function settle() { for (let i = 0; i < 8; i++) await tick(0); }
@@ -106,12 +106,20 @@ test("a run started by another client ends the offer, dismissed or not", async (
 });
 
 test("exporting the offered run does not hold Export to it once another run starts", async () => {
-  await endRun();
-  saveRange(loadRange());   // the dialog's Export, with what it preselected
-  assert.equal(loadRange().session, "3");
-  status = { ...status, session: { id: 6, name: "cli-run", auto: false } };
-  await refreshStatus();
-  assert.equal(loadRange().session, null);
+  // What an earlier Export stored must not come back either.
+  for (const older of [{ mode: "clock", session: null, fromTs: 1, toTs: 2 },
+                       { mode: "session", session: "2", fromTs: null, toTs: null }]) {
+    preferSession(null);
+    saveRange(older);
+    await endRun();
+    saveRange(loadRange());   // the dialog's Export, with what it preselected
+    assert.equal(loadRange().session, "3");
+    const stored = JSON.parse(env.store.get("mcuscope.exportRange"));
+    assert.deepEqual([stored.mode, stored.session], ["session", null], "a reload finds the open session");
+    status = { ...status, session: { id: 6, name: "cli-run", auto: false } };
+    await refreshStatus();
+    assert.deepEqual([loadRange().mode, loadRange().session], ["session", null]);
+  }
 });
 
 test("an Export of another choice, and a late poll naming an older run, are left alone", async () => {

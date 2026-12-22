@@ -35,9 +35,11 @@ export function loadRange() {
 }
 
 export function saveRange(range) {
-  // Exporting the preferred run as offered is no choice of another: it stays this page's.
-  if (preferred !== null && range.mode === "session" && String(range.session) === preferred) return;
-  preferred = null;
+  // Exporting the preferred run as offered is no choice of another: it stays preferred. Its id
+  // is stored as the open session under any mode, since only this page may hold it.
+  const offered = preferred !== null && String(range.session) === preferred;
+  if (offered) range = { ...range, session: null };
+  if (!offered || range.mode !== "session") preferred = null;
   try { localStorage.setItem(KEY, JSON.stringify(validate(range))); } catch { /* private mode */ }
 }
 
