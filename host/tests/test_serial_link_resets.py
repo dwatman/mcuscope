@@ -97,6 +97,36 @@ async def test_the_held_back_row_is_written_by_itself(port, monkeypatch) -> None
     await until(lambda: len(_resets(port)) == 2)
 
 
+class _SlowReader:
+    """A reader thread that takes a while to leave, as one blocked on a socket does."""
+
+    def join(self, _timeout: float) -> None:
+        time.sleep(0.3)
+
+    def is_alive(self) -> bool:
+        return False
+
+
+async def test_a_held_back_row_due_while_the_port_stops_is_written(port, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 0.1)
+    await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n!p 900 v=1\n!p 1 v=1\n")
+    port._thread = _SlowReader()
+    await port.stop("detach")
+    assert port._store.tick_resets(port="board") == port.resets == 2
+    assert port.resets_pending == 0
+
+
+async def test_a_reset_in_the_last_burst_of_a_stopping_port_is_written(port) -> None:
+    await _ingest(port, b"!p 900 v=1\n")
+    port._thread = _SlowReader()
+    port._consumer_task = asyncio.create_task(port._consume())
+    stopping = asyncio.create_task(port.stop("detach"))
+    await until(port._stop.is_set)
+    port._on_bytes(time.time(), b"!p 1 v=1\n")
+    await stopping
+    assert port._store.tick_resets(port="board") == port.resets == 1
+
+
 async def test_streams_with_buffered_samples_are_no_reset(port) -> None:
     """One stream live, one 200 ms behind it: every switch between them steps back."""
     await _ingest(port, b"!pd 0 a:u1\n!pd 1 b:u1\n")

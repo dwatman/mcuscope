@@ -1378,6 +1378,8 @@ class SerialPort:
 
     def _say_resets(self, stopping: bool = False) -> None:
         """One sys row for the resets counted since the last one, so the rows add up."""
+        if self._stop.is_set() and not stopping:
+            return      # _spawn_sys would refuse the row: stop() writes it
         if self._reset_timer is not None:
             self._reset_timer.cancel()
             self._reset_timer = None
