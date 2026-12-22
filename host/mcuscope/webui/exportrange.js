@@ -30,14 +30,17 @@ export function validate(o) {
 export function loadRange() {
   let range;
   try { range = validate(JSON.parse(localStorage.getItem(KEY))); } catch { range = defaultRange(); }
-  if (preferred !== null) { range.mode = "session"; range.session = preferred; }
+  if (preferred !== null) { range.mode = "session"; range.session = range.offered = preferred; }
   return range;
 }
 
 export function saveRange(range) {
   // Exporting the preferred run as offered is no choice of another: it stays preferred. Its id
-  // is stored as the open session under any mode, since only this page may hold it.
-  const offered = preferred !== null && String(range.session) === preferred;
+  // is stored as the open session under any mode, since only this page may hold it. `offered`
+  // is what loadRange preferred: an open dialog saves again after a refusal, or after another
+  // run has started, when `preferred` is gone.
+  const id = range.session == null ? null : String(range.session);
+  const offered = id !== null && (id === preferred || id === range.offered);
   if (offered) range = { ...range, session: null };
   if (!offered || range.mode !== "session") preferred = null;
   try { localStorage.setItem(KEY, JSON.stringify(validate(range))); } catch { /* private mode */ }

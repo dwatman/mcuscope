@@ -164,7 +164,7 @@ test("validate round-trips through storage twice without drifting", () => {
 test("preferSession points the remembered range at a run, and null back at the open one", () => {
   saveRange({ mode: "clock", session: "2", fromTs: 10, toTs: 20 });
   preferSession(9);
-  assert.deepEqual(loadRange(), { mode: "session", session: "9", fromTs: 10, toTs: 20 });
+  assert.deepEqual(loadRange(), { mode: "session", session: "9", offered: "9", fromTs: 10, toTs: 20 });
   assert.equal(JSON.parse(env.store.get(KEY)).session, "2",
     "not stored: the id would name another run in the next capture");
   saveRange({ mode: "clock", session: "9", fromTs: 10, toTs: 20 });
@@ -175,4 +175,21 @@ test("preferSession points the remembered range at a run, and null back at the o
   saveRange({ mode: "clock", session: "9", fromTs: 10, toTs: 20 });
   assert.deepEqual(loadRange(), { mode: "clock", session: null, fromTs: 10, toTs: 20 },
     "a clock export must not store the preferred run under it");
+});
+
+test("an open dialog's second save, or one after another run started, still stores no preferred id", () => {
+  const stored = () => JSON.parse(env.store.get(KEY));
+  preferSession(9);
+  const clock = { ...loadRange(), mode: "clock", fromTs: 10, toTs: 20 };
+  saveRange(clock);
+  saveRange(clock);   // the first was refused by the daemon
+  assert.deepEqual(stored(), { mode: "clock", session: null, fromTs: 10, toTs: 20 });
+
+  preferSession(9);
+  const open = loadRange();
+  preferSession(null);
+  saveRange(open);
+  assert.equal(stored().session, null);
+  saveRange({ ...open, session: "4" });
+  assert.equal(stored().session, "4", "another choice in that dialog is stored");
 });
