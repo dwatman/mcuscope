@@ -162,7 +162,7 @@ const BUFFER_SLACK = 512;  // overshoot tolerated before trimming (see pushBuffe
 // adhocTick, can.js: canTick), since this module is the dependency-graph leaf and cannot
 // import them. Each returns the tick of a line its decoder accepts, else null; until a
 // module loads, its lines carry no tick, which is the safe answer.
-export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, reportError: () => {},
+export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment: () => {}, reportError: () => {},
                        plotSampleTick: () => null, adhocTick: () => null, canTick: () => null };
 
 // Text from outside the page (a session name, a device string) as the chrome shows it. Every

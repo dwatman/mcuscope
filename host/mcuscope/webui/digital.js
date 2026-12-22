@@ -3,7 +3,7 @@ import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg
 import { buildWindowButtons, colorFor, exitZoom, isHidden, leaveZoom, openColorPicker, panelWindow,
          rgbToHex, saveColor, saveShown, soloShow } from "./chrome.js";
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
-         fmtTime, hostEpochAt, hostTsAt, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
+         fmtTime, hostBetween, hostEpochAt, hostTsAt, onPlainClick, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
          windowFor, zoomFor,
          TIME_AXIS_LABELS } from "./timewindow.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
@@ -502,13 +502,11 @@ function laneMarkerLines(port, win) {
                                                 state.timeMode, clocks), win);
 }
 
-// The host time `port`'s lanes put at drawn tick `t`, interpolated. Called only with a
-// trimmed index whose oldest sample is after `t`, so one always lies above it; with none below,
-// nothing earlier is drawn, and that sample's time is the edge.
+// The host time `port`'s lanes put at drawn tick `t`, for an export's edge. With no sample before
+// it nothing earlier is drawn, and the first one's time is the edge.
 function hostAtTick(port, t) {
-  const { below, above } = laneNeighbours(port, t, true);
-  if (!below || above[0] === below[0]) return above[1];
-  return below[1] + (above[1] - below[1]) * (t - below[0]) / (above[0] - below[0]);
+  const near = laneNeighbours(port, t, true);
+  return near.below ? hostBetween(near, t) : near.above[1];
 }
 
 // Export the shown digital lanes. Digital channels can span several streams, so only the long
@@ -783,6 +781,7 @@ function initDigitalCursorSync() {
   // the charts, so it must be dismissable here. One exit (chrome.js), so the zoom chips go too.
   wrap.addEventListener("dblclick", () => { if (getZoom()) exitZoom(); });
   wrap.addEventListener("mouseenter", () => { chartHoverX = null; });
+  onPlainClick(wrap, onDigitalClick);
   wrap.addEventListener("mousemove", onDigitalHover);
   wrap.addEventListener("mouseleave", onDigitalLeave);
 }
@@ -895,16 +894,34 @@ function onDigitalHover(e) {
   scheduleCursorFrame();
 }
 
-function digitalHoverAt(clientX) {
+// The drawn time at viewport x `clientX`: null over the gutter, undefined with nothing drawn.
+function laneTimeAt(clientX) {
   const ref = [...digitalLanes.values()].find((l) => l.canvas && l.canvas.clientWidth > 0);
-  if (!ref) return;
+  if (!ref) return undefined;
   const rect = ref.canvas.getBoundingClientRect();
   const px = clientX - rect.left;
-  if (px < 0 || px > rect.width || rect.width <= 0) { onDigitalLeave(); return; }   // over the gutter
-  const winSec = currentWindowSec();
+  if (px < 0 || px > rect.width || rect.width <= 0) return null;
   const xmax = digitalRightEdge();
-  if (xmax === null) return;
-  const tval = laneWindow(winSec, xmax, rect.width).fromPx(px);
+  return xmax === null ? undefined : laneWindow(currentWindowSec(), xmax, rect.width).fromPx(px);
+}
+
+// A click on the lanes takes the paused panes to that time. Under the tick base the clicked lane's
+// port says which host time a tick is.
+function onDigitalClick(e) {
+  const x = laneTimeAt(e.clientX);
+  if (x == null) return;
+  const lanes = [...digitalLanes.values()];
+  const lane = lanes.find((l) => l.rowEl.contains(e.target)) || lanes[0];
+  const host = state.timeMode === "tick" ? hostBetween(laneNeighbours(lane.port, x, true), x) : x;
+  if (host === null) return;
+  const { clocks } = (digitalPaused && digitalFrozenMarkers) || { clocks: { hostClock } };
+  hooks.goToMoment(hostTsAt(clocks.hostClock, host));
+}
+
+function digitalHoverAt(clientX) {
+  const tval = laneTimeAt(clientX);
+  if (tval === null) { onDigitalLeave(); return; }
+  if (tval === undefined) return;
   digitalCursorX = tval;
   setDigitalCursorAt(tval);
   paintDigitalTag(tval);

@@ -442,6 +442,29 @@ export function hostTsAt(clock, x) {
   return x - (e ? e.offset : 0);
 }
 
+// The drawn host time at drawn tick `t`, from the [tick, host] samples either side of it: between
+// them by proportion, past the only one by the ms from it. Null with neither.
+export function hostBetween({ below, above }, t) {
+  if (below && above && above[0] > below[0]) {
+    return below[1] + (above[1] - below[1]) * (t - below[0]) / (above[0] - below[0]);
+  }
+  const s = below || above;
+  return s ? s[1] + (t - s[0]) / 1000 : null;
+}
+
+// How far a press may move, in px, and still be a click: past it, it is a drag (a zoom).
+const CLICK_PX = 3;
+
+// Call `fn(event)` for a click on `el` that was not a drag.
+export function onPlainClick(el, fn) {
+  let downX = null;
+  el.addEventListener("mousedown", (e) => { downX = e.clientX; });
+  el.addEventListener("click", (e) => {
+    if (downX !== null && Math.abs(e.clientX - downX) < CLICK_PX) fn(e);
+    downX = null;
+  });
+}
+
 // The anchor `row` is estimated from and the host gap to it in ms, or null.
 function anchorFor(anchors, row) {
   if (!row || typeof row.id !== "number" || !Number.isFinite(row.ts)) return null;

@@ -1,7 +1,7 @@
 import { $, api, hooks, state, buffer, portColor, lineTick, noteRowTick,
          tickAnchors, userText } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
-         historyFloor, planHistoryPage, planNewerPage, parseMoment, momentText, narrowGap, emptyPaneText,
+         historyFloor, planHistoryPage, planNewerPage, parseMoment, momentText, nearestRow, narrowGap, emptyPaneText,
          paneHint, offersOlder, offersNewer, tsColumnWidth, paneCfgFromStorage,
          regexDialectIssue, asciiSpaces, gapTitle, isDataRow, hiddenDataText, DATA_TITLE, matchesRaw,
          withoutSgr, sgrRuns, textPieces, lineLevel, hostTime, copyLine } from "./pane.js";
@@ -424,7 +424,7 @@ function setAutoscroll(pane, on) {
   if (!on && !pane.autoscroll) { if (pane.seek) pane.seek.stash.live = false; return; }
   // Resume-all and the end of a zoom reach panes already live, whose frozenId is an old pause's.
   if (on && pane.autoscroll) { freezeChanged(); return; }
-  if (on) leaveSeek(pane);   // back to the pane's own rows, which the resume adds to
+  if (on) { leaveSeek(pane); pane.markId = null; }   // back to the pane's own rows, which the resume adds to
   pane.autoscroll = on;
   pane.pending = 0;
   pane.pill.textContent = on ? "live" : "paused";
@@ -890,7 +890,7 @@ function freezeUpTo(pane, at) {
   updateJump(pane);
 }
 
-const PAGING = ["historyDone", "historySpent", "historyLoaded", "historyNext", "historyMiss"];
+const PAGING = ["historyDone", "historySpent", "historyLoaded", "historyNext", "historyMiss", "markId"];
 
 function stashView(pane, live) {
   const { port, channels, data, regexSrc } = pane;
@@ -1086,6 +1086,17 @@ async function goTo(input) {
   const landed = (await Promise.all(panes.map((p) => seekPane(p, { ...at })))).find(Boolean);
   // The date and time landed on, since a pane shows no date and the nearest line can be days off.
   if (landed && input.value === typed) input.value = momentText(landed.ts);
+}
+
+// A click on a chart or a lane at host time `ts`: every paused pane to its line nearest there, from
+// the rows it has or, where they do not reach, from the capture. A live pane follows its tail.
+function showMoment(ts) {
+  return Promise.all(panes.filter((p) => !p.autoscroll).map((pane) => {
+    const at = nearestRow(pane, ts, state.maxId);
+    if (at < 0) return seekPane(pane, { ts });
+    markRow(pane, at);
+    return pane.rows[at];
+  }));
 }
 
 // "Show around this" is one button per pane, put into the line under the pointer, so that it stays
@@ -1614,5 +1625,5 @@ export function focusFilter() {
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
          panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
-         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo,
+         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

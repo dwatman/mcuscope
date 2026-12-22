@@ -99,6 +99,7 @@ Everything can be driven from the browser at `http://127.0.0.1:8558/ui/`.
   - A command box sends monitor commands or raw lines, and a marker box drops an annotation.
 - **CAN**: a table with one row per id showing the latest frame, its period and its age, grouped by port and bus. It exports to CSV.
 - **Plots**: realtime charts for plot channels, and a digital/enum panel for bit traces and state bands.
+  - Click a chart or a lane to take every paused pane to that time; drag to zoom.
   - Both share one time axis and cursor. Each chart exports to CSV.
   - Markers draw as vertical lines across both; hover one for its text. A dashed line is an estimated position.
 - **Time and view controls**: the **host / tick / rel / delta** switch sets the timestamp base for panes and plots, and **CAN / Plots / Both** picks what the right side shows.

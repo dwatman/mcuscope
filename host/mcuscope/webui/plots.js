@@ -6,7 +6,7 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
-         estimateTickX, continueHost, hostEpochAt, hostX, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
+         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
 import { digitalIngest, digitalLanes, laneKey, setDigitalCursorAt, refreshDigitalReadouts,
@@ -1167,9 +1167,20 @@ function buildUplot(chart) {
       e?.stopPropagation?.();
       if (getZoom()) exitZoom();
     }, true);
+    onPlainClick(chart.canvasEl, (e) => {
+      const u = chart.uplot, left = u && e.clientX - u.over.getBoundingClientRect().left;
+      if (u && left >= 0 && left <= u.over.clientWidth) clickChart(chart, u.posToVal(left, "x"));
+    });
   }
   chart.theme = root.getAttribute("data-theme") || "";
   paintChanValues(chart);
+}
+
+// A click at drawn x takes the paused panes to that time (terminal.js showMoment).
+function clickChart(chart, x) {
+  const src = chartDrawData(chart);
+  const host = state.timeMode === "tick" ? hostBetween(sampleNeighbours(src.xsTick, src.xsHost)(x), x) : x;
+  if (Number.isFinite(host)) hooks.goToMoment(hostTsAt(src.clocks ? src.clocks.hostClock : hostClock, host));
 }
 
 // The soloed y axis's unit label runs along the 150 px minimum chart height in a 10 px monospace face,
@@ -1630,7 +1641,7 @@ export { parsePlotDef, parsePlotAdhoc, decodePlotSample };
 
 export { charts, plotIngest, plotSeed, chartMarkerLines, breakCharts, resizePlots, scheduleResizeRedraw, onResizeRedraw,
          setChartPaused, redrawPlots, chartDrawData, currentData, onSelect, clearZoom,
-         exportChart, paneMouseMove, paneMouseLeave, applyHoverCursor, initPlots, renameChart,
+         exportChart, clickChart, paneMouseMove, paneMouseLeave, applyHoverCursor, initPlots, renameChart,
          paintChanValues };
 // The solo decision is chrome.js's (the digital lane gutter needs it too, and digital.js must
 // not import this module); re-exported here because the analog legend is its other caller.

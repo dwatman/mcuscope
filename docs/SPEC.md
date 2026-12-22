@@ -2154,7 +2154,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
   - The chart x axis and the lane ruler tick on the same clock-friendly steps (whole seconds, 10 s, 1 min and so on, or 1-2-5 below a second), aligned to the displayed zero.
     Labels too wide for that spacing (a long MCU tick) take fewer ticks, and a label that would overlap its neighbour or run off the edge is left out.
   - The Plots head carries a short gesture hint while any chart or lane exists.
-    - The hint: drag zooms, double-click resets, with terminal-line hover in its title.
+    - The hint: drag zooms, click finds the moment in the log, with the way out of a zoom and terminal-line hover in its title.
     - The head also carries a `↓ N below` control naming and scrolling to widgets under the visible part of the section.
   - With no chart or lane the section says in one line that the board prints `!p` or `!pd` / `!ps` lines.
     - Its tooltip gives both grammars with examples and names `firmware/monitor/INTEGRATION.md` and section 2.5.
@@ -2180,6 +2180,8 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - The CAN table continues the same way: a row more than 10 s behind the newest stamp it holds, or a `/status` `now` more than 10 s behind its clock, moves every row it holds back by the step, so ages, periods and the least-recently-seen eviction carry across it.
   The plot cursor is linked across all charts (shared x) and can also be driven by hovering a line in the terminal, which places every chart's cursor at the sample nearest that line's time.
   A line from before a chart's first sample, or past its last, draws no cursor there.
+  A click on a chart or a lane (a press that moves less than 3 px; more is a zoom) works the other way: every **paused** pane scrolls to its line nearest that time, under its own filters, and highlights it.
+  Where the pane's loaded lines do not reach that time it jumps there (9.1). A live pane keeps following its tail.
   A pointer over a chart or the lanes keeps its place at such a time, and the chips read `--`.
 - **Digital / enum panel**: enum and packed-bit channels (2.5) do not belong on an auto-ranged y axis.
   - They render as logic-analyser lanes below the charts, in the same scroller and on the same time base.

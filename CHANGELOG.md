@@ -37,6 +37,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: ending a named session offers its bundle for download, and the export dialog preselects that session instead of the automatic one that follows it.
 - Web UI: the export dialog says which of the pane's filters apply.
 - Web UI: `show around` on a line of a filtered pane shows the lines around it, unfiltered, and the toolbar's `go to` box takes every pane to a time or a line id. Both page older and newer from there, and `back` returns to the view before.
+- Web UI: a click on a chart or a digital lane takes every paused pane to that time.
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
 ### Fixed
