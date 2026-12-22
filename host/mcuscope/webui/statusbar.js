@@ -350,6 +350,7 @@ let portsSig = null;
 // counter that moves on every poll, so it must stay OUT of portsSig or the chips would be
 // rebuilt - and focus dropped - every 5 s.
 let rateCells = new Map();
+let quietCells = new Map();   // the same for what a port with no new lines is doing
 let prevRx = null;      // alias -> lines_rx at the previous poll
 let prevRxAt = 0;       // Date.now() of that poll
 
@@ -363,12 +364,55 @@ export function portRate(prev, rx, dtSeconds) {
   return Math.round((rx - prev) / dtSeconds);
 }
 
+// What a port that shows no new lines is doing: { text, why, bad }, or null while lines arrive.
+// The CLI's quiet_text (cli_output.py) says the same.
+const QUIET_AFTER_S = 10;
+const PENDING_CHARS = 24;   // of a prompt, on the chip; the hover has the rest
+export function portQuiet(pt) {
+  if (!pt.connected || pt.rx_idle_s === undefined) return null;   // an older daemon does not say
+  const said = [];
+  let why = "", bad = false;
+  const pend = pt.rx_pending;
+  if (pend) {
+    const n = `${pend.bytes} byte${pend.bytes === 1 ? "" : "s"} received with no line ending`;
+    if (pend.text) {
+      const cut = pend.text.length > PENDING_CHARS ? pend.text.slice(0, PENDING_CHARS) + "..." : pend.text;
+      said.push(`pending: ${userText(cut)}`);
+      why = `${n}: ${userText(pend.text)}`;
+    } else {
+      said.push(`${pend.bytes} B, no line ending`);
+      why = `${n} (wrong baud rate?)`;
+      bad = true;
+    }
+  }
+  if (pt.rx_idle_s === null) said.push("nothing received");
+  else if (pt.rx_idle_s >= QUIET_AFTER_S) said.push(`silent ${fmtAge(pt.rx_idle_s)}`);
+  if (!said.length) return null;
+  return { text: said.join(", "), why: why || "No bytes from the board; a line shows as soon as one arrives", bad };
+}
+
+// One coarse unit, as the CLI's fmt_age: 12s, 5m, 3h, 2d.
+function fmtAge(sec) {
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60]]) {
+    if (sec >= size) return `${Math.floor(sec / size)}${unit}`;
+  }
+  return `${Math.floor(sec)}s`;
+}
+
 function renderPortRates(ports) {
   const now = Date.now();
   const dt = (now - prevRxAt) / 1000;
   const next = new Map();
   for (const pt of ports) {
     next.set(pt.alias, pt.lines_rx);
+    const quiet = quietCells.get(pt.alias);
+    if (quiet) {
+      const q = portQuiet(pt);
+      quiet.hidden = !q;
+      quiet.textContent = q ? q.text : "";
+      quiet.title = q ? q.why : "";
+      quiet.className = "meta quiet" + (q && q.bad ? " drop" : "");
+    }
     const cell = rateCells.get(pt.alias);
     if (!cell) continue;
     const r = prevRx ? portRate(prevRx.get(pt.alias), pt.lines_rx, dt) : null;
@@ -407,12 +451,15 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
     ports.map((p) => [p.alias, p.device, p.resolved_device, p.description, p.baud,
                       !!p.connected, !!p.held, p.disconnect_reason || "", p.disconnect_detail || "",
                       p.rx_dropped || 0, p.write_failures || 0,
-                      p.last_write_error || "", p.target || ""])]);
+                      p.last_write_error || "", p.target || "",
+                      // Not shown: what a click on the alias fills the dialog with.
+                      p.serial_number || "", p.eol || "", p.identify !== false])]);
   if (sig === portsSig) return;
   portsSig = sig;
   const host = $("ports");
   host.textContent = "";
   rateCells = new Map();
+  quietCells = new Map();
   if (known && !ports.length) {
     const none = document.createElement("span");
     none.className = "none";
@@ -424,7 +471,7 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
     chip.className = "chip" + (pt.connected ? "" : " disc");
     // Alias and the short port name it landed on (/dev/ttyACM0, COM7): a by-id path is 70+
     // characters and pushed the header buttons onto a second line. The description, the
-    // requested device string when it differs, and the baud ride along as the hover: a CSS
+    // requested device string when it differs ride along as the hover: a CSS
     // tooltip (.chip[data-tip]::after), because the browser wraps a native title at its own
     // width and broke the by-id path mid-name.
     // A disconnected port's reason rides along too: the chip's grey dot says it is down,
@@ -433,7 +480,7 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
     chip.dataset.tip = (port
       ? [pt.description && userText(pt.description), pt.device !== port ? userText(pt.device) : null]
       : [`waiting for ${userText(pt.device)}`])
-      .concat(`@${pt.baud}`, pt.connected ? null
+      .concat(pt.connected ? null
         : (DISCONNECT_WHY[pt.disconnect_reason] || pt.disconnect_reason))
       // The OS's own words for a failed open; the other reasons say it all themselves.
       .concat(!pt.connected && pt.disconnect_reason === "open_failed" && pt.disconnect_detail
@@ -443,6 +490,7 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
       // Silent when it has not answered - most ports never do, and the chip's missing target
       // span already says it.
       .concat(pt.target ? `monitor reports: ${pt.target}` : null)
+      .concat("click the name to change this port's settings")
       .filter(Boolean).join("\n");
 
     // The dot is the connect switch: green -> click to close the port and stop retrying
@@ -458,9 +506,12 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
     dot.addEventListener("click", () => (pt.held ? reconnectPort(pt.alias) : holdPort(pt.alias)));
     chip.appendChild(dot);
 
-    const alias = document.createElement("span");
+    // No title: the hover card stays up over it and says what a click does.
+    const alias = document.createElement("button");
     alias.className = "alias";
     alias.textContent = pt.alias;
+    alias.setAttribute("aria-label", `Change ${pt.alias}'s settings`);
+    alias.addEventListener("click", () => openAttach(pt));
     chip.appendChild(alias);
 
     if (port) {
@@ -469,6 +520,12 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
       meta.textContent = userText(port);
       chip.appendChild(meta);
     }
+
+    // A wrong baud rate is the commonest first mistake, so it is on the chip, not the hover.
+    const baud = document.createElement("span");
+    baud.className = "meta baud";
+    baud.textContent = `@${pt.baud}`;
+    chip.appendChild(baud);
 
     if (!pt.connected) {
       const why = document.createElement("span");
@@ -496,6 +553,12 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
     rate.title = `Lines received on ${pt.alias} since the previous status poll`;
     rateCells.set(pt.alias, rate);
     chip.appendChild(rate);
+
+    const quiet = document.createElement("span");   // renderPortRates fills it too
+    quiet.className = "meta quiet";
+    quiet.hidden = true;
+    quietCells.set(pt.alias, quiet);
+    chip.appendChild(quiet);
 
     // Lines shed because storage could not keep up: the capture has holes, so say so
     // rather than leaving the gap to be discovered by reading the log.
@@ -668,24 +731,74 @@ async function detachPort(alias) {
 const dlg = $("attachDlg");
 
 let attachGen = 0;   // per dialog open: an attach sent from an earlier opening writes nothing here
-async function openAttach() {
-  attachGen++;
+// The port being changed: { pt, saved, before }, null while attaching a new one. `saved` says the
+// config file attaches it at start; `before` is the request that would change nothing.
+let editing = null;
+const DEFAULT_BAUD = 115200;
+
+// `pt` is a /status port to change, opened from its chip. Applying attaches it again under the
+// same alias, which is how the daemon takes a new baud rate (SPEC 3.4).
+async function openAttach(pt = null) {
+  const gen = ++attachGen;
+  editing = pt ? { pt, saved: false, before: null } : null;
+  $("attachTitle").textContent = pt ? `Port ${pt.alias}` : "Attach serial port";
+  $("dlgAttach").textContent = pt ? "Apply" : "Attach";
+  $("aliasInput").disabled = !!pt;   // another alias would be a second port on this device
+  $("attachIdentify").checked = !pt || pt.identify !== false;
   $("dlgErr").textContent = "";
-  $("aliasInput").value = "";
-  $("attachSerial").value = "";
-  $("attachEol").value = DEFAULT_EOL;
+  $("aliasInput").value = pt ? pt.alias : "";
+  $("attachSerial").value = (pt && pt.serial_number) || "";
+  $("attachEol").value = (pt && pt.eol) || DEFAULT_EOL;
   $("saveToConfig").checked = false;
   $("bindById").checked = false;
-  aliasTyped = false;
+  aliasTyped = !!pt;
+  pickBaud(pt ? pt.baud : DEFAULT_BAUD);
+  $("devCustom").value = "";
   syncBaudCustom();
   // Open from the click and fill when /devices answers: opened after the await (up to
   // STATUS_TIMEOUT_MS), the dialog took focus from wherever the user had gone meanwhile.
   if (!dlg.hasAttribute("open")) showDlg(dlg);
   devicesLoading = true;
   $("dlgAttach").disabled = true;
-  if (!(await populateDevices())) return;   // a later click's fill owns the dialog
+  const [filled, saved] = await Promise.all([populateDevices(), pt && savedAutoconnect(pt.alias)]);
+  if (!filled || gen !== attachGen) return;   // a later click's fill owns the dialog
+  if (pt) {
+    pickDevice(pt);
+    editing.saved = $("saveToConfig").checked = saved;
+    editing.before = JSON.stringify(attachBody());
+  }
   devicesLoading = false;
   $("dlgAttach").disabled = false;
+}
+
+// Whether the config file attaches `alias` when the daemon starts. A failed read says no, and
+// then only a tick writes the file.
+async function savedAutoconnect(alias) {
+  try {
+    const cfg = await api("GET", "/config", undefined, AbortSignal.timeout(STATUS_TIMEOUT_MS));
+    return (cfg.ports || []).some((p) => p.alias === alias && p.autoconnect);
+  } catch (e) {
+    return false;
+  }
+}
+
+function pickBaud(baud) {
+  const listed = [...$("baudSel").options].some((o) => o.value === String(baud));
+  $("baudSel").value = listed ? String(baud) : "custom";
+  $("baudCustom").value = listed ? "" : String(baud);
+}
+
+// The device `pt` was attached with. A by-id path is the listed device with the bind box
+// ticked; a serial number leaves the device to the daemon, so the port it landed on is shown.
+function pickDevice(pt) {
+  const want = pt.serial_number ? pt.resolved_device || "" : pt.device;
+  const byId = devices.find((d) => d.by_id && d.by_id === want);
+  $("bindById").checked = !!byId;
+  const value = byId ? byId.device : want;
+  const listed = [...$("devSel").options].some((o) => o.value === value && value !== "custom");
+  $("devSel").value = listed ? value : "custom";
+  $("devCustom").value = listed ? "" : want;
+  syncDevCustom();
 }
 
 function closeAttach() {
@@ -783,34 +896,42 @@ function chosenBaud() {
   return v === "custom" ? intField($("baudCustom").value) : intField(v);
 }
 
+// The POST /ports body for what the dialog shows. eol and identify always (PortAttach would
+// default them behind the dialog's back); serial_number only when filled, since "" is not "no
+// serial number" to the daemon.
+function attachBody() {
+  const body = { alias: $("aliasInput").value.trim(), device: chosenDevice(), baud: chosenBaud(),
+                 eol: $("attachEol").value, identify: $("attachIdentify").checked };
+  const serialNumber = $("attachSerial").value.trim();
+  if (serialNumber) body.serial_number = serialNumber;
+  if (!body.device) delete body.device;
+  return body;
+}
+
 async function submitAttach() {
   if ($("dlgAttach").disabled || devicesLoading) return;   // one attach in flight, or no list yet
-  const device = chosenDevice();
-  const baud = chosenBaud();
-  const alias = $("aliasInput").value.trim();
+  const body = attachBody();
+  const { alias, device, baud, eol, identify, serial_number: serialNumber } = body;
   if (!alias) { $("dlgErr").textContent = "Alias is required"; return; }
-  if (!device) { $("dlgErr").textContent = "Device is required"; return; }
+  if (!device && !serialNumber) { $("dlgErr").textContent = "Device is required"; return; }
   // Both bounds, mirroring PortAttach.baud (gt=0, le=MAX_BAUD).
   if (!Number.isFinite(baud) || baud <= 0 || baud > MAX_BAUD) {
     $("dlgErr").textContent = `Baud must be 1-${MAX_BAUD}`; return;
   }
-  // eol always (PortAttach defaults it to lf, so a CRLF board attached here otherwise lands
-  // on lf with Settings the only way back); serial_number only when filled, since "" is not
-  // "no serial number" to the daemon.
-  const eol = $("attachEol").value;
-  const serialNumber = $("attachSerial").value.trim();
-  const body = { alias, device, baud, eol };
-  if (serialNumber) body.serial_number = serialNumber;
   // Read now: a dialog reopened while the attach is out resets the box.
-  const saveToConfig = $("saveToConfig").checked;
+  const auto = $("saveToConfig").checked;
+  const save = auto || !!(editing && editing.saved);   // unticking it is a change to write too
+  // Attaching again closes the port and opens it, so not for a tick in the other box alone.
+  const unchanged = !!editing && JSON.stringify(body) === editing.before;
+  if (editing && editing.pt.held) body.held = true;    // released: not opened under a flasher
   const gen = attachGen;
   const btn = $("dlgAttach");
   btn.disabled = true;
   try {
-    await api("POST", "/ports", body);
+    if (!unchanged) await api("POST", "/ports", body);
     // best-effort, see settings.js; the same values the attach used, or the saved port comes
     // back on the next daemon start with a different eol from the one just chosen.
-    if (saveToConfig) saveAttachedPortToConfig(alias, device, baud, eol, serialNumber);
+    if (save) saveAttachedPortToConfig(alias, device, baud, eol, serialNumber, identify, auto);
     if (gen === attachGen) closeAttach();
     refreshStatus(true);   // after an action: not a poll that predates it
   } catch (e) {
@@ -831,7 +952,7 @@ $("sessionBtn").addEventListener("click", toggleSession);
 $("reloadBadge").addEventListener("click", () => location.reload());
 $("actionErrDismiss").addEventListener("click", () => setActionError(""));
 fillEolOptions($("attachEol"));
-$("attachBtn").addEventListener("click", openAttach);
+$("attachBtn").addEventListener("click", () => openAttach());
 $("dlgCancel").addEventListener("click", closeAttach);
 $("dlgClose").addEventListener("click", closeAttach);
 $("dlgAttach").addEventListener("click", submitAttach);

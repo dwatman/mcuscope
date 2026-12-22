@@ -180,8 +180,12 @@
       <span class="hint" id="aliasHint">its name here and in the CLI (mcu -p &lt;alias&gt;)</span>
     </div>
     <div class="field checkbox-field">
-      <label><input type="checkbox" id="saveToConfig" aria-describedby="saveHint"> Save to config</label>
-      <span class="hint" id="saveHint">also adds it to Settings &gt; Ports</span>
+      <label><input type="checkbox" id="attachIdentify" checked aria-describedby="identifyHint"> Identify the board (sends "ping")</label>
+      <span class="hint" id="identifyHint">on every connect; untick it for firmware without the MCUscope monitor</span>
+    </div>
+    <div class="field checkbox-field">
+      <label><input type="checkbox" id="saveToConfig" aria-describedby="saveHint"> Reconnect automatically when MCUscope starts</label>
+      <span class="hint" id="saveHint">keeps the port in the config file (Settings &gt; Ports)</span>
     </div>
     <div class="inline-err" role="alert" id="dlgErr"></div>
   </div>

@@ -872,23 +872,27 @@ export function initSettings() {
   refreshConfig();   // prime the restart badge before the dialog is ever opened
 }
 
-// Called by the attach dialog's "save to config" checkbox after a successful runtime
+// Called by the attach dialog's "reconnect automatically" checkbox after a successful runtime
 // attach: merge (replace-by-alias) the newly attached port into the saved ports list and
 // write it back. Best-effort: a failure here does not undo the runtime attach, it just
 // means the config file was not updated, surfaced via the existing daemon-chip flash
 // rather than a dedicated UI (this is a side effect of attach, not the primary action).
-export async function saveAttachedPortToConfig(alias, device, baud, eol, serialNumber) {
+// `autoconnect` false is the box unticked on a port the file had it ticked for.
+export async function saveAttachedPortToConfig(alias, device, baud, eol, serialNumber,
+                                               identify = true, autoconnect = true) {
   try {
     const gen = ++cfgGen;   // a read like refreshConfig's: only the newest writes the badge
     const current = await api("GET", "/config");
     if (gen === cfgGen) setBadge(current.restart_required);
-    const ports = (current.ports || []).filter((p) => p.alias !== alias);
+    const ports = [...(current.ports || [])];
     // The same values the attach itself used: saving a port that was just attached as crlf
     // and having it come back as lf on the next daemon start is the 2026-09-04 defect.
-    const entry = { alias, device, baud, autoconnect: true };
+    const entry = { alias, baud, autoconnect, identify };
+    if (device) entry.device = device;
     if (eol) entry.eol = eol;
     if (serialNumber) entry.serial_number = serialNumber;
-    ports.push(entry);
+    const at = ports.findIndex((p) => p.alias === alias);
+    if (at < 0) ports.push(entry); else ports[at] = entry;
     await api("PUT", "/config/ports", { ports, revision: current.revision });
   } catch (e) {
     hooks.reportError("save to config failed: " + e.message);

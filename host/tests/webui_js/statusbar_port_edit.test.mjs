@@ -1,0 +1,134 @@
+// statusbar.js: clicking a chip's name opens the attach dialog filled in for that port, and Apply
+// attaches it again only when a value the attach takes was changed.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { installDom, webuiUrl, tick } from "./dom_stub.mjs";
+
+const env = installDom();
+const BY_ID = "/dev/serial/by-id/usb-x";
+const PORT = { alias: "brd", device: "/dev/ttyACM0", resolved_device: "/dev/ttyACM0", baud: 9600,
+               eol: "crlf", identify: false, connected: true, serial_number: null, held: false };
+const ENTRY = { alias: "brd", device: "/dev/ttyACM0", baud: 9600, autoconnect: true };
+const OTHER = { alias: "z", device: "COM9", baud: 9600, autoconnect: true };
+
+let port = PORT, saved = [], refuse = null, configDown = false;
+const sent = [];
+globalThis.fetch = async (path, opt = {}) => {
+  const p = String(path), method = opt.method || "GET";
+  if (method !== "GET") sent.push([`${method} ${p}`, JSON.parse(opt.body)]);
+  const ok = (body) => ({ ok: true, status: 200, json: async () => body });
+  if (method === "POST" && refuse) return { ok: false, status: 400, json: async () => ({ error: refuse }) };
+  if (p === "/status") return ok({ version: "1", uptime_s: 1, ports: [port] });
+  if (p === "/devices") {
+    return ok({ devices: [{ device: "/dev/ttyACM0", by_id: BY_ID }, { device: "/dev/ttyACM1" }] });
+  }
+  if (p === "/config" && configDown) throw new Error("down");
+  if (p === "/config") return ok({ ports: saved, revision: "r", restart_required: false });
+  return ok({ ok: true });
+};
+
+const { initStatusbar, refreshStatus } = await import(webuiUrl("statusbar.js"));
+initStatusbar();
+const el = (id) => env.byId(id);
+const settle = async () => { for (let i = 0; i < 8; i++) await tick(0); };
+
+async function openFor(pt, config = []) {
+  port = { ...PORT, ...pt }; saved = config; sent.length = 0; refuse = null;
+  await refreshStatus(true);
+  el("ports").children[0].children.find((c) => c.className === "alias").click();
+  await settle();
+}
+async function apply() {
+  el("dlgAttach").emit("click", {});
+  await settle();
+}
+const body = (what) => sent.find(([w]) => w === what)?.[1];
+
+test("the dialog opens with the port's own values", async () => {
+  await openFor({}, [ENTRY]);
+  assert.equal(el("attachDlg").hasAttribute("open"), true);
+  assert.equal(el("attachTitle").textContent, "Port brd");
+  assert.equal(el("dlgAttach").textContent, "Apply");
+  assert.deepEqual([el("devSel").value, el("baudSel").value, el("attachEol").value, el("aliasInput").value],
+    ["/dev/ttyACM0", "9600", "crlf", "brd"]);
+  assert.equal(el("aliasInput").disabled, true);
+  assert.equal(el("attachIdentify").checked, false);
+  assert.equal(el("saveToConfig").checked, true, "the config attaches it at start");
+});
+
+test("a corrected baud rate attaches the same port again, and keeps the saved entry in place", async () => {
+  await openFor({}, [ENTRY, OTHER]);
+  el("baudSel").value = "115200";
+  await apply();
+  const want = { alias: "brd", device: "/dev/ttyACM0", baud: 115200, eol: "crlf", identify: false };
+  assert.deepEqual(body("POST /ports"), want);
+  assert.deepEqual(body("PUT /config/ports").ports, [{ ...want, autoconnect: true }, OTHER]);
+  assert.equal(el("attachDlg").hasAttribute("open"), false);
+});
+
+test("applying with nothing changed does not reopen the port", async () => {
+  await openFor({});
+  await apply();
+  assert.deepEqual(sent, []);
+});
+
+test("the reconnect box alone writes the config and leaves the port open", async () => {
+  await openFor({}, [ENTRY]);
+  el("saveToConfig").checked = false;
+  await apply();
+  assert.equal(body("POST /ports"), undefined);
+  assert.equal(body("PUT /config/ports").ports[0].autoconnect, false);
+  await openFor({}, [{ ...ENTRY, autoconnect: false }]);
+  assert.equal(el("saveToConfig").checked, false);
+});
+
+test("a config that cannot be read still opens the dialog", async () => {
+  configDown = true;
+  await openFor({}, [ENTRY]);
+  configDown = false;
+  assert.equal(el("dlgAttach").disabled, false);
+  assert.equal(el("saveToConfig").checked, false);
+});
+
+test("a released port stays released", async () => {
+  await openFor({ held: true, connected: false });
+  el("baudSel").value = "115200";
+  await apply();
+  assert.equal(body("POST /ports").held, true);
+});
+
+test("each way of naming the device is filled in as it was attached", async () => {
+  await openFor({ device: BY_ID });
+  assert.deepEqual([el("devSel").value, el("bindById").checked], ["/dev/ttyACM0", true]);
+  await apply();
+  assert.deepEqual(sent, [], "and reads back as unchanged");
+  await openFor({ device: "socket://h:1", resolved_device: "socket://h:1", baud: 12345 });
+  assert.deepEqual([el("devSel").value, el("devCustom").value], ["custom", "socket://h:1"]);
+  assert.deepEqual([el("baudSel").value, el("baudCustom").value], ["custom", "12345"]);
+  await openFor({ device: "SN1", serial_number: "SN1", resolved_device: null, connected: false });
+  assert.deepEqual([el("attachSerial").value, el("devCustom").value], ["SN1", ""]);
+  el("baudSel").value = "115200";
+  await apply();
+  assert.deepEqual(body("POST /ports"), { alias: "brd", baud: 115200, eol: "crlf", identify: false,
+                                          serial_number: "SN1" });
+});
+
+test("a refusal stays in the dialog and saves nothing", async () => {
+  await openFor({}, [ENTRY]);
+  refuse = "no such device";
+  el("baudSel").value = "115200";
+  await apply();
+  assert.equal(el("dlgErr").textContent, "no such device");
+  assert.equal(body("PUT /config/ports"), undefined);
+});
+
+test("the next new attach starts from the defaults", async () => {
+  await openFor({}, [ENTRY]);
+  el("attachBtn").emit("click", {});
+  await settle();
+  assert.equal(el("attachTitle").textContent, "Attach serial port");
+  assert.equal(el("dlgAttach").textContent, "Attach");
+  assert.deepEqual([el("aliasInput").disabled, el("attachIdentify").checked, el("saveToConfig").checked,
+                    el("baudSel").value, el("devCustom").value], [false, true, false, "115200", ""]);
+});

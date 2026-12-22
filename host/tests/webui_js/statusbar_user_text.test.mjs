@@ -44,7 +44,7 @@ test("a port chip's device text and hover, and the attach dialog's device list",
                          description: "desc\u200b", baud: 9600, connected: true }] });
   const chip = env.byId("ports").children[0];
   assert.ok(chip.textContent.includes(SHOWN), chip.textContent);
-  assert.equal(chip.dataset.tip, "\u2068desc<U+200B>\u2069\n@9600");
+  assert.equal(chip.dataset.tip, "\u2068desc<U+200B>\u2069\nclick the name to change this port's settings");
 
   devices = [{ device: SPOOF, by_id: null, description: "x\u202ey" }];
   env.byId("attachBtn").emit("click", {});

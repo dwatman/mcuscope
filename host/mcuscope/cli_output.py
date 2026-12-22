@@ -897,6 +897,31 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     raise typer.Exit(1)
 
 
+QUIET_AFTER_S = 10
+
+
+def quiet_text(pt: dict[str, Any]) -> str:
+    """What a connected /ports entry says about a port that shows no lines, or "": bytes with no
+    line ending yet, nothing received, or how long it has been silent.
+
+    webui/statusbar.js portQuiet says the same.
+    """
+    if not pt.get("connected") or "rx_idle_s" not in pt:   # an older daemon does not say
+        return ""
+    idle, pending = pt["rx_idle_s"], pt.get("rx_pending")
+    said = []
+    if pending:
+        n = pending["bytes"]
+        said.append(f"{n} byte{'s' if n != 1 else ''} received with no line ending"
+                    + (f": {one_line(pending['text'])}" if pending.get("text")
+                       else " (wrong baud rate?)"))
+    if idle is None:
+        said.append("nothing received")
+    elif idle >= QUIET_AFTER_S:
+        said.append(f"silent {fmt_age(idle)}")
+    return "  " + ", ".join(said) if said else ""
+
+
 def silence_text(res: dict[str, Any]) -> str:
     """`; ...`: what the port did while the command of a /cmd timeout went unanswered.
 
