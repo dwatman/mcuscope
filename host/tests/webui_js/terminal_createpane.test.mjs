@@ -61,6 +61,7 @@ async function startPage() {
   gated = false;
   pane.clearId = 0;   // an earlier test's clear
   if (!pane.autoscroll) T.setAutoscroll(pane, true);
+  T.rebuild(pane);    // resuming keeps the pages an earlier test loaded
   T.setAutoscroll(pane, false);
   assert.equal(pane.rows[0].id, 9001, "the paused pane holds the buffer");
   gated = true;

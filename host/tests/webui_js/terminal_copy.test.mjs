@@ -76,7 +76,12 @@ test("words of a marker, or a selection reaching into another pane, are the brow
   select({ 0: "x" }, cell);
   assert.equal(copy().text, null, "any one cell, not the message alone");
   select({ 0: "line 1", 1: "line 2" }, new FakeEl("div"));
+  assert.equal(copy().text.split("\n").length, 3, "a drag released over the footer is still this pane's rows");
+  env.byId("addPaneBtn").emit("click");
+  const other = T.panes.at(-1);
+  selection.texts.set(other.vlist.children[0], "line 1");
   assert.deepEqual(copy(), { text: null, prevented: false }, "half of it would be lost without a word");
+  other.el.querySelector(".closepane").emit("click");
 });
 
 test("a double-click copies the message without its colour codes", async () => {

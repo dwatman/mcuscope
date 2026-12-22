@@ -181,3 +181,16 @@ test("a new pane copies the chip", async () => {
   env.byId("addPaneBtn").emit("click");
   assert.equal(on(T.panes.at(-1), "data"), true, "a clone of the last pane, not the first");
 });
+
+test("scrolling up and back down keeps the older text the pane had", async () => {
+  const pane = await busy();
+  serve = older;
+  await T.refill(pane);
+  assert.equal(pane.rows.length, 210, "setup");
+  T.setAutoscroll(pane, false);
+  pushBuffer(makeRow(1101, { raw: "while paused" }));
+  state.maxId = 1101;
+  T.setAutoscroll(pane, true);
+  assert.equal(pane.rows.length, 211);
+  assert.equal(pane.rows.at(-1).raw, "while paused");
+});

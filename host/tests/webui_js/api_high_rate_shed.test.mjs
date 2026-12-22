@@ -14,7 +14,7 @@ const env = installDom();
 globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ lines: [] }) });
 
 const { state, buffer } = await import(webuiUrl("state.js"));
-const { panes } = await import(webuiUrl("terminal.js"));
+const { panes, setAutoscroll } = await import(webuiUrl("terminal.js"));
 // api.js registers exactly one interval at module scope (the rate window); the stub captures
 // timers rather than arming them, so the window is closed on demand.
 const before = env.intervals.length;
@@ -162,4 +162,29 @@ test("a second that outruns the buffer shows the newest lines with no hole in th
   const ids = live.rows.map((r) => r.id);
   assert.equal(ids.at(-1), 23000);
   assert.equal(ids.at(-1) - ids[0], ids.length - 1);
+});
+
+test("a flood's end and a reconnect leave a paused pane's rows alone, and a live one's text", async () => {
+  await stream();
+  live.data = paused.data = false;
+  feed(10, 0.01);
+  for (const p of [live, paused]) p.rows = [makeRow(0.2), makeRow(0.5), ...buffer];   // text older than the buffer
+  live.queue.length = 0;
+  paused.frozenId = 10;
+  paused.frozenRows = [...buffer];
+  const busy = (id) => (id % 100 ? { chan: "event", raw: "!p v=1" } : {});
+  for (let w = 0; w < 3; w++) { feed(3000, 0.0001, busy); rateTick(); }
+  assert.equal(warn.hidden, false, "setup: the shed did not trip");
+  const before = [...paused.rows];
+  rateTick();   // the flood ends
+  assert.equal(warn.hidden, true);
+  connectWs();
+  env.sockets.at(-1).onopen();   // and the stream reconnects
+  await tick(5);
+  assert.deepEqual(paused.rows, before);
+  assert.equal(paused.pending, buffer.filter((r) => r.chan === "debug").length, "the text the buffer holds past the freeze");
+  assert.deepEqual(live.rows.slice(0, 3).map((r) => r.id), [0.2, 0.5, 1]);
+  setAutoscroll(paused, true);   // the buffer no longer reaches the freeze: start over from it
+  assert.equal(paused.rows[0].id > 10, true);
+  assert.equal(paused.rows.at(-1).id, live.rows.at(-1).id);
 });

@@ -416,7 +416,10 @@ function setAutoscroll(pane, on) {
     pane.frozenRows = null;
     pane.frozenAnchors = null;
     pane.jumpBtn.classList.remove("show");
-    refill(pane);              // fold in whatever arrived while frozen, then snap to the latest
+    pane.historyGen += 1;      // a page still out was asked for by the paused view
+    pane.queue.length = 0;     // rows queued at the pause are above frozenId, so taken in below
+    catchUp(pane, pane.frozenId);   // fold in whatever arrived while frozen, then snap to the latest
+    fillPane(pane);
   } else {
     pane.frozenId = drawnTop(pane);   // the pane freezes here; rebuild may not reach past it
     // Snapshot what the freeze covers: the shared buffer is a ring, so the rows behind
@@ -509,8 +512,7 @@ function rebuild(pane) {
 
 // A rebuild, and then a page of the pane's own from the capture where the shared buffer left it
 // short: the buffer holds the newest lines of everything, so a pane that hides the data lines of
-// a busy board, or shows one quiet port, found only a few of its own there. Not used by the
-// once-a-second rebuilds of a flood (api.js tickRate), which would each ask for a page.
+// a busy board, or shows one quiet port, found only a few of its own there.
 function refill(pane) {
   rebuild(pane);
   return fillPane(pane);
@@ -539,14 +541,17 @@ function filters(pane) {
   return pane.port !== "all" || pane.channels.size < ALL_CHANS.length || !pane.data || !!pane.regex;
 }
 
-// A live pane under the high-rate guard, brought up to date once a second (api.js tickRate): the
-// rows the page took in since it was last fed, added to those it has. A rebuild would drop the page
-// fillPane loaded, and with data lines filling the buffer that was most of the pane's text. It is
-// the fallback once the buffer no longer reaches back to the last fed row, where adding would
-// leave a hole.
-function catchUp(pane) {
-  const from = pane.fedId;
-  if (!buffer.length || buffer[0].id > from) { rebuild(pane); return; }
+// Add to a live pane the rows the page took in after `from`. Used where rows reached the buffer but
+// not the pane (the high-rate guard, a backfill, a pause) and its filter did not change: a rebuild
+// would cut it down to what the shared buffer still holds, and with data lines filling that, most of
+// the pane's text is older. Once the buffer no longer reaches back to `from`, adding would leave a
+// hole, so the pane starts over from the buffer and a page of its own. A pattern gets no page here:
+// one that matches nothing reads the whole capture, and a flood would ask again every second.
+function catchUp(pane, from = pane.fedId) {
+  if (!buffer.length || buffer[0].id > from) {
+    if (pane.regex) rebuild(pane); else refill(pane);
+    return;
+  }
   refillRegexBudget(pane);
   const hadRegex = pane.regex !== null;
   let i = buffer.length;
@@ -556,6 +561,20 @@ function catchUp(pane) {
   pane.fedId = state.maxId;
   for (const row of fresh) pane.queue.push(row);
   drain(pane);
+}
+
+// Bring a pane up to date after a backfill or a flood, neither of which feeds it row by row. A
+// paused one keeps its rows, less any a clear now covers, and only its "N new" is counted again.
+// `since`: the newest id the page held before those rows.
+function refresh(pane, since = Infinity) {
+  if (pane.rows.length && pane.rows[0].id <= pane.clearId) pane.rows = pane.rows.filter((r) => r.id > pane.clearId);
+  if (pane.autoscroll) { catchUp(pane, Math.min(since, pane.fedId)); return fillPane(pane); }
+  pane.fedId = state.maxId;
+  pane.queue.length = 0;
+  refillRegexBudget(pane);
+  pane.pending = countPending(pane);
+  updateJump(pane);
+  render(pane);
 }
 
 // A throttled flush drains each pane's queue. Live panes append the new lines and re-render
@@ -959,7 +978,7 @@ function createPane(cfg) {
     if (pane.selfScroll) { pane.selfScroll = false; return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < LINE_H;
     if (atBottom && !pane.autoscroll) setAutoscroll(pane, true);
-    else if (!atBottom && pane.autoscroll) setAutoscroll(pane, false);
+    else if (!atBottom && pane.autoscroll) { setAutoscroll(pane, false); scheduleRender(pane); }
     else if (!pane.autoscroll) scheduleRender(pane);   // re-virtualize the visible window
     // At the top of a paused pane: pull one older page from the capture.
     if (!pane.autoscroll && sc.scrollTop < LINE_H) loadHistory(pane);
@@ -996,7 +1015,8 @@ function createPane(cfg) {
 // A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
 // text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
 // selection touches are copied whole. A selection inside one cell is the user's own few words, and
-// one that leaves this pane covers text this pane does not have: both stay the browser's.
+// one that reaches rows of another pane covers text this pane does not have: both stay the
+// browser's. A drag released over the footer still copies this pane's rows.
 function copyRows(pane, e) {
   const sel = document.getSelection && document.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount || !e.clipboardData) return;
@@ -1004,7 +1024,8 @@ function copyRows(pane, e) {
   const inside = range.commonAncestorContainer;
   const at = inside.closest ? inside : inside.parentElement;
   const ln = at && at.closest(".ln");
-  if ((ln && ln !== at) || !pane.scrollEl.contains(inside)) return;
+  if (ln && ln !== at) return;
+  if (panes.some((p) => p !== pane && (p.domEls || []).some((el) => selects(range, el)))) return;
   const rows = (pane.domEls || []).filter((el) => selects(range, el)).map((el) => el.__row);
   if (!rows.length) return;
   e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
@@ -1246,6 +1267,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, refill, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
+         panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

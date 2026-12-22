@@ -1823,6 +1823,7 @@ Panels:
   - All panes are fed from a single shared client-side line buffer: on load the page backfills the last 200 lines from `GET /lines` and then appends live from one `/ws` subscription (all ports).
     Each pane renders the subset of that buffer matching its filter, keeping at most 5000 lines in view (drop oldest).
     A live pane with a filter (DATA off is one) that finds fewer than 200 lines there asks `GET /lines` for one page of its own, on load, on a filter change and on resume.
+    Resuming, a reconnect and the end of a flood add the lines that arrived to the ones the pane has; they do not cut it down to the shared buffer.
   - Lines the page never received show as a divider in every pane: `gap: N lines shed by the live stream` for a `{"gap": n}` notice (3.4) or for live rows the page dropped while its first backfill ran, `gap: N lines not loaded` where a reconnect's backfill stopped short.
     N counts at most the ids missing between the rows on either side.
     The divider's tooltip says the lines are kept in the capture unless retention or a purge has removed them since, and that an export includes them; a `not loaded` divider also says that scrolling to the top, or `search older`, loads them while it is the pane's oldest row.
@@ -1850,7 +1851,7 @@ Panels:
       Warning: `WARNING WARN WRN`, `[W]`, `<wrn>`, or a leading `W (<digits>)`.
       The list is fixed. It is a reading aid only: it filters nothing and no verdict uses it.
     - Copying a selection across lines gives each selected line whole, as `mcu lines` prints it (host time, `[port]` while the tag shows, channel, text), without colour codes.
-      A selection inside one cell of a line (its text, a marker's label, a timestamp) copies those characters, one that reaches outside the pane is left to the browser, and a double-click copies the line's text without colour codes.
+      A selection inside one cell of a line (its text, a marker's label, a timestamp) copies those characters, one that reaches lines of another pane is left to the browser, and a double-click copies the line's text without colour codes.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
       - The estimate is the tick of the nearest earlier line from the same port that carries one, plus the host-time gap in ms.
       - With no such line loaded it shows `~-`.
@@ -1880,7 +1881,7 @@ Panels:
   - A live pane takes in the second's new lines at once instead, keeping those it had; a paused pane stays frozen.
     When more arrived than the shared buffer holds, the pane is rebuilt from that buffer, so it shows the newest lines with no hole.
   - The rate is measured over the larger of the window's wall time and the capture-time span of its rows, so a backlog delivered after a stalled page does not read as a flood.
-  - Hysteresis at 800, and a refill from the shared buffer when the flood subsides.
+  - Hysteresis at 800, and the panes catch up from the shared buffer when the flood subsides.
   - The terminal is the only unbounded consumer: CAN and plots are bounded aggregations and keep updating throughout.
   - The rate window is driven by a timer rather than by arrivals, so the guard cannot latch on when the flood stops.
   - Status-bar readouts that come and go must not move the things beside them.
