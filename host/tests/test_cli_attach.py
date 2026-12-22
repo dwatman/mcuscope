@@ -18,6 +18,7 @@ from tests.support import (
     record_params,
     record_requests,
     recorder,
+    stack_client,
     started_store,
     until,
 )
@@ -367,20 +368,22 @@ def test_a_failed_save_says_the_port_is_attached(monkeypatch, capsys) -> None:
 # -- a command that nothing answers ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("facts, says, advice", [
-    ({}, "within 50 ms; raise --timeout", True),
-    ({"rx_lines": 0, "rx_bytes": 0, "ever_answered": False}, "the port sent nothing", True),
+@pytest.mark.parametrize("facts, says", [
+    ({}, "within 50 ms; raise --timeout"),
+    ({"rx_lines": 0, "rx_bytes": 0, "ever_answered": False},
+     "the port sent nothing meanwhile; raise"),
     ({"rx_lines": 0, "rx_bytes": 1, "ever_answered": True},
-     "it sent 1 byte with no line ending (wrong baud rate?)", True),
+     "it sent 1 byte with no line ending (wrong baud rate?); raise"),
     ({"rx_lines": 12, "rx_bytes": 99, "ever_answered": False},
-     "it sent 12 other lines, but has never answered as a monitor; use 'mcu send'", False),
-    ({"rx_lines": 1, "rx_bytes": 9, "ever_answered": True}, "it sent 1 other line; raise", True),
+     "but has not answered as a monitor since the daemon started; for a plain console use "
+     "'mcu send'; raise"),
+    ({"rx_lines": 1, "rx_bytes": 9, "ever_answered": True}, "it sent 1 other line; raise"),
 ])
-def test_a_cmd_timeout_says_what_the_port_did(monkeypatch, capsys, facts, says, advice) -> None:
+def test_a_cmd_timeout_says_what_the_port_did(monkeypatch, capsys, facts, says) -> None:
     recorder(monkeypatch, cmd={"status": "timeout", "seq": 1, "line_id": None, **facts})
     assert cli.main(["cmd", "ping", "--timeout", "50", *UNREACHABLE]) == 2
     err = capsys.readouterr().err
-    assert says in err and ("raise --timeout" in err) is advice, err
+    assert says in err, err
 
 
 def test_the_daemon_counts_what_a_silent_command_got(tmp_path) -> None:
@@ -405,3 +408,28 @@ def test_the_daemon_counts_what_a_silent_command_got(tmp_path) -> None:
             await store.stop()
 
     asyncio.run(scenario())
+
+
+def test_ever_answered_follows_the_board_not_the_alias(stack: Stack) -> None:
+    """Carried over a re-attach of the same device; a retarget names another board."""
+    ports = stack.app.state.ports
+    with stack_client(stack) as c:
+        assert c.post("/cmd", json={"cmd": "ping"}).json()["status"] == "ok"
+        for body, answered in (({"baud": 9600}, True), ({"device": "sim://other"}, False)):
+            c.post("/ports", json={"alias": "board", "device": "sim://board",
+                                   "identify": False, **body})
+            assert ports.get("board").answered is answered, body
+
+
+def test_a_failed_save_still_says_the_alias_moved(monkeypatch, capsys) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/config":
+            return httpx.Response(500, json={"error": "broken"})
+        return httpx.Response(200, json={
+            "ports": [{"alias": "b", "device": "/dev/old"}],
+            "port": {"alias": "b", "connected": True}})
+
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, "attach", "/dev/x",
+                                "--alias", "b", "--save")
+    assert rc == 1 and "not saved to the config: broken" in err
+    assert "note: b was attached to /dev/old; it now names /dev/x" in err

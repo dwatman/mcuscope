@@ -269,7 +269,7 @@ export function silenceText(r) {
   }
   const lines = `; it sent ${r.rx_lines} other line${r.rx_lines === 1 ? "" : "s"}`;
   return r.ever_answered ? lines
-    : `${lines}, but has never answered as a monitor; use raw mode for a plain console`;
+    : `${lines}, but has not answered as a monitor since the daemon started; for a plain console use raw mode`;
 }
 
 // AbortSignal.timeout raises a DOMException whose .message is browser-speak; translate it.

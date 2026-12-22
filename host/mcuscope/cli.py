@@ -502,8 +502,6 @@ def attach(
                   None) if isinstance(ports, list) else None
     unsaved = "" if save else _unsaved_note(client, body)
     res = client.post("/ports", body)
-    if save:
-        _save_port(client, body)
     if before is not None:
         # The daemon retargets an existing alias; say so, or a typo'd --alias silently moves
         # another board's name. A serial-bound port reports its resolved device (or, until
@@ -513,6 +511,8 @@ def attach(
         now = f"serial {serial}" if serial else target
         if was != now:
             err(f"note: {body['alias']} was attached to {was}; it now names {now}")
+    if save:
+        _save_port(client, body)
     port = _await_open(client, _field(res, "port"))
     if s.json_out:
         out_json({**res, "port": port, "saved": save})
@@ -3344,13 +3344,12 @@ def daemon_restart(
         return
     sim = sim or _has_sim(s)
     restore = PortRestore(s)
-    _stop_daemon(s, restarting=True)
     try:
+        # The stop too: interrupted after the daemon accepted it, the ports are gone as well.
+        _stop_daemon(s, restarting=True)
         _start_daemon(ctx, config, sim, wait_s, open_ui, restore=restore)
     finally:
-        # A start that failed or was interrupted: the list exists nowhere else now.
-        if not restore.done:
-            restore.report_lost()
+        restore.report_unfinished()
     if restore.failed:
         raise typer.Exit(1)
 
@@ -3594,8 +3593,9 @@ THE CORE LOOP (send, wait, query)
                                   none); ERR -> stderr, exit 1; no response -> exit 2
                                   ("timeout: no response to ... within N ms", then what the
                                   port did: sent nothing (power, wiring), sent bytes with no
-                                  line ending (baud rate), or sent lines but has never
-                                  answered as a monitor (use send). --json: rx_lines,
+                                  line ending (baud rate), or sent lines but has not
+                                  answered as a monitor since the daemon started (none in
+                                  the firmware: use send; or it hangs). --json: rx_lines,
                                   rx_bytes, ever_answered)
   mcu cmd ... --timeout 500 --retry-ms 500   --timeout: response wait in ms; --retry-ms
                                   keeps retrying `ERR 6 busy` for that long
@@ -3810,8 +3810,8 @@ DAEMON CONTROL
   mcu daemon restart [start options] stop if running, then start on the same config and
                                      sim port unless overridden. Attached ports are attached
                                      again, one line each ("ports" in --json: alias, device,
-                                     result attached|released|config|failed); a released one
-                                     stays released; exit 1 if one could not be
+                                     result attached|released|config|new|failed); a released
+                                     one stays released; exit 1 if one could not be
   A daemon refusing with 401/403/429 is running: exit 1 naming it, no spawn. `start`
   knows its own daemon by the id it hands it (X-Mcuscope-Start-Id, on refusals too):
   one refusing is started, exit 0 with a note that it wants a token

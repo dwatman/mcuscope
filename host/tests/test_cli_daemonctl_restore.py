@@ -42,20 +42,20 @@ def test_every_kind_of_port_comes_back_as_it_was(stack: Stack) -> None:
     results = restore.run(_settings(url))
     assert {r["alias"]: r["result"] for r in results} == \
         {"board": "config", "plain": "attached", "sn": "attached", "lent": "released"}
-    assert restore.done and not restore.failed
+    assert restore.ports == [] and not restore.failed
     after = _ports(url)
     for alias, pt in before.items():
         assert {k: after[alias][k] for k in _KEPT} == {k: pt[k] for k in _KEPT}, alias
 
 
-def _canned_restore(monkeypatch, old: list[dict], new: list[dict], post=None):
+def _canned_restore(monkeypatch, old: list[dict], new: list[dict] | None, post=None):
     listed = [{"ports": old}, {"ports": new}]
     seen = recorder(monkeypatch)
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         if request.method == "GET":
-            return httpx.Response(200, json=listed.pop(0))
+            return httpx.Response(200, json=listed.pop(0) if len(listed) > 1 else listed[0])
         return post or httpx.Response(200, json={"port": {}})
 
     from tests.support import canned
@@ -98,7 +98,43 @@ def test_a_start_that_fails_names_the_ports_it_lost(monkeypatch, capsys) -> None
 
     monkeypatch.setattr(cli, "_start_daemon", fail)
     assert cli.main(["--url", "http://127.0.0.1:1", "daemon", "restart"]) == 1
-    assert "not attached again: b -> /dev/x --baud 9600 --no-identify" in capsys.readouterr().err
+    assert "  mcu attach /dev/x --baud 9600 --no-identify --alias b\n" in capsys.readouterr().err
+
+
+def test_an_interrupted_stop_names_the_ports(monkeypatch, capsys) -> None:
+    recorder(monkeypatch, ports={"ports": [
+        {**_OLD, "serial_number": "SN1", "eol": "crlf", "held": True}]})
+
+    def interrupted(s, restarting=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_stop_daemon", interrupted)
+    assert cli.main(["--url", "http://127.0.0.1:1", "daemon", "restart"]) == 1
+    assert ("  mcu attach --serial SN1 --baud 9600 --eol crlf --alias b   (was released)\n"
+            in capsys.readouterr().err)
+
+
+def test_a_new_daemon_that_lists_nothing_is_not_attached_to_blind(monkeypatch, capsys) -> None:
+    """Read as "no ports", every old port was posted over the config's own entry."""
+    monkeypatch.setattr(cli_daemonctl.time, "sleep", lambda s: None)
+    restore, lines, seen = _canned_restore(monkeypatch, [_OLD], None)
+    assert restore.failed and lines == [
+        "b -> /dev/x: NOT attached again: the new daemon did not list its ports"]
+    assert {r.method for r in seen} == {"GET"}
+
+
+def test_one_unanswered_listing_is_asked_again(monkeypatch) -> None:
+    monkeypatch.setattr(cli_daemonctl.time, "sleep", lambda s: None)
+    answers = [None, {"ports": [_OLD]}]
+    monkeypatch.setattr(cli_daemonctl.Client, "probe", lambda self, m, p: answers.pop(0))
+    assert cli_daemonctl.PortRestore(_settings("http://127.0.0.1:1")).ports == [_OLD]
+
+
+def test_a_port_only_the_new_daemon_has_is_named(monkeypatch) -> None:
+    """Detached by hand, say to flash it, a configured port is opened again by a restart."""
+    _, lines, _ = _canned_restore(monkeypatch, [], [_OLD])
+    assert lines == ["b -> /dev/x: attached by the new daemon; it was not attached before the "
+                     "restart"]
 
 
 @pytest.mark.parametrize("as_json", [False, True])

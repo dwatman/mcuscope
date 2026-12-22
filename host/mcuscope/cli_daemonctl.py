@@ -514,30 +514,32 @@ class PortRestore:
     """
 
     def __init__(self, s: Settings) -> None:
-        body = Client(s).probe("GET", "/ports")
-        ports = body.get("ports") if isinstance(body, dict) else None
-        self.ports = [pt for pt in ports if isinstance(pt, dict) and pt.get("alias")] \
-            if isinstance(ports, list) else []
-        if not isinstance(ports, list):
-            err("warning: could not read which ports are attached; attach any that are missing "
-                "after the restart again")
+        ports = _listed_ports(s)
+        self.ports = [pt for pt in ports or [] if pt.get("alias")]
+        if ports is None:
+            err("warning: could not read which ports are attached, so none is attached again and "
+                "a released one the config names is opened; check 'mcu ports' after the restart")
         # Passed to the new daemon, which must not open these even once.
         self.held = [str(pt["alias"]) for pt in self.ports if pt.get("held")]
-        self.done = False
         self.failed = False
 
     def run(self, s: Settings) -> list[dict[str, Any]]:
         """Attach what the new daemon at `s` lacks. One result per port: `result` is attached,
-        released (attached, not opened), config (the config attached it) or failed."""
-        client = Client(s)
-        listed = client.probe("GET", "/ports")
-        now = {pt.get("alias"): pt for pt in listed.get("ports", []) if isinstance(pt, dict)} \
-            if isinstance(listed, dict) else {}
+        released (attached, not opened), config (the config attached it), new (the daemon
+        attached it and it was not attached before) or failed."""
+        listed = _listed_ports(s)
+        now = {pt.get("alias"): pt for pt in listed or []}
+        added = [alias for alias in now if alias not in {pt["alias"] for pt in self.ports}]
         out = []
-        for old in self.ports:
+        while self.ports:
+            old = self.ports[0]
             res: dict[str, Any] = {"alias": old["alias"], "device": _port_target(old)}
             new = now.get(old["alias"])
-            if new is not None:
+            if listed is None:
+                # Attached blind, a port could override the config's own entry.
+                self.failed = True
+                res["result"], res["error"] = "failed", "the new daemon did not list its ports"
+            elif new is not None:
                 res["result"] = "released" if new.get("held") else "config"
                 # A daemon from before /ports listed `identify` cannot disagree about it.
                 old = {"identify": new.get("identify"), **old}
@@ -545,7 +547,7 @@ class PortRestore:
                     res["device"], res["was"] = _port_target(new), _port_setup(old)
                     res["now"] = _port_setup(new)
             else:
-                status, answer, _ = client.probe_status(
+                status, answer, _ = Client(s).probe_status(
                     "POST", "/ports", timeout=10.0, body=_attach_body(old))
                 if status == 200:
                     res["result"] = "released" if old.get("held") else "attached"
@@ -555,21 +557,42 @@ class PortRestore:
                     why = answer.get("error") if isinstance(answer, dict) else None
                     res["error"] = str(why or "the daemon gave no usable answer")
             out.append(res)
-        self.done = True
+            self.ports.pop(0)       # only now: report_unfinished names what is left
+        out += [{"alias": alias, "device": _port_target(now[alias]), "result": "new"}
+                for alias in added]
         return out
 
-    def report_lost(self) -> None:
+    def report_unfinished(self) -> None:
+        """Name the ports not dealt with, for a restart that failed or was interrupted: this
+        list exists nowhere else by then. Which are attached now depends on how far it got."""
+        if not self.ports:
+            return
+        err("attached before this restart; compare 'mcu ports', and attach what is missing with:")
         for pt in self.ports:
-            err(f"not attached again: {pt['alias']} -> {_port_setup(pt)}")
+            err(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}"
+                + ("   (was released)" if pt.get("held") else ""))
+
+
+def _listed_ports(s: Settings) -> list[dict[str, Any]] | None:
+    """The daemon's attached ports, None when it gave no usable list. Tried more than once,
+    since "no answer" taken for "no ports" loses or overrides them."""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.2)
+        body = Client(s).probe("GET", "/ports")
+        ports = body.get("ports") if isinstance(body, dict) else None
+        if isinstance(ports, list):
+            return [pt for pt in ports if isinstance(pt, dict)]
+    return None
 
 
 def _port_target(pt: dict[str, Any]) -> str:
     serial = pt.get("serial_number")
-    return f"serial {serial}" if serial else str(pt.get("device"))
+    return f"--serial {serial}" if serial else str(pt.get("device"))
 
 
 def _port_setup(pt: dict[str, Any]) -> str:
-    """The attach parameters of a /ports entry, as one line to print or compare."""
+    """The `mcu attach` arguments of a /ports entry, its alias aside, to print or compare."""
     extra = "" if pt.get("eol", "lf") == "lf" else f" --eol {pt['eol']}"
     if pt.get("identify") is False:
         extra += " --no-identify"
@@ -593,6 +616,7 @@ def port_restore_line(res: dict[str, Any]) -> str:
     if res["result"] == "failed":
         return f"{head}: NOT attached again: {one_line(res['error'])}"
     said = {"attached": "attached again", "config": "attached from the config",
+            "new": "attached by the new daemon; it was not attached before the restart",
             "released": f"still released ('mcu reconnect {res['alias']}' opens it)",
             }[res["result"]]
     if "was" in res:

@@ -479,7 +479,7 @@ class SerialPort:
         self.lines_rx = 0
         self.lines_tx = 0
         self.rx_bytes = 0            # every byte read, a line's end or not
-        self.answered = False        # a well-formed monitor response has arrived on this alias
+        self.answered = False        # a well-formed monitor response has arrived this daemon run
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
         self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
@@ -1667,6 +1667,9 @@ class SerialPort:
         }
 
 
+_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
+
+
 class PortManager:
     def __init__(
         self,
@@ -1696,9 +1699,10 @@ class PortManager:
         # logged, not delivered). The last write error rides along too (SPEC 3.4 keeps it on
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
-        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, answered).
+        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, what answered as a
+        # monitor).
         self._carried: dict[
-            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, bool]
+            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, _Binding | None]
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
@@ -1783,7 +1787,9 @@ class PortManager:
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
-                 port.plot_undecodable, port.answered) = carried
+                 port.plot_undecodable, answered) = carried
+                # The alias may name another board now, which has answered nothing yet.
+                port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
             port.ledger = self._ledgers.setdefault(alias, port.ledger)
             if held:
@@ -1824,7 +1830,8 @@ class PortManager:
             self._carried[alias] = (
                 port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, port._write_health,
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
-                port.plot_undecodable, port.answered,
+                port.plot_undecodable,
+                (port.device, port.serial_number) if port.answered else None,
             )
             del self._stopping[alias]
             self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile

@@ -20,7 +20,7 @@ test("each kind of silence reads differently, and an answer without the counts c
   assert.equal(say(0, 1, true), "; it sent 1 byte with no line ending (wrong baud rate?)");
   assert.equal(say(1, 9, true), "; it sent 1 other line");
   assert.equal(say(12, 99, false),
-    "; it sent 12 other lines, but has never answered as a monitor; use raw mode for a plain console");
+    "; it sent 12 other lines, but has not answered as a monitor since the daemon started; for a plain console use raw mode");
 });
 
 test("the result strip carries it", async () => {

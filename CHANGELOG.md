@@ -34,7 +34,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: the export dialog says which of the pane's filters apply.
 - `mcu release ALIAS` lends a port to another program, such as a flasher on the same UART, and `mcu reconnect ALIAS` takes it back.
 - `mcu attach --save` keeps the port in the config file, and `--no-identify` skips the `ping` sent on connect; without `--save` a note says the port is gone when the daemon stops.
-- A command that times out says what the port did meanwhile: sent nothing, sent bytes with no line ending, or sent lines but has never answered as a monitor (`rx_lines`, `rx_bytes`, `ever_answered` on `/cmd`).
+- A command that times out says what the port did meanwhile: sent nothing, sent bytes with no line ending, or sent lines but has not answered as a monitor since the daemon started (`rx_lines`, `rx_bytes`, `ever_answered` on `/cmd`).
 - Web UI: a port that would not open shows the system's error text in its hover (`disconnect_detail` on `/status`).
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
