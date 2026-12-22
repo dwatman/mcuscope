@@ -2079,12 +2079,18 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
   - The cursor line carries the time under it, formatted as the analog legend formats its x readout.
   - Per-lane show/hide and colour, both keyboard-operable.
 - Overlaying channels from different streams on one chart is nice-to-have: implement only if trivial, otherwise leave as **[P2]**.
-- **[P2] Markers on the charts.** Draw `marker` rows as vertical annotation lines across every chart, sharing the x axis and the linked cursor, with the text on hover or as a rotated label.
-  - This is the payoff for firmware markers (`!m`, section 2.5) carrying an optional MCU tick: "the fault happened here" is worth far more against the trace than against the scrollback.
-  - Placement follows the shared time base.
-    - A marker with a tick places exactly in **MCU tick** mode, while one without (`mcu mark`, a session boundary, or firmware with no clock) can only be placed by host receive time.
-    In tick mode those need either omitting or interpolating from the neighbouring samples, and the choice should be explicit rather than silent.
-  - Needs a way to fetch markers for a window (`/lines?chan=marker` already serves it) and a decision on whether `plot_points` or a marker-specific endpoint feeds the chart.
+- **Markers on the charts**: every `marker` row draws as a vertical line on every chart and digital lane, on the shared x axis.
+  - Placement follows the time base.
+    - Host and relative time place a marker by its receive time.
+    - Under **MCU tick** a firmware marker (`!m`, section 2.5) that carries a tick sits at that tick on its own port's charts and lanes, as a solid line, with the offset of the clock it was printed under when the board reset nearby.
+    - Any other marker (`mcu mark`, a session boundary, an `!m` with no tick, another board's marker, since two boards' ticks are not comparable) is **estimated** and draws dashed.
+      The estimate interpolates its receive time between that port's samples either side of it, so it stays between the same two samples under every time base.
+      It is closer than the terminal's `~` estimate (9.1), which runs on from the last earlier tick, so the two can differ slightly.
+    - A marker before a surface's first sample is not drawn there, and one newer than its last sample appears with the next one.
+  - Hovering a line shows its text, `~` in front when estimated. Markers within about 3 px share a line, solid and at the exact one's place if any of them is exact, whose text lists three and counts the rest.
+  - Markers never create a chart, move the right edge or change an export. Pause freezes them with the surface, zoom applies, and clear-all drops them.
+  - The page holds the newest 2000 or so; older ones stay in the terminal's history and the capture.
+  - On load the newest 1000 over the seeded window come from `/lines?chan=marker`; there is no marker endpoint.
 
 ## 10. Later phases (design intent, do not build in v1)
 

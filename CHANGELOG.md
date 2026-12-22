@@ -7,15 +7,21 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
+- Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
+  Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
 
 ### Fixed
 
+- Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+
+### Changed
+
+- Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
 
 ## [0.5.0] - 2026-11-25
 

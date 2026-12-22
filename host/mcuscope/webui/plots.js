@@ -6,13 +6,15 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, groupWindow,
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
-         estimateTickX, continueHost, hostEpochAt, hostX } from "./timewindow.js";
+         estimateTickX, continueHost, hostEpochAt, hostX, snapshotClocks } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
 import { digitalIngest, digitalLanes, laneKey, setDigitalCursorAt, refreshDigitalReadouts,
          getDigitalCursorX, getChartHoverX, buildDigitalHead, initDigitalCursorSync, markDigitalDirty,
          onLanesChanged, onSeedBump, redrawDigital, makeSpanButton, setLanePortTags,
-         tickClocks, hostClock } from "./digital.js";
+         tickClocks, hostClock, isDigitalPaused, paintDigitalTag, hideDigitalCursor } from "./digital.js";
+import { clearMarkers, drawMarkerLines, heldMarkers, lineNear, markerIngest, markerLines, paintTag,
+         placeMarker, sampleNeighbours, seedMarkers } from "./markers.js";
 
 // ---- realtime plots (sidebar): uPlot strip charts, one per stream (SPEC 9.2) --------
 //
@@ -269,6 +271,7 @@ function decodePlotSample(raw, def) {
 
 // -- ingest --
 function plotIngest(row) {
+  if (row.chan === "marker") { if (markerIngest(row, hostClock)) markersChanged(); return; }
   if (row.chan !== "event") return;
   const raw = row.raw;
   const port = row.port || "-";
@@ -291,6 +294,13 @@ function plotIngest(row) {
   if (seeded !== undefined && row.id <= seeded) return;   // already ingested by the history seed
   const x = { host: row.ts, tick: sample.tick, id: row.id };   // host seconds, MCU tick in ms
   routePoints(key, port, sample.sid, sample.points, x, unitFor);
+}
+
+// A marker can land behind a sample already drawn, so live surfaces repaint; paused ones hold
+// the markers of their freeze.
+function markersChanged() {
+  for (const c of charts.values()) if (!c.paused) c.dirty = true;
+  if (!isDigitalPaused()) for (const l of digitalLanes.values()) l.dirty = true;
 }
 
 // Route one decoded sample's points by channel kind: enum/bits go to the digital lanes,
@@ -402,7 +412,16 @@ function seedTargetHasData(key, port, group) {
 // digitalIngest exactly as live ones do, and both hold their surface's freeze.
 // `rows` is the backfill the seed lands under, oldest first: plotIngest caches its `!pd` rows
 // only after the seed, so the field order is parsed from the newest of them here.
-function plotSeed(entries, rows = []) {
+// `markers` are the stored marker rows over the same window.
+function plotSeed(entries, rows = [], markers = []) {
+  // The groups below go in one after another, but a host clock step opens in id order only, and
+  // a marker can be the first row after one: walk every row once before any is placed.
+  const seen = new Map();   // line id -> ts
+  for (const e of entries) for (const p of (e && e.points) || []) if (p) seen.set(p.line_id, p.ts);
+  for (const m of markers) if (m) seen.set(m.id, m.ts);
+  for (const id of [...seen.keys()].filter(Number.isInteger).sort((a, b) => a - b)) {
+    continueHost(hostClock, id, seen.get(id));
+  }
   const fresh = new Map();   // "port|sid" -> the newest definition among `rows`
   for (const row of rows) {
     if (!row || row.chan !== "event" || typeof row.raw !== "string" || !row.raw.startsWith("!pd")) continue;
@@ -425,6 +444,7 @@ function plotSeed(entries, rows = []) {
     try { seedGroup(key, group, fresh); }
     catch (err) { console.error("plot history seed: a group was dropped:", err); }
   }
+  if (seedMarkers(markers)) markersChanged();
 }
 
 function seedPort(channel) { return typeof channel.port === "string" && channel.port ? channel.port : "-"; }
@@ -854,14 +874,50 @@ function cursorIdx(u) {
 }
 
 // The cursor line's time tag (drawn by CSS from data-t), and the chip readouts beside it.
-function onChartCursor(chart, u) {
+// `xval` is the hovered time before any snap to a sample, which is where a marker is looked up:
+// uPlot also fires this after each live redraw, with the cursor's pixel from before it.
+function onChartCursor(chart, u, xval = null) {
   paintChanValues(chart);
+  paintChartTag(chart, u, xval);
   const cx = u.root && u.root.querySelector(".u-cursor-x");
   if (!cx) return;
   const idx = cursorIdx(u);
   if (idx === null) { cx.removeAttribute("data-t"); return; }
   cx.setAttribute("data-t", fmtTime(state, u.data[0][idx]));
   cx.classList.toggle("flip", u.cursor.left > u.width / 2);
+}
+
+// The marker lines a chart draws over `win` ({xmin, xmax, toPx}), from its frozen markers and
+// samples while paused.
+function chartMarkerLines(chart, win) {
+  const src = chartDrawData(chart);
+  const near = sampleNeighbours(src.xsHost, src.xsTick);
+  return markerLines(src.markers || heldMarkers(),
+                     (row) => placeMarker(row, chart.port, near, state.timeMode, src.clocks || { hostClock, tickClocks }), win);
+}
+
+// uPlot's draw hook: the lines over the traces, clear of the axes. Kept for the hover tag.
+function drawChartMarkers(chart, u, color) {
+  const { left, top, width, height } = u.bbox, dpr = window.devicePixelRatio || 1;
+  const { min, max } = u.scales.x, w = width / dpr;
+  chart.markerLines = min == null || !(max > min) ? []
+    : chartMarkerLines(chart, { xmin: min, xmax: max, toPx: (x) => ((x - min) / (max - min)) * w });
+  drawMarkerLines(u.ctx, chart.markerLines,
+                  { x0: left, top, bottom: top + height, scale: dpr, color, heads: true });
+}
+
+// The text of the marker under the cursor, beside its line.
+function paintChartTag(chart, u, xval) {
+  if (!u.over) return;
+  if (!chart.tagEl || chart.tagEl.parentNode !== u.over) {
+    chart.tagEl = document.createElement("div");
+    chart.tagEl.className = "mk-tag"; chart.tagEl.hidden = true;
+    u.over.appendChild(chart.tagEl);
+  }
+  const on = u.cursor && u.cursor.left >= 0;
+  const px = xval != null ? u.valToPos(xval, "x") : on ? u.cursor.left : null;
+  const line = px === null ? null : lineNear(chart.markerLines, px);
+  paintTag(chart.tagEl, line, line && line.px, !!line && line.px > u.over.clientWidth / 2);
 }
 
 // A chart with nothing shown has nothing to export, and a button that is enabled and inert
@@ -892,6 +948,7 @@ function plotColors() {
     axis: cs.getPropertyValue("--text-faint").trim() || "#889",
     grid: cs.getPropertyValue("--border").trim() || "#333",
     label: cs.getPropertyValue("--text-dim").trim() || "#aaa",
+    marker: cs.getPropertyValue("--ch-marker").trim() || "#e0a458",
   };
 }
 
@@ -1083,7 +1140,8 @@ function buildUplot(chart) {
     // with xRangeFor; the container's capture-phase dblclick (below) keeps uPlot's own
     // double-click reset from ever running.
     cursor: { drag: { x: true, y: false, setScale: false }, sync: { key: "plots", scales: ["x", null] } },
-    hooks: { setSelect: [(u) => onSelect(chart, u)], setCursor: [(u) => onChartCursor(chart, u)] },
+    hooks: { setSelect: [(u) => onSelect(chart, u)], setCursor: [(u) => onChartCursor(chart, u, hoverXVal())],
+             draw: [(u) => drawChartMarkers(chart, u, col.marker)] },
     // Off: the channel chips above the canvas carry the values (paintChanValues).
     legend: { show: false },
   };
@@ -1321,6 +1379,7 @@ function applyHoverCursor() {
   // xval is in the same units the digital X() mapping uses (host seconds for host/rel, tick ms
   // for tick - the reference digitalRightEdge() returns), so a terminal hover snaps #dCursor too.
   setDigitalCursorAt(xval);
+  paintDigitalTag(xval);
   for (const chart of charts.values()) {
     const u = chart.uplot;
     if (!u) continue;
@@ -1332,7 +1391,7 @@ function applyHoverCursor() {
     // _fire=false skips the setCursor hook, so the readouts and time tag are applied here.
     if (snap == null) u.setCursor({ left: -10, top: -10 }, false, false);
     else u.setCursor({ left: u.valToPos(snap, "x"), top: (u.over.clientHeight || 100) / 2 }, false, false);
-    onChartCursor(chart, u);
+    onChartCursor(chart, u, xval);
   }
   cursorShown = true;
 }
@@ -1344,7 +1403,7 @@ function clearHoverCursor() {
     chart.uplot.setCursor({ left: -10, top: -10 }, false, false);
     onChartCursor(chart, chart.uplot);
   }
-  $("dCursor").hidden = true;   // hide the digital cursor together with the analog cursors
+  hideDigitalCursor();          // together with the analog cursors
   refreshDigitalReadouts();     // snap the gutter readouts back to the live/frozen edge value
 }
 
@@ -1360,7 +1419,8 @@ function setChartPaused(chart, paused) {
   // and the view returns to the live arrays, which kept every sample that arrived meanwhile.
   chart.frozen = paused
     ? { xsHost: chart.xsHost.slice(), xsTick: chart.xsTick.slice(), ids: chart.ids.slice(),
-        ys: new Map([...chart.ys].map(([nm, arr]) => [nm, arr.slice()])) }
+        ys: new Map([...chart.ys].map(([nm, arr]) => [nm, arr.slice()])),
+        markers: heldMarkers().slice(), clocks: snapshotClocks({ hostClock, tickClocks }) }
     : null;
   // Line-id watermark for the export (terminal.js does the same with pane.frozenId). Exact at
   // this instant because rows arrive in id order.
@@ -1525,6 +1585,7 @@ export function clearAllCharts() {
       if (chart.el) chart.el.remove();
     }
     charts.clear();
+    clearMarkers();
     seedMaxId.clear();   // the ids it holds describe charts that no longer exist
     plotChannelMeta.clear();
     channelCapWarned = false;
@@ -1539,7 +1600,7 @@ export function clearAllCharts() {
 // calls them from outside this module.
 export { parsePlotDef, parsePlotAdhoc, decodePlotSample };
 
-export { charts, plotIngest, plotSeed, breakCharts, resizePlots, scheduleResizeRedraw, onResizeRedraw,
+export { charts, plotIngest, plotSeed, chartMarkerLines, breakCharts, resizePlots, scheduleResizeRedraw, onResizeRedraw,
          setChartPaused, redrawPlots, chartDrawData, currentData, onSelect, clearZoom,
          exportChart, paneMouseMove, paneMouseLeave, applyHoverCursor, initPlots, renameChart,
          paintChanValues };

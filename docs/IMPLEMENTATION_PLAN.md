@@ -74,6 +74,9 @@ Add a one-line note only when reality diverged from the plan below.
 - [x] Post-plan addendum: PlotJuggler UDP streaming (owner-requested, 2026-08-28; SPEC 3.7).
   Decoded plot points mirror to PlotJuggler's stock UDP Server source as one JSON datagram per line, fire-and-forget from the ingest path.
   One runtime `(enabled, dest)` pair: `--plotjuggler`/`--pj` flag > `[plotjuggler]` config > off; live toggle via `PUT /plotjuggler` (web UI settings section, `mcu plotjuggler`/`mcu pj`), persistence separately via `PUT /config/plotjuggler`.
+- [x] Post-plan addendum: markers on the charts (owner-requested, noted 2026-07-28, landed 2026-12-22; SPEC 9.2).
+  Marker rows draw as vertical lines on every chart and digital lane, with their text on hover.
+  Owner decision: under the MCU tick base a marker with no tick of its own is estimated from the samples either side of it and drawn dashed, rather than left out.
 
 Notes:
 
@@ -257,9 +260,7 @@ DBC decoding also has a full design note at `docs/DBC_DECODING.md` (query-time d
 Web UI enhancements (also owner-gated), for the same sidebar "Plots" section:
 
 - ~~**Digital / logic-analyser traces**~~ and ~~**State-machine state view**~~: both landed as the Digital/Enum panel (see the Phase 7 addendum above); no longer backlog.
-- **Markers on the charts** (owner-requested, noted 2026-07-28): draw `marker` rows as vertical annotation lines across every chart, text on hover, sharing the x axis and the linked cursor.
-  This is what the optional MCU tick on `!m` was put on the wire for.
-  Design intent and the open question (how to place a marker that has no tick when the time base is MCU tick) are in SPEC 9.2.
+- ~~**Markers on the charts**~~: landed (see the addendum in the status tracker above); no longer backlog.
 
 ### Deferred review findings (2026-07-07 full-project review)
 
