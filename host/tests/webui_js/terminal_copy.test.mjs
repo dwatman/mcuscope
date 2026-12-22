@@ -35,10 +35,10 @@ env.document.createRange = () => {
   let el = null;
   return { selectNodeContents(e) { el = e; }, setStart() {}, setEnd() {}, toString: () => selection.texts.get(el) ?? "" };
 };
-function select(texts, container = pane.vlist) {
+function select(texts, container = pane.vlist, start = pane.vlist) {
   const els = pane.vlist.children;
   selection = { isCollapsed: false, rangeCount: 1, texts: new Map(Object.entries(texts).map(([i, t]) => [els[i], t])),
-    getRangeAt: () => ({ commonAncestorContainer: container, intersectsNode: (e) => selection.texts.has(e),
+    getRangeAt: () => ({ commonAncestorContainer: container, startContainer: start, endContainer: container, intersectsNode: (e) => selection.texts.has(e),
                          compareBoundaryPoints: () => 0 }) };
 }
 function copy() {
@@ -77,6 +77,10 @@ test("words of a marker, or a selection reaching into another pane, are the brow
   assert.equal(copy().text, null, "any one cell, not the message alone");
   select({ 0: "line 1", 1: "line 2" }, new FakeEl("div"));
   assert.equal(copy().text.split("\n").length, 3, "a drag released over the footer is still this pane's rows");
+  const page = new FakeEl("body");
+  select({ 0: "line 1", 1: "line 2" }, page, page);
+  assert.equal(copy().text, null, "select-all is the whole page, not the rows drawn");
+  select({ 0: "line 1", 1: "line 2" }, new FakeEl("div"));
   env.byId("addPaneBtn").emit("click");
   const other = T.panes.at(-1);
   selection.texts.set(other.vlist.children[0], "line 1");

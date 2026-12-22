@@ -576,7 +576,6 @@ function refresh(pane, since = Infinity) {
     pane.selfScroll = true;   // as in rebuild
   }
   if (pane.autoscroll) { catchUp(pane, Math.min(since, pane.fedId)); return fillPane(pane); }
-  if (pane.regexDropped) { rebuild(pane); return; }
   pane.fedId = state.maxId;
   pane.queue.length = 0;
   refillRegexBudget(pane);
@@ -1039,6 +1038,8 @@ function copyRows(e) {
     .filter(([, els]) => els.length);
   if (picked.length !== 1) return;
   const [pane, els] = picked[0];
+  // Select-all, or anything else that runs right across the pane, is more than its rows.
+  if (!pane.el.contains(range.startContainer) && !pane.el.contains(range.endContainer)) return;
   const rows = els.map((el) => el.__row);
   e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
   e.preventDefault();

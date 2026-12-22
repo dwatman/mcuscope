@@ -172,6 +172,7 @@ test("a flood's end and a reconnect leave a paused pane's rows alone, and a live
   live.queue.length = 0;
   paused.frozenId = 10;
   paused.frozenRows = [...buffer];
+  paused.regexDropped = true;   // as a pattern dropped for its time budget leaves it
   const busy = (id) => (id % 100 ? { chan: "event", raw: "!p v=1" } : {});
   for (let w = 0; w < 3; w++) { feed(3000, 0.0001, busy); rateTick(); }
   assert.equal(warn.hidden, false, "setup: the shed did not trip");
