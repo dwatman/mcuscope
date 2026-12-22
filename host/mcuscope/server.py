@@ -2191,7 +2191,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             )
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
-        return {"lines": rows, "truncated": truncated}
+        body = {"lines": rows, "truncated": truncated}
+        # A context answer can hold 21 times a page, and FastAPI's own encoding of a dict walks
+        # every value in Python on the loop.
+        return JSONResponse(body) if context else body
 
     @app.get("/lines/export")
     async def lines_export(
@@ -2898,10 +2901,26 @@ class CaptureWatch:
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self._port, maxsize=self._maxsize, own_rows=False)
 
-    def stored_scope(self, since_id: int) -> dict[str, Any]:
-        """The rows above `since_id` that were stored when the watch opened, as store filter
-        terms: with next_batch's rows, every candidate above it, once each."""
-        return {"port": self._port, **self._rows, "id_from": since_id + 1, "id_to": self._start_id}
+    async def open_after(
+        self, since_id: int, search: Callable[[dict[str, Any]], Awaitable[bool]]
+    ) -> int:
+        """`search` the rows already stored above `since_id`, then open(); the last id searched.
+
+        `search` takes store filter terms and answers True to stop there, without opening. It
+        runs twice: a long search is over before the subscription starts, or its queue would
+        shed what arrives meanwhile, and the second covers only what the first one's time
+        added. With next_batch's rows that is every candidate above `since_id`, once each.
+        """
+        async def done(id_from: int, id_to: int) -> bool:
+            scope = {"port": self._port, **self._rows, "id_from": id_from, "id_to": id_to}
+            return id_from <= id_to and await self.until_stopped(search(scope))
+
+        top = self._store.max_id()
+        if await done(since_id + 1, top):
+            return top
+        self.open()
+        await done(max(since_id, top) + 1, self._start_id)
+        return self._start_id
 
     def close(self) -> None:
         if self._q is not None:
@@ -3050,6 +3069,22 @@ def _since_id_refusal(store: Store, body: WaitBody | AssertBody) -> str | None:
     return None
 
 
+async def _stored_match(
+    store: Store, watch: CaptureWatch, body: WaitBody
+) -> dict[str, Any] | None:
+    """The first stored line above `since_id` that matches; None once `watch` is open."""
+    found: list[dict[str, Any]] = []
+
+    async def search(scope: dict[str, Any]) -> bool:
+        rows, _ = await store.query_lines_safe(match=body.match, limit=1, order="asc", **scope)
+        found.extend(rows)
+        return bool(rows)
+
+    assert body.since_id is not None
+    await watch.open_after(body.since_id, search)
+    return found[0] if found else None
+
+
 async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
     store = _store(request)
     ports = _ports(request)
@@ -3082,31 +3117,34 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
         return bad
 
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
-    try:
-        watch.open()
-    except StoreError as exc:
-        return JSONResponse(status_code=503, content={"error": str(exc)})
     started = loop.time()
-    repeater: asyncio.Task | None = None
-    tally = _SendTally()
     trimmed = False
     try:
+        if body.since_id is None:
+            watch.open()
+        elif (row := await _stored_match(store, watch, body)) is not None:
+            return {
+                "status": "match",
+                "line": row,
+                "waited_ms": (loop.time() - started) * 1000.0,
+                "cmd_result": None,
+                "dropped": 0,   # nothing the feed shed is older than this line
+                "trimmed": store.trimmed_above(body.since_id),
+                "sends": 0,
+                "send_failures": 0,
+            }
+        else:
+            trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
+    except StoreError as exc:
+        watch.close()
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    except BaseException:
+        watch.close()
+        raise
+    repeater: asyncio.Task | None = None
+    tally = _SendTally()
+    try:
         cmd_result = None
-        if body.since_id is not None:
-            trimmed = store.trimmed_above(body.since_id)
-            stored, _ = await watch.until_stopped(store.query_lines_safe(
-                match=body.match, limit=1, order="asc", **watch.stored_scope(body.since_id)))
-            if stored:
-                return {
-                    "status": "match",
-                    "line": stored[0],
-                    "waited_ms": (loop.time() - started) * 1000.0,
-                    "cmd_result": None,
-                    "dropped": 0,   # nothing the feed shed is older than this line
-                    "trimmed": trimmed,
-                    "sends": 0,
-                    "send_failures": 0,
-                }
         if body.send is not None and port_obj is not None:
             if body.repeat_ms is not None:
                 # A body the wire encoder refuses (embedded newline, non-ASCII, too long)
@@ -3636,7 +3674,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         }
 
     async def judge_stored(scope: dict[str, Any]) -> int:
-        """Judge the stored rows of `scope`, and count them.
+        """Judge the stored rows of `scope` against the patterns still open, and count them.
 
         One bounded query per pattern rather than pulling the window into memory and
         scanning it here. Each is `raw REGEXP ?` over an id range, offloaded by
@@ -3644,6 +3682,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         """
         for patterns, hits in ((body.expect, expect_hits), (body.forbid, forbid_hits)):
             for i, pat in enumerate(patterns):
+                if hits[i] is not None:
+                    continue
                 rows, _ = await store.query_lines_safe(match=pat, limit=1, order="asc", **scope)
                 hits[i] = rows[0] if rows else None
         # Off the loop like the match queries above: this is the default invocation of
@@ -3693,10 +3733,32 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         except PortError as exc:
             return _bad_request(str(exc))
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
+    started = loop.time()
+    checked = 0
+    stored_gaps: list[str] = []
     try:
-        watch.open()
+        if body.since_id is None:
+            watch.open()
+        else:
+            async def search(scope: dict[str, Any]) -> bool:
+                nonlocal checked
+                checked += await judge_stored(scope)
+                return any(h is not None for h in forbid_hits)
+
+            top = await watch.open_after(body.since_id, search)
+            if from_board:   # after the search, which a trim can cut
+                stored_gaps = await _stored_gaps(request, body, _Window(
+                    {"id_from": None, "id_to": top, "floor_ts": None, "ceil_ts": None},
+                    None, None, None))
+            if any(h is not None for h in forbid_hits):
+                watch.close()
+                return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps)
     except StoreError as exc:
+        watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
+    except BaseException:
+        watch.close()
+        raise
     lost_before = ports.rx_dropped_before(port_filter)
     opened = time.monotonic()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
@@ -3713,21 +3775,11 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         return [f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
                 "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0]
 
-    started = loop.time()
-    checked = 0
     unjudged = 0
     cmd_result = None
-    stored_gaps: list[str] = []
+    # Stored lines can have met every expectation: what queued behind them is still judged.
+    undrained = body.since_id is not None
     try:
-        if body.since_id is not None:
-            scope = watch.stored_scope(body.since_id)
-            if from_board:
-                stored_gaps = await _stored_gaps(request, body, _Window(
-                    {"id_from": None, "id_to": scope["id_to"], "floor_ts": None, "ceil_ts": None},
-                    None, None, None))
-            checked = await watch.until_stopped(judge_stored(scope))
-            if any(h is not None for h in forbid_hits):
-                return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps)
         if body.send is not None and port_obj is not None:
             try:
                 if body.send_mode == "raw":
@@ -3752,8 +3804,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # was asked for and has not elapsed - then keep watching, which is the whole
             # point of min_window_ms (the forbids are still being judged).
             expects_met = bool(body.expect) and all(h is not None for h in expect_hits)
-            if expects_met and now >= min_deadline:
+            if expects_met and now >= min_deadline and not undrained:
                 break
+            undrained = False
             # Wake at the minimum's end rather than the timeout's, so a quiet window that
             # has already satisfied its expectations returns then instead of hanging on
             # for the full timeout waiting for a row that may never come.
@@ -3810,13 +3863,19 @@ async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list
     if body.session is not None:
         session = store.resolve_session(body.session)
         ended = session is not None and session["end_id"] == win.scope["id_to"]
-        if session is not None and store.session_trimmed(session):
+        start = session["start_id"] if session is not None else 0
+        if session is not None and (body.since_id is None or body.since_id < start) \
+                and store.session_trimmed(session):
             gaps.append(f"session {session['name']} lost its oldest lines to retention or a purge")
     window = {k: win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")}
     if body.since_id is not None and body.since_id >= (window["id_from"] or 0):
         # The cursor itself, not the line after it: a loss straight after line N is placed at N.
         window["id_from"] = body.since_id
-        if store.trimmed_above(body.since_id):
+        # Only where the line after it is inside the window's other bounds.
+        first = body.since_id + 1
+        inside = (window["id_to"] is None or first <= window["id_to"]) and (
+            window["floor_ts"] is None or first >= store._window_id_floor(window["floor_ts"]))
+        if inside and store.trimmed_above(body.since_id):
             gaps.append(f"the lines after line {body.since_id} were lost to retention or a purge")
     # After the window is frozen and before the query: a row committing in between is then
     # seen by at least one of them.

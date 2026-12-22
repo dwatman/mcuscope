@@ -141,3 +141,27 @@ async def test_a_page_has_one_lower_id_bound(tmp_path) -> None:
         assert store.query_lines(since_id=2**63 - 1)[0] == []
     finally:
         await store.stop()
+
+
+async def test_a_match_stored_after_the_match_query_is_not_context(tmp_path) -> None:
+    store = await started_store(tmp_path / "c.db")
+    store._conn.create_function("regexp", 2, lambda pat, raw: pat in raw)
+    try:
+        await add_row(store, 1.0, "HIT 1")
+        real = store.query_lines
+
+        def query(**kwargs):
+            out = real(**kwargs)
+            if kwargs.get("match"):
+                store._conn.execute("INSERT INTO lines(ts, port, dir, chan, raw) "
+                                    "VALUES (2.0, 'board', 'rx', 'debug', 'HIT 2')")
+                store._next_id += 1
+            return out
+
+        store.query_lines = query
+        rows, truncated = store.query_lines_context(
+            lambda pat, raw: pat in raw, 1, match="HIT", since_id=None, id_to=None, limit=10,
+            order="asc")
+        assert [(r["raw"], r["match"]) for r in rows] == [("HIT 1", True)] and not truncated
+    finally:
+        await store.stop()

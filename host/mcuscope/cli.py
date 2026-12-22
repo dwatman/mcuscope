@@ -3823,7 +3823,9 @@ READING THE CAPTURE (lines, tail and log export)
   Context: mcu lines --match "PANIC" -C 5   each match with 5 lines before and after it
     (-C/--context, at most 100): ">" starts a match, "--" parts groups. --chan, --no-data
     and the window choose those lines too, and --limit counts matches. --json rows carry
-    "match" and "group". Refused without --match, and with --changes or --names
+    "match" and "group". To page on with --since-id, continue from the --limit-th match
+    (oldest first), not from the newest row, which is context. Refused without --match, and
+    with --changes or --names
   Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
     either); the JSONL of tail, log export and can dump is oldest first
   Filters: --chan debug|event|cmd|resp|sys|marker (repeat it for several channels),

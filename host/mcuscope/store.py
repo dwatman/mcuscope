@@ -3015,6 +3015,9 @@ class Store:
         matches whose context touches share a group, and groups count up in time. `rx` is the
         armed REGEXP of the match query, so both draw on one budget.
         """
+        if id_to is None:
+            # Pinned: a match stored after the first query would come back as plain context.
+            id_to = self.max_id(kwargs.get("conn"))
         hits, truncated = self.query_lines(
             match=match, since_id=since_id, id_to=id_to, limit=limit, order=order, **kwargs)
         rows: list[dict[str, Any]] = []

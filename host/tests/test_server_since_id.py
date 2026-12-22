@@ -149,3 +149,111 @@ def test_a_loss_straight_after_the_line_is_a_gap(c, live) -> None:
     out = _post(c, "/assert", port="b", forbid=["PANIC"], since_id=after, timeout_ms=live,
                 allow_empty=True)
     assert out["status"] == "pass", out
+
+
+def _later(c: TestClient, raw: str):
+    """A coroutine function storing one line from the board."""
+    return lambda: c.app.state.store.add_line(
+        ts=time.time(), port="b", dir="rx", chan="debug", seq=None, raw=raw)
+
+
+def test_a_line_that_queued_behind_the_stored_search_is_judged(c, monkeypatch) -> None:
+    """The stored lines met every expectation, and PANIC came once the watch was open."""
+    mark = _mark(c)
+    _add(c, "BOOT")
+    fed = on_subscribe(monkeypatch, _later(c, "PANIC"))
+    out = _post(c, "/assert", port="b", expect=["BOOT"], forbid=["PANIC"], since_id=mark,
+                timeout_ms=5000)
+    fed.result(5)
+    assert (out["status"], out["checked_lines"]) == ("fail", 2), out
+
+
+def _during_the_search(c: TestClient, monkeypatch, action) -> None:
+    """Run `await action()` just after the first pattern query of the next call."""
+    store = c.app.state.store
+    real, todo = store.query_lines_safe, [action]
+
+    async def query(**kwargs):
+        out = await real(**kwargs)
+        if kwargs.get("match") and todo:
+            await todo.pop()()
+        return out
+
+    monkeypatch.setattr(store, "query_lines_safe", query)
+
+
+@pytest.mark.parametrize("path", ["/wait", "/assert"])
+def test_a_burst_during_the_stored_search_is_not_shed(c, monkeypatch, path) -> None:
+    mark = _mark(c)
+    _add(c, "booting")
+
+    async def burst() -> None:
+        await _later(c, "BOOT OK")()
+        for i in range(2500):                       # past the watch's queue of 2000
+            await c.app.state.store.submit_line(
+                ts=time.time(), port="b", dir="rx", chan="debug", seq=None, raw=f"row {i}")
+        await _later(c, "end")()
+
+    _during_the_search(c, monkeypatch, burst)
+    pattern = {"match": "BOOT OK"} if path == "/wait" else {"expect": ["BOOT OK"],
+                                                            "forbid": ["PANIC"]}
+    out = _post(c, path, port="b", since_id=mark, timeout_ms=5000, **pattern)
+    assert out["status"] == ("match" if path == "/wait" else "pass") and out["dropped"] == 0, out
+    if path == "/assert":
+        assert out["checked_lines"] == 2503, "a line judged twice, or not at all"
+
+
+@pytest.mark.parametrize("path", ["/wait", "/assert"])
+def test_a_trim_during_the_stored_search_is_reported(c, monkeypatch, path) -> None:
+    mark = _mark(c)
+    first = _add(c, "PANIC")
+    _add(c, "x")
+
+    async def trim() -> None:
+        await c.app.state.store.delete_range(first, first)
+
+    _during_the_search(c, monkeypatch, trim)
+    if path == "/wait":
+        out = _post(c, path, port="b", match="never", since_id=mark)
+        assert out["trimmed"] is True, out
+    else:
+        out = _post(c, path, port="b", forbid=["never", "PANIC"], since_id=mark)
+        assert out["status"] == "incomplete" and len(out["gaps"]) == 1, out
+
+
+def test_a_trim_outside_the_window_is_no_gap(c) -> None:
+    def ask(**body) -> dict:
+        return _post(c, "/assert", port="b", forbid=["PANIC"], timeout_ms=0, **body)
+
+    c.post("/sessions", json={"name": "run"})
+    old = _add(c, "a")
+    kept = _add(c, "b")
+    _add(c, "c")
+    c.post("/sessions/stop", json={})
+    c.post("/purge", json={"id_from": 1, "id_to": old})
+    assert ask(session="run")["status"] == "incomplete"        # positive control
+    assert ask(session="run", since_id=kept)["status"] == "pass"
+    assert ask(session="run", since_id=1)["status"] == "incomplete"
+    # Past the end of the session: no line, so nothing of it is missing.
+    end = _add(c, "d")
+    gone = _add(c, "e")
+    _add(c, "f")
+    c.post("/purge", json={"id_from": gone, "id_to": gone})
+    assert ask(since_id=end)["status"] == "incomplete"         # positive control
+    assert ask(session="run", since_id=end)["status"] == "empty"
+
+
+def test_a_trim_older_than_last_ms_is_no_gap(c) -> None:
+    store = c.app.state.store
+
+    def old(raw: str) -> int:
+        return on_loop(c, store.add_line(ts=time.time() - 3600, port="b", dir="rx",
+                                         chan="debug", seq=None, raw=raw))["id"]
+
+    old("the row the daemon answers with its own, about stamps going backwards")
+    mark, gone, _kept = old("a"), old("b"), old("c")
+    _add(c, "now")
+    c.post("/purge", json={"id_from": gone, "id_to": gone})
+    body = {"port": "b", "forbid": ["PANIC"], "timeout_ms": 0, "since_id": mark}
+    assert _post(c, "/assert", **body)["status"] == "incomplete"
+    assert _post(c, "/assert", **body, last_ms=60_000)["status"] == "pass"
