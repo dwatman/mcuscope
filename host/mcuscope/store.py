@@ -293,7 +293,7 @@ _RX_LOSS_GLOBS = (
 )
 
 # A tick that went back (SPEC 3.2): + "A -> B (target reset?)", and RESET_MORE's text when
-# earlier ones got no row of their own. Written by serial_link, counted by tick_resets.
+# the row stands for earlier ones too. Written by serial_link, counted by tick_resets.
 RESET_ROW = "port {port}: tick went back "
 RESET_MORE = "; {n} more since the last such row"
 _RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")

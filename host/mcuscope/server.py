@@ -3743,7 +3743,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
     lost_before = ports.rx_dropped_before(port_filter)
-    resets_before = ports.resets(port_filter)
+    resets_before = ports.resets_before(port_filter)
     stored_resets = 0
     opened = time.monotonic()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]

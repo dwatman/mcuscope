@@ -468,11 +468,12 @@ This keeps IRQ context out of the monitor entirely.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
    - **Resets.** A tick more than 100 ms below the previous one of the same line type on the same port counts as a reset of the target (`resets`, 3.4), with one sys row: `port X: tick went back A -> B (target reset?)`.
-     - The line types are `!p`, `!ps`, each `!can` family tag, and `!m` with an `@tick`. They are compared apart: a `!can` tick is stamped at reception and printed later, and a hand-written `!p` may use another counter. After a reset every type starts again from its next line, so one reset counts once.
-     - A wrap is not a reset: a counter of 16 or 32 bits that had time to reach its end since the previous tick (host time plus 1 s), and stands within 1 s plus 1 % of the elapsed time of where it would after wrapping.
-     - A port gets at most one such row per second; the next one then ends `; N more since the last such row`. The counter has them all.
+     - The line types are `!p`, each `!ps` stream, each `!can` family tag, and `!m` with an `@tick`. They are compared apart: a `!can` tick is stamped at reception and printed later, a stream can send samples it buffered, and a hand-written `!p` may use another counter. After a reset every type starts again from its next line, so one reset counts once.
+     - A wrap is not a reset: a counter of 16 or 32 bits that had time to reach its end since the previous tick (host time plus 1 s), and stands within 1 s plus 1 % of the elapsed time of where it would after wrapping. That allowance grows with the silence; past a quarter of the counter's range (16 bits: about 26 minutes) a wrap is no longer assumed.
+     - A port gets at most one such row per second. Resets inside that second share the row at its end, which then ends `; N more since the last such row`, so the rows add up to the counter.
      - The last ticks are kept over a disconnect and over a release and reconnect of the same device, so a flash shows as a reset. They are not kept over a daemon restart.
-     - The row is a question because ticks can mislead: in units other than milliseconds, from two counters printed on one line type, or garbled on the wire. A board that sends no ticks shows no resets.
+     - The row is a question because ticks can mislead: in units other than milliseconds, from two counters printed on one line type, or garbled on the wire. A board that sends no ticks shows no resets, nor does one that restarts before its tick has passed the last value printed (a boot loop whose only ticked line is `!m @12 boot`).
+     - Two can be missed: a reset seen when the tick happens to stand within that allowance of a 16-bit wrap, and one during a daemon restart.
 3. Manage command sequence numbers and match responses: one in-flight command per port at a time (serialize with an asyncio lock; queue further commands).
    On timeout, mark the seq dead so a late response is logged but not delivered.
 4. Serve the REST + WebSocket API below.

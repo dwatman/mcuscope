@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from mcuscope import serial_link
 from mcuscope.serial_link import PortManager, tick_went_back
-from tests.support import mk_app, on_loop, on_subscribe
+from tests.support import mk_app, on_loop, on_subscribe, until
 from tests.test_cli_verdict_outcomes import UP, _answer, run_mcu_canned
 from tests.test_serial_link_rx_ingest import _ingest, _port, _rows
 
@@ -38,6 +38,8 @@ def _resets(port) -> list[str]:
     (60_000, 14_464, 86.0, False),           # 16 bits, wrapped during a silence
     (50_000, 300, 20.0, True),               # up 50 s, flashed for 20 s: a wrap would read 4464
     (70_000, 5, 1.0, True),                  # past 16 bits, so not a 16-bit counter
+    (5000, 611, 600.0, True),                # ten quiet minutes: a wrap would read 15320
+    (5000, 611, 3600.0, True),               # an hour: any tick would fit a wrap, so none does
     (27803, 611, -5.0, True),                # the host's clock stepped back
 ])
 def test_a_reset_is_told_from_a_wrap(prev, tick, elapsed_s, back) -> None:
@@ -75,16 +77,40 @@ async def test_interleaved_can_ticks_and_a_wrap_are_no_reset(port) -> None:
 
 
 async def test_a_boot_loop_gets_a_row_a_second_and_a_full_count(port, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 60.0)   # a slow runner stays inside it
     for _ in range(4):
         await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n")
     assert port.resets == 4 and len(_resets(port)) == 1
-    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 0.0)
-    await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n")
-    assert _resets(port)[-1].endswith("(target reset?); 3 more since the last such row")
-    assert port._store.tick_resets(port="board") == port.resets == 5
+    # The other three share the row at the end of that second, with no later reset to carry it.
+    assert port._reset_timer is not None
+    port._say_resets()
+    await asyncio.gather(*list(port._bg_tasks))
+    assert _resets(port)[-1].endswith("900 -> 1 (target reset?); 2 more since the last such row")
+    assert port._store.tick_resets(port="board") == port.resets == 4
+    assert port._reset_timer is None and port.resets_pending == 0
 
 
-async def test_a_release_and_reconnect_keep_the_clock_and_another_board_does_not(tmp_path) -> None:
+async def test_the_held_back_row_is_written_by_itself(port, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 0.05)
+    await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n!p 900 v=1\n!p 1 v=1\n")
+    assert len(_resets(port)) == 1
+    await until(lambda: len(_resets(port)) == 2)
+
+
+async def test_streams_with_buffered_samples_are_no_reset(port) -> None:
+    """One stream live, one 200 ms behind it: every switch between them steps back."""
+    await _ingest(port, b"!pd 0 a:u1\n!pd 1 b:u1\n")
+    for t in range(1000, 2000, 100):
+        await _ingest(port, f"!ps 0 {t:X} 01\n!ps 1 {t - 200:X} 01\n".encode())
+    assert port.resets == 0
+    await _ingest(port, b"!ps 0 5 01\n!ps 1 1 01\n")
+    assert port.resets == 1
+
+
+async def test_a_release_and_reconnect_keep_the_clock_and_another_board_does_not(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 60.0)
     store, _ = await _port(tmp_path)
     mgr = PortManager(store, asyncio.get_running_loop())
     try:
@@ -96,8 +122,10 @@ async def test_a_release_and_reconnect_keep_the_clock_and_another_board_does_not
         port = await mgr.attach("a", "sim://other", identify=False, held=True)
         await _ingest(port, b"!p 5 v=1\n")
         assert port.resets == 1, "another board's clock is not this one's"
-        await mgr.detach("a")
-        assert mgr.resets("a") == 1 and mgr.resets("b") == 0
+        await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n!p 900 v=1\n!p 1 v=1\n")
+        await mgr.detach("a")                       # the row held back is written now
+        assert store.tick_resets(port="a") == mgr.resets("a") == 3
+        assert mgr.resets_before("a") == 3 and mgr.resets("b") == 0
     finally:
         await mgr.stop_all()
         await store.stop()
@@ -146,6 +174,17 @@ def test_an_assert_reports_resets_and_keeps_its_verdict(c, monkeypatch) -> None:
     fed.result(5)
     assert (out["status"], out["resets"]) == ("pass", 2), out      # one stored, one live
     assert _assert(c, port="b", timeout_ms=50, allow_empty=True)["resets"] == 0
+
+
+def test_a_reset_whose_row_is_not_stored_yet_counts_in_a_live_window(c, monkeypatch) -> None:
+    """Counted as its line arrives, a commit ahead of its row: a window opening between held
+    the line and not the reset."""
+    monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 60.0)
+    on_loop(c, _feed(c, RESET))
+    mark = c.post("/marker", json={"text": "x"}).json()["line_id"]
+    on_loop(c, _feed(c, RESET))                     # inside the same second: no row yet
+    assert _assert(c, port="b", timeout_ms=50, allow_empty=True)["resets"] == 1
+    assert _assert(c, port="b", since_id=mark, timeout_ms=50)["resets"] == 1
 
 
 def _verdict(status: str, resets: int) -> dict:

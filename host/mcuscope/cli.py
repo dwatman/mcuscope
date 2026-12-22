@@ -3727,7 +3727,8 @@ HEALTH
     resets=                        per port: times the board's tick (!p, !ps, !can, !m @tick)
                                    went back, which a reset does; a sys row says when:
                                    "tick went back A -> B (target reset?)". Ticks in units
-                                   other than ms can miss one or invent one
+                                   other than ms can miss one or invent one, and a boot loop
+                                   that always prints the same tick shows none
   disconnect_reason (--json, and in brackets above):
     connecting    no open attempt has resolved yet; wait one retry interval
     no_device     board powered off or unplugged: fix power/cable
