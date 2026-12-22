@@ -1,0 +1,143 @@
+"""`mcu daemon restart` puts the attached ports back (cli_daemonctl.PortRestore)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import httpx
+import pytest
+
+from mcuscope import cli, cli_daemonctl
+from mcuscope.cli_client import Settings
+from tests.support import Stack, free_port, recorder
+from tests.test_cli import run_mcu
+
+
+def _settings(url: str) -> Settings:
+    return Settings(url=url, json_out=False, port=None, token=None)
+
+
+def _ports(url: str) -> dict[str, dict]:
+    return {pt["alias"]: pt for pt in httpx.get(f"{url}/ports").json()["ports"]}
+
+
+_KEPT = ("device", "serial_number", "baud", "eol", "identify", "held")
+
+
+def test_every_kind_of_port_comes_back_as_it_was(stack: Stack) -> None:
+    url = stack.base_url
+    for body in (
+        {"alias": "plain", "device": "sim://p", "baud": 9600, "eol": "crlf", "identify": False},
+        {"alias": "sn", "serial_number": "NO-SUCH-SN"},
+        {"alias": "lent", "device": "sim://l"},
+    ):
+        assert httpx.post(f"{url}/ports", json=body).status_code == 200
+    httpx.post(f"{url}/ports/lent/disconnect")
+    before = _ports(url)
+    restore = cli_daemonctl.PortRestore(_settings(url))
+    assert restore.held == ["lent"]
+    for alias in ("plain", "sn", "lent"):       # a new daemon, whose config attached `board`
+        httpx.delete(f"{url}/ports/{alias}")
+    results = restore.run(_settings(url))
+    assert {r["alias"]: r["result"] for r in results} == \
+        {"board": "config", "plain": "attached", "sn": "attached", "lent": "released"}
+    assert restore.done and not restore.failed
+    after = _ports(url)
+    for alias, pt in before.items():
+        assert {k: after[alias][k] for k in _KEPT} == {k: pt[k] for k in _KEPT}, alias
+
+
+def _canned_restore(monkeypatch, old: list[dict], new: list[dict], post=None):
+    listed = [{"ports": old}, {"ports": new}]
+    seen = recorder(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json=listed.pop(0))
+        return post or httpx.Response(200, json={"port": {}})
+
+    from tests.support import canned
+    canned(monkeypatch, handler)
+    s = _settings("http://127.0.0.1:1")
+    restore = cli_daemonctl.PortRestore(s)
+    return restore, [cli_daemonctl.port_restore_line(r) for r in restore.run(s)], seen
+
+
+_OLD = {"alias": "b", "device": "/dev/x", "serial_number": None, "baud": 9600, "eol": "lf",
+        "held": False}
+
+
+def test_a_config_entry_that_differs_wins_and_is_named(monkeypatch) -> None:
+    _, lines, seen = _canned_restore(
+        monkeypatch, [_OLD], [{**_OLD, "baud": 115200, "identify": True}])
+    assert lines == ["b -> /dev/x: attached from the config, as /dev/x --baud 115200 "
+                     "(was /dev/x --baud 9600)"]
+    assert [r.method for r in seen] == ["GET", "GET"], "nothing is attached over the config"
+
+
+def test_an_older_daemon_that_lists_no_identify_is_not_a_difference(monkeypatch) -> None:
+    _, lines, _ = _canned_restore(monkeypatch, [_OLD], [{**_OLD, "identify": False}])
+    assert lines == ["b -> /dev/x: attached from the config"]
+
+
+def test_a_port_the_new_daemon_refuses_is_named(monkeypatch) -> None:
+    restore, lines, _ = _canned_restore(
+        monkeypatch, [_OLD], [], httpx.Response(400, json={"error": "too many ports"}))
+    assert restore.failed
+    assert lines == ["b -> /dev/x: NOT attached again: too many ports"]
+
+
+def test_a_start_that_fails_names_the_ports_it_lost(monkeypatch, capsys) -> None:
+    recorder(monkeypatch, ports={"ports": [{**_OLD, "identify": False}]})
+    monkeypatch.setattr(cli, "_stop_daemon", lambda s, restarting=False: None)
+
+    def fail(*args, **kw):
+        cli.die_daemon("mcuscoped exited with status 1")
+
+    monkeypatch.setattr(cli, "_start_daemon", fail)
+    assert cli.main(["--url", "http://127.0.0.1:1", "daemon", "restart"]) == 1
+    assert "not attached again: b -> /dev/x --baud 9600 --no-identify" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_a_real_restart_keeps_runtime_and_released_ports(tmp_path, as_json) -> None:
+    """The whole path in processes: a port attached by hand, a configured one that was
+    released, and one configured and left alone."""
+    port, gone = free_port(), f"socket://127.0.0.1:{free_port()}"
+    url = f"http://127.0.0.1:{port}"
+    cfg = tmp_path / "c.toml"
+    entry = '[[ports]]\nalias = "{}"\ndevice = "' + gone + '"\n'
+    cfg.write_text(f'[server]\nport = {port}\n[storage]\n'
+                   f'db_path = "{(tmp_path / "c.db").as_posix()}"\n'
+                   + entry.format("conf") + entry.format("lent"),
+                   encoding="utf-8", newline="\n")
+
+    def mcu(*args: str) -> subprocess.CompletedProcess:
+        r = run_mcu(None, *args, url=url, timeout=60)
+        assert r.returncode == 0, r.stderr + r.stdout
+        return r
+
+    try:
+        mcu("daemon", "start", "-c", str(cfg))
+        mcu("attach", gone, "--alias", "hand", "--baud", "9600")
+        mcu("release", "lent")
+        flag = ["--json"] if as_json else []
+        out = mcu(*flag, "daemon", "restart").stdout
+        ports = _ports(url)
+        assert set(ports) == {"conf", "lent", "hand"}
+        assert ports["lent"]["held"] and not ports["conf"]["held"] and not ports["hand"]["held"]
+        assert ports["hand"]["baud"] == 9600
+        if as_json:
+            assert {pt["alias"]: pt["result"] for pt in json.loads(out)["ports"]} == \
+                {"conf": "config", "lent": "released", "hand": "attached"}
+        else:
+            assert f"  hand -> {gone}: attached again\n" in out
+            assert "lent" in out and "still released ('mcu reconnect lent' opens it)" in out
+        rows = [r["raw"] for r in httpx.get(
+            f"{url}/lines", params={"chan": "sys", "port": "lent", "order": "asc"}).json()["lines"]]
+        last = rows.index(next(r for r in reversed(rows) if "attached, still" in r))
+        assert not any("failed" in r for r in rows[last:]), "the released port was not opened"
+    finally:
+        run_mcu(None, "daemon", "stop", url=url, timeout=60)

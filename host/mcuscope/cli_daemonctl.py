@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .cli_client import START_ID_HEADER, Client, Settings, die_bad_url
-from .cli_output import decimal_float, die, die_daemon, err, out_json
+from .cli_output import decimal_float, die, die_daemon, err, one_line, out_json
 from .dirs import private_opener
 
 
@@ -503,3 +503,98 @@ def _signal_daemon_stop(pid: int) -> None:
     POST /shutdown is the graceful stop there and this is the hard last resort.
     """
     os.kill(pid, signal.SIGTERM)
+
+
+class PortRestore:
+    """The ports `mcu daemon restart` found attached, and putting them back.
+
+    A runtime attachment lives in the daemon alone (SPEC 3.3), so a restart lost every port
+    attached by hand and the run it was recording. The config's own autoconnect ports are left
+    to it: an edited entry is what a restart is there to apply.
+    """
+
+    def __init__(self, s: Settings) -> None:
+        body = Client(s).probe("GET", "/ports")
+        ports = body.get("ports") if isinstance(body, dict) else None
+        self.ports = [pt for pt in ports if isinstance(pt, dict) and pt.get("alias")] \
+            if isinstance(ports, list) else []
+        if not isinstance(ports, list):
+            err("warning: could not read which ports are attached; attach any that are missing "
+                "after the restart again")
+        # Passed to the new daemon, which must not open these even once.
+        self.held = [str(pt["alias"]) for pt in self.ports if pt.get("held")]
+        self.done = False
+        self.failed = False
+
+    def run(self, s: Settings) -> list[dict[str, Any]]:
+        """Attach what the new daemon at `s` lacks. One result per port: `result` is attached,
+        released (attached, not opened), config (the config attached it) or failed."""
+        client = Client(s)
+        listed = client.probe("GET", "/ports")
+        now = {pt.get("alias"): pt for pt in listed.get("ports", []) if isinstance(pt, dict)} \
+            if isinstance(listed, dict) else {}
+        out = []
+        for old in self.ports:
+            res: dict[str, Any] = {"alias": old["alias"], "device": _port_target(old)}
+            new = now.get(old["alias"])
+            if new is not None:
+                res["result"] = "released" if new.get("held") else "config"
+                # A daemon from before /ports listed `identify` cannot disagree about it.
+                old = {"identify": new.get("identify"), **old}
+                if _port_setup(new) != _port_setup(old):
+                    res["device"], res["was"] = _port_target(new), _port_setup(old)
+                    res["now"] = _port_setup(new)
+            else:
+                status, answer, _ = client.probe_status(
+                    "POST", "/ports", timeout=10.0, body=_attach_body(old))
+                if status == 200:
+                    res["result"] = "released" if old.get("held") else "attached"
+                else:
+                    self.failed = True
+                    res["result"] = "failed"
+                    why = answer.get("error") if isinstance(answer, dict) else None
+                    res["error"] = str(why or "the daemon gave no usable answer")
+            out.append(res)
+        self.done = True
+        return out
+
+    def report_lost(self) -> None:
+        for pt in self.ports:
+            err(f"not attached again: {pt['alias']} -> {_port_setup(pt)}")
+
+
+def _port_target(pt: dict[str, Any]) -> str:
+    serial = pt.get("serial_number")
+    return f"serial {serial}" if serial else str(pt.get("device"))
+
+
+def _port_setup(pt: dict[str, Any]) -> str:
+    """The attach parameters of a /ports entry, as one line to print or compare."""
+    extra = "" if pt.get("eol", "lf") == "lf" else f" --eol {pt['eol']}"
+    if pt.get("identify") is False:
+        extra += " --no-identify"
+    return f"{_port_target(pt)} --baud {pt.get('baud')}{extra}"
+
+
+def _attach_body(pt: dict[str, Any]) -> dict[str, Any]:
+    """The POST /ports body that attaches a /ports entry again."""
+    body = {k: pt[k] for k in ("alias", "baud", "eol", "identify") if k in pt}
+    if pt.get("serial_number"):
+        body["serial_number"] = pt["serial_number"]
+    else:
+        body["device"] = pt.get("device")
+    body["held"] = bool(pt.get("held"))
+    return body
+
+
+def port_restore_line(res: dict[str, Any]) -> str:
+    """One PortRestore.run result as text."""
+    head = f"{res['alias']} -> {res['device']}"
+    if res["result"] == "failed":
+        return f"{head}: NOT attached again: {one_line(res['error'])}"
+    said = {"attached": "attached again", "config": "attached from the config",
+            "released": f"still released ('mcu reconnect {res['alias']}' opens it)",
+            }[res["result"]]
+    if "was" in res:
+        said += f", as {res['now']} (was {res['was']})"
+    return f"{head}: {said}"

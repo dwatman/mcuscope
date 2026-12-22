@@ -889,12 +889,39 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     if status == "timeout":
         if not s.json_out:
             where = f" on port {s.port}" if s.port else ""
-            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms; raise "
-                "--timeout, or check the port with 'mcu status'")
+            # Neither a longer wait nor the port's state helps against firmware with no
+            # monitor in it, so the advice then is silence_text's own.
+            advice = "" if _not_a_monitor(res) else \
+                "; raise --timeout, or check the port with 'mcu status'"
+            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms"
+                f"{silence_text(res)}{advice}")
         raise typer.Exit(2)
     if not s.json_out:
         err(cmd_err_text(res))
     raise typer.Exit(1)
+
+
+def _not_a_monitor(res: dict[str, Any]) -> bool:
+    return bool(res.get("rx_lines")) and res.get("ever_answered") is False
+
+
+def silence_text(res: dict[str, Any]) -> str:
+    """`; ...`: what the port did while the command of a /cmd timeout went unanswered.
+
+    webui/cmdbar.js silenceText says the same.
+    """
+    lines, count = res.get("rx_lines"), res.get("rx_bytes")
+    if not isinstance(lines, int) or not isinstance(count, int):
+        return ""
+    if not count:
+        return "; the port sent nothing meanwhile"
+    if not lines:
+        return (f"; it sent {count} byte{'s' if count != 1 else ''} with no line ending "
+                "(wrong baud rate?)")
+    text = f"; it sent {lines} other line{'s' if lines != 1 else ''}"
+    if _not_a_monitor(res):
+        text += ", but has never answered as a monitor; use 'mcu send' for a plain console"
+    return text
 
 
 def cmd_err_text(res: dict[str, Any]) -> str:

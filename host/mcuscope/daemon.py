@@ -439,6 +439,13 @@ def _start_id() -> str | None:
     return None
 
 
+def _held_ports() -> frozenset[str]:
+    """Aliases `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, comma separated,
+    which no alias can contain): a configured one is attached without opening its device."""
+    raw = os.environ.get("MCUSCOPED_HELD_PORTS", "")
+    return frozenset(alias for alias in raw.split(",") if alias)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg_path = args.config or os.environ.get("MCUSCOPED_CONFIG") or None
@@ -523,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
             config, config_path=cfg_path,
             shutdown_cb=lambda: signal.raise_signal(signal.SIGTERM),
             open_link_fn=open_link_fn, config_warnings=config_warnings,
-            start_id=_start_id(), saved_server=saved_server,
+            start_id=_start_id(), saved_server=saved_server, held_ports=_held_ports(),
         )
         app.state.capture_lock = lock   # the lifespan registers lock.verify with the store
         url = _ui_url(config)

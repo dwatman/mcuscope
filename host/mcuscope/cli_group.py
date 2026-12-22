@@ -14,7 +14,8 @@ from .cli_output import AsciiNumbersGroup
 
 # `mcu --help`: every visible command under one heading, in the order shown.
 PANELS: dict[str, tuple[str, ...]] = {
-    "Set up": ("daemon", "status", "devices", "attach", "detach", "ports", "config", "ai-guide"),
+    "Set up": ("daemon", "status", "devices", "attach", "detach", "ports",
+               "release", "reconnect", "config", "ai-guide"),
     "Read the capture": ("tail", "lines", "wait", "assert", "session", "log", "purge"),
     "Write to a board": ("cmd", "send", "mark", "break", "sysrq"),
     "Buses (need the monitor module)": ("can", "i2c", "spi", "gpio", "adc"),
@@ -32,7 +33,8 @@ COMMAND_HINTS: dict[str, str] = {
     "connect": "'mcu attach DEVICE' (see 'mcu devices')",
     "open": "'mcu attach DEVICE' (see 'mcu devices')",
     "disconnect": "'mcu detach ALIAS'",
-    "close": "'mcu detach ALIAS'",
+    "close": "'mcu detach ALIAS', or 'mcu release ALIAS' to lend the port to a flasher",
+    "flash": "'mcu release ALIAS', your flasher, then 'mcu reconnect ALIAS'",
     "follow": _FOLLOW, "watch": _FOLLOW, "monitor": _FOLLOW, "logs": _FOLLOW,
     "console": "'mcu tail -f' to read and 'mcu send TEXT' to write",
     "terminal": "'mcu tail -f' to read and 'mcu send TEXT' to write",

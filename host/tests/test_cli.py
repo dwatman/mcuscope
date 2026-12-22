@@ -1241,7 +1241,7 @@ def test_attach_says_so_when_the_port_is_not_connected(stack: Stack) -> None:
     device = f"socket://127.0.0.1:{free_port()}"     # nothing is listening
     att = run_mcu(stack, "attach", device, "--alias", "ghost")
     assert att.returncode == 0
-    assert "connecting" in att.stdout, att.stdout
+    assert ", not open: " in att.stdout and "keeps retrying" in att.stdout, att.stdout
     run_mcu(stack, "detach", "ghost")
 
 

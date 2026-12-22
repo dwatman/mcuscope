@@ -2165,7 +2165,13 @@ class Store:
     async def start_session(
         self, name: str, note: str = "", auto: bool = False
     ) -> dict[str, Any]:
-        """Open a session, closing any running one first. Returns the new session.
+        """replace_session, for a caller with no use for the session it closed."""
+        return (await self.replace_session(name, note, auto))[0]
+
+    async def replace_session(
+        self, name: str, note: str = "", auto: bool = False
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Open a session, closing any running one first. Returns (new, closed or None).
 
         Closing one opens the new one at its `end_id + 1`, so the two abut: the lines
         committed while the end marker was written belong to the new run, not to neither.
@@ -2184,9 +2190,10 @@ class Store:
         async with self._session_lock:
             closed = await self._stop_session_locked()
             if closed is not None:
-                return await self._open_session_locked(name, note, auto, closed["end_id"] + 1)
+                return await self._open_session_locked(
+                    name, note, auto, closed["end_id"] + 1), closed
             await self.drain_writes()
-            return await self._open_session_locked(name, note, auto, self._next_id)
+            return await self._open_session_locked(name, note, auto, self._next_id), None
 
     async def _open_session_locked(
         self, name: str, note: str, auto: bool, start_id: int
@@ -2207,8 +2214,13 @@ class Store:
         )
         return self.resolve_session(str(session_id)) or {}
 
-    async def stop_session(self, reopen_auto: str | None = None) -> dict[str, Any] | None:
+    async def stop_session(
+        self, reopen_auto: str | None = None, only_id: int | None = None
+    ) -> dict[str, Any] | None:
         """Close the running session, if any, and return it. Idempotent.
+
+        `only_id` leaves any other session running and returns None. Checked under the lock,
+        so a start that gets in after the caller looked is not stopped in its place.
 
         An automatic session that captured no device traffic is dropped rather than kept:
         a daemon started and stopped without a board attached is not a run, and a list
@@ -2219,6 +2231,10 @@ class Store:
         under the same lock hold, so the two abut as they do in `start_session`.
         """
         async with self._session_lock:
+            if only_id is not None:
+                active = self.active_session()
+                if active is None or active["id"] != only_id:
+                    return None
             closed = await self._stop_session_locked()
             if closed is not None and reopen_auto is not None:
                 await self._open_session_locked(reopen_auto, "", True, closed["end_id"] + 1)

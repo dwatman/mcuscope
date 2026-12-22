@@ -252,11 +252,24 @@ async function submitCmd() {
       const nm = r.err_name ? `${r.err_name} (${r.err_code})` : `err ${r.err_code}`;
       report("err", "err", r.err_detail ? `${nm}: ${r.err_detail}` : nm, r.latency_ms);
     } else {
-      report("wait", "timeout", `no response in ${timeout} ms`, null);
+      report("wait", "timeout", `no response in ${timeout} ms${silenceText(r)}`, null);
     }
   } catch (e) {
     report("err", "error", httpErrText(e), null);
   }
+}
+
+// What the port did while a command went unanswered, from the /cmd timeout's own counts: the
+// CLI's silence_text (cli_output.py) says the same.
+export function silenceText(r) {
+  if (!Number.isInteger(r.rx_bytes) || !Number.isInteger(r.rx_lines)) return "";
+  if (r.rx_bytes === 0) return "; the port sent nothing meanwhile";
+  if (r.rx_lines === 0) {
+    return `; it sent ${r.rx_bytes} byte${r.rx_bytes === 1 ? "" : "s"} with no line ending (wrong baud rate?)`;
+  }
+  const lines = `; it sent ${r.rx_lines} other line${r.rx_lines === 1 ? "" : "s"}`;
+  return r.ever_answered ? lines
+    : `${lines}, but has never answered as a monitor; use raw mode for a plain console`;
 }
 
 // AbortSignal.timeout raises a DOMException whose .message is browser-speak; translate it.
