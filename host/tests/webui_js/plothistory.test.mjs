@@ -193,6 +193,22 @@ test("a window read again for more detail draws what it had until that is in", (
   assert.equal(h.view.ids.length, 500);
 });
 
+test("a window that slides inside the part read so far stops drawing the old view", () => {
+  const h = fresh(), wide = src({ span: 3600 });
+  answer(h, wide, H.historyNeed(h, wide));
+  const s = src({ span: 300 });
+  H.takePage(h, s, H.historyNeed(h, s), { rows: range(510, 999), from_id: 510, more: true });
+  const later = src({ span: 300, low: T0 + 52 });
+  assert.equal(H.historyNeed(h, later), null);
+  assert.equal(H.historyView(h, later), h.view);
+});
+
+test("the page's own samples newer than the stored ones stay until those reach the join", () => {
+  const view = { xsHost: [1, 2], xsTick: [1, 2], ids: [1, 2], ys: new Map([["v", [1, 2]]]) };
+  const own = { xsHost: [3, 4, 5], xsTick: [3, 4, 5], ids: [3, 4, 5], ys: new Map([["v", [3, 4, 5]], ["w", [null, null, 9]]]) };
+  assert.deepEqual(H.joinHistory(view, own, ["v", "w"], 2).ys.get("v"), [1, 2, 3, 4, 5]);
+});
+
 test("ids for a stretch run to the kept sample past either edge", () => {
   const view = { xsHost: [10, 20, 25, 30, 40], xsTick: [1, 2, 2.5, 3, 4], ids: [100, 200, null, 300, 400] };
   assert.deepEqual(H.viewIds(view, false, 15, 28, 500), { sinceId: 100, idTo: 299 });
@@ -269,6 +285,22 @@ test("a failed page is noted, waits, and is asked for again", async (t) => {
   await settle();
   assert.equal(H.historyNote(h), "");
   assert.equal(h.view.ids.length, 500);
+});
+
+test("a read of many short pages says it is loading", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1e12 });
+  const h = fresh(), s = src();
+  daemon((q) => { const to = Number(q.get("id_to")); return { rows: range(to - 99, to), from_id: to - 99, more: to > 600 }; });
+  const fill = () => H.fillHistory(h, () => s, () => {});
+  fill();
+  assert.equal(H.historyNote(h), "", "not for a quick one");
+  t.mock.timers.tick(300);
+  await settle();
+  fill();
+  t.mock.timers.tick(300);
+  assert.equal(H.historyNote(h), "loading history");
+  for (let i = 0; i < 6; i++) { await settle(); fill(); }
+  assert.equal(H.historyNote(h), "");
 });
 
 test("a page answering after a clear is dropped", async () => {

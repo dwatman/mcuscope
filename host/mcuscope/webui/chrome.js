@@ -147,6 +147,8 @@ export function panelWindow(key) { return windows.own[key] ?? windows.group; }
 export function widestWindow(starts = [], now = 0) {
   return Math.max(...[windows.group, ...Object.values(windows.own)].map((w) => windowSecs(w, starts, now)));
 }
+// Whether any panel is remembered with a whole-session span.
+export function showsSession() { return [windows.group, ...Object.values(windows.own)].includes(SESSION_WINDOW); }
 function saveWindow(key, secs, all) {
   readWindows();
   if (all) { windows.group = secs; windows.own = Object.create(null); }

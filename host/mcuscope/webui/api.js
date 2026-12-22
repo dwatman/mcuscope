@@ -3,7 +3,7 @@ import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchor
 import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
-import { PLOT_WINDOW_DEFAULT, widestWindow } from "./chrome.js";
+import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
@@ -358,6 +358,7 @@ async function seedPlotDefs(gen, oldestSeededId) {
 const SEED_CHANNELS = 32;
 const SEED_POINTS = 2000;
 const SEED_MAX_MS = 3600000;
+const SESSION_WAITS = 20;   // of 100 ms
 
 // The window to ask a channel for, in ms back from the anchor line's timestamp: the widest span
 // a panel is remembered with (chrome.js widestWindow), so none comes up part empty. `last_ms`
@@ -432,6 +433,11 @@ async function fetchMarkers(channels, anchor) {
 async function seedPlotHistory(gen, anchor, cleared, rows) {
   try {
     const listed = await seedChannelList();
+    // A session window's length comes with the first /status answer, which the page asks for as it
+    // connects: give it a moment, or a stream that stopped early in the session is left out.
+    for (let i = 0; i < SESSION_WAITS && showsSession() && !state.sessionStarts.length; i++) {
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
     if (gen !== undefined && gen !== wsGen) return;
     const channels = listed
       .sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0))

@@ -76,3 +76,21 @@ test("under a session window the seed asks for whole ms, never less than the def
   assert.equal(await seedWith([999.9]), String(PLOT_WINDOW_DEFAULT * 1000 + IDLE_MS), "a session just started");
   assert.equal(await seedWith([1000 - 9000]), "9000000", "a stream that stopped within a long session is seeded");
 });
+
+test("under a session window the seed waits for the session's start", async () => {
+  const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
+  buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
+  state.sessionStarts = [];
+  state.maxId = 0;
+  P.clearAllCharts();
+  connectWs();
+  const before = series.length;
+  env.sockets.at(-1).onopen();
+  await settle();
+  assert.equal(series.length, before);
+  state.sessionStarts = [1000 - 9000];   // the /status answer
+  await tick(150);
+  await settle();
+  assert.ok(series.length > before);
+  assert.equal(lastMs(), 9000000);
+});

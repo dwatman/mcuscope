@@ -130,6 +130,26 @@ async def test_a_clock_stepped_back_does_not_stall_or_lose_the_read(tmp_path) ->
         await store.stop()
 
 
+@pytest.mark.parametrize("step_s", [60, 300])
+async def test_buckets_stay_small_where_the_clock_ran_the_same_times_twice(
+    tmp_path, step_s) -> None:
+    store = await _store(tmp_path)
+    try:
+        for i in range(800):   # a sample a second; the clock goes back at 400
+            await _add(store, T0 + i - (step_s if i >= 400 else 0), v=i)
+        page = store.query_plot_history(names=["v"], port="a", bucket_ms=4000)
+        kept = _values(page)
+        assert kept[0] == 0 and kept[-1] == 799
+        # A bucket that starts just after the step may run into the slack before it.
+        assert max(b - a for a, b in zip(kept, kept[1:], strict=False)) <= 16
+        ids = [r[0] for r in store.query_plot_history(names=["v"], port="a")["rows"]]
+        near = store.query_plot_history(names=["v"], port="a", bucket_ms=1000,
+                                        id_from=ids[360], id_to=ids[440])
+        assert _values(near) == list(range(360, 441))
+    finally:
+        await store.stop()
+
+
 async def test_a_window_edge_the_clock_passed_twice_keeps_the_samples_before_the_step(
     tmp_path) -> None:
     store = await _store(tmp_path)

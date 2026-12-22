@@ -30,7 +30,7 @@ export function raiseHistoryFloor(id) { floorId = Math.max(floorId, id); }
 export function historyFloorId() { return floorId; }
 
 export function newHistory() {
-  return { ...empty(), stale: null, detail: null, busySince: 0, failed: false, retryAt: 0, tries: 0 };
+  return { ...empty(), stale: null, detail: null, busySince: 0, since: 0, failed: false, retryAt: 0, tries: 0 };
 }
 
 // rows: [id, ts, tick, values] ascending, over the lines fromId..toId, `names` naming the values.
@@ -90,6 +90,7 @@ export function historyNeed(h, src) {
     return { kind: "down", low, bucket, params: { from_ts: hostTsAt(src.clocks.hostClock, low), since_id: floorId,
                                                   id_to: h.fromId - 1, bucket_ms: bucket } };
   }
+  h.stale = null;   // the window is read, or has slid inside what was
   return zoomed ? detailNeed(h, src, want) : null;
 }
 
@@ -179,8 +180,9 @@ export function fillHistory(h, look, changed) {
   if (h.busySince || active >= MAX_ACTIVE || Date.now() < h.retryAt) return;
   const src = look();
   const need = src && historyNeed(h, src);
-  if (!need) { h.failed = false; return; }
+  if (!need) { h.failed = false; h.since = 0; return; }
   h.busySince = Date.now();
+  h.since = h.since || h.busySince;   // over every page of one read
   active += 1;
   run(h, look, need, changed);
 }
@@ -218,7 +220,7 @@ async function run(h, look, need, changed) {
 // What the panel's head says: "" while there is nothing to say.
 export function historyNote(h) {
   if (h.failed) return "history not loaded";
-  return h.busySince && Date.now() - h.busySince > NOTE_AFTER_MS ? "loading history" : "";
+  return h.since && Date.now() - h.since > NOTE_AFTER_MS ? "loading history" : "";
 }
 
 // The stored samples to draw before the ring for `src`'s window: a zoom's detail once it is in,
@@ -242,10 +244,11 @@ export function viewIds(view, byTick, lo, hi, next) {
 }
 
 // `src`'s samples with `view`'s in place of those before index `from`: {xsHost, xsTick, ids, ys}.
-// What `src` holds from before the view stays: a page of it may still be to come. `hold`: a channel
+// What `src` holds from outside the view stays: a page of it may still be to come. `hold`: a channel
 // keeps its value over the seams (viewOf).
 export function joinHistory(view, src, names, from = 0, hold = false) {
-  const m = view.xsHost.length, k = src.xsHost.length;
+  const m = view.xsHost.length, k = src.xsHost.length, last = view.ids.findLast((id) => id !== null);
+  while (from > 0 && (src.ids[from - 1] === null || src.ids[from - 1] > last)) from--;
   const n = from < k ? firstAtOrAfter(view.xsHost, src.xsHost[from], m) : m;
   const head = n ? Math.min(from, firstAtOrAfter(src.xsHost, view.xsHost[0], k)) : from;
   const join = (a, b) => b.slice(0, head).concat(n === m ? a : a.slice(0, n), b.slice(from));

@@ -305,7 +305,6 @@ WINDOW_TS_SLACK_S = 10.0
 # One page of query_plot_history: how long it may scan, and how many samples it may return.
 PLOT_HISTORY_BUDGET_S = 0.4
 PLOT_HISTORY_ROWS = 20000
-PLOT_HISTORY_STEP_LINES = 256   # stands in for a bucket across a backward clock step
 PLOT_HISTORY_STEP_S = 300.0   # how far past a window's start a step back over it is looked for
 PLOT_HISTORY_SEEK_LINES = 20000   # lines searched for the newest sample between budget checks
 
@@ -3631,33 +3630,32 @@ class Store:
         """The first line of the `width`-second bucket the sample at line `top` is in.
 
         A bucket is a run of ids, so a row stamped a little out of order stays with its
-        neighbours. Where the clock stepped back, the newest row stamped before the bucket can
-        be a later line; a short run of lines stands in for the bucket there.
+        neighbours. It is searched for down from `top` and not through the `ts` index: where the
+        clock stepped back, the index also finds lines of the same times from the other side of
+        the step, and one bucket would take in everything between.
         """
         if width <= 0:
             return top
         start = math.floor(ts / width) * width
-        row = c.execute(
-            "SELECT id FROM lines WHERE ts < ? ORDER BY ts DESC LIMIT 1", (start,),
-        ).fetchone()
-        first = 1 if row is None else int(row[0]) + 1
-        if first > top:
-            return max(1, top - PLOT_HISTORY_STEP_LINES)
+        end = start + width + WINDOW_TS_SLACK_S
 
-        # Lines below `top` stamped past the bucket's end were captured before a step back. The
-        # bucket starts after the last of them, or their whole run would be reduced as one.
-        def late(line_id: int) -> bool:
+        def inside(line_id: int) -> bool:
             at = c.execute(
                 "SELECT ts FROM lines WHERE id >= ? ORDER BY id LIMIT 1", (line_id,),
             ).fetchone()
-            return at[0] > start + width + WINDOW_TS_SLACK_S
+            return start <= at[0] <= end
 
-        if not late(first):
-            return first
-        lo, hi = first, top   # late(lo), not late(hi)
+        hi, stride = top, 1   # inside(hi)
+        while True:
+            if hi == 1:
+                return 1
+            lo = max(1, top - stride)
+            if not inside(lo):
+                break
+            hi, stride = lo, stride * 2
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            lo, hi = (mid, hi) if late(mid) else (lo, mid)
+            lo, hi = (lo, mid) if inside(mid) else (mid, hi)
         return hi
 
     async def query_plot_history_safe(self, **kwargs: Any) -> dict[str, Any]:

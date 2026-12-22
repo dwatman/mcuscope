@@ -1218,16 +1218,16 @@ function chartSpan(chart) { return windowSecs(chart.window, state.sessionStarts,
 // The index of the first sample from which the chart holds every channel's own: the seed takes the
 // newest points of each channel, so a fast one's start later than a slow one's. -1 with none.
 function joinIndex(chart, src) {
-  const id0 = src.ids[0], count = chart.names.length;
+  const x0 = src.xsHost[0], count = chart.names.length;
   const c = src.joinFrom;
-  if (c && c.id0 === id0 && c.count === count) return c.at;
+  if (c && c.x0 === x0 && c.count === count) return c.at;
   let at = src.ids.findIndex((id) => id !== null), all = at >= 0;
   for (const name of all ? chart.names : []) {
     const ys = src.ys.get(name), i = ys ? ys.findIndex((v) => v !== null) : -1;
     if (i < 0) all = false;   // nothing of it here yet: look again next time
     else at = Math.max(at, i);
   }
-  if (all) src.joinFrom = { id0, count, at };
+  if (all) src.joinFrom = { x0, count, at };
   return at;
 }
 
