@@ -1769,7 +1769,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.post("/sessions")
     async def start_session(request: Request, body: SessionBody):
-        await _ports(request).settle_loss_rows()
         return {"session": await _store(request).start_session(body.name.strip(), body.note)}
 
     @app.post("/sessions/stop")
@@ -1788,7 +1787,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Reopened under the same lock hold, so the automatic session abuts the named
             # run and the retention floor keeps protecting everything after it.
             reopen = auto_session_name() if request.app.state.config.storage.auto_session else None
-            await _ports(request).settle_loss_rows()
             session = await store.stop_session(reopen_auto=reopen)
             if session is None:
                 return _bad_request("no session is running")
@@ -3588,7 +3586,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         watch.open()
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
-    lost_before = ports.rx_dropped(port_filter)
+    lost_before = ports.rx_dropped_before(port_filter)
 
     def live_gaps() -> list[str]:
         """From the counters, not the sys rows: an episode writes no row per lost line."""
@@ -3689,14 +3687,18 @@ async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list
         if session is not None and store.session_trimmed(session):
             gaps.append(f"session {session['name']} lost its oldest lines to retention or a purge")
     window = {k: win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")}
-    # Before the query: a row committing in between is then seen by at least one of them.
+    # After the window is frozen and before the query: a row committing in between is then
+    # seen by at least one of them.
     pending = ports.unrecorded_loss(body.port)
+    floor_ts = win.scope["floor_ts"]
     found, lo, hi = await store.rx_loss_safe(port=body.port, ended=ended, **window)
     gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
     gaps += [f"port {alias} lost received lines not yet in a sys row"
              for alias, losses in pending.items()
-             if alias not in found and any(x.first_id <= hi and x.last_id >= lo for x in losses)]
+             if alias not in found and any(
+                 x.first_id <= hi and x.last_id >= lo
+                 and (floor_ts is None or x.last_ts >= floor_ts) for x in losses)]
     return gaps
 
 

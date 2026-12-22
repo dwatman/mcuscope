@@ -262,11 +262,16 @@ RX_CUT = "port {port} disconnected (dropped "            # a partial line lost w
 # Closes an episode whose later losses the opening row did not count: "dropped N more
 # received lines between A and B".
 RX_MORE = " more received line"
-# A row written once its episode is over (RX_MORE, RX_UNSTORABLE) can land well after the
-# loss, so it names the newest stored line at the first and the last one. The other rows are
-# placed by their own id.
-RX_SPAN = " (after lines {first} to {last})"
-_RX_SPAN_RE = re.compile(r" \(after lines ([0-9]{1,19}) to ([0-9]{1,19})\)")
+# Every one of these rows says where the loss is, since the row itself can be written much
+# later: the newest stored line at the first and at the last lost one.
+_RX_SPAN_RE = re.compile(r" \(after lines? ([0-9]{1,19})(?: to ([0-9]{1,19}))?\)")
+
+
+def rx_span(first: int, last: int) -> str:
+    """The span as a loss row's text carries it, which _RX_SPAN_RE reads back."""
+    return f" (after line {first})" if first == last else f" (after lines {first} to {last})"
+
+
 _RX_LOSS_GLOBS = (
     RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
 )
@@ -2749,9 +2754,9 @@ class Store:
         in a stored window: ({port: (its first loss row, how many)}, and the window as the
         inclusive range of "newest stored line" positions a loss inside it can have).
 
-        A row naming its span is placed by that, wherever it was written; any other by its
-        own id. `ended`: `id_to` is the end marker of a closed session, so a loss after it
-        is outside.
+        A row is placed by the span it names, wherever it was written, and by its own id if it
+        names none (a capture made before 0.6.0). `ended`: `id_to` is the end marker of a
+        closed session, so a loss after it is outside.
         """
         c = conn if conn is not None else self._conn
         assert c is not None
@@ -2768,7 +2773,7 @@ class Store:
         found: dict[str, tuple[str, int]] = {}
         for name in [port] if port is not None else self.stored_ports(conn=c):
             globs = [g.format(port=name) for g in _RX_LOSS_GLOBS]
-            # To the end of the capture, not of the window: see RX_SPAN.
+            # To the end of the capture, not of the window: see rx_span.
             rows = c.execute(
                 f"SELECT id, ts, raw FROM lines{_lines_index(name, ['sys'])} WHERE port = ? "
                 f"AND chan = 'sys' AND id >= ? AND ({' OR '.join(['raw GLOB ?'] * len(globs))})"
@@ -2778,11 +2783,10 @@ class Store:
             for line_id, ts, raw in rows:
                 span = _RX_SPAN_RE.search(raw)
                 if span is not None:
-                    inside = int(span[1]) <= hi and int(span[2]) >= lo
+                    inside = int(span[1]) <= hi and int(span[2] or span[1]) >= lo
                 else:
-                    inside = (line_id <= (math.inf if id_to is None else id_to)
-                              and (floor_ts is None or ts >= floor_ts))
-                if inside:
+                    inside = id_to is None or line_id <= id_to
+                if inside and (floor_ts is None or ts >= floor_ts):   # a row follows its loss
                     count += 1
                     first_raw = first_raw or raw
             if count:

@@ -73,8 +73,11 @@ The daemon stores a received debug line as ASCII, with U+FFFD for each byte abov
 It counts the lines that carried one (`rx_replaced` on `/status` and in `mcu ports`) and writes one sys row per episode, ended by the first burst with none; a baud mismatch looks like this.
 A received line the capture refuses is counted in `rx_dropped`; the sys row comes when a line stores again ("port X: N rx lines could not be stored between A and B (after lines F to L): reason"), since the failing store would refuse the row too.
 Every episode's row text is also logged at WARNING when the episode closes.
-Any other loss of received lines (over the line cap, unterminated past it, the rx queue full) writes a sys row at its first occurrence, and when the episode ends with more lost than that row counts, a closing row `port X: dropped N more received lines between A and B (after lines F to L)`.
-F and L are the newest stored line ids at the first and the last loss, since the row itself can be written much later; the "could not be stored" row above carries them too.
+Any other loss of received lines (over the line cap, unterminated past it, the rx queue full, cut off by a disconnect) writes a sys row at its first occurrence, and when the episode ends with more lost than that row counts, a closing row `port X: dropped N more received lines between A and B (after lines F to L)`.
+Every one of these rows ends its description with where the loss is, `(after lines F to L)` or `(after line F)`: the newest stored line ids when the first line was lost and once the lines received before the last one were stored. The row itself can be written later.
+- A row the store refuses is not lost with it: its count goes into the next closing row.
+- An unterminated line that ends only after other rows were stored gets a second row, `port X: dropped the rest of an unterminated line`.
+- A session export holds the rows of its own id range, so a loss row written after the session ended is not in the copy.
 The opening words of these rows are fixed, since `/assert` reads them back to judge a stored window (3.4).
 An episode still open at detach, reconnect or shutdown closes then: its row is recorded if the store takes it, and the log line is the record if not.
 
@@ -939,7 +942,8 @@ It is a total because each pattern costs one query retrospectively, or one searc
   A window that checked lines while `dropped` is non-zero is `incomplete`: a shed row may have held a forbidden or the expected line.
   So is a window the capture itself lost lines of, listed in `gaps`, whether or not it checked any:
   - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
-    Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids a row names or else by its own, and the losses no row records yet.
+    Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
+    A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines.
   - A disconnect alone is not a gap, though a partial line cut off by one is a dropped line.

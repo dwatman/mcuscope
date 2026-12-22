@@ -19,6 +19,9 @@ def _sys_rows(store: Store) -> list[str]:
 
 
 async def _settle(port: SerialPort) -> None:
+    """Store what is queued, as the consumer task of a started port does, and its sys rows."""
+    while port._rx_lines:
+        await port._consume_burst()
     await asyncio.gather(*list(port._bg_tasks))
 
 
@@ -48,7 +51,7 @@ async def test_an_oversized_line_in_many_reads_stores_no_tail_and_counts_once(tm
         assert [r for r in _sys_rows(store) if "discarding to its end" in r] == [
             # The cap trips on the first 512-byte read past it: 9 reads, 4608 bytes.
             f"port board: dropped an unterminated line after 4608 bytes, "
-            f"over the {RX_SAFETY_CAP} byte cap; discarding to its end"
+            f"over the {RX_SAFETY_CAP} byte cap; discarding to its end (after line 0)"
         ]
     finally:
         await store.stop()
@@ -115,16 +118,18 @@ async def test_a_partial_line_at_disconnect_is_counted_and_named(tmp_path) -> No
         port._on_bytes(time.time(), b"whole\nPARTIAL-0-")
         port._on_disconnect()
         assert port.rx_dropped == 1
+        assert _queued(port) == ["whole"]
+        await _settle(port)
         # Positive control: a clean disconnect keeps the plain row and counts nothing.
         port._on_connect("/dev/x")
         port._on_bytes(time.time(), b"NEW\n")
         port._on_disconnect()
         assert port.rx_dropped == 1
-        assert _queued(port) == ["whole", "NEW"]
+        assert _queued(port) == ["NEW"]
         await _settle(port)
         rows = [r for r in _sys_rows(store) if "disconnected" in r]
         assert rows == [
-            "port board disconnected (dropped a 10-byte partial line)",
+            "port board disconnected (dropped a 10-byte partial line) (after lines 0 to 1)",
             "port board disconnected",
         ]
     finally:
@@ -161,7 +166,8 @@ async def test_a_partial_line_at_detach_is_counted_and_named(tmp_path) -> None:
             await asyncio.sleep(0.01)
         await port.stop()
         assert port.rx_dropped == 1
-        assert "port board: dropped a 4-byte partial line at detach" in _sys_rows(store)
+        row = "port board: dropped a 4-byte partial line at detach (after line 2)"
+        assert row in _sys_rows(store)
     finally:
         await store.stop()
 
@@ -208,7 +214,8 @@ async def test_lines_in_a_consumer_batch_cancelled_by_detach_are_counted() -> No
     await port.stop()
     assert store.taken == k
     assert port.rx_dropped == n - k
-    assert f"port board: dropped {n - k} received lines not yet stored at detach" in store.sys
+    assert (f"port board: dropped {n - k} received lines not yet stored at detach (after line 0)"
+            in store.sys)
 
 
 async def test_a_second_oversized_episode_is_reported_again(tmp_path) -> None:
@@ -255,10 +262,10 @@ async def test_a_loss_episode_closes_with_what_its_opening_row_did_not_count(tmp
     store, port = await _port(tmp_path)
     try:
         port._on_bytes(time.time(), LONG + b"\n" + LONG + b"\n")
-        assert not port._oversized.more               # the opening row counts both
+        assert port._lost is None                     # the opening row counts both
         port._on_bytes(time.time(), LONG + b"\n")
         port._on_bytes(time.time(), LONG + b"\n")
-        assert port._oversized.more.n == 2
+        assert port._lost.n == 2
         port._on_bytes(time.time(), b"ok\n")
         assert port.rx_dropped == 4 and port.unrecorded_loss()   # rows on their way
         await _settle(port)
@@ -268,7 +275,7 @@ async def test_a_loss_episode_closes_with_what_its_opening_row_did_not_count(tmp
         assert rows[0].startswith("port board: dropped 2 received lines longer than")
         assert re.fullmatch(r"port board: dropped 2 more received lines between "
                             r"\d\d:\d\d:\d\d and \d\d:\d\d:\d\d "
-                            r"\(after lines \d+ to \d+\)", rows[1]), rows
+                            r"\(after lines? \d+( to \d+)?\)", rows[1]), rows
         # One loss is one row: nothing is left to close.
         port._on_bytes(time.time(), LONG + b"\n")
         port._on_bytes(time.time(), b"ok\n")

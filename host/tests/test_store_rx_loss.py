@@ -22,10 +22,11 @@ def _window(lo: int | None = None, hi: int | None = None) -> dict:
 def test_the_row_texts_are_an_interface() -> None:
     """A capture made by one version is judged by the next: these words may not drift."""
     assert (store_mod.RX_DROPPED, store_mod.RX_OVERFLOW, store_mod.RX_UNSTORABLE,
-            store_mod.RX_CUT, store_mod.RX_MORE, store_mod.RX_SPAN) == (
+            store_mod.RX_CUT, store_mod.RX_MORE,
+            store_mod.rx_span(3, 3), store_mod.rx_span(3, 5)) == (
         "port {port}: dropped ", "port {port}: rx queue overflow",
         " could not be stored between ", "port {port} disconnected (dropped ",
-        " more received line", " (after lines {first} to {last})")
+        " more received line", " (after line 3)", " (after lines 3 to 5)")
 
 
 LOSSES = [
@@ -109,5 +110,28 @@ async def test_a_row_naming_its_span_is_placed_by_it(tmp_path, text, first, last
         assert found == ({"board": (raw, 1)} if inside else {})
         if first == 20:
             assert store.rx_loss(port="board", **_window(10, 20))[0], "a running window"
+    finally:
+        await store.stop()
+
+
+async def test_a_row_of_one_place_and_a_time_floor(tmp_path) -> None:
+    store = await started_store(tmp_path / "o.db")
+    now = time.time()
+    try:
+        await add_row(store, now - 100, "old")                        # line 1
+        await store.add_line(ts=now - 90, port="board", dir="-", chan="sys", seq=None,
+                             raw=LOSSES[0] + " (after line 1)")
+        # As a capture made before rows named their span has it: placed by its own id.
+        await store.add_line(ts=now - 90, port="board", dir="-", chan="sys", seq=None,
+                             raw=LOSSES[0])
+        window = {**_window(), "floor_ts": now - 50}
+        assert store.rx_loss(port="board", **window)[0] == {}, "a loss older than the floor"
+        await add_row(store, now - 20, "new")                         # line 4
+        assert store.rx_loss(port="board", **window)[0] == {}
+        for after, inside in ((2, False), (3, True), (4, True)):
+            raw = LOSSES[3] + f" (after line {after})"
+            await _sys(store, raw)
+            found = store.rx_loss(port="board", **window)[0]
+            assert bool(found) is inside, after
     finally:
         await store.stop()

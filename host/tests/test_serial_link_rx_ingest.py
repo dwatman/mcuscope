@@ -264,7 +264,7 @@ async def test_an_unstorable_episode_names_its_first_and_last_drop(
         (notice,) = [r for r in _rows(store, "sys") if "could not be stored" in r]
         assert notice == (f"port board: 3 rx lines could not be stored between "
                           f"{stamp(1_000_000.0)} and {stamp(1_000_200.0)} "
-                          "(after lines 0 to 0): Silent")
+                          "(after line 0): Silent")
     finally:
         store.submit_line_nowait = real
         await store.stop()
@@ -300,7 +300,7 @@ async def test_an_episode_open_at_stop_with_the_store_still_failing_is_logged_wh
             await port.stop("detach")
         assert (f"port board: 2 rx lines could not be stored between {stamp(1_000_000.0)} "
                 f"and {stamp(1_000_100.0)} "
-                "(after lines 0 to 0): disk is full") in caplog.text
+                "(after line 0): disk is full") in caplog.text
         store.submit_line_nowait, store.add_line = real_submit, real_add
         assert not [r for r in _rows(store, "sys") if "could not be stored" in r]
     finally:

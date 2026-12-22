@@ -7,6 +7,7 @@ import asyncio
 import collections
 import contextlib
 import gc
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -181,7 +182,8 @@ async def test_the_dropped_partial_row_names_what_stopped_the_port(
         await stop(mgr)
         await mgr.stop_all()
         rows = [r for r in _sys_rows(store) if "partial line" in r]
-        assert rows[0] == f"port board: dropped a 4-byte partial line at {cause}"
+        assert re.fullmatch(
+            rf"port board: dropped a 4-byte partial line at {cause} \(after line \d+\)", rows[0])
     finally:
         await mgr.stop_all()
         await store.stop()

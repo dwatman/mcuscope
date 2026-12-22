@@ -9,8 +9,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from mcuscope import serial_link
 from mcuscope.link import SourceLink
 from mcuscope.serial_link import RX_SAFETY_CAP
+from mcuscope.store import StoreError
 from tests.support import mk_app, on_loop, on_subscribe
 
 LONG = b"x" * (RX_SAFETY_CAP + 1) + b"\n"
@@ -37,9 +39,12 @@ def c(tmp_path):
 async def _bytes(c: TestClient, data: bytes, alias: str = "b") -> None:
     """`data` through the port's own framing and store path, sys rows included."""
     port = c.app.state.ports.get(alias)
-    rx = port.lines_rx + data.replace(LONG, b"").count(b"\n")
     port._on_bytes(time.time(), data)
-    while port.lines_rx < rx or port._bg_tasks:
+    await _stored(port)
+
+
+async def _stored(port) -> None:
+    while port._rx_out < port._rx_in or port._bg_tasks:
         await asyncio.sleep(0.005)
 
 
@@ -92,7 +97,9 @@ def test_a_stored_window_reads_the_loss_from_its_sys_rows(c) -> None:
     for scope in ({}, {"port": "b"}, {"last_ms": 60_000}):
         body = _assert(c, forbid=["PANIC"], **scope)
         assert body["status"] == "incomplete", (scope, body)
-        assert body["gaps"] == ["port b: dropped 1 received line longer than the 4096 byte cap"]
+        assert len(body["gaps"]) == 1, body
+        assert body["gaps"][0].startswith(
+            "port b: dropped 1 received line longer than the 4096 byte cap (after line")
     # The rows of a channel only the host writes cannot be among the lost ones.
     assert _assert(c, forbid=["PANIC"], chan="sys")["status"] == "pass"
     assert _assert(c, forbid=["PANIC"], port="other", allow_empty=True)["status"] == "pass"
@@ -232,8 +239,12 @@ def test_a_loss_row_on_its_way_to_the_store_is_not_missed(c, monkeypatch) -> Non
 
     on_loop(c, feed())
     assert _status(c, "s") == "incomplete"          # no row yet
-    c.post("/sessions/stop", json={})               # waits for it, so it is inside
+    c.post("/sessions/stop", json={})
+    c.post("/sessions", json={"name": "next"})
     assert _status(c, "s") == "incomplete"
+    on_loop(c, _stored(port))                       # its row is in the next session
+    assert _status(c, "s") == "incomplete"
+    assert _status(c, "next", allow_empty=True) == "pass"
 
 
 def test_a_session_started_after_the_last_loss_is_whole(c) -> None:
@@ -246,3 +257,246 @@ def test_a_session_started_after_the_last_loss_is_whole(c) -> None:
     c.post("/sessions/stop", json={})
     rows = [r["raw"] for r in c.get("/lines", params={"session": "clean"}).json().get("lines", [])]
     assert _status(c, "clean") == "pass", rows
+
+
+def test_a_loss_while_the_port_stops_reaches_a_row(c) -> None:
+    """Between the stop event and the reader's exit its bytes still arrive, and rows other
+    than stop()'s own are withheld."""
+    ports = c.app.state.ports
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _bytes(c, b"hello\n"))
+
+    async def detach() -> None:
+        port = ports.get("b")
+        port._stop.set()
+        port._on_bytes(time.time(), LONG)
+        assert port.unrecorded_loss()
+        await ports.detach("b")
+
+    on_loop(c, detach())
+    c.post("/sessions/stop", json={})
+    assert ports.rx_dropped("b") == {"b": 1}
+    body = _assert(c, session="s", port="b", forbid=["PANIC"])
+    assert body["status"] == "incomplete", body
+    assert "longer than the 4096 byte cap" in body["gaps"][0]
+
+
+@pytest.mark.parametrize("lost", ["over-long", "unterminated"])
+def test_a_loss_behind_a_backlog_is_placed_where_its_neighbours_are(c, lost) -> None:
+    """The lines ahead of it were not stored yet when it arrived."""
+    port, store = c.app.state.ports.get("b"), c.app.state.store
+    lines = b"".join(b"line %d\n" % i for i in range(2500))
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), lines)
+        port._on_bytes(time.time(), LONG if lost == "over-long" else LONG[:-1])
+        port._on_bytes(time.time(), b"\n" + lines if lost == "unterminated" else lines)
+        while port._rx_out < 1000:                  # the first burst; the loss is in the next
+            await asyncio.sleep(0)
+        await store.start_session("s")
+        await _stored(port)
+
+    on_loop(c, feed())
+    kept = c.get("/lines", params={"session": "s", "match": "^line 2499$"}).json()["lines"]
+    assert len(kept) == 2, "the session holds both sides of the hole"
+    assert _status(c, "s") == "incomplete"
+
+
+def test_a_live_window_opened_over_a_backlog_counts_the_loss_inside_it(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+    gate = asyncio.Event()
+    real = port._store_rx_batch
+
+    async def held(batch) -> None:
+        await gate.wait()
+        await real(batch)
+
+    monkeypatch.setattr(port, "_store_rx_batch", held)
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"before\n" + LONG + b"after\n")
+        await asyncio.sleep(0.02)
+
+    async def release() -> None:
+        gate.set()
+
+    on_loop(c, feed())
+    fed = on_subscribe(monkeypatch, release)
+    body = _assert(c, timeout_ms=300, port="b", forbid=["PANIC"])
+    fed.result(5)
+    assert body["checked_lines"] >= 2 and body["status"] == "incomplete", body
+
+
+def test_a_loss_row_the_store_refused_is_written_later(c, monkeypatch) -> None:
+    c.post("/sessions", json={"name": "s"})
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    real = store.add_line
+
+    async def refuse(**kw):
+        if kw["chan"] == "sys":
+            raise StoreError("disk I/O error")
+        return await real(**kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "add_line", refuse)
+        on_loop(c, _bytes(c, b"hello\n" + LONG))
+    c.post("/sessions/stop", json={})
+    assert _status(c, "s") == "incomplete"
+    on_loop(c, _bytes(c, b"clean\n"))
+    assert port.unrecorded_loss() == []
+    assert _status(c, "s") == "incomplete"
+
+
+def test_a_loss_no_row_could_record_outlives_the_detach(c, monkeypatch, caplog) -> None:
+    c.post("/sessions", json={"name": "s"})
+    store = c.app.state.store
+
+    async def refuse(**kw):
+        raise StoreError("disk I/O error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "add_line", refuse)
+        on_loop(c, _bytes(c, b"hello\n" + LONG))
+        c.delete("/ports/b")
+    assert "row not stored: port b: dropped 1 " in caplog.text
+    c.post("/sessions/stop", json={})
+    c.post("/sessions", json={"name": "next"})
+    assert _status(c, "s") == "incomplete"
+    assert _status(c, "next", allow_empty=True) == "pass"
+
+
+def test_a_row_committing_during_the_queries_is_not_missed(c, monkeypatch) -> None:
+    """Its id is past the frozen window, and it is no longer on its way by the loss check."""
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    add, query = store.add_line, store.query_lines_safe
+
+    async def held(**kw):
+        if kw["chan"] == "sys":
+            await asyncio.sleep(0.1)
+        return await add(**kw)
+
+    async def slow(**kw):
+        out = await query(**kw)
+        await asyncio.sleep(0.3)
+        return out
+
+    monkeypatch.setattr(store, "add_line", held)
+    monkeypatch.setattr(store, "query_lines_safe", slow)
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"hello\n" + LONG)
+        while port._rx_out < port._rx_in:
+            await asyncio.sleep(0.001)
+
+    on_loop(c, feed())
+    assert _assert(c, last_ms=60_000, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+def test_a_line_refused_with_the_session_end_in_its_commit_is_inside(c, monkeypatch) -> None:
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _bytes(c, b"hello\n"))
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        futs = []
+
+        def refused_later(**kw):
+            futs.append(asyncio.get_running_loop().create_future())
+            return futs[-1]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "submit_line_nowait", refused_later)
+            port._on_bytes(time.time(), b"PANIC\n")
+            while not futs:
+                await asyncio.sleep(0)
+        await store.stop_session()
+        futs[0].set_exception(StoreError("refused"))
+        await _stored(port)
+
+    on_loop(c, feed())
+    assert _status(c, "s") == "incomplete"
+    on_loop(c, _bytes(c, b"clean\n"))
+    assert _status(c, "s") == "incomplete"
+
+
+def test_a_window_opened_inside_a_discarded_line_is_incomplete(c, monkeypatch) -> None:
+    """Counted when the cap was passed, before the window, though it ends inside it."""
+    head, tail = b"x" * (RX_SAFETY_CAP + 1), b"PANIC tail\nhello\n"
+    on_loop(c, _bytes(c, head))
+    live = _live(c, monkeypatch, tail, port="b", forbid=["PANIC"])
+    assert live["status"] == "incomplete", live
+    on_loop(c, _bytes(c, head))
+    c.post("/sessions", json={"name": "s"})
+    assert _status(c, "s", allow_empty=True) == "incomplete"
+    on_loop(c, _bytes(c, tail))
+    assert _status(c, "s") == "incomplete"
+    # Positive control: the line ended with that session.
+    c.post("/sessions", json={"name": "after"})
+    on_loop(c, _bytes(c, b"hello\n"))
+    assert _status(c, "after") == "pass"
+
+
+def test_an_old_open_loss_is_outside_a_recent_window(c) -> None:
+    on_loop(c, _bytes(c, LONG))
+    on_loop(c, _bytes(c, LONG))                     # no row yet: the episode is open
+    time.sleep(0.3)
+    assert _assert(c, last_ms=200, port="b", forbid=["PANIC"], allow_empty=True)[
+        "status"] == "pass"
+    assert _assert(c, last_ms=60_000, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+def test_a_sustained_overflow_gets_a_closing_row(c, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 10)
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        for _ in range(2):
+            port._on_bytes(time.time(), b"".join(b"%d\n" % i for i in range(15)))
+        await _stored(port)
+        port._on_bytes(time.time(), b"clean\n")
+        await _stored(port)
+
+    on_loop(c, feed())
+    rows = [r["raw"] for r in c.get(
+        "/lines", params={"chan": "sys", "port": "b", "match": "overflow|dropped"}).json()["lines"]]
+    assert len(rows) == 2 and port.rx_dropped == 20, rows
+    assert any(r.startswith("port b: dropped 15 more received lines between ") for r in rows)
+
+
+def test_a_loss_after_the_session_ended_is_outside_it(c) -> None:
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _bytes(c, b"hello\n"))
+    on_loop(c, c.app.state.store.stop_session())    # its end marker is the newest line
+    on_loop(c, _bytes(c, LONG))
+    assert _status(c, "s") == "pass"
+    assert _assert(c, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+def test_a_port_being_detached_still_reports_its_open_losses(c, monkeypatch) -> None:
+    ports, port = c.app.state.ports, c.app.state.ports.get("b")
+    on_loop(c, _bytes(c, LONG))
+    on_loop(c, _bytes(c, LONG))
+    real, seen = port.stop, []
+
+    async def stop(cause: str) -> None:
+        seen.append(ports.unrecorded_loss("b"))
+        await real(cause)
+
+    monkeypatch.setattr(port, "stop", stop)
+    c.delete("/ports/b")
+    assert len(seen[0]["b"]) == 1 and ports.unrecorded_loss("b") == {"b": []}
+
+
+def test_a_refused_line_keeps_its_reason_when_the_port_stops(c, monkeypatch) -> None:
+    _refuse_one(c, monkeypatch, b"PANIC\n")
+
+    async def detach() -> None:
+        port = c.app.state.ports.get("b")
+        port._stop.set()                            # the next line is stored after the stop began
+        port._on_bytes(time.time(), b"clean\n")
+        await _stored(port)
+        await c.app.state.ports.detach("b")
+
+    on_loop(c, detach())
+    (row,) = c.get("/lines", params={"chan": "sys", "match": "could not be stored"}).json()["lines"]
+    assert row["raw"].endswith(": disk full")

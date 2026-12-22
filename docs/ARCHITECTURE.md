@@ -75,9 +75,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `cached_comports()` gives port enumeration a short shared TTL, so N polling reader threads do not each pay for a setupapi/sysfs scan.
     `/devices` shares it too, from a worker thread, because a setupapi scan is far too slow to run on the event loop.
   - `_EpisodeNotice`: a recurring condition reports once per episode rather than once per occurrence.
-    - `_LossNotice` is the form for lost lines: a closing row counts what the opening row did not.
-    - `/assert` over a stored window reads these rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants in `store.py`.
-      A row written after the fact names the line ids of its span (`RX_SPAN`), and `unrecorded_loss` covers what no committed row says yet.
+    - Lost lines go through `SerialPort._lose`: every one is counted, placed and on record until a committed row holds it. A loss with lines still queued ahead of it waits as a `_Hole`, since its place is known only once they are stored.
+    - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
+      `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
   - A line that fails to store costs that line only: batching them into one comprehension once let a single malformed line discard the rest of the burst.
   - Counters carry across detach and reattach in `_carried`, keyed by alias, because the alias is the port slot.
 - **`server.py`** - `create_app(config)` builds the FastAPI app.
