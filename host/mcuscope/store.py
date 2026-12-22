@@ -37,7 +37,14 @@ import regex
 
 from . import dirs
 from . import protocol as p
-from .render import without_sgr
+from .render import DATA_TOKENS, without_sgr
+
+# An event row whose first token is not a plot or CAN data token (render.is_data_row is the
+# same rule in Python).
+NOT_DATA_SQL = (
+    "chan = 'event' AND substr(raw, 1, instr(raw || ' ', ' ') - 1) NOT IN ("
+    + ",".join(f"'{t}'" for t in DATA_TOKENS) + ")"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lines(
@@ -77,6 +84,11 @@ CREATE INDEX IF NOT EXISTS idx_lines_port_chan_id ON lines(port, chan, id);
 -- count_lines counts a verdict's rx-only window as every row less these: 0.9 s against
 -- 47 ms for a whole 6M-line capture with the `dir` term read off the table.
 CREATE INDEX IF NOT EXISTS idx_lines_host ON lines(id) WHERE dir <> 'rx';
+-- The event rows that are not plot or CAN data, usually a handful among millions: a
+-- `data=0` read seeks them here instead of walking every sample. `port` is carried so a
+-- port filter is answered from the index. The WHERE is NOT_DATA_SQL, filled in below: a
+-- query uses a partial index only when it repeats that text.
+CREATE INDEX IF NOT EXISTS idx_lines_plain_event ON lines(id, port) WHERE {NOT_DATA_SQL};
 
 CREATE TABLE IF NOT EXISTS can_frames(
   line_id INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
@@ -137,7 +149,7 @@ CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
-"""
+""".replace("{NOT_DATA_SQL}", NOT_DATA_SQL)
 
 # (index, table) for every index SCHEMA creates; start() names the ones an older capture
 # lacks before building them.
@@ -175,6 +187,10 @@ class CaptureMark(str):
         mark = super().__new__(cls, json.dumps({"capture": capture}, separators=(",", ":")))
         mark.capture = capture
         return mark
+
+
+# Every channel a row can have, as the CHECK on lines.chan names them.
+CHANS = ("debug", "cmd", "resp", "event", "marker", "sys")
 
 
 def _lines_index(port: str | None, chans: list[str] | None) -> str:
@@ -2689,14 +2705,15 @@ class Store:
         order: str = "desc",
         conn: sqlite3.Connection | None = None,
         own_rows: bool = True,
+        data: bool = True,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Query stored lines. `id_from`/`id_to` are inclusive bounds (session scoping).
-        `own_rows`: see _port_rows."""
+        `own_rows`: see _port_rows. `data` False leaves out plot and CAN data rows."""
         c = conn if conn is not None else self._conn
         assert c is not None
         limit = max(0, min(int(limit), 1000))
         clauses, params = self._window_terms(
-            id_from=id_from, id_to=id_to, chans=chans, dir=dir, last_ms=last_ms,
+            id_from=id_from, id_to=id_to, chans=chans if data else None, dir=dir, last_ms=last_ms,
             since_ts=since_ts, until_ts=until_ts, floor_ts=floor_ts, ceil_ts=ceil_ts, conn=conn,
         )
         if match:
@@ -2707,28 +2724,40 @@ class Store:
             params.append(since_id)
         order_sql = "DESC" if order == "desc" else "ASC"
 
-        def select(port_value: str | None) -> tuple[str, list[Any]]:
+        def select(port_value: str | None, chan: str | None = None) -> tuple[str, list[Any]]:
             terms, args = list(clauses), list(params)
+            index = _lines_index(port_value, chans if chan is None else [chan])
+            if chan == "event":   # only without `data`; the text that makes the index usable
+                terms.insert(0, NOT_DATA_SQL)
+                index = " INDEXED BY idx_lines_plain_event"
+            elif chan is not None:
+                terms.insert(0, "chan = ?")
+                args.insert(0, chan)
             if port_value is not None:
                 terms.insert(0, "port = ?")
                 args.insert(0, port_value)
             where = ("WHERE " + " AND ".join(terms)) if terms else ""
             return (
                 f"SELECT id, ts, port, dir, chan, seq, raw FROM lines"
-                f"{_lines_index(port_value, chans)} {where} ORDER BY id {order_sql} LIMIT ?",
+                f"{index} {where} ORDER BY id {order_sql} LIMIT ?",
                 [*args, limit + 1],
             )
 
-        sql, args = select(port)
-        if _port_rows(port, own_rows):
-            # Each port seeks its own index range, already in id order; one `port IN` would
+        ports = [port, ""] if _port_rows(port, own_rows) else [port]
+        # Without `data`, one arm per channel: each seeks its own (chan, id) index range, so
+        # a page of text behind a million samples costs a page.
+        arms = [select(pt, ch) for pt in ports
+                for ch in ([None] if data else dict.fromkeys(chans or CHANS))]
+        if len(arms) == 1:
+            sql, args = arms[0]
+        else:
+            # Each arm seeks its own index range, already in id order; one `port IN` would
             # sort every row of the board before the LIMIT. A rowid IN list is walked in id
-            # order, so merging the two bounded arms needs no sort either.
-            own_sql, own_args = select("")
+            # order, so merging the bounded arms needs no sort either.
+            union = " UNION ALL ".join(f"SELECT id FROM ({arm})" for arm, _ in arms)
             sql = (f"SELECT id, ts, port, dir, chan, seq, raw FROM lines WHERE id IN "
-                   f"(SELECT id FROM ({sql}) UNION ALL SELECT id FROM ({own_sql})) "
-                   f"ORDER BY id {order_sql} LIMIT ?")
-            args = [*args, *own_args, limit + 1]
+                   f"({union}) ORDER BY id {order_sql} LIMIT ?")
+            args = [*(v for _, arm_args in arms for v in arm_args), limit + 1]
         rows = c.execute(sql, args).fetchall()
         truncated = len(rows) > limit
         return [dict(r) for r in rows[:limit]], truncated

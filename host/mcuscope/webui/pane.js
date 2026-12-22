@@ -6,6 +6,14 @@
 
 export const ALL_CHANS = ["debug", "cmd", "resp", "event", "marker", "sys"];
 
+// A plot sample or definition, or a CAN frame: the lines the DATA chip shows (mirrors
+// render.is_data_row, which is the daemon's `data=0`). The charts and the CAN table decode them,
+// and at a sensor's rate they bury the text around them.
+const DATA_LINE = /^!(?:p|pd|ps|can[1-9]?)(?: |$)/;
+export function isDataRow(row) {
+  return row.chan === "event" && DATA_LINE.test(row.raw);
+}
+
 // A pattern that spends longer than this matching one flush is dropped and never re-armed
 // (a catastrophic backtrack would otherwise wedge the tab).
 export const REGEX_BUDGET_MS = 250;
@@ -13,10 +21,12 @@ export const REGEX_BUDGET_MS = 250;
 // `els` carries the pane's elements - real ones from the template, fakes under test.
 // Everything else is the pane's state, and defaults the same way in both.
 export function newPaneModel(cfg = {}, els = {}) {
+  const channels = new Set(cfg.channels && cfg.channels.length ? cfg.channels : ALL_CHANS);
   return {
     ...els,
     port: cfg.port || "all",
-    channels: new Set(cfg.channels && cfg.channels.length ? cfg.channels : ALL_CHANS),
+    channels,
+    data: cfg.data === true && channels.has("event"),   // whether isDataRow lines show
     regex: null,
     regexSrc: "",
     regexSlow: null,      // a source that blew the matching budget; never armed again
@@ -48,11 +58,13 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
     canFilterPort: null,  // the port it applied
-    canFilterPrev: null,  // {regex, port, event} it replaced, which unfilter puts back
+    canFilterPrev: null,  // {regex, port, event, data} it replaced, which unfilter puts back
     sizeObs: null,        // the ResizeObserver on its scrollback (terminal.js createPane)
     tsCol: null,          // timestamp column width {mode, ch} (see tsColumnWidth)
     tickZero: null,       // the state.anchorTick its tick stamps were drawn at (terminal.js render)
-    scope: null,          // the regex readout's running in-scope count (terminal.js scopedCount)
+    scope: null,          // the footer's running counts of the buffer (terminal.js scopeCounts)
+    rowPorts: new Set(),  // the boards its rows come from (terminal.js showsPortTag)
+    tagged: false,        // whether the rendered rows carry the port tag
   };
 }
 
@@ -142,11 +154,13 @@ export function paneCfgFromStorage(c) {
   return {
     port: port(o.port),
     channels: Array.isArray(o.channels) ? o.channels.filter((ch) => ALL_CHANS.includes(ch)) : ALL_CHANS,
+    data: o.data === true,
     regex: text(o.regex),
     can: !clicked ? null : {
       pattern: k.pattern,
       port: typeof k.port === "string" ? k.port : null,
-      prev: { regex: text(prev.regex), port: port(prev.port), event: prev.event !== false },
+      prev: { regex: text(prev.regex), port: port(prev.port), event: prev.event !== false,
+              data: prev.data === true },
     },
   };
 }
@@ -162,11 +176,12 @@ export function tsColumnWidth(prev, mode, text) {
 
 // What an empty pane says, so a filter that hides everything never looks like a dead page.
 // `total` is the rows past the clear point (and within a freeze), `scoped` those that pass
-// the port and channel filters, `ports` the number of attached ports. Both counts are of lines
+// the port and channel filters, `hidden` those only the DATA chip leaves out, `ports` the number
+// of attached ports. Both counts are of lines
 // this page has loaded, never of the capture, so the text says "loaded". Returns {text, title}:
 // one short line for the pane and the longer explanation for its tooltip, or null when a pane
 // with these counts would not be empty.
-export function emptyPaneText({ total, scoped, cleared, ports, port, channels, regex }) {
+export function emptyPaneText({ total, scoped, cleared, ports, port, channels, regex, hidden = 0 }) {
   const say = (text, title = "") => ({ text, title });
   if (!total) {
     if (cleared) return say("Cleared (view only)", "Clear empties this view; the capture keeps every line.");
@@ -178,6 +193,9 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
     return say("Waiting for the first line");
   }
   if (!channels) return say("No channels ticked: tick one above");
+  if (!scoped && hidden) {
+    return say(`${hiddenDataText(hidden)}: tick data above to show them`, DATA_TITLE);
+  }
   if (!scoped) {
     return port !== "all" ? say(`No loaded lines from ${port} on these channels`, OLDER_TITLE)
       : say(total === 1 ? "The 1 loaded line is not on a ticked channel"
@@ -187,6 +205,10 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
   return say(scoped === 1 ? "The 1 loaded line does not match"
     : `None of the ${scoped} loaded lines match`, OLDER_TITLE);
 }
+
+export const hiddenDataText = (n) => `${n} data ${n === 1 ? "line" : "lines"} hidden`;
+export const DATA_TITLE = "Plot and CAN data (!p, !pd, !ps, !can), counted over the lines loaded into this page. "
+  + "The charts and the CAN table show them decoded, and the capture keeps every line; press data above to see them here.";
 
 const OLDER_TITLE = "The count is of the lines loaded into this page. While the footer offers search older, "
   + "the capture may hold older ones that match.";
@@ -313,4 +335,110 @@ export function planHistoryPage({ lines, truncated, served, loaded, oldestServed
   if (spent) rows.unshift(gapRow(rows[0], rows[0].id - 1 - floor));
   return { rows, done: exhausted || full, spent,
            nextIdTo: oldestServedId == null ? null : oldestServedId - 1 };
+}
+
+// ---- colour codes, levels and copied text --------------------------------------------
+//
+// Mirrors render.SGR: the one escape sequence whose meaning a pane shows. Any other control byte
+// stays in the text as it came.
+const SGR_G = /\x1b\[([0-9;:]*)m/g;
+
+export function withoutSgr(raw) { return raw.includes("\x1b") ? raw.replace(SGR_G, "") : raw; }
+
+// SPEC 3.4: a pattern matches a line as captured, or with its colour codes removed. `test` runs
+// the pattern on one text, so the caller keeps its matching budget.
+export function matchesRaw(test, raw) {
+  if (test(raw)) return true;
+  const plain = withoutSgr(raw);
+  return plain !== raw && test(plain);
+}
+
+// The foreground colour a sequence leaves in force: a colour number 0..15 (30-37, then 90-97),
+// null for the default. Everything else (bold, backgrounds, 256-colour and RGB values past the
+// first 16) is read past, so its parameters are never taken for a colour of their own.
+function sgrColour(params, cur) {
+  const ps = params.split(";");
+  for (let i = 0; i < ps.length; i++) {
+    const sub = ps[i].split(":");
+    const n = Number(sub[0] || 0);
+    if (n === 0 || n === 39) cur = null;
+    else if (n >= 30 && n <= 37) cur = n - 30;
+    else if (n >= 90 && n <= 97) cur = n - 82;
+    else if (n === 38 || n === 48) {
+      const args = sub.length > 1 ? sub.slice(1) : ps.slice(i + 1);
+      if (n === 38) cur = args[0] === "5" && args[1] !== "" && Number(args[1]) < 16 ? Number(args[1]) : null;
+      if (sub.length === 1) i += args[0] === "5" ? 2 : args[0] === "2" ? 4 : 0;
+    }
+  }
+  return cur;
+}
+
+// A line as its text without colour codes and the runs of it that carry a colour: {text, runs},
+// each run {from, to, colour}. `at` maps an index into `raw` to one into `text`.
+export function sgrRuns(raw) {
+  if (!raw.includes("\x1b")) return { text: raw, runs: [], at: (i) => i };
+  let text = "", last = 0, colour = null;
+  const runs = [], cuts = [];
+  const take = (part) => {
+    if (part && colour !== null) runs.push({ from: text.length, to: text.length + part.length, colour });
+    text += part;
+  };
+  for (const m of raw.matchAll(SGR_G)) {
+    take(raw.slice(last, m.index));
+    last = m.index + m[0].length;
+    cuts.push([m.index, last]);
+    colour = sgrColour(m[1], colour);
+  }
+  take(raw.slice(last));
+  const at = (i) => {
+    let gone = 0;
+    for (const [from, to] of cuts) if (from < i) gone += Math.min(i, to) - from;
+    return i - gone;
+  };
+  return { text, runs, at };
+}
+
+// `text` cut at every edge of `runs` and of `mark` ({from, to} or null): [{text, colour, mark}].
+export function textPieces(text, runs, mark) {
+  const edges = new Set([0, text.length]);
+  for (const r of runs) edges.add(r.from).add(r.to);
+  if (mark) edges.add(mark.from).add(mark.to);
+  const cuts = [...edges].sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const from = cuts[i], to = cuts[i + 1];
+    const run = runs.find((r) => r.from <= from && r.to >= to);
+    out.push({ text: text.slice(from, to), colour: run ? run.colour : null,
+               mark: !!mark && mark.from <= from && mark.to >= to });
+  }
+  return out;
+}
+
+// The level a line of firmware text names, "err", "warn" or null, for its tint (SPEC 9.1). A
+// fixed list: words in capitals, and the level prefixes of ESP-IDF, Zephyr and `[E]` loggers.
+const LEVEL_ERR = /\b(?:ERROR|ERR|FAIL|FAILED|FAILURE|ASSERT|FAULT|PANIC|FATAL)\b|\[E\]|<err>|^E \(\d+\)/;
+const LEVEL_WARN = /\b(?:WARNING|WARN|WRN)\b|\[W\]|<wrn>|^W \(\d+\)/;
+export function lineLevel(text) {
+  return LEVEL_ERR.test(text) ? "err" : LEVEL_WARN.test(text) ? "warn" : null;
+}
+
+// Mirrors render._BREAKS: every line boundary inside a line, as an escape, so a row stays a line.
+const BREAKS_G = /[\n\v\f\r\x1c-\x1e\x85\u2028\u2029]/g;
+const hex = (c) => {
+  const n = c.charCodeAt(0);
+  return n < 0x100 ? "\\x" + n.toString(16).padStart(2, "0") : "\\u" + n.toString(16).padStart(4, "0");
+};
+
+// Host time of day with milliseconds, as render.fmt_ts prints it.
+export function hostTime(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+// A row as `mcu lines` prints it (render.fmt_line), less its colour codes: what copying gives.
+export function copyLine(row, showPort) {
+  const port = showPort ? `[${row.port || "-"}] ` : "";
+  return `${hostTime(row.ts)} ${port}${String(row.chan).padStart(6)}| `
+    + withoutSgr(row.raw).replace(BREAKS_G, hex);
 }

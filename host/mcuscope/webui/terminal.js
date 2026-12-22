@@ -1,8 +1,9 @@
-import { $, api, hooks, state, buffer, portColor, pad2, lineTick, noteRowTick,
+import { $, api, hooks, state, buffer, portColor, lineTick, noteRowTick,
          tickAnchors, userText } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
          planHistoryPage, narrowGap, emptyPaneText, paneHint, offersOlder, tsColumnWidth, paneCfgFromStorage,
-         regexDialectIssue, asciiSpaces, gapTitle } from "./pane.js";
+         regexDialectIssue, asciiSpaces, gapTitle, isDataRow, hiddenDataText, DATA_TITLE, matchesRaw,
+         withoutSgr, sgrRuns, textPieces, lineLevel, hostTime, copyLine } from "./pane.js";
 import { estimateTick, fmtDelta, noteTickAnchor, TIME_AXIS_LABELS } from "./timewindow.js";
 import { anyLive, bornPaused, freezeChanged, onFreezeChanged, pauseAll,
          pauseAllLabel, registerSurface } from "./freeze.js";
@@ -53,9 +54,7 @@ function fmtTs(pane, row, prev) {
     const est = estimateTick(anchorsFor(pane), row);
     return est == null ? "~-" : "~" + (est - zero);
   }
-  const d = new Date(row.ts * 1000);
-  const ms = String(d.getMilliseconds()).padStart(3, "0");
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${ms}`;
+  return hostTime(row.ts);
 }
 
 // The tick anchors a pane's estimates read: while paused, the snapshot taken with its rows
@@ -82,14 +81,32 @@ function matches(pane, row) {
   // so without this it would be filtered out of all of them.
   if (row.chan === "gap") return true;
   if (!inScope(pane, row)) return false;
-  if (pane.regex && !regexTest(pane, row.raw)) return false;
+  // regexTest reads pane.regex afresh: the first of the two searches may spend the budget.
+  if (pane.regex && !matchesRaw((text) => !pane.regex || regexTest(pane, text), row.raw)) return false;
   return true;
 }
 
-// The port and channel filters alone: what the regex is choosing from (see updateShown).
+// The port, channel and DATA filters alone: what the regex is choosing from (see updateShown).
 function inScope(pane, row) {
+  return onChannels(pane, row) && (pane.data || !isDataRow(row));
+}
+
+function onChannels(pane, row) {
   if (pane.port !== "all" && row.port !== pane.port) return false;
   return pane.channels.has(row.chan);
+}
+
+// Whether the DATA chip is what hides `row`: with EVT off, that chip already says so.
+function hiddenData(pane, row) { return !pane.data && isDataRow(row) && onChannels(pane, row); }
+
+// The port tag tells boards apart, so it shows when the pane can hold more than one: several are
+// attached, or its rows come from several (after a restart, or a detach, the rows still do).
+function showsPortTag(pane) {
+  return pane.port === "all" && (state.knownAliases.length > 1 || pane.rowPorts.size > 1);
+}
+
+function notePorts(pane, rows) {
+  for (const r of rows) if (r.port) pane.rowPorts.add(r.port);   // "" is the daemon itself
 }
 
 function buildLine(pane, row, prev) {
@@ -131,8 +148,7 @@ function buildLine(pane, row, prev) {
   const isErr = chan === "resp" && /\bERR\b/.test(row.raw);
   d.className = "ln " + chan + (isErr ? " err" : "");
   d.appendChild(ts);
-  // The tag only tells ports apart, so with one port attached it is a column of the same word.
-  if (pane.port === "all" && state.knownAliases.length > 1) {
+  if (pane.tagged) {
     const pt = document.createElement("span");
     pt.className = "port-tag";
     pt.textContent = row.port || "-";
@@ -145,16 +161,37 @@ function buildLine(pane, row, prev) {
   d.appendChild(tag);
   const msg = document.createElement("span");
   msg.className = "msg";
+  const { text, runs, at } = sgrRuns(row.raw);
   // The regex hit is wrapped in <mark>, charged to the same budget as the filter test, so a
-  // pattern that backtracks here is dropped exactly as one that backtracks there.
-  const m = pane.regex ? regexExec(pane, row.raw) : null;
-  if (m && m[0]) {
-    const mark = document.createElement("mark");
-    mark.textContent = m[0];
-    msg.append(document.createTextNode(row.raw.slice(0, m.index)), mark,
-               document.createTextNode(row.raw.slice(m.index + m[0].length)));
-  } else {
-    msg.textContent = row.raw;
+  // pattern that backtracks here is dropped exactly as one that backtracks there. A pattern that
+  // matches only the captured form (it names the escape) marks the text its match covers.
+  let m = pane.regex ? regexExec(pane, text) : null, mark = null;
+  if (m) mark = { from: m.index, to: m.index + m[0].length };
+  else if (pane.regex && text !== row.raw && (m = regexExec(pane, row.raw))) {
+    mark = { from: at(m.index), to: at(m.index + m[0].length) };
+  }
+  if (mark && mark.from === mark.to) mark = null;
+  if (chan === "debug" && !runs.length) {   // a line with colours of its own keeps them
+    const level = lineLevel(text);
+    if (level) d.className += " lvl-" + level;
+  }
+  if (!runs.length && !mark) msg.textContent = text;
+  else {
+    for (const piece of textPieces(text, runs, mark)) {
+      let node = document.createTextNode(piece.text);
+      if (piece.colour !== null) {
+        const c = document.createElement("span");
+        c.className = "sgr" + piece.colour;   // a class per colour, never a style from the wire
+        c.appendChild(node);
+        node = c;
+      }
+      if (piece.mark) {
+        const mk = document.createElement("mark");
+        mk.appendChild(node);
+        node = mk;
+      }
+      msg.appendChild(node);
+    }
   }
   // Rows are a fixed 18px (LINE_H) because the virtualizer computes scroll offsets from it, so
   // wrapping is not available and a 255-byte line loses its tail off the right edge - roughly
@@ -162,37 +199,47 @@ function buildLine(pane, row, prev) {
   // costs the virtualizer nothing (a per-row horizontal scroller cannot fit in 18px, and making
   // the list itself scroll sideways would make the scroll extent jump, since only a screenful
   // of rows is measured at a time). CSS adds an ellipsis so a clipped line is visibly clipped.
-  msg.title = row.raw;
+  msg.title = text;
   d.appendChild(msg);
   return d;
 }
 
-// With a regex set the readout says what it is choosing from: the rows in scope (port and
-// channel) before the pattern. Rows pulled from the capture by loadHistory are counted in
-// as they passed the pattern too.
+// With a regex set the readout says what it is choosing from: the rows in scope (port, channel
+// and DATA) before the pattern. Rows pulled from the capture by loadHistory are counted in
+// as they passed the pattern too. The data lines the pane leaves out are counted beside it.
 function updateShown(pane) {
   syncHint(pane);
-  if (!pane.regexSrc) { pane.shownEl.textContent = pane.rows.length + " lines"; return; }
-  pane.shownEl.textContent = `${pane.rows.length} / ${pane.historyLoaded + scopedCount(pane)} lines`;
+  const { total, hidden } = scopeCounts(pane);
+  pane.shownEl.textContent = pane.regexSrc ? `${pane.rows.length} / ${pane.historyLoaded + total} lines`
+    : pane.rows.length + " lines";
+  if (!pane.dataEl) return;
+  pane.dataEl.hidden = !hidden;
+  pane.dataEl.textContent = hidden ? hiddenDataText(hidden) : "";
 }
 
-// The in-scope count, kept per pane and extended by the rows appended since, since a render
-// runs 30 times a second per live pane. The source only grows at its end, so a changed first
-// row (a trim, a reset, a freeze snapshot that left out cleared rows) or a raised clear point
-// counts afresh; a filter change drops the count in resetHistory. A snapshot with the same first
-// row is the buffer up to the freeze, so the count carries across it.
-function scopedCount(pane) {
+// The in-scope count and the hidden data lines, kept per pane and extended by the rows appended
+// since, since a render runs 30 times a second per live pane. `total` grows with the pane, whose
+// rows outlive the shared buffer, so a trim of the buffer takes nothing off it. `hidden` counts
+// the buffer alone, which is what ticking DATA would show, so a changed first row (a trim, a
+// freeze snapshot that left out cleared rows) counts it afresh. A raised clear point restarts
+// both; a filter change drops them in resetHistory.
+function scopeCounts(pane) {
   const top = pane.autoscroll ? Infinity : pane.frozenId;
   const src = pane.autoscroll ? buffer : (pane.frozenRows || buffer);
   let s = pane.scope;
-  if (!s || s.head !== src[0] || s.clearId !== pane.clearId) {
-    s = pane.scope = { head: src[0], clearId: pane.clearId, n: 0, total: 0 };
+  if (!s || s.clearId !== pane.clearId) {
+    s = pane.scope = { head: src[0], clearId: pane.clearId, n: 0, lastId: 0, total: 0, hidden: 0 };
   }
+  if (s.head !== src[0]) { s.head = src[0]; s.n = 0; s.hidden = 0; }
   for (; s.n < src.length; s.n++) {
     const row = src[s.n];
-    if (row.id > pane.clearId && row.id <= top && inScope(pane, row)) s.total += 1;
+    if (row.id <= pane.clearId || row.id > top || row.chan === "gap") continue;
+    if (hiddenData(pane, row)) s.hidden += 1;
+    if (row.id <= s.lastId) continue;
+    s.lastId = row.id;
+    if (inScope(pane, row)) s.total += 1;
   }
-  return s.total;
+  return s;
 }
 
 function syncHint(pane) {
@@ -240,6 +287,10 @@ function render(pane, shift = false) {
   const last = Math.min(total, first + visCount);
 
   refillRegexBudget(pane);   // one render is one episode: buildLine's <mark> spends from it
+  // A tag column that comes or goes changes every row, so the window is redrawn whole.
+  const tagged = showsPortTag(pane);
+  if (tagged !== pane.tagged) shift = false;
+  pane.tagged = tagged;
   // Tick stamps read state.anchorTick, which the first ticked row after clear-all sets: rows
   // drawn before it moved keep the old zero, so a moved zero redraws the window whole.
   if (pane.tickZero !== state.anchorTick) shift = false;
@@ -273,15 +324,16 @@ function render(pane, shift = false) {
 function renderEmpty(pane) {
   const top = pane.autoscroll ? Infinity : pane.frozenId;
   const src = pane.autoscroll ? buffer : (pane.frozenRows || buffer);
-  let total = 0, scoped = 0;
+  let total = 0, scoped = 0, hidden = 0;
   for (const row of src) {
     if (row.id <= pane.clearId || row.id > top) continue;
     total += 1;
     if (inScope(pane, row)) scoped += 1;
+    else if (hiddenData(pane, row)) hidden += 1;
   }
   const msg = emptyPaneText({ total, scoped, cleared: pane.clearId > 0,
     ports: state.knownAliases.length, port: pane.port, channels: pane.channels.size,
-    regex: !!pane.regex });
+    regex: !!pane.regex, hidden });
   if (!msg) { pane.vlist.replaceChildren(); return; }
   const cur = pane.vlist.children.length === 1 ? pane.vlist.children[0] : null;
   const el = cur && cur.className === "empty-state" ? cur : document.createElement("div");
@@ -364,7 +416,7 @@ function setAutoscroll(pane, on) {
     pane.frozenRows = null;
     pane.frozenAnchors = null;
     pane.jumpBtn.classList.remove("show");
-    rebuild(pane);             // fold in whatever arrived while frozen, then snap to the latest
+    refill(pane);              // fold in whatever arrived while frozen, then snap to the latest
   } else {
     pane.frozenId = drawnTop(pane);   // the pane freezes here; rebuild may not reach past it
     // Snapshot what the freeze covers: the shared buffer is a ring, so the rows behind
@@ -441,6 +493,7 @@ function rebuild(pane) {
   // set; re-derive once (now pattern-free, so cheap) to match what the input box says.
   if (hadRegex && pane.regex === null) pane.rows = select();
   if (pane.rows.length > VIEW_MAX) pane.rows.splice(0, pane.rows.length - VIEW_MAX);
+  notePorts(pane, pane.rows);
   // The backlog is now folded into rows, so reset the "N new" counter and drop anything still
   // queued: those rows are already in the shared buffer, so the next flush would append them twice.
   if (pane.autoscroll) pane.pending = 0;
@@ -452,6 +505,38 @@ function rebuild(pane) {
   pane.selfScroll = true;
   updateJump(pane);
   render(pane);
+}
+
+// A rebuild, and then a page of the pane's own from the capture where the shared buffer left it
+// short: the buffer holds the newest lines of everything, so a pane that hides the data lines of
+// a busy board, or shows one quiet port, found only a few of its own there. Not used by the
+// once-a-second rebuilds of a flood (api.js tickRate), which would each ask for a page.
+function refill(pane) {
+  rebuild(pane);
+  return fillPane(pane);
+}
+
+async function fillPane(pane) {
+  if (!pane.autoscroll || pane.historyBusy || !filters(pane)) return;   // paused: the footer offers it
+  if (pane.rows.length >= HISTORY_PAGE) return;
+  const idTo = historyIdTo(pane, buffer);
+  if (idTo === null) return;
+  pane.historyBusy = true;
+  const gen = pane.historyGen;
+  try {
+    await loadHistoryPage(pane, idTo, { background: true });
+  } finally {
+    pane.historyBusy = false;
+    syncHint(pane);
+  }
+  // The filter changed while the page was out, so it was dropped, and that rebuild's own fill
+  // found this one busy.
+  if (pane.historyGen !== gen && panes.includes(pane)) return fillPane(pane);
+}
+
+// Whether the pane leaves out anything at all: one that shows everything has the buffer.
+function filters(pane) {
+  return pane.port !== "all" || pane.channels.size < ALL_CHANS.length || !pane.data || !!pane.regex;
 }
 
 // A throttled flush drains each pane's queue. Live panes append the new lines and re-render
@@ -481,6 +566,7 @@ function flush() {
     }
     if (!pane.queue.length) continue;
     for (const r of pane.queue) pane.rows.push(r);
+    notePorts(pane, pane.queue);
     pane.queue.length = 0;
     if (pane.rows.length > VIEW_MAX) {
       const cut = pane.rows.length - VIEW_MAX;
@@ -488,6 +574,9 @@ function flush() {
       // The rendered window names the same rows at their new indices, so the append path
       // below still applies; left alone, every flush at VIEW_MAX rebuilt the whole window.
       pane.winFirst -= cut; pane.winLast -= cut;
+      // A page a fill loaded ended below the rows just dropped: the next one starts from the
+      // oldest row left, and there is something older to load again.
+      pane.historyNext = null; pane.historyDone = false; pane.historySpent = false;
     }
     render(pane, true);   // append-only where the window merely slid forward
   }
@@ -564,7 +653,8 @@ function spendRegex(pane, ms) {
 function resetHistory(pane) {
   pane.historyDone = false; pane.historySpent = false; pane.historyLoaded = 0; pane.historyNext = null; pane.historyMiss = 0;
   pane.historyGen += 1;
-  pane.scope = null;   // the readout's in-scope count (scopedCount) re-derives with the rows
+  pane.scope = null;   // the footer's counts (scopeCounts) re-derive with the rows
+  pane.rowPorts.clear();
 }
 
 // One top hit pulls pages until one lands rows (or the walk ends), up to HISTORY_HOPS: a
@@ -593,7 +683,8 @@ function searchOlder(pane) {
 }
 
 // Fetch and prepend one page below `idTo`; true once rows landed or the walk is over.
-async function loadHistoryPage(pane, idTo) {
+// `opts` goes to api(): a page nobody asked for must not open the token prompt.
+async function loadHistoryPage(pane, idTo, opts) {
   const gen = pane.historyGen;
   try {
     const q = new URLSearchParams({ order: "desc", limit: String(HISTORY_PAGE), id_to: String(idTo) });
@@ -601,11 +692,11 @@ async function loadHistoryPage(pane, idTo) {
     paneFilterParams(pane, q);
     let body;
     try {
-      body = await api("GET", "/lines?" + q.toString());
+      body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
     } catch (e) {
       if (!q.has("match")) throw e;
       q.delete("match");
-      body = await api("GET", "/lines?" + q.toString());
+      body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
     }
     // The page was asked for rows this pane no longer holds: writing any of it would graft
     // them onto whatever replaced them. The walk ends; the next top hit starts over.
@@ -640,6 +731,7 @@ async function loadHistoryPage(pane, idTo) {
       .map((g) => narrowGap(g, oldestServedId, pane.clearId || 0, ts)).filter(Boolean);
     pane.historyLoaded += lines.length;
     pane.rows.splice(0, lead, ...gaps, ...step.rows);
+    notePorts(pane, step.rows);
     // Two renders: the first grows the scroll extent by the rows added, the second re-derives
     // the window for the moved offset (the browser clamps a scrollTop past the extent).
     render(pane);
@@ -660,8 +752,12 @@ async function loadHistoryPage(pane, idTo) {
 function paneFilterParams(pane, q) {
   if (pane.port !== "all") q.set("port", pane.port);
   if (pane.channels.size < ALL_CHANS.length) for (const ch of pane.channels) q.append("chan", ch);
+  if (hidesData(pane)) q.set("data", "0");
   if (pane.regex) q.set("match", pane.regexSrc);
 }
+
+// Whether DATA leaves anything out: with the event channel off there is nothing for it to hide.
+function hidesData(pane) { return !pane.data && pane.channels.has("event"); }
 
 function applyRegex(pane, src) {
   pane.regexSrc = src;
@@ -698,6 +794,7 @@ function filterNote(pane) {
     const on = ALL_CHANS.filter((ch) => pane.channels.has(ch)).map((ch) => TAG[ch]);
     parts.push(on.length ? "channels " + on.join(" ") : "no channel");
   }
+  if (hidesData(pane)) parts.push("no plot or CAN data lines (tick data on the pane to include them)");
   if (pane.regex) parts.push("regex " + userText(pane.regexSrc));
   return parts.length ? "This pane's filter applies: " + parts.join(", ") : "";
 }
@@ -758,8 +855,7 @@ function setKnownPorts(aliases) {
   state.knownAliases = aliases;
   if (same) return;
   panes.forEach(populatePortSelect);
-  // The port tag column comes and goes with a second port (buildLine), and the append-only
-  // path would mix rows with and without it, so the panes re-render whole.
+  // The port tag column comes and goes with a second port (showsPortTag).
   if ((prev.length > 1) !== (aliases.length > 1)) panes.forEach((p) => render(p));
   populateCmdPort();
 }
@@ -786,35 +882,36 @@ function createPane(cfg) {
     pill: el.querySelector(".pill"),
     jumpBtn: el.querySelector(".jump"),
     shownEl: el.querySelector(".shown"),
+    dataEl: el.querySelector(".hidden-data"),
     hintEl: el.querySelector(".hint"),
     olderBtn: el.querySelector(".older"),
   });
 
+  pane.dataEl.title = DATA_TITLE;
   el.querySelectorAll(".chk").forEach((chk) => {
     const ch = chk.dataset.ch;
-    const on0 = pane.channels.has(ch);
-    if (!on0) chk.classList.add("off");
-    chk.setAttribute("aria-pressed", on0 ? "true" : "false");
     // .chk is a <button> so Enter/Space toggle it natively (keyboard-operable, SPEC 9.1 a11y).
     chk.addEventListener("click", () => {
-      setPaneChannel(pane, ch, !pane.channels.has(ch));
-      rebuild(pane); persistState();
+      if (ch === "data") setPaneData(pane, !pane.data);
+      else setPaneChannel(pane, ch, !pane.channels.has(ch));
+      refill(pane); persistState();
     });
   });
+  syncChips(pane);
 
   pane.matchInput.value = cfg.regex || "";
   applyRegex(pane, cfg.regex || "");
   pane.matchInput.addEventListener("input", () => {
     applyRegex(pane, pane.matchInput.value);   // validity feedback is immediate
     clearTimeout(pane.regexTimer);             // re-render is debounced
-    pane.regexTimer = setTimeout(() => { rebuild(pane); persistState(); }, REGEX_DEBOUNCE_MS);
+    pane.regexTimer = setTimeout(() => { refill(pane); persistState(); }, REGEX_DEBOUNCE_MS);
   });
   el.querySelector(".match-clear").addEventListener("click", () => {
     if (!pane.matchInput.value) return;
     pane.matchInput.value = "";
     applyRegex(pane, "");
     clearTimeout(pane.regexTimer);
-    rebuild(pane); persistState();
+    refill(pane); persistState();
     pane.matchInput.focus();
   });
 
@@ -830,7 +927,7 @@ function createPane(cfg) {
   el.querySelector(".closepane").addEventListener("click", () => closePane(pane));
 
   pane.portSel.addEventListener("change", () => {
-    pane.port = pane.portSel.value; rebuild(pane); persistState();
+    pane.port = pane.portSel.value; refill(pane); persistState();
   });
 
   pane.scrollEl.addEventListener("scroll", () => {
@@ -851,11 +948,13 @@ function createPane(cfg) {
     const ln = e.target && e.target.closest ? e.target.closest(".ln") : null;
     const clip = globalThis.navigator && globalThis.navigator.clipboard;
     if (!ln || !ln.__row || !clip) return;
-    clip.writeText(ln.__row.raw).then(() => {
+    clip.writeText(withoutSgr(ln.__row.raw)).then(() => {
       ln.classList.add("copied");
       setTimeout(() => ln.classList.remove("copied"), 400);
     }, () => {});
   });
+
+  pane.scrollEl.addEventListener("copy", (e) => copyRows(pane, e));
 
   pane.scrollEl.addEventListener("mousemove", paneMouseMove);
   pane.scrollEl.addEventListener("mouseleave", paneMouseLeave);
@@ -869,6 +968,33 @@ function createPane(cfg) {
   }
 
   return pane;
+}
+
+// A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
+// text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
+// selection touches are copied whole; a selection inside one message is the user's own few words.
+function copyRows(pane, e) {
+  const sel = document.getSelection && document.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount || !e.clipboardData) return;
+  const range = sel.getRangeAt(0);
+  const inside = range.commonAncestorContainer;
+  const at = inside.closest ? inside : inside.parentElement;
+  if (at && at.closest(".msg")) return;
+  const rows = (pane.domEls || []).filter((el) => selects(range, el)).map((el) => el.__row);
+  if (!rows.length) return;
+  e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
+  e.preventDefault();
+}
+
+// Whether the range covers any of `el`'s text. intersectsNode alone also counts a row the drag
+// only reached the edge of, as one that ends at the start of the next line does.
+function selects(range, el) {
+  if (!range.intersectsNode(el)) return false;
+  const part = document.createRange();
+  part.selectNodeContents(el);
+  if (range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
+  if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+  return part.toString() !== "";
 }
 
 // Clear-all's point, which a pane added later starts from (addPane): a group clear governs the
@@ -886,7 +1012,7 @@ function addPane(cfg) {
   panes.push(pane);
   $("terminalArea").appendChild(pane.el);
   populatePortSelect(pane);
-  rebuild(pane);
+  refill(pane);
   // A pane added while the UI is frozen joins the freeze; otherwise the shared label has to be
   // recomputed anyway, since a new live pane makes "resume all" a lie.
   if (bornPaused()) setAutoscroll(pane, false);
@@ -927,7 +1053,7 @@ function setCanStash(pane, can) {
 function persistState() {
   const st = {
     timeMode: state.timeMode,
-    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], regex: p.regexSrc, can: canStash(p) })),
+    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], data: p.data, regex: p.regexSrc, can: canStash(p) })),
   };
   try { localStorage.setItem("termState", JSON.stringify(st)); } catch { /* private mode */ }
 }
@@ -970,7 +1096,7 @@ function loadState() {
 function initTerminal() {
   $("addPaneBtn").addEventListener("click", () => {
     const last = panes[panes.length - 1];
-    const pane = addPane(last ? { port: last.port, channels: [...last.channels], regex: last.regexSrc } : {});
+    const pane = addPane(last ? { port: last.port, channels: [...last.channels], data: last.data, regex: last.regexSrc } : {});
     // A clone of a pane a CAN id click filtered is one too, so unfilter restores both.
     if (pane && last && last.canFilter !== null) {
       setCanStash(pane, canStash(last));
@@ -1012,8 +1138,8 @@ function initTerminal() {
 // show me its raw frames"). The pane is scrolled into view because the panes column may be
 // scrolled away from the row that was clicked.
 //
-// The pane's port and event channel follow the pattern: frames are event lines of one port, so
-// on a pane showing another port, or none of the events, the pattern alone matched nothing.
+// The pane's port, event channel and DATA chip follow the pattern: frames are data lines of one
+// port, so on a pane showing another port, or hiding those, the pattern alone matched nothing.
 //
 // What it replaces is kept, and an empty pattern (unfilter) puts it back on every pane still
 // showing what a click applied. A second click keeps the first stash, so unfilter goes back to
@@ -1028,6 +1154,7 @@ export function filterPaneTo(pattern, port = null) {
       pane.canFilter = null; pane.canFilterPort = null; pane.canFilterPrev = null;
       if (!restore) continue;
       if (clickedPort !== null && pane.port === clickedPort) setPanePort(pane, prev.port);
+      if (!prev.data) setPaneData(pane, false);
       if (!prev.event) setPaneChannel(pane, "event", false);
       setPaneRegex(pane, prev.regex);
     }
@@ -1036,12 +1163,13 @@ export function filterPaneTo(pattern, port = null) {
   const pane = panes[panes.length - 1];
   if (!pane) return;
   if (pane.canFilter === null || pane.regexSrc !== pane.canFilter) {
-    pane.canFilterPrev = { regex: pane.regexSrc, port: pane.port, event: pane.channels.has("event") };
+    pane.canFilterPrev = { regex: pane.regexSrc, port: pane.port, event: pane.channels.has("event"),
+                           data: pane.data };
   }
   pane.canFilter = pattern;
   pane.canFilterPort = port;
   if (port !== null) setPanePort(pane, port);
-  setPaneChannel(pane, "event", true);
+  setPaneData(pane, true);   // and the event channel with it
   setPaneRegex(pane, pattern);
   if (pane.el.scrollIntoView) pane.el.scrollIntoView({ block: "nearest" });
 }
@@ -1052,19 +1180,33 @@ function setPanePort(pane, port) {
   populatePortSelect(pane);
 }
 
+// Data lines are event lines, so DATA on turns EVT on and EVT off turns DATA off: neither chip
+// ever reads on while the lines it stands for are hidden by the other.
 function setPaneChannel(pane, ch, on) {
   if (on) pane.channels.add(ch); else pane.channels.delete(ch);
-  const chk = [...pane.el.querySelectorAll(".chk")].find((b) => b.dataset.ch === ch);
-  if (!chk) return;
-  chk.classList.toggle("off", !on);
-  chk.setAttribute("aria-pressed", on ? "true" : "false");
+  if (ch === "event" && !on) pane.data = false;
+  syncChips(pane);
+}
+
+function setPaneData(pane, on) {
+  pane.data = on;
+  if (on) pane.channels.add("event");
+  syncChips(pane);
+}
+
+function syncChips(pane) {
+  for (const chk of pane.el.querySelectorAll(".chk")) {
+    const on = chk.dataset.ch === "data" ? pane.data : pane.channels.has(chk.dataset.ch);
+    chk.classList.toggle("off", !on);
+    chk.setAttribute("aria-pressed", on ? "true" : "false");
+  }
 }
 
 function setPaneRegex(pane, src) {
   pane.matchInput.value = src;
   applyRegex(pane, src);
   clearTimeout(pane.regexTimer);   // the typed-input debounce must not re-apply the old value
-  rebuild(pane);
+  refill(pane);
   persistState();
 }
 
@@ -1079,6 +1221,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
+         panes, matches, rebuild, refill, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

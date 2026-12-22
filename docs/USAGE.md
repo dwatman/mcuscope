@@ -93,6 +93,7 @@ Everything can be driven from the browser at `http://127.0.0.1:8558/ui/`.
 
 - **Top bar**: one chip per port with its connection state, **+ Attach**, the session button and the settings gear.
 - **Terminal**: live scrollback, with a filter per pane for port, channel and regex.
+  - Plot and CAN data lines are hidden until you tick **DATA** on the pane; the footer counts them.
   - Panes can be paused, cleared, exported, and placed side by side (**+ pane**).
   - A command box sends monitor commands or raw lines, and a marker box drops an annotation.
 - **CAN**: a table with one row per id showing the latest frame, its period and its age, grouped by port and bus. It exports to CSV.
@@ -143,7 +144,14 @@ mcu lines --last-ms 5000 --decode --changes
 
 `s1` and `s2` are stream numbers.
 That turns a long capture into a list of state transitions.
-`--names state,gpio` limits it to the fields you name.
+`--names state,gpio` limits it to the fields you name, and `--deadband vbus=1` ignores moves of 1 or less in `vbus`.
+
+`--no-data` leaves out the plot and CAN data lines, so a busy board's text is readable.
+Together they show the firmware's text with only its state changes between:
+
+```bash
+mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
+```
 
 ### Export
 

@@ -6,7 +6,7 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
-         estimateTickX, continueHost, hostEpochAt, hostX, snapshotClocks } from "./timewindow.js";
+         estimateTickX, continueHost, hostEpochAt, hostX, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
 import { digitalIngest, digitalLanes, laneKey, setDigitalCursorAt, refreshDigitalReadouts,
@@ -1141,7 +1141,7 @@ function buildUplot(chart) {
     });
   }
   const opts = {
-    width: w, height: 150,
+    width: w, height: chartH,
     scales,
     axes,
     series,
@@ -1172,7 +1172,7 @@ function buildUplot(chart) {
   paintChanValues(chart);
 }
 
-// The soloed y axis's unit label runs along the 150 px chart height in a 10 px monospace face,
+// The soloed y axis's unit label runs along the 150 px minimum chart height in a 10 px monospace face,
 // so a longer unit (SPEC 2.5 bounds none) is cut to what fits, in code points; the chip keeps it
 // whole.
 const AXIS_UNIT_MAX = 22;
@@ -1252,6 +1252,21 @@ function drawnValue(chart, i, v) {
   return v == null ? v : v / ((chart.drawScale && chart.drawScale[i]) || 1);
 }
 
+// The height every open chart is drawn at (timewindow.js chartHeight), re-measured with the
+// widths: the charts share what the column leaves empty below the lanes.
+let chartH = CHART_MIN_H;
+
+// Each chart with its canvas width, and `chartH` brought up to date. Reads only: interleaved
+// with a setSize or setData, each would force a synchronous layout.
+function measureCharts() {
+  const sized = [...charts.values()].map((c) => [c, c.canvasEl.clientWidth]);
+  const drawn = sized.filter(([c, w]) => c.uplot && w > 0).length;
+  const h = chartHeight($("plotsScroll").clientHeight,
+    ["plotCharts", "digitalHead", "digitalWrap"].reduce((sum, id) => sum + $(id).offsetHeight, 0), drawn, chartH);
+  if (drawn) chartH = h;
+  return sized;
+}
+
 // Repaint each chart's visible window. Paused charts are not skipped: they still honour
 // user actions (window, x-axis, pause/resume) via the dirty flag, but currentData clamps
 // them to the frozen slice so no new samples appear until resumed. Returns whether any
@@ -1259,17 +1274,15 @@ function drawnValue(chart, i, v) {
 function redrawPlots() {
   const themeNow = root.getAttribute("data-theme") || "";
   let changed = false;
-  // Every width read before the first setSize/setData: interleaving them forces a synchronous
-  // layout per chart, every 200 ms.
-  for (const [chart, w] of [...charts.values()].map((c) => [c, c.canvasEl.clientWidth])) {
+  for (const [chart, w] of measureCharts()) {
     if (w <= 0) continue;   // section hidden or chart collapsed; nothing to draw
     const need = !chart.uplot
       || chart.uplot.series.length - 1 !== chart.names.length
       || chart.theme !== themeNow;
     if (need) { buildUplot(chart); changed = true; continue; }
     // A new width re-derives the data too: the decimation (currentData) is per pixel.
-    if (chart.uplot.width !== w) {
-      chart.uplot.setSize({ width: w, height: 150 });
+    if (chart.uplot.width !== w || chart.uplot.height !== chartH) {
+      chart.uplot.setSize({ width: w, height: chartH });
       chart.dirty = changed = true;
     }
     if (chart.dirty) {
@@ -1283,10 +1296,9 @@ function redrawPlots() {
 }
 
 function resizePlots() {
-  // Reads first, writes second, for the same reason as redrawPlots above.
-  for (const [chart, w] of [...charts.values()].map((c) => [c, c.canvasEl.clientWidth])) {
-    if (chart.uplot && w > 0 && chart.uplot.width !== w) {
-      chart.uplot.setSize({ width: w, height: 150 });
+  for (const [chart, w] of measureCharts()) {
+    if (chart.uplot && w > 0 && (chart.uplot.width !== w || chart.uplot.height !== chartH)) {
+      chart.uplot.setSize({ width: w, height: chartH });
       chart.dirty = true;   // the next redraw re-decimates for this width
     }
   }

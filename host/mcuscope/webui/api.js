@@ -4,7 +4,7 @@ import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
-import { VIEW_MAX, panes, matches, rebuild, render, updateJump,
+import { VIEW_MAX, panes, matches, rebuild, refill, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
 import { preferSession } from "./exportrange.js";
@@ -88,7 +88,7 @@ function renderRate() {
 function setHighRate(on) {
   if (highRate === on) return;
   highRate = on;
-  if (!on) panes.forEach(rebuild);   // refill from the shared buffer
+  if (!on) for (const p of panes) refill(p);   // from the shared buffer, then the capture
   renderRate();
 }
 
@@ -688,7 +688,7 @@ async function runBackfill(gen) {
     // a genuinely idle target.
     hooks.reportError("backfill failed: " + e.message);
   }
-  panes.forEach(rebuild);
+  for (const p of panes) refill(p);
 }
 
 // While a backfill runs after (re)connect, live /ws rows are queued in `staging` rather than

@@ -1,6 +1,6 @@
 // A pane showing nothing must say why (pane.js emptyPaneText), the footer hint must not
-// promise history a paused pane cannot load (paneHint), and the port tag column follows the
-// number of attached ports. Each message is asserted by text unique to its cause, since
+// promise history a paused pane cannot load (paneHint), and the port tag column shows while the
+// pane can hold lines of more than one board. Each message is asserted by text unique to its cause, since
 // "empty" is exactly the state where two causes are otherwise indistinguishable.
 
 import test from "node:test";
@@ -141,12 +141,12 @@ test("pausing moves the hint to history, and resuming brings the copy hint back"
 test("the port tag column appears with a second port and goes when it leaves", () => {
   buffer.length = 0;
   setKnownPorts(["a"]);
-  for (let i = 1; i <= 3; i++) pushBuffer(makeRow(100 + i, { port: i === 2 ? "b" : "a" }));
+  for (let i = 1; i <= 3; i++) pushBuffer(makeRow(100 + i, { port: i === 2 ? "" : "a" }));
   const pane = makePane();
   panes.push(pane);
   rebuild(pane);
   const tags = () => pane.vlist.children.map((ln) => ln.children.filter((c) => c.className === "port-tag").length);
-  assert.deepEqual(tags(), [0, 0, 0], "one port attached: no tag column");
+  assert.deepEqual(tags(), [0, 0, 0], "one board, and a line of the daemon's own: no tag column");
 
   setKnownPorts(["a", "b"]);
   assert.deepEqual(tags(), [1, 1, 1], "the second port must re-render the rows already on screen");
@@ -162,6 +162,26 @@ test("the port tag column appears with a second port and goes when it leaves", (
   assert.deepEqual(tags().slice(0, 2), [0, 0], "a pane filtered to one port never shows the tag");
   panes.splice(panes.indexOf(pane), 1);
   setKnownPorts([]);
+});
+
+test("rows of two boards carry the tag whatever is attached now, from the first such row on", async () => {
+  buffer.length = 0;
+  setKnownPorts(["a"]);
+  pushBuffer(makeRow(201, { port: "a" }));
+  const pane = makePane();
+  panes.push(pane);
+  rebuild(pane);
+  const tags = () => pane.vlist.children.map((ln) => ln.children.filter((c) => c.className === "port-tag").length);
+  assert.deepEqual(tags(), [0], "positive control");
+  const row = makeRow(202, { port: "b" });   // captured before b was detached
+  pushBuffer(row);
+  pane.queue.push(row);
+  scheduleFlush();
+  await tick(50);
+  assert.deepEqual(tags(), [1, 1], "the rows already on screen are redrawn with it");
+  setKnownPorts([]);
+  assert.deepEqual(tags(), [1, 1], "after a restart with nothing attached the rows still differ");
+  panes.splice(panes.indexOf(pane), 1);
 });
 
 test("a live pane showing no line offers search older while the capture may hold some", () => {
