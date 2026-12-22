@@ -29,6 +29,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     data: cfg.data === true && channels.has("event"),   // whether isDataRow lines show
     regex: null,
     regexSrc: "",
+    regexDropped: false,  // the budget dropped the pattern since the rows were last selected
     regexSlow: null,      // a source that blew the matching budget; never armed again
     regexBudget: REGEX_BUDGET_MS,
     autoscroll: true,

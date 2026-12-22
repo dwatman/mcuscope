@@ -408,6 +408,8 @@ function setAutoscroll(pane, on) {
   // Pause-all (freeze.js, which calls freezeChanged) reaches panes already paused: their freeze
   // point and "N new" backlog stand.
   if (!on && !pane.autoscroll) return;
+  // Resume-all and the end of a zoom reach panes already live, whose frozenId is an old pause's.
+  if (on && pane.autoscroll) { freezeChanged(); return; }
   pane.autoscroll = on;
   pane.pending = 0;
   pane.pill.textContent = on ? "live" : "paused";
@@ -417,6 +419,7 @@ function setAutoscroll(pane, on) {
     pane.frozenAnchors = null;
     pane.jumpBtn.classList.remove("show");
     pane.historyGen += 1;      // a page still out was asked for by the paused view
+    if (pane.scope) pane.scope.head = null;   // it read past the rows above the freeze uncounted
     pane.queue.length = 0;     // rows queued at the pause are above frozenId, so taken in below
     catchUp(pane, pane.frozenId);   // fold in whatever arrived while frozen, then snap to the latest
     fillPane(pane);
@@ -495,6 +498,7 @@ function rebuild(pane) {
   // The budget dropped the pattern part-way through the pass above, leaving a half-filtered
   // set; re-derive once (now pattern-free, so cheap) to match what the input box says.
   if (hadRegex && pane.regex === null) pane.rows = select();
+  pane.regexDropped = false;
   if (pane.rows.length > VIEW_MAX) pane.rows.splice(0, pane.rows.length - VIEW_MAX);
   notePorts(pane, pane.rows);
   // The backlog is now folded into rows, so reset the "N new" counter and drop anything still
@@ -548,7 +552,7 @@ function filters(pane) {
 // hole, so the pane starts over from the buffer and a page of its own. A pattern gets no page here:
 // one that matches nothing reads the whole capture, and a flood would ask again every second.
 function catchUp(pane, from = pane.fedId) {
-  if (!buffer.length || buffer[0].id > from) {
+  if (!buffer.length || buffer[0].id > from || pane.regexDropped) {
     if (pane.regex) rebuild(pane); else refill(pane);
     return;
   }
@@ -567,8 +571,12 @@ function catchUp(pane, from = pane.fedId) {
 // paused one keeps its rows, less any a clear now covers, and only its "N new" is counted again.
 // `since`: the newest id the page held before those rows.
 function refresh(pane, since = Infinity) {
-  if (pane.rows.length && pane.rows[0].id <= pane.clearId) pane.rows = pane.rows.filter((r) => r.id > pane.clearId);
+  if (pane.rows.length && pane.rows[0].id <= pane.clearId) {
+    pane.rows = pane.rows.filter((r) => r.id > pane.clearId);
+    pane.selfScroll = true;   // as in rebuild
+  }
   if (pane.autoscroll) { catchUp(pane, Math.min(since, pane.fedId)); return fillPane(pane); }
+  if (pane.regexDropped) { rebuild(pane); return; }
   pane.fedId = state.maxId;
   pane.queue.length = 0;
   refillRegexBudget(pane);
@@ -620,6 +628,7 @@ function drain(pane) {
     // A page a fill loaded ended below the rows just dropped: the next one starts from the
     // oldest row left, and there is something older to load again.
     pane.historyNext = null; pane.historyDone = false; pane.historySpent = false;
+    pane.historyLoaded = Math.max(0, pane.historyLoaded - cut);   // they were the first to go
   }
   render(pane, true);   // append-only where the window merely slid forward
 }
@@ -679,6 +688,7 @@ function spendRegex(pane, ms) {
   if (pane.regexBudget < 0) {
     pane.regexSlow = pane.regexSrc;   // remember it, so no later call re-runs this source
     pane.regex = null;
+    pane.regexDropped = true;
     markInvalid(pane, SLOW_MSG);
   }
 }
@@ -996,8 +1006,6 @@ function createPane(cfg) {
     }, () => {});
   });
 
-  pane.scrollEl.addEventListener("copy", (e) => copyRows(pane, e));
-
   pane.scrollEl.addEventListener("mousemove", paneMouseMove);
   pane.scrollEl.addEventListener("mouseleave", paneMouseLeave);
 
@@ -1015,9 +1023,11 @@ function createPane(cfg) {
 // A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
 // text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
 // selection touches are copied whole. A selection inside one cell is the user's own few words, and
-// one that reaches rows of another pane covers text this pane does not have: both stay the
-// browser's. A drag released over the footer still copies this pane's rows.
-function copyRows(pane, e) {
+// one that reaches rows of two panes has no one order to copy them in: both stay the browser's.
+// Listened for on the document: a drag released over a toolbar or footer still copies the rows, and
+// the browser sends that copy to wherever the selection starts.
+function copyRows(e) {
+  if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
   const sel = document.getSelection && document.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount || !e.clipboardData) return;
   const range = sel.getRangeAt(0);
@@ -1025,9 +1035,11 @@ function copyRows(pane, e) {
   const at = inside.closest ? inside : inside.parentElement;
   const ln = at && at.closest(".ln");
   if (ln && ln !== at) return;
-  if (panes.some((p) => p !== pane && (p.domEls || []).some((el) => selects(range, el)))) return;
-  const rows = (pane.domEls || []).filter((el) => selects(range, el)).map((el) => el.__row);
-  if (!rows.length) return;
+  const picked = panes.map((p) => [p, (p.domEls || []).filter((el) => selects(range, el))])
+    .filter(([, els]) => els.length);
+  if (picked.length !== 1) return;
+  const [pane, els] = picked[0];
+  const rows = els.map((el) => el.__row);
   e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
   e.preventDefault();
 }
@@ -1140,6 +1152,7 @@ function loadState() {
 }
 
 function initTerminal() {
+  document.addEventListener("copy", copyRows);
   $("addPaneBtn").addEventListener("click", () => {
     const last = panes[panes.length - 1];
     const pane = addPane(last ? { port: last.port, channels: [...last.channels], data: last.data, regex: last.regexSrc } : {});

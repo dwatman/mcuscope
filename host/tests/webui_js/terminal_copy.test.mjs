@@ -43,7 +43,7 @@ function select(texts, container = pane.vlist) {
 }
 function copy() {
   const got = { text: null, prevented: false };
-  pane.scrollEl.emit("copy", { clipboardData: { setData: (t, v) => { assert.equal(t, "text/plain"); got.text = v; } },
+  env.document.emit("copy", { target: pane.scrollEl, clipboardData: { setData: (t, v) => { assert.equal(t, "text/plain"); got.text = v; } },
                                preventDefault() { got.prevented = true; } });
   return got;
 }

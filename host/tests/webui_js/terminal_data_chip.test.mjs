@@ -194,3 +194,55 @@ test("scrolling up and back down keeps the older text the pane had", async () =>
   assert.equal(pane.rows.length, 211);
   assert.equal(pane.rows.at(-1).raw, "while paused");
 });
+
+const text = (from, n) => {
+  for (let id = from; id < from + n; id++) { pushBuffer(makeRow(id)); state.maxId = id; }
+};
+
+test("a resume that finds the pane already live adds nothing twice", async () => {
+  const pane = await busy();
+  T.setAutoscroll(pane, false);
+  text(1101, 5);
+  T.setAutoscroll(pane, true);
+  assert.equal(pane.rows.length, 15);
+  T.setAutoscroll(pane, true);   // resume-all, or the end of a chart zoom
+  T.setAutoscroll(pane, true);
+  assert.equal(pane.rows.length, 15);
+});
+
+test("history rows a full pane drops count no more against its limit", async () => {
+  const pane = await busy();
+  serve = older;
+  await T.refill(pane);
+  assert.equal(pane.historyLoaded, 200, "setup");
+  pane.queue.push(...Array.from({ length: T.VIEW_MAX }, (_, i) => makeRow(2000 + i)));
+  T.scheduleFlush();
+  await tick(60);
+  assert.equal(pane.historyLoaded, 0);
+});
+
+test("the footer counts the lines that came in past the freeze once the pane resumes", async () => {
+  const pane = await busy();
+  T.applyRegex(pane, "text|line");
+  T.rebuild(pane);
+  pane.fedId = 1050;   // a flood: the buffer is ahead of what the pane was fed
+  T.setAutoscroll(pane, false);
+  T.rebuild(pane);
+  assert.equal(pane.rows.length, 5, "setup");
+  T.setAutoscroll(pane, true);
+  assert.equal(pane.shownEl.textContent, "10 / 10 lines");
+  assert.equal(hiddenNote(pane), "90 data lines hidden");
+  T.applyRegex(pane, "");
+});
+
+test("a pattern dropped as too slow while paused leaves no filtered rows after the resume", async () => {
+  const pane = await busy();
+  T.applyRegex(pane, "0$");
+  T.rebuild(pane);
+  T.setAutoscroll(pane, false);
+  pane.regex = null; pane.regexDropped = true;   // as spendRegex leaves it
+  text(1101, 3);
+  T.setAutoscroll(pane, true);
+  assert.deepEqual(pane.rows.map((r) => r.id).slice(-4), [1100, 1101, 1102, 1103]);
+  assert.equal(pane.regexDropped, false, "selected afresh");
+});
