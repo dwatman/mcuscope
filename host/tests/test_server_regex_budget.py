@@ -73,6 +73,8 @@ def test_a_verbose_comment_cannot_smuggle_a_repeat_past_the_scan(c) -> None:
 
 # Verbose mode reads each of these counts as 100: `regex` skips whitespace and a `#` comment
 # (which may hold a `}`) inside the braces. A scan of `{digits}` alone read them as literals.
+# From 2026.11.30 `regex` skips ASCII whitespace only, so NBSP is a count on older versions alone;
+# the bound still counts it on both.
 SPACED_COUNTS = ["{ 100 }", "{1 0 0}", "{100 ,}", "{ 1#c\n00 }", "{1#}\n00}", "{\u00a0100}"]
 
 
@@ -81,7 +83,8 @@ def test_a_verbose_count_spelled_with_spaces_or_comments_is_bounded_on_every_rou
     c, count
 ) -> None:
     one = f"(?x)a{count}"
-    assert regex.fullmatch(one, "a" * 100) and not regex.fullmatch(one, "a" * 99)
+    if count.isascii() or regex.fullmatch(one, "a" * 100):
+        assert regex.fullmatch(one, "a" * 100) and not regex.fullmatch(one, "a" * 99)
     pattern = f"(?x)(?:(?:a{count}){count}){count}"
     for route, (status, error) in _refusals(c, pattern).items():
         assert status == 400 and "regex too large" in error, (route, status, error)
