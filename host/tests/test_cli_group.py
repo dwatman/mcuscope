@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 
 import pytest
@@ -127,8 +128,6 @@ def test_a_guessed_command_is_answered_with_the_one_to_use(capsys, name) -> None
 
 
 def test_hints_name_no_real_command_and_point_only_at_real_ones() -> None:
-    import re
-
     paths = {path for path, _ in _commands()}
     assert not paths & set(cli_group.COMMAND_HINTS)
     for hint in [*cli_group.COMMAND_HINTS.values(), *cli_group.OPTION_HINTS.values()]:
@@ -163,7 +162,8 @@ def test_every_parameter_has_help() -> None:
 def test_help_carries_no_internal_notes(monkeypatch, capsys, path) -> None:
     monkeypatch.setenv("COLUMNS", "200")
     assert cli.main([*path.split(), "--help"]) == 0
-    out = capsys.readouterr().out
+    # typer forces colour on GitHub Actions, and a style change can fall inside a word.
+    out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
     assert "--help" in out
     for word in ("SPEC", "<bool>", "BOOLEAN", "/lines/export", "used to"):
         assert word not in out, f"{word!r} in:\n{out}"
