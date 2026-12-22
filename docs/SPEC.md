@@ -2152,7 +2152,8 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
       - The markers over that stretch load with it, the newest 1000.
       - What clear-all removed is never loaded back.
       - The chart's head says `loading history` while a read takes longer than 0.4 s, and `history not loaded` when one failed; it is asked for again after 5 s, then at growing intervals up to a minute.
-      - Exporting the shown window sends the edges over stored samples as times (`since_ts`, `until_ts`), since a reduction names no exact row. The CSV holds every stored sample, not the reduction.
+      - Exporting the shown window sends the line ids of the kept samples either side of an edge over stored samples, so it can run one bucket past the edge. The CSV holds every stored sample, not the reduction.
+      - Where the channels a chart holds start at different samples (an ad-hoc chart after a reload), the store fills up to the latest start.
     - Also pause/resume.
     A per-channel swatch recolours the trace, persisted per browser, keyed by name and shared with the digital lanes.
     Palette slots are handed out per name on first sight, so a chart's first channel and the first lane do not share a colour.
@@ -2175,7 +2176,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - Its tooltip gives both grammars with examples and names `firmware/monitor/INTEGRATION.md` and section 2.5.
 - **Seeding from stored history**: on load (and again after a capture-identity change) the page seeds the charts and digital lanes from the store.
   - A reload therefore does not open on empty charts, and a stream that has stopped emitting still appears.
-  - `/plot/channels` supplies the channels, most recently active first, at most 32, one `/plot/series` request each asking for the newest 2000 points at most one hour back.
+  - `/plot/channels` supplies the channels, most recently active first, at most 32, one `/plot/series` request each asking for the newest 2000 points at most one hour back, or the session's length where a panel shows a longer session.
   - Every request passes the same `id_to` anchor - the newest row the terminal backfill fetched - so all channels measure their window back from one line and one clock, the daemon's.
   - An idle channel's own silence is added to its `last_ms` window, or a stopped channel would come back empty.
   - Seeding does not pass `decimate`.

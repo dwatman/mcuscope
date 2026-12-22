@@ -14,7 +14,7 @@ import { digitalIngest, digitalLanes, historyTag, laneKey, paintHistoryTag, setD
          onLanesChanged, onSeedBump, redrawDigital, makeSpanButton, setLanePortTags,
          tickClocks, hostClock, digitalMarkersFilled, isDigitalPaused, paintDigitalTag, hideDigitalCursor } from "./digital.js";
 import { clearHistory, fillHistory, historyFloorId, historyNote, historyView, hostOfTick, joinHistory,
-         newHistory } from "./plothistory.js";
+         newHistory, viewIds } from "./plothistory.js";
 import { clearMarkers, drawMarkerLines, fillMarkers, heldMarkers, lineNear, markerIngest, markerLines, paintTag,
          placeMarker, sampleNeighbours, seedMarkers } from "./markers.js";
 
@@ -1215,10 +1215,26 @@ function chartDrawData(chart) {
 // The window's width in seconds: the selector's, or the session's up to the newest sample drawn.
 function chartSpan(chart) { return windowSecs(chart.window, state.sessionStarts, chartDrawData(chart).xsHost.at(-1)); }
 
-// What the chart draws, as plothistory.js asks for it: its stream, its oldest sample here, and the
-// window's edges on the host axis.
+// The index of the first sample from which the chart holds every channel's own: the seed takes the
+// newest points of each channel, so a fast one's start later than a slow one's. -1 with none.
+function joinIndex(chart, src) {
+  const id0 = src.ids[0], count = chart.names.length;
+  const c = src.joinFrom;
+  if (c && c.id0 === id0 && c.count === count) return c.at;
+  let at = src.ids.findIndex((id) => id !== null), all = at >= 0;
+  for (const name of all ? chart.names : []) {
+    const ys = src.ys.get(name), i = ys ? ys.findIndex((v) => v !== null) : -1;
+    if (i < 0) all = false;   // nothing of it here yet: look again next time
+    else at = Math.max(at, i);
+  }
+  if (all) src.joinFrom = { id0, count, at };
+  return at;
+}
+
+// What the chart draws, as plothistory.js asks for it: its stream, its oldest whole sample here,
+// and the window's edges on the host axis.
 function chartHistorySrc(chart) {
-  const src = chartDrawData(chart), i = src.ids.findIndex((id) => id !== null);
+  const src = chartDrawData(chart), i = joinIndex(chart, src);
   if (i < 0) return null;
   const first = { id: src.ids[i], host: src.xsHost[i], tick: src.xsTick[i] };
   const z = chartZoom(chart), tick = state.timeMode === "tick", secs = chartSpan(chart);
@@ -1238,7 +1254,7 @@ function chartSamples(chart) {
   const j = chart.joined;
   if (j && j.view === view && j.src === src && j.n === src.ids.length && j.first === src.ids[0]
       && j.names === chart.names.length) return { ...src, ...j.data };
-  const { xsHost, xsTick, ids, ys } = joinHistory(view, src, chart.names);
+  const { xsHost, xsTick, ids, ys } = joinHistory(view, src, chart.names, joinIndex(chart, src), chart.sid === null);
   chart.joined = { view, src, n: src.ids.length, first: src.ids[0], names: chart.names.length, data: { xsHost, xsTick, ids, ys } };
   return { ...src, xsHost, xsTick, ids, ys };
 }
@@ -1542,24 +1558,23 @@ registerSurface("charts", {
 // host times, under every time base: addSample nudges the x of each sample sharing a burst's
 // timestamp, so a drawn edge falls inside a burst the daemon cannot split by time. Null when
 // the window holds no sample. A reset's gap point carries no id and is skipped.
-// Where stored samples are drawn before the chart's own, the edges there go as times: a reduction
-// of the store names no exact row.
+// Where stored samples are drawn before the chart's own, an edge there is the kept sample past it.
 function chartShownWindow(chart) {
   const src = chartDrawData(chart), xs = state.timeMode === "tick" ? src.xsTick : src.xsHost;
   const n = xs.length;
   if (!n) return null;
   const z = chartZoom(chart), at = chartHistorySrc(chart);
-  const past = at && historyView(chart.history, at);
-  const tsOf = (host) => hostTsAt(hostClock, host);
-  const from = past ? { fromTs: tsOf(at.low), ...(historyFloorId() && { sinceId: historyFloorId() }) } : null;
-  if (past && z && at.high < at.first.host) return { ...from, toTs: tsOf(at.high) };
-  let first = firstAtOrAfter(xs, z ? z.min : xs[n - 1] - spanFor(state.timeMode, chartSpan(chart)), n);
+  const lo = z ? z.min : xs[n - 1] - spanFor(state.timeMode, chartSpan(chart));
+  const view = at && historyView(chart.history, at);
+  const past = view && viewIds(view, state.timeMode === "tick", lo, z ? z.max : Infinity, at.first.id);
+  if (view && z && at.high < at.first.host) return past;
+  let first = firstAtOrAfter(xs, lo, n);
   let last = n - 1;
   if (z) { last = firstAtOrAfter(xs, z.max, n); if (last === n || xs[last] > z.max) last--; }
   while (first <= last && src.ids[first] == null) first++;
   while (last >= first && src.ids[last] == null) last--;
-  if (first > last) return null;
-  return from ? { ...from, idTo: src.ids[last] } : { sinceId: src.ids[first] - 1, idTo: src.ids[last] };
+  if (first > last) return past;
+  return { sinceId: past ? Math.min(past.sinceId, src.ids[first] - 1) : src.ids[first] - 1, idTo: src.ids[last] };
 }
 
 // An ad-hoc chart's channels can come from several streams, so wide (one shared x column)

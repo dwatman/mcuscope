@@ -306,6 +306,8 @@ WINDOW_TS_SLACK_S = 10.0
 PLOT_HISTORY_BUDGET_S = 0.4
 PLOT_HISTORY_ROWS = 20000
 PLOT_HISTORY_STEP_LINES = 256   # stands in for a bucket across a backward clock step
+PLOT_HISTORY_STEP_S = 300.0   # how far past a window's start a step back over it is looked for
+PLOT_HISTORY_SEEK_LINES = 20000   # lines searched for the newest sample between budget checks
 
 
 # /can/ids (SPEC 3.4): most ids one answer lists, and how many of an id's newest gaps its
@@ -3534,7 +3536,7 @@ class Store:
         assert c is not None
         floor = max(1, id_from or 1)
         if from_ts is not None:
-            floor = max(floor, self._window_id_floor(from_ts, conn))
+            floor = max(floor, self._capture_floor(c, from_ts))
         hi = self._next_id - 1 if id_to is None else id_to
         width = bucket_ms / 1000.0
         # CROSS JOIN as in query_plot_series: plot_points outermost, its port off the line.
@@ -3545,19 +3547,31 @@ class Store:
         deadline = time.monotonic() + budget_s
         picked: set[int] = set()
         more = True
+        sought = False
         while True:
+            # `src` walks every port's points of a name, so the port's own newest line bounds it
+            # first, and then the search goes in steps: another board can hold most of them.
+            line = c.execute(
+                "SELECT MAX(id) FROM lines WHERE port = ? AND id <= ?", (port, hi),
+            ).fetchone()[0]
+            if line is None or line < floor:
+                more, hi = False, floor - 1
+                break
+            if sought and (time.monotonic() >= deadline or len(picked) >= PLOT_HISTORY_ROWS):
+                break
+            sought = True
+            hi = int(line)
+            low = max(floor, hi - PLOT_HISTORY_SEEK_LINES + 1)
             newest = None
             for name in names:
                 row = c.execute(
                     f"SELECT pp.line_id, l.ts {src} ORDER BY pp.line_id DESC LIMIT 1",
-                    (name, floor if newest is None else newest[0] + 1, hi, port),
+                    (name, low if newest is None else newest[0] + 1, hi, port),
                 ).fetchone()
                 newest = newest if row is None else row
             if newest is None:
-                more, hi = False, floor - 1
-                break
-            if picked and (time.monotonic() >= deadline or len(picked) >= PLOT_HISTORY_ROWS):
-                break
+                hi = low - 1
+                continue
             top = int(newest[0])
             lo = max(floor, self._bucket_start(c, top, newest[1], width))
             for name in names:
@@ -3588,6 +3602,29 @@ class Store:
                 row = rows.setdefault(line_id, [line_id, ts, tick, [None] * len(names)])
                 row[3][column[name]] = value
         return {"rows": list(rows.values()), "from_id": hi + 1, "more": more}
+
+    def _capture_floor(self, c: sqlite3.Connection, from_ts: float) -> int:
+        """The first line of a window from `from_ts`, in capture order.
+
+        `_window_id_floor` takes the newest row stamped before the window. Where the clock
+        stepped back over `from_ts`, that can be a row from after the step, and the rows from
+        before the step are in the window too: they are the lower ids stamped just past
+        `from_ts`, so the floor belongs below them.
+        """
+        floor = self._window_id_floor(from_ts, c)
+        while floor > 1:
+            earlier = c.execute(
+                "SELECT id FROM lines WHERE ts >= ? AND ts < ? AND id < ? ORDER BY ts LIMIT 1",
+                (from_ts, from_ts + PLOT_HISTORY_STEP_S, floor - 1),
+            ).fetchone()
+            if earlier is None:
+                break
+            row = c.execute(
+                "SELECT id FROM lines WHERE ts < ? AND id < ? ORDER BY ts DESC LIMIT 1",
+                (from_ts - WINDOW_TS_SLACK_S, earlier[0]),
+            ).fetchone()
+            floor = 1 if row is None else int(row[0]) + 1
+        return floor
 
     @staticmethod
     def _bucket_start(c: sqlite3.Connection, top: int, ts: float, width: float) -> int:

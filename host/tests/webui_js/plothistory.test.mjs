@@ -61,10 +61,10 @@ test("a page with no sample still moves the read back", () => {
 });
 
 test("nothing older stored: the window is not asked for again", () => {
-  const h = fresh(), s = src({ low: T0 - 1000 });
+  const h = fresh(), s = src({ low: T0 - 1000, span: 9900 });
   answer(h, s, H.historyNeed(h, s));
   assert.equal(h.start, true);
-  assert.equal(H.historyNeed(h, src({ low: T0 - 9000 })), null);
+  assert.equal(H.historyNeed(h, src({ low: T0 - 9000, span: 9900 })), null);
 });
 
 test("samples the ring trimmed since are read back in between", () => {
@@ -162,6 +162,53 @@ test("the host time of a tick before the page's samples is read off the stored o
   assert.equal(H.hostOfTick(h, 90000, s.first), T0 + 90, "carried back with none held");
   answer(h, s, H.historyNeed(h, s));
   assert.ok(Math.abs(H.hostOfTick(h, 60050, s.first) - (T0 + 60.05)) < 1e-6);
+});
+
+test("a zoom far behind the samples held does not read the way there at its own detail", () => {
+  const h = fresh();
+  const first = { id: 400000, host: T0 + 40000, tick: 4e7 };
+  const z = src({ first, low: T0 + 100, high: T0 + 160, span: 60 });
+  const need = H.historyNeed(h, z);
+  assert.equal(need.params.bucket_ms, H.bucketFor(39900, 1));
+});
+
+test("a window of more samples than expected is kept, not dropped and read again", () => {
+  const h = fresh(), s = src({ first: at(60000), low: T0, span: 6000 });
+  answer(h, s, H.historyNeed(h, s));
+  assert.equal(h.rows.length, 59999);
+  assert.equal(H.historyNeed(h, s), null);
+  assert.equal(h.view.ids.length, 59999);
+});
+
+test("a window read again for more detail draws what it had until that is in", () => {
+  const h = fresh(), wide = src({ span: 3600 });
+  answer(h, wide, H.historyNeed(h, wide));
+  const had = h.view, s = src({ span: 300 });
+  const need = H.historyNeed(h, s);
+  assert.equal(H.historyView(h, s), had);
+  H.takePage(h, s, need, { rows: range(800, 999), from_id: 800, more: true });
+  assert.equal(H.historyView(h, s), had, "a part of it is not shown for the whole");
+  answer(h, s, H.historyNeed(h, s));
+  assert.equal(H.historyView(h, s), h.view);
+  assert.equal(h.view.ids.length, 500);
+});
+
+test("ids for a stretch run to the kept sample past either edge", () => {
+  const view = { xsHost: [10, 20, 25, 30, 40], xsTick: [1, 2, 2.5, 3, 4], ids: [100, 200, null, 300, 400] };
+  assert.deepEqual(H.viewIds(view, false, 15, 28, 500), { sinceId: 100, idTo: 299 });
+  assert.deepEqual(H.viewIds(view, false, 20, 30, 500), { sinceId: 100, idTo: 399 }, "an edge on a sample holds it");
+  assert.deepEqual(H.viewIds(view, false, 5, Infinity, 500), { sinceId: 99, idTo: 499 });
+  assert.deepEqual(H.viewIds(view, true, 2.7, 3.5, 500), { sinceId: 200, idTo: 399 });
+  assert.equal(H.viewIds({ ...view, ids: [100, 101, null, 102, 103] }, false, 21, 29, 104), null);
+});
+
+test("samples of a slow channel older than the view stay, and hold their value into it", () => {
+  const view = { xsHost: [3, 4], xsTick: [30, 40], ids: [3, 4], ys: new Map([["a", [1, 2]], ["b", [null, 7]]]) };
+  const own = { xsHost: [1, 4, 5], xsTick: [10, 40, 50], ids: [1, 4, 5], ys: new Map([["a", [null, null, 3]], ["b", [6, 7, 7]]]) };
+  const j = H.joinHistory(view, own, ["a", "b"], 2, true);
+  assert.deepEqual(j.ids, [1, 3, 4, 5]);
+  assert.deepEqual(j.ys.get("a"), [null, 1, 2, 3]);
+  assert.deepEqual(j.ys.get("b"), [6, 6, 7, 7]);
 });
 
 // ---- fillHistory: the requests --------------------------------------------------------

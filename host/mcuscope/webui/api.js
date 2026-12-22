@@ -3,7 +3,7 @@ import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchor
 import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
-import { widestWindow } from "./chrome.js";
+import { PLOT_WINDOW_DEFAULT, widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
@@ -369,7 +369,10 @@ const SEED_MAX_MS = 3600000;
 function seedLastMs(lastTs, anchorTs) {
   const idle = Number.isFinite(lastTs) && Number.isFinite(anchorTs)
     ? Math.max(0, anchorTs - lastTs) * 1000 : 0;
-  return Math.min(Math.round(idle) + widestWindow(state.sessionStarts, anchorTs) * 1000, SEED_MAX_MS);
+  // A session window can be minutes or days wide: a session just started still gets the default's
+  // span, and a stream that stopped within a long one is still seeded.
+  const wide = Math.max(PLOT_WINDOW_DEFAULT, widestWindow(state.sessionStarts, anchorTs)) * 1000;
+  return Math.round(Math.min(idle + wide, Math.max(wide, SEED_MAX_MS)));
 }
 
 // The channels to seed, one entry per (port, name). An unfiltered /plot/channels names only

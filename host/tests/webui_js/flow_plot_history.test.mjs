@@ -95,24 +95,37 @@ test("a longer window fills from the store and draws as one trace", async () => 
   assert.ok(xs.every((x, i) => !i || x > xs[i - 1]));
 });
 
-test("a chart export over stored samples goes by time below and by id above", async () => {
+test("a chart export over stored samples names the lines it draws", async () => {
   const { chart } = open();
   await show(chart, 600);
   P.setChartPaused(chart, true);
   const q = await exportShown(() => P.exportChart(chart));
-  assert.equal(Number(q.get("since_ts")).toFixed(3), (T0 + base + 400).toFixed(3));
-  assert.equal(q.get("id_to"), String(base + 1000));
-  assert.ok(Number(q.get("since_id")) < base, "never below the clear");
+  assert.deepEqual([q.get("since_id"), q.get("id_to")], [String(base + 399), String(base + 1000)]);
+  assert.equal(q.has("since_ts") || q.has("until_ts"), false, "a time also picks lines from across a clock step");
 });
 
-test("a chart zoomed wholly into stored samples exports that stretch by time", async () => {
+test("a chart zoomed wholly into stored samples exports that stretch", async () => {
   const { chart } = open();
   await show(chart, 600);
   F.pauseAll(true);
   TW.setZoom({ min: T0 + base + 500, max: T0 + base + 510, mode: "host" });
   const q = await exportShown(() => P.exportChart(chart));
-  assert.equal(Number(q.get("since_ts")).toFixed(3), (T0 + base + 500).toFixed(3));
-  assert.equal(Number(q.get("until_ts")).toFixed(3), (T0 + base + 510).toFixed(3));
+  assert.deepEqual([q.get("since_id"), q.get("id_to")], [String(base + 499), String(base + 510)]);
+});
+
+test("an ad-hoc chart fills the fast channel over the stretch only the slow one covers", async () => {
+  open();
+  const at = (i, raw) => { state.maxId = base + i; P.plotIngest({ id: base + i, ts: T0 + base + i, port: "p2", chan: "event", raw }); };
+  for (let i = 1001; i < 1900; i += 100) at(i, `!p ${i * 1000} f=1`);   // as a seed leaves them
+  for (let i = 1901; i <= 2000; i++) at(i, `!p ${i * 1000} v=${i}`);
+  const chart = P.charts.get("p2|adhoc") || [...P.charts.values()].find((c) => c.port === "p2");
+  chart.canvasEl.clientWidth = 2000;
+  asked = [];
+  await show(chart, 600);
+  const q = asked.find((a) => a.get("port") === "p2");
+  assert.equal(q && q.get("id_to"), String(base + 1900));
+  const src = P.currentData(chart, 2000);
+  assert.ok(src[1 + chart.names.indexOf("v")].filter((v) => v !== null).length > 550);
 });
 
 test("a clear is not filled again with what it cleared", async () => {
@@ -140,6 +153,23 @@ test("a lane reads its stored transitions, and holds their value under the curso
   const d = near();
   assert.ok(d.vs.length > own + 10, `${d.vs.length} vertices`);
   assert.ok(d.vs.every((v, i) => !i || v !== d.vs[i - 1] || v === null), "one vertex per change");
+});
+
+test("a lane whose level held into the page's own samples has no vertex where they meet", async () => {
+  open();
+  P.clearAllCharts();
+  D.clearAllDigital();
+  base = state.maxId + 100;
+  P.plotIngest({ id: base, ts: T0 + base, port: "p1", chan: "event", raw: "!pd 1 v:u2 f:u1:/b0" });
+  for (let i = 920; i <= 1000; i++) feed(i);   // b0 changed at 900
+  const lane = D.digitalLanes.get("p1|b0");
+  D.buildDigitalHead();
+  env.byId("digitalHead").querySelector(".plot-win").children.find((b) => b.dataset.secs === "3600").emit("click");
+  D.redrawDigital();
+  await settle();
+  const d = D.laneDrawData(lane, T0 + base + 400);
+  assert.ok(d.vs.length > 10);
+  assert.ok(d.xs.includes(T0 + base + 900) && !d.xs.includes(T0 + base + 920), String(d.xs.slice(-4)));
 });
 
 test("a longer window loads its markers, and a frozen chart takes those before its freeze", async () => {

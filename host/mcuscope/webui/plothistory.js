@@ -30,14 +30,15 @@ export function raiseHistoryFloor(id) { floorId = Math.max(floorId, id); }
 export function historyFloorId() { return floorId; }
 
 export function newHistory() {
-  return { ...empty(), detail: null, busySince: 0, failed: false, retryAt: 0, tries: 0 };
+  return { ...empty(), stale: null, detail: null, busySince: 0, failed: false, retryAt: 0, tries: 0 };
 }
 
 // rows: [id, ts, tick, values] ascending, over the lines fromId..toId, `names` naming the values.
 // `fromHost` is the drawn time they reach back to, `start` that nothing older is stored, `bucket`
-// the coarsest reduction among them in ms, and `view` what they draw as (viewOf).
+// the coarsest reduction among them in ms, `view` what they draw as (viewOf), and `limit` how many
+// rows to hold before reading the window again in fewer.
 function empty() {
-  return { names: [], rows: [], fromId: null, toId: null, fromHost: Infinity, start: false, bucket: 0, view: null };
+  return { names: [], rows: [], fromId: null, toId: null, fromHost: Infinity, start: false, bucket: 0, view: null, limit: 3 * ROWS_TARGET };
 }
 
 // How wide a bucket `span` seconds of `n` channels are reduced by, in ms. 0 keeps every sample.
@@ -72,7 +73,9 @@ export function historyNeed(h, src) {
   const want = bucketFor(span, names.length);
   const zoomed = high !== null;
   if (names.some((n) => !h.names.includes(n)) || (!zoomed && h.bucket > 2 * want)
-      || h.rows.length > 3 * ROWS_TARGET) Object.assign(h, empty(), { names: names.slice() });
+      || h.rows.length > h.limit) {
+    Object.assign(h, empty(), { names: names.slice(), stale: h.view || h.stale });   // drawn until the new read is in
+  }
   if (h.toId === null) { h.toId = first.id - 1; h.fromId = first.id; h.fromHost = first.host; }
   // The ring has been trimmed since: the lines between are stored by now.
   if (h.toId < first.id - 1) {
@@ -81,8 +84,11 @@ export function historyNeed(h, src) {
   }
   if (!h.start && low < h.fromHost) {
     if (h.fromId - 1 <= floorId) { h.start = true; return null; }
-    return { kind: "down", low, bucket: want, params: { from_ts: hostTsAt(src.clocks.hostClock, low), since_id: floorId,
-                                                id_to: h.fromId - 1, bucket_ms: want } };
+    // A zoom behind the samples held is reached at a bucket for the whole way there: the stretch it
+    // shows is then read again in detail, and the way there is not read at the zoom's own.
+    const bucket = Math.max(want, bucketFor(h.fromHost - low, names.length));
+    return { kind: "down", low, bucket, params: { from_ts: hostTsAt(src.clocks.hostClock, low), since_id: floorId,
+                                                  id_to: h.fromId - 1, bucket_ms: bucket } };
   }
   return zoomed ? detailNeed(h, src, want) : null;
 }
@@ -150,6 +156,10 @@ export function takePage(h, src, need, page) {
   h.view = h.rows.length ? viewOf(h.rows, h.names, src, src.first) : null;
   if (need.kind === "down") {
     h.fromHost = page.more ? (h.view ? Math.min(h.fromHost, h.view.xsHost[0]) : h.fromHost) : Math.min(h.fromHost, need.low);
+    // Only what a live window gathers from here on counts against the limit: a window that needs
+    // more rows than expected would else be dropped and read again for ever.
+    h.limit = h.rows.length + 3 * ROWS_TARGET;
+    if (h.start || !page.more) h.stale = null;
   }
 }
 
@@ -216,22 +226,44 @@ export function historyNote(h) {
 export function historyView(h, { low, high, first }) {
   if (!first || !(low < first.host)) return null;
   const d = high !== null && h.detail;
-  return d && d.view && d.key === detailKey(low, high) ? d.view : h.view;
+  return d && d.view && d.key === detailKey(low, high) ? d.view : h.stale || h.view;
 }
 
-// `view`'s samples older than `src`'s first, then `src`'s: {xsHost, xsTick, ids, ys}.
-export function joinHistory(view, src, names) {
-  const n = src.xsHost.length ? firstAtOrAfter(view.xsHost, src.xsHost[0], view.xsHost.length) : view.xsHost.length;
-  const join = (a, b) => (n === a.length ? a : a.slice(0, n)).concat(b);
-  const ys = new Map(names.map((nm) => [nm, join(view.ys.get(nm) || new Array(view.xsHost.length).fill(null),
-                                                 src.ys.get(nm) || new Array(src.xsHost.length).fill(null))]));
+// The line ids that hold what `view` draws from `lo` to `hi` (drawn, under the tick base if `byTick`),
+// as {sinceId, idTo}, or null with none. `next` is the id drawn after the view's last. Each side runs
+// to the kept sample past it, so nothing the reduction left out inside the window is missed.
+export function viewIds(view, byTick, lo, hi, next) {
+  const xs = byTick ? view.xsTick : view.xsHost, { ids } = view, n = ids.length;
+  let a = firstAtOrAfter(xs, lo, n) - 1, b = firstAtOrAfter(xs, hi, n);
+  while (a >= 0 && ids[a] === null) a--;
+  while (b < n && (ids[b] === null || xs[b] === hi)) b++;
+  const sinceId = a >= 0 ? ids[a] : ids.find((id) => id !== null) - 1, idTo = (b < n ? ids[b] : next) - 1;
+  return sinceId < idTo ? { sinceId, idTo } : null;
+}
+
+// `src`'s samples with `view`'s in place of those before index `from`: {xsHost, xsTick, ids, ys}.
+// What `src` holds from before the view stays: a page of it may still be to come. `hold`: a channel
+// keeps its value over the seams (viewOf).
+export function joinHistory(view, src, names, from = 0, hold = false) {
+  const m = view.xsHost.length, k = src.xsHost.length;
+  const n = from < k ? firstAtOrAfter(view.xsHost, src.xsHost[from], m) : m;
+  const head = n ? Math.min(from, firstAtOrAfter(src.xsHost, view.xsHost[0], k)) : from;
+  const join = (a, b) => b.slice(0, head).concat(n === m ? a : a.slice(0, n), b.slice(from));
+  const ys = new Map(names.map((nm) => [nm, join(view.ys.get(nm) || new Array(m).fill(null),
+                                                 src.ys.get(nm) || new Array(k).fill(null))]));
+  if (hold && head) {
+    for (const col of ys.values()) {
+      const held = col[head - 1];
+      for (let i = head; held !== null && i < head + n && col[i] === null && view.ids[i - head] !== null; i++) col[i] = held;
+    }
+  }
   return { ...src, xsHost: join(view.xsHost, src.xsHost), xsTick: join(view.xsTick, src.xsTick), ids: join(view.ids, src.ids), ys };
 }
 
 // The drawn host time of drawn `x`, which under the tick base lies before `first`: read off the
 // stored samples held, or carried back from the oldest.
 export function hostOfTick(h, x, first) {
-  const v = h.view, n = v ? v.xsTick.length : 0, i = n ? firstAtOrAfter(v.xsTick, x, n) : 0;
+  const v = h.stale || h.view, n = v ? v.xsTick.length : 0, i = n ? firstAtOrAfter(v.xsTick, x, n) : 0;
   const point = (k) => (k >= 0 && k < n ? [v.xsTick[k], v.xsHost[k]] : k === n && first ? [first.tick, first.host] : null);
   return hostBetween({ below: point(i - 1), above: point(i) }, x);
 }

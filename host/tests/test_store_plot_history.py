@@ -130,6 +130,39 @@ async def test_a_clock_stepped_back_does_not_stall_or_lose_the_read(tmp_path) ->
         await store.stop()
 
 
+async def test_a_window_edge_the_clock_passed_twice_keeps_the_samples_before_the_step(
+    tmp_path) -> None:
+    store = await _store(tmp_path)
+    try:
+        for i in range(60):   # a sample every 10 s, then the clock goes back 300 s
+            await _add(store, T0 + i * 10, v=i)
+        for i in range(60, 90):
+            await _add(store, T0 + (i - 30) * 10, v=i)
+        page = store.query_plot_history(names=["v"], port="a", from_ts=T0 + 400)
+        assert set(range(40, 90)) <= set(_values(page))
+        assert _values(page)[0] >= 38, "and no more than the slack older"
+    finally:
+        await store.stop()
+
+
+async def test_a_quiet_port_does_not_read_through_a_busy_ones_samples(
+    tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "PLOT_HISTORY_SEEK_LINES", 10)
+    store = await _store(tmp_path)
+    try:
+        first = await _add(store, T0, port="b", v=1)
+        for i in range(100):
+            await _add(store, T0 + i, v=i)
+        await store.add_line(ts=T0 + 100, port="b", dir="rx", chan="debug", seq=None, raw="hi")
+        page = store.query_plot_history(names=["v"], port="b", budget_s=0)
+        assert page["rows"] == [] and page["more"] is True, "the budget ends a search too"
+        page = store.query_plot_history(names=["v"], port="b", id_to=page["from_id"] - 1)
+        assert [r[0] for r in page["rows"]] == [first] and page["more"] is False
+        assert store.query_plot_history(names=["v"], port="b", id_from=first + 1)["rows"] == []
+    finally:
+        await store.stop()
+
+
 @pytest.fixture
 def client(tmp_path):
     with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as c:

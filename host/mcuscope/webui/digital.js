@@ -7,7 +7,7 @@ import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneS
          clearHostClock, clearTickClocks, windowFor, windowSecs, zoomFor,
          TIME_AXIS_LABELS } from "./timewindow.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
-import { fillHistory, historyFloorId, historyNote, historyView, hostOfTick, laneView, newHistory } from "./plothistory.js";
+import { fillHistory, historyFloorId, historyNote, historyView, hostOfTick, laneView, newHistory, viewIds } from "./plothistory.js";
 import { drawMarkerLines, heldMarkers, lineNear, markerLines, paintTag, placeMarker } from "./markers.js";
 
 // ---- digital / enum panel: canvas lanes below the analog charts ---------------------
@@ -204,10 +204,23 @@ function laneDrawData(lane, low = Infinity) {
   const j = lane.joined;
   if (j && j.view === view && j.src === src && j.n === n && j.x0 === own.xs[0]) return pick(j.data);
   const past = laneView(view, lane.name), keep = firstAtOrAfter(past.xsHost, src.xsHost[0], past.vs.length);
-  const join = (k) => past[k].slice(0, keep).concat(src[k]);
+  // Its first vertex here is its first sample, a change only if the level before it was another.
+  const same = keep > 0 && past.vs[keep - 1] === src.vs[0] ? 1 : 0;
+  const join = (k) => past[k].slice(0, keep).concat(same ? src[k].slice(1) : src[k]);
   const data = { xsHost: join("xsHost"), xsTick: join("xsTick"), vs: join("vs") };
   lane.joined = { view, src, n, x0: own.xs[0], data };
   return pick(data);
+}
+
+// The index of the first sample from which every lane of the stream has its own here: a lane the seed
+// left out starts later than the others. A lane's first vertex is its first sample.
+function joinIndex(ix, s) {
+  let from = s.hosts[0];
+  for (const l of ix.lanes || []) {
+    const src = digitalPaused && l.frozen ? l.frozen : l;
+    if (src.xsHost.length && src.xsHost[0] > from) from = src.xsHost[0];
+  }
+  return firstAtOrAfter(s.hosts, from, s.hosts.length);
 }
 
 // The samples a stream's lanes are drawn from here, as plothistory.js asks for them (plots.js
@@ -215,7 +228,8 @@ function laneDrawData(lane, low = Infinity) {
 function streamHistorySrc(ix) {
   const s = digitalPaused && ix.frozen ? ix.frozen : ix, edge = digitalRightEdge();
   if (!s.ids.length || edge === null) return null;
-  const first = { id: s.ids[0], host: s.hosts[0], tick: s.ticks[0] };
+  const i = Math.min(joinIndex(ix, s), s.ids.length - 1);
+  const first = { id: s.ids[i], host: s.hosts[i], tick: s.ticks[i] };
   const tick = state.timeMode === "tick", secs = currentWindowSec();
   const z = digitalPaused ? zoomFor(getZoom(), state.timeMode) : null;
   const toHost = (x) => (tick ? hostOfTick(ix.history, x, first) : x);
@@ -228,7 +242,8 @@ function streamHistorySrc(ix) {
 function fillLanes() {
   let note = "";
   for (const [stream, ix] of laneIds) {
-    ix.names = [...digitalLanes.values()].filter((l) => l.stream === stream).map((l) => l.name);
+    ix.lanes = [...digitalLanes.values()].filter((l) => l.stream === stream);
+    ix.names = ix.lanes.map((l) => l.name);
     const src = () => (laneIds.get(stream) === ix ? streamHistorySrc(ix) : null);
     fillHistory(ix.history, src, () => { for (const l of digitalLanes.values()) if (l.stream === stream) l.dirty = true; });
     note = note || historyNote(ix.history);
@@ -522,10 +537,16 @@ function digitalShownWindow(port) {
   for (const ix of laneIds.values()) {
     if (ix.port !== port) continue;
     const s = digitalPaused && ix.frozen ? ix.frozen : ix, xs = tick ? s.ticks : s.hosts, ids = s.ids;
-    // Stored samples behind the index are drawn but not in it, and a reduction names no exact row.
-    const past = s.trimmed || ix.history.view;
-    if (past && lo < xs[0]) loCut = true;
-    if (past && hi < xs[0]) hiCut = true;
+    // Stored samples drawn from before the index name their own ids.
+    const at = lo < xs[0] ? streamHistorySrc(ix) : null, view = at && historyView(ix.history, at);
+    const past = view && viewIds(view, tick, lo, hi, at.first.id);
+    if (past) {
+      sinceId = sinceId === null ? past.sinceId : Math.min(sinceId, past.sinceId);
+      idTo = Math.max(idTo, past.idTo);
+    } else if (s.trimmed && lo < xs[0]) {
+      loCut = true;
+      if (hi < xs[0]) hiCut = true;
+    }
     const n = xs.length, first = firstAtOrAfter(xs, lo, n);
     let last = first;
     while (last < n && xs[last] <= hi) last++;
@@ -562,7 +583,8 @@ function laneNeighbours(port, v, byTick) {
   // The index holds every sample, so a marker (2000 of them a redraw) reads the lanes only where
   // a trim has taken the index's older ones.
   if (byTick || !below) for (const ix of laneIds.values()) {
-    if (ix.port === port && ix.history.view) near(ix.history.view.xsTick, ix.history.view.xsHost);
+    const v = ix.history.stale || ix.history.view;
+    if (ix.port === port && v) near(v.xsTick, v.xsHost);
   }
   if (byTick || !below) for (const l of digitalLanes.values()) {
     if (l.port !== port) continue;
