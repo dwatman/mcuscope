@@ -38,6 +38,7 @@ from .cli_client import (
 )
 from .cli_daemonctl import (
     DAEMON_START_TIMEOUT_S,
+    PortRestore,
     _abandon_daemon,
     _host_port,
     _index_build,
@@ -55,6 +56,7 @@ from .cli_daemonctl import (
     _stderr_tail,
     _stop_running_daemon,
     _write_pid_record,
+    port_restore_line,
 )
 from .cli_group import McuGroup
 from .cli_output import (
@@ -96,8 +98,10 @@ from .cli_output import (
     output_failed,
     parse_clock,
     positive_option,
+    quiet_text,
     reset_output_state,
     set_json_mode,
+    silence_text,
 )
 from .render import is_data_row, one_line, without_sgr
 
@@ -271,7 +275,7 @@ def status(ctx: typer.Context) -> None:
         state = _port_state(pt)
         print(
             f"  {pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}  "
-            f"rx={pt['lines_rx']} tx={pt['lines_tx']}{_port_losses(pt)}"
+            f"rx={pt['lines_rx']} tx={pt['lines_tx']}{_port_losses(pt)}{quiet_text(pt)}"
         )
 
 
@@ -311,6 +315,8 @@ def _port_state(pt: dict) -> str:
         return "held (disconnected on request)"
     if not pt["connected"]:
         reason = pt.get("disconnect_reason")
+        if reason == "open_failed" and pt.get("disconnect_detail"):
+            reason += f": {one_line(str(pt['disconnect_detail']))}"
         return f"disconnected ({reason})" if reason else "disconnected"
     if pt.get("write_failures"):
         # RX still flowing while every write times out is not "connected" in any useful
@@ -340,7 +346,7 @@ def ports(ctx: typer.Context) -> None:
     for pt in ports:
         state = _port_state(pt)
         print(f"{pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}"
-              f"{_port_losses(pt)}")
+              f"{_port_losses(pt)}{quiet_text(pt)}")
 
 
 @app.command(name="plotjuggler")
@@ -460,6 +466,15 @@ def attach(
         "lf", "--eol", callback=eol_option, metavar="none|lf|crlf",
         help="Line ending this port appends to everything sent to it.",
     ),
+    identify: bool = typer.Option(
+        True, "--identify/--no-identify",
+        help="Send one `ping` on every connect to learn the board's name; turn it off for "
+             "firmware that is not the monitor.",
+    ),
+    save: bool = typer.Option(
+        False, "--save",
+        help="Also save the port to the config file, so every daemon start attaches it.",
+    ),
 ) -> None:
     """Attach a serial port, by device name or by USB serial number."""
     s = settings_of(ctx)
@@ -475,7 +490,8 @@ def attach(
     if not device and not serial:
         die("error: give a device, or --serial SN (see 'mcu devices')", 1)
     target = device or serial or ""
-    body: dict[str, Any] = {"alias": alias or _derive_alias(target), "baud": baud, "eol": eol}
+    body: dict[str, Any] = {"alias": alias or _derive_alias(target), "baud": baud, "eol": eol,
+                            "identify": identify}
     if device:
         body["device"] = device
     else:
@@ -485,6 +501,7 @@ def attach(
     ports = listed.get("ports") if isinstance(listed, dict) else None
     before = next((pt for pt in ports if isinstance(pt, dict) and pt.get("alias") == body["alias"]),
                   None) if isinstance(ports, list) else None
+    unsaved = "" if save else _unsaved_note(client, body)
     res = client.post("/ports", body)
     if before is not None:
         # The daemon retargets an existing alias; say so, or a typo'd --alias silently moves
@@ -495,21 +512,158 @@ def attach(
         now = f"serial {serial}" if serial else target
         if was != now:
             err(f"note: {body['alias']} was attached to {was}; it now names {now}")
+    if save:
+        _save_port(client, body)
+    port = _await_open(client, _field(res, "port"))
+    if s.json_out:
+        out_json({**res, "port": port, "saved": save})
+        return
+    _print_opened("attached", port, device if device else f"serial {serial}")
+    if save:
+        print("saved: the daemon attaches it at every start")
+    elif unsaved:
+        err(unsaved)
+
+
+# How long `attach` and `reconnect` wait for the first open attempt, to report its result.
+OPEN_WAIT_S = 1.0
+
+
+def _await_open(client: Client, port: dict[str, Any]) -> dict[str, Any]:
+    """`port` as /ports shows it once its first open attempt has resolved, or after OPEN_WAIT_S.
+
+    POST /ports answers before the attempt, so a typo in a device path and a healthy board
+    read alike in it.
+    """
+    deadline = time.monotonic() + OPEN_WAIT_S
+    while port.get("disconnect_reason") == "connecting" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        listed = client.probe("GET", "/ports")
+        ports = listed.get("ports") if isinstance(listed, dict) else None
+        port = next((pt for pt in ports if isinstance(pt, dict)
+                     and pt.get("alias") == port.get("alias")), port) \
+            if isinstance(ports, list) else port
+    return port
+
+
+def _print_opened(verb: str, port: dict[str, Any], shown: str) -> None:
+    """What became of an open. Never a failure: attaching a board that has no power yet is
+    supported, and the daemon keeps retrying."""
+    head = f"{verb} {port['alias']} -> {shown}"
+    if port.get("connected"):
+        print(f"{head} (connected)")
+    elif port.get("disconnect_reason", "connecting") == "connecting":
+        print(f"{head} (still opening; see 'mcu status')")
+    else:
+        detail = one_line(str(port.get("disconnect_detail") or port["disconnect_reason"]))
+        print(f"{head}, not open: {detail}; MCUscope keeps retrying")
+        hint = _open_hint(detail)
+        if hint:
+            print(f"  {hint}")
+
+
+def _open_hint(detail: str) -> str:
+    """What usually causes an open error. Told apart by how pyserial prints it on each OS, not
+    by this machine's OS or by the message, which Windows translates."""
+    if "PermissionError(13" in detail or "[Errno 16]" in detail:
+        return "another program has the port open; close it there"
+    if "[Errno 13]" in detail:
+        return ("no permission: add your user to the group that owns the device (usually "
+                "dialout: sudo usermod -aG dialout $USER), then log in again")
+    return ""
+
+
+# What GET /config lists per port and PUT /config/ports takes back.
+_PORT_KEYS = ("alias", "device", "serial_number", "baud", "eol", "autoconnect", "identify")
+
+
+def _saved_ports(config: Any) -> list[dict[str, Any]]:
+    ports = config.get("ports") if isinstance(config, dict) else None
+    return [{k: pt.get(k) for k in _PORT_KEYS} for pt in ports if isinstance(pt, dict)] \
+        if isinstance(ports, list) else []
+
+
+def _saved_form(body: dict[str, Any]) -> dict[str, Any]:
+    """The saved entry that attaches the port an attach `body` describes at every start."""
+    return {**dict.fromkeys(_PORT_KEYS), **body, "autoconnect": True}
+
+
+def _unsaved_note(client: Client, body: dict[str, Any]) -> str:
+    """What the next daemon start does with a port attached without --save, "" when it comes
+    back as it is because the config already has it."""
+    entry = next((pt for pt in _saved_ports(client.probe("GET", "/config"))
+                  if pt["alias"] == body["alias"]), None)
+    if entry == _saved_form(body):
+        return ""
+    if entry is None or not entry["autoconnect"]:
+        return "not saved: gone when the daemon stops (--save keeps it)"
+    was = f"serial {entry['serial_number']}" if entry["serial_number"] else entry["device"]
+    return (f"not saved: the config still has {entry['alias']} as {was} @{entry['baud']}, "
+            "which the next daemon start attaches (--save replaces it)")
+
+
+def _save_port(client: Client, body: dict[str, Any]) -> None:
+    """Write an attached port into the saved list, in its place when the alias is there."""
+    entry = _saved_form(body)
+    status, answer = 0, None
+    for _attempt in range(3):
+        status, config, _ = client.probe_status("GET", "/config")
+        answer = config
+        if status != 200 or not isinstance(config, dict):
+            break
+        ports = _saved_ports(config)
+        at = next((i for i, pt in enumerate(ports) if pt["alias"] == entry["alias"]), len(ports))
+        ports[at:at + 1] = [entry]
+        status, answer, _ = client.probe_status(
+            "PUT", "/config/ports", timeout=10.0,
+            body={"revision": config.get("revision"), "ports": ports})
+        if status != 409:       # 409: the file changed since the read, so read it again
+            break
+    if status != 200:
+        why = answer.get("error") if isinstance(answer, dict) else None
+        die_daemon(f"attached {entry['alias']}, but not saved to the config: "
+                   f"{why or 'the daemon gave no usable answer'}")
+
+
+@app.command()
+def release(
+    ctx: typer.Context,
+    alias: str = typer.Argument(..., help="Port alias from 'mcu ports'."),
+) -> None:
+    """Close a port so another program (a flasher) can use it, until `mcu reconnect`."""
+    s = settings_of(ctx)
+    res = Client(s).post(f"/ports/{_alias_path(alias)}/disconnect", {})
     if s.json_out:
         out_json(res)
     else:
-        # Attach is registration, not a connection: a device that is absent (or not yet
-        # plugged in) is a supported flow, and the daemon retries in the background. The
-        # message used to read as if the link were live, so a typo in a device path looked
-        # like a successful attach. Reported as the daemon returns it: the open has not
-        # happened yet at this point even for a device that is present.
-        # "connecting", not "not connected, retrying": the open has not been attempted
-        # yet when POST /ports returns, so a healthy device also reads false here and
-        # must not be announced like a failure.
-        port = _field(res, "port")
-        state = "" if port.get("connected") else " (connecting; see 'mcu status')"
-        shown = device if device else f"serial {serial}"
-        print(f"attached {port['alias']} -> {shown}{state}")
+        print(f"released {alias} ({_port_name(_field(res, 'port'))} is free); "
+              f"'mcu reconnect {alias}' takes it back")
+
+
+@app.command()
+def reconnect(
+    ctx: typer.Context,
+    alias: str = typer.Argument(..., help="Port alias from 'mcu ports'."),
+) -> None:
+    """Open a released port again, or retry one that is down without waiting."""
+    s = settings_of(ctx)
+    client = Client(s)
+    res = client.post(f"/ports/{_alias_path(alias)}/reconnect", {})
+    port = _await_open(client, _field(res, "port"))
+    if s.json_out:
+        out_json({**res, "port": port})
+    else:
+        _print_opened("reconnected" if port.get("connected") else "reconnecting", port,
+                      _port_name(port))
+
+
+def _alias_path(alias: str) -> str:
+    """`alias` as one segment of a /ports/... path."""
+    if "/" in alias:
+        # The daemon decodes %2F back to a path separator, so no route could receive it.
+        die(f"invalid alias {alias!r}: an alias cannot contain '/'", 1)
+    # Quoted: `board?x` or `board#1` otherwise named `board`.
+    return urllib.parse.quote(alias, safe="")
 
 
 @app.command()
@@ -519,11 +673,7 @@ def detach(
 ) -> None:
     """Detach a serial port."""
     s = settings_of(ctx)
-    if "/" in alias:
-        # The daemon decodes %2F back to a path separator, so no route could receive it.
-        die(f"invalid alias {alias!r}: an alias cannot contain '/'", 1)
-    # Quoted: `board?x` or `board#1` otherwise detached `board`.
-    res = Client(s).delete(f"/ports/{urllib.parse.quote(alias, safe='')}")
+    res = Client(s).delete(f"/ports/{_alias_path(alias)}")
     if s.json_out:
         out_json(res)
     else:
@@ -1651,7 +1801,8 @@ def wait(
         # gone and the daemon waited no further: an exit 2 would send the caller to retry
         # with a longer timeout.
         if not s.json_out:
-            why = cmd_err_text(sent) if sent.get("status") == "err" else "no response"
+            why = cmd_err_text(sent) if sent.get("status") == "err" \
+                else f"no response{silence_text(sent)}"
             err(f"--send {send_cmd!r} failed: {why}; nothing was waited for")
         raise typer.Exit(1)
     if res["status"] == "match":
@@ -1786,7 +1937,8 @@ def assert_(
         sent = res.get("cmd_result")
         send_failed = isinstance(sent, dict) and sent.get("status") in ("err", "timeout")
         if send_failed:
-            why = cmd_err_text(sent) if sent["status"] == "err" else "no response (timeout)"
+            why = cmd_err_text(sent) if sent["status"] == "err" \
+                else f"no response (timeout){silence_text(sent)}"
             err(f"  FAILED  send {send_cmd!r}: {why}; the window judged no stimulus")
         for check in _list_field(res, "expect"):
             if check["matched"]:
@@ -1855,17 +2007,12 @@ def session_start(
 ) -> None:
     """Start a session (closes any running one). Everything captured from now belongs to it."""
     s = settings_of(ctx)
-    client = Client(s)
-    # Read before the start: the answer to it names only the new session. A named session
-    # started between the two requests is closed unreported.
-    closed = _named_running(client.get("/sessions", params={"limit": 0}))
-    res = client.post("/sessions", {"name": name, "note": note})
+    res = Client(s).post("/sessions", {"name": name, "note": note})
+    closed = _field(res, "closed", optional=True)
     if closed is not None:
         err(f"note: this ended the running session {closed['id']} ({closed['name']})")
     if s.json_out:
-        # Only what the read above still holds true for: its end is not in it.
-        brief = None if closed is None else {"id": closed["id"], "name": closed["name"]}
-        out_json({**res, "closed": brief})
+        out_json(res)
     else:
         sess = _field(res, "session")
         print(f"session {sess['id']} started: {sess['name']}")
@@ -1882,11 +2029,8 @@ def session_stop(
     s = settings_of(ctx)
     client = Client(s)
     expected = None if name is None else _running_or_exit(client, name)
-    res = client.post("/sessions/stop", {})
-    if expected is not None and (ended := _field(res, "session"))["id"] != expected:
-        # The daemon stops whatever runs, and another start got in after the check.
-        die_daemon(f"session {name} had already ended; this stopped session {ended['id']} "
-                   f"({ended['name']}), started meanwhile")
+    # By id, so the daemon refuses if another start got in after the check above.
+    res = client.post("/sessions/stop", {} if expected is None else {"id": expected})
     if s.json_out:
         out_json(res)
     else:
@@ -3025,12 +3169,13 @@ def daemon_start(
 
 def _start_daemon(
     ctx: typer.Context, config: str | None, sim: bool, wait_s: float, open_ui: bool,
-    open_running: bool = False,
+    open_running: bool = False, restore: PortRestore | None = None,
 ) -> None:
     """The spawn itself. `open_running` opens the web UI of a daemon already there instead
-    of refusing (`daemon start --open`). `config` is already settled: either a path the user
-    typed, checked and resolved by _named_config, or one a running daemon reported, which
-    `restart` forwards unchanged (it is resolved in the daemon's frame, not in the CLI's)."""
+    of refusing (`daemon start --open`). `restore` brings back the ports `restart` found
+    attached. `config` is already settled: either a path the user typed, checked and resolved
+    by _named_config, or one a running daemon reported, which `restart` forwards unchanged
+    (it is resolved in the daemon's frame, not in the CLI's)."""
     s = settings_of(ctx)
     if s.url_from in ("config", "default"):
         # The config this start runs on names the address (SPEC 4), not the one the
@@ -3078,6 +3223,8 @@ def _start_daemon(
     # here is this start's own daemon, whatever launcher chain sits in between.
     start_id = secrets.token_hex(16)
     kwargs["env"] = {**os.environ, "MCUSCOPED_START_ID": start_id}
+    if restore is not None:
+        kwargs["env"]["MCUSCOPED_HELD_PORTS"] = restore.held_env()
     if s.token:
         # Via the environment, not argv: the token must not show in the process list.
         kwargs["env"]["MCUSCOPED_TOKEN"] = s.token
@@ -3096,7 +3243,8 @@ def _start_daemon(
         finally:
             if err_path is not None:
                 err_fh.close()      # the child holds its own handle
-        _await_spawned(s, proc, start_id, pid_path, err_path, err_start, wait_s, open_ui)
+        _await_spawned(s, proc, start_id, pid_path, err_path, err_start, wait_s, open_ui,
+                       restore)
         if s.url_from == "config" and config and resolve_url(None)[0] != s.url:
             # Later commands read the default config (or MCUSCOPED_CONFIG), not this one.
             err(f"note: this daemon serves {s.url}, which later commands reach with --url "
@@ -3115,6 +3263,7 @@ def _start_daemon(
 def _await_spawned(
     s: Settings, proc: subprocess.Popen[Any], start_id: str, pid_path: str,
     err_path: str | None, err_start: int, wait_s: float, open_ui: bool,
+    restore: PortRestore | None = None,
 ) -> None:
     """Record the spawned daemon, wait for it, and give the verdict: report it started, or
     exit 1 with the child stopped or named."""
@@ -3196,14 +3345,19 @@ def _await_spawned(
     pid = (_status_pid(body, "pid") if body is not None else None) or proc.pid
     _record_own_daemon(pid_path, proc.pid, pid)
     ui_url = _ui_url(s)
+    ports = restore.run(s) if restore is not None else []
     if s.json_out:
         res: dict[str, Any] = {"ok": True, "pid": pid, "ui_url": ui_url}
+        if restore is not None:
+            res["ok"], res["ports"] = not restore.failed, ports
         if pid != proc.pid:
             res["launcher_pid"] = proc.pid
         out_json(res)
     else:
         which = f"pid {pid}" + (f"; launcher {proc.pid}" if pid != proc.pid else "")
         print(f"started mcuscoped ({which}); web UI: {ui_url}")
+        for line in map(port_restore_line, ports):
+            print(f"  {line}")
     if open_ui:
         _open_browser(ui_url)
 
@@ -3246,7 +3400,7 @@ def daemon_restart(
     open_ui: bool = OPEN_OPTION,
 ) -> None:
     """Stop the daemon if it is running, then start it again: its config file and sim port
-    are kept unless the options here override them."""
+    are kept unless the options here override them, and the attached ports are attached again."""
     s = settings_of(ctx)
     if open_ui and s.json_out:
         die("--open cannot be combined with --json", 1)   # before anything is stopped
@@ -3266,10 +3420,18 @@ def daemon_restart(
         config = _named_config(carried)
     if body is None:
         err(f"no daemon running at {s.url}; starting one")
-    else:
-        sim = sim or _has_sim(s)
+        _start_daemon(ctx, config, sim, wait_s, open_ui)
+        return
+    sim = sim or _has_sim(s)
+    restore = PortRestore(s)
+    try:
+        # The stop too: interrupted after the daemon accepted it, the ports are gone as well.
         _stop_daemon(s, restarting=True)
-    _start_daemon(ctx, config, sim, wait_s, open_ui)
+        _start_daemon(ctx, config, sim, wait_s, open_ui, restore=restore)
+    finally:
+        restore.report_unfinished()
+    if restore.failed:
+        raise typer.Exit(1)
 
 
 @daemon_app.command("stop")
@@ -3449,6 +3611,13 @@ HEALTH
                                   on request), the `manual` reason below / DEGRADED: N
                                   write failures since HH:MM:SS: RX flows, writes do not) and
                                   target=<name> from the monitor's ping at connect
+    A connected port with no new lines says what it is doing (mcu ports too):
+    silent 10m                     no byte for that long (rx_idle_s, last_rx_ts)
+    nothing received               not one byte since it was attached (rx_idle_s null)
+    N bytes received with no line ending: TEXT   waiting at a prompt (rx_pending); not
+                                   captured until the line ends
+    N bytes received with no line ending (wrong baud rate?)   not readable text: attach
+                                   again with another --baud
     Shown only when non-zero or set (--json: the field names):
     trimmed= / expired=            lines deleted by the size cap / for age (lines_trimmed,
                                    lines_expired)
@@ -3476,9 +3645,10 @@ HEALTH
     no_device     board powered off or unplugged: fix power/cable
     open_failed   present but will not open (another process holds it, permissions), or
                   for socket:// the far end is down; retried every few seconds on its own
-                  (POST /ports/<alias>/reconnect only skips the wait)
+                  (`mcu reconnect ALIAS` only skips the wait); disconnect_detail has the
+                  OS error, shown in brackets by status and ports
     read_error    the link dropped mid-session; the daemon is retrying on its own
-    manual        closed by POST /ports/<alias>/disconnect; resume with .../reconnect
+    manual        closed by `mcu release ALIAS`; resume with `mcu reconnect ALIAS`
   Waiting for a (re)connect: check `mcu ports --json` first; only if still disconnected,
     mcu wait --chan sys --match "port board connected" --timeout 60000
   mcu ports                       list attached ports (says so when there are none)
@@ -3487,16 +3657,33 @@ HEALTH
                                   --alias names it (default: the device's basename, or
                                   "board" for a URL; an existing alias is retargeted, with
                                   a note); --baud default 115200; --eol what the port
-                                  appends to every line it sends (default lf)
+                                  appends to every line it sends (default lf). Waits up to
+                                  1 s for the open and prints "(connected)" or "not open:
+                                  <OS error>" with a hint, exit 0 either way: read
+                                  port.connected and port.disconnect_detail in --json
+  mcu attach DEV --save           also write it to the config (exit 1 if that fails, the port
+                                  staying attached), so every daemon start attaches it;
+                                  without it the port is gone after a stop, though not after
+                                  `mcu daemon restart`. --no-identify skips the ping sent on
+                                  connect (--identify is the default), for firmware that is
+                                  not the monitor
   mcu attach --serial 0672FF3 --alias board
                                   by USB serial number (4th column of `mcu devices`),
                                   re-resolved on every open; a device or --serial, not both
   mcu detach board                (an alias never contains '/')
+  mcu release board               close the port so a flasher on the same UART can use it;
+                                  then `mcu reconnect board` opens it again and says whether
+                                  it did, as attach does (it also skips a retry wait)
 
 THE CORE LOOP (send, wait, query)
   mcu cmd "i2c rd 48 2"           send a monitor command, print its data ("ok" when it has
                                   none); ERR -> stderr, exit 1; no response -> exit 2
-                                  ("timeout: no response to ... within N ms")
+                                  ("timeout: no response to ... within N ms", then what the
+                                  port did: sent nothing (power, wiring), sent bytes with no
+                                  line ending (baud rate), or sent lines but has not
+                                  answered as a monitor since the daemon started (none in
+                                  the firmware: use send; or it hangs). --json: rx_lines,
+                                  rx_bytes, ever_answered)
   mcu cmd ... --timeout 500 --retry-ms 500   --timeout: response wait in ms; --retry-ms
                                   keeps retrying `ERR 6 busy` for that long
   mcu send "boot 0"               write one raw line, no seq, no response wait (see
@@ -3716,7 +3903,12 @@ DAEMON CONTROL
                                      pid record names the one /status reports, never for
                                      a remote daemon
   mcu daemon restart [start options] stop if running, then start on the same config and
-                                     sim port unless overridden
+                                     sim port unless overridden. Attached ports are attached
+                                     again, one line each ("ports" in --json: alias, device,
+                                     result attached|released|config|renamed|new|failed); a
+                                     released one stays released; renamed: the config has the
+                                     same device under "now_alias"; exit 1 ("ok": false) if
+                                     one failed, with its `mcu attach` line on stderr
   A daemon refusing with 401/403/429 is running: exit 1 naming it, no spawn. `start`
   knows its own daemon by the id it hands it (X-Mcuscope-Start-Id, on refusals too):
   one refusing is started, exit 0 with a note that it wants a token

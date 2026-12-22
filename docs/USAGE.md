@@ -53,17 +53,26 @@ mcu attach /dev/ttyACM0 --baud 115200 --alias board     # Linux
 mcu attach COM7 --baud 115200 --alias board             # Windows
 mcu ports                                               # what is attached right now
 mcu detach board
+mcu release board                                       # lend the port to a flasher
+mcu reconnect board                                     # and take it back
 ```
+
+`mcu attach` prints whether the port opened, and the reason when it did not.
+It keeps retrying either way, so a board can be attached before it has power.
 
 - `--baud` defaults to 115200.
 - `--alias` is the name you use for the port afterwards. It defaults to the device's base name.
 - `--serial SN` attaches by USB serial number (the fourth column of `mcu devices`) instead of by device name.
 - `--eol none|lf|crlf` sets the line ending added to everything sent to the port (default `lf`).
+- `--no-identify` skips the `ping` sent on every connect, for firmware that is not the monitor.
+- `--save` keeps the port in the config file as well.
 
 ### Keeping a port across restarts
 
 A port attached from the shell stays until you detach it or the daemon stops.
-To have it reattach at every daemon start, tick **Save to config** in the attach dialog, or add it to the [config file](CONFIGURATION.md#reattach-a-board-at-every-start).
+`mcu daemon restart` attaches it again; a stop and a start, or a crash, does not.
+That includes a port whose entry you removed from the config file: `mcu detach` it too.
+To have it reattach at every daemon start, pass `--save`, tick **Reconnect automatically when MCUscope starts** in the attach dialog, or add it to the [config file](CONFIGURATION.md#reattach-a-board-at-every-start).
 
 Device names can change when a board is replugged.
 Two things stay stable:

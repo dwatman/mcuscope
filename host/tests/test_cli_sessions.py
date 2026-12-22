@@ -4,6 +4,7 @@ what a miss downloads (SPEC 4)."""
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -122,12 +123,46 @@ def test_a_named_stop_of_no_such_session(monkeypatch, capsys) -> None:
     assert paths(seen) == ["/sessions"], "nothing was stopped"
 
 
-def test_a_named_stop_beaten_by_another_start_says_what_it_stopped(monkeypatch, capsys) -> None:
-    row = {"id": 4, "name": "mine", "auto": False}
-    recorder(monkeypatch, sessions={"sessions": [row], "active": row},
-             sessions_stop={"session": {"id": 5, "name": "theirs"}})
-    assert cli.main(["session", "stop", "mine", *UNREACHABLE]) == 1
-    assert "this stopped session 5 (theirs)" in capsys.readouterr().err
+def test_a_named_stop_beaten_by_another_start_stops_nothing(stack: Stack, monkeypatch,
+                                                            capsys) -> None:
+    url = ["--url", stack.base_url]
+    assert cli.main(["session", "start", "mine", *url]) == 0
+    check = cli._running_or_exit
+
+    def check_then_lose_the_race(client, ref):
+        found = check(client, ref)
+        client.post("/sessions", {"name": "theirs"})
+        return found
+
+    monkeypatch.setattr(cli, "_running_or_exit", check_then_lose_the_race)
+    capsys.readouterr()
+    assert cli.main(["session", "stop", "mine", *url]) == 1
+    err = capsys.readouterr().err
+    assert "is not running" in err and "(theirs) is, and was left running" in err, err
+    assert _live_sessions(stack)["active"]["name"] == "theirs"
+
+
+def test_every_ended_session_is_named_to_exactly_one_of_two_racing_starts(stack: Stack) -> None:
+    """Read before the start, a session begun in between was closed with nobody told."""
+    names = [f"race-{i}" for i in range(12)]
+
+    def start(name: str) -> dict:
+        with stack_client(stack) as c:
+            return c.post("/sessions", json={"name": name}).json()
+
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(start, names))
+    last = _live_sessions(stack)["active"]
+    told = sorted(a["closed"]["name"] for a in answers if a["closed"])
+    assert told == sorted(set(names) - {last["name"]})
+    assert all(set(a["closed"]) == {"id", "name"} for a in answers if a["closed"])
+
+
+def test_a_stop_by_id_with_only_the_automatic_session_open(stack: Stack) -> None:
+    with stack_client(stack) as c:
+        r = c.post("/sessions/stop", json={"id": 999})
+        assert (r.status_code, r.json()["error"]) == (400, "no session is running")
+        assert c.post("/sessions/stop", json={"id": 0}).status_code == 422
 
 
 def test_session_list_marks_a_trimmed_session(monkeypatch, capsys) -> None:

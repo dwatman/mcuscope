@@ -281,7 +281,7 @@ class Client:
         return self.probe_status(method, path, timeout)[1]
 
     def probe_status(
-        self, method: str, path: str, timeout: float = 2.0,
+        self, method: str, path: str, timeout: float = 2.0, body: Any = None,
     ) -> tuple[int, Any, Mapping[str, str]]:
         """`probe` with the HTTP status and headers beside the body: (0, None, {}) when
         nothing answered."""
@@ -293,7 +293,8 @@ class Client:
                 # an upgrade replaces, and nothing here sends an option it could drop.
                 http.event_hooks = {"response": []}
                 r = http.request(
-                    method, self.s.url + path, timeout=timeout, headers=self.s.headers()
+                    method, self.s.url + path, timeout=timeout, headers=self.s.headers(),
+                    json=body,
                 )
                 return r.status_code, r.json(), r.headers
         except (httpx.InvalidURL, httpx.HTTPError, json.JSONDecodeError, ValueError):
