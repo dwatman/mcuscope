@@ -95,3 +95,14 @@ test("the cursor and the readouts stay at the time pointed at, not at the neares
     }
   } finally { state.timeMode = "host"; state.anchorTs = null; }
 });
+
+// The break is a null vertex at the last sample's own time, so the line printed just before a
+// reset read blank.
+test("the last sample before a reset still reads its level, and only what follows is blank", () => {
+  dg.clearAllDigital();
+  for (let i = 0; i < 3; i++) dg.digitalIngest("p1", [["npb", 4, ch]], { host: 1000 + i, tick: 9000 + i * 1000 });
+  dg.digitalIngest("p1", [["npb", 0, ch]], { host: 1010, tick: 0 });
+  const lane = dg.digitalLanes.get("p1|npb");
+  const at = (t) => { dg.setDigitalCursorAt(t); return lane.valEl.textContent; };
+  assert.deepEqual([at(1001), at(1002), at(1003), at(1010)], ["CHARGING", "CHARGING", "", "IDLE"]);
+});

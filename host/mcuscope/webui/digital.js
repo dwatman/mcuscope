@@ -70,7 +70,7 @@ function onSeedBump(fn) { bumpPlotSeed = fn; }
 function digitalIngest(port, points, x, stream) {
   // The same class-6 gate addSample has, at this producer's own boundary: one non-finite x
   // is permanent here, because the monotonic bump below is `hx <= xsHost[n-1]` and
-  // `hx <= NaN` is false, so no later sample is ever bumped again. valueAt/nearestX then
+  // `hx <= NaN` is false, so no later sample is ever bumped again. valueAt then
   // binary-search a non-monotonic array and anchorDigitalFreeze takes a max over it.
   if (!Number.isFinite(x.host) || !Number.isFinite(x.tick)) return;
   const hostEpoch = Number.isInteger(x.id) ? hostEpochAt(hostClock, x.id) : undefined;
@@ -121,7 +121,7 @@ function digitalIngest(port, points, x, stream) {
   }
 }
 
-// Append one vertex, keeping BOTH arrays strictly increasing: valueAt/nearestX/digitalRightEdge
+// Append one vertex, keeping BOTH arrays strictly increasing: valueAt/digitalRightEdge
 // binary-search and take a max, which need monotonic x in whichever array the time mode reads.
 function pushVertex(lane, host, tick, val) {
   const n = lane.vs.length;
@@ -804,7 +804,8 @@ function valueAt(lane, t) {
     const mid = (lo + hi) >> 1;
     if (xs[mid] <= t) { idx = mid; lo = mid + 1; } else hi = mid - 1;
   }
-  const v = vs[idx];
+  // A break is stored at the time of the last sample before it, which still held the level.
+  const v = vs[idx] === null && xs[idx] === t && idx > 0 ? vs[idx - 1] : vs[idx];
   if (v == null) return "";
   return LANE_KINDS[lane.kind].fmt(lane, v);
 }

@@ -1763,7 +1763,7 @@ Panels:
     Once a page reaches the bottom of that hole, or the walk ends, the divider goes; a partly filled hole keeps its divider ahead of the page, counting only the lines still missing.
   - A pane with no lines says why in one line.
     The reasons: no ports attached, waiting for the first line, cleared, no channels ticked, no loaded line on the ticked channels or port, or `None of the N loaded lines match` the regex.
-    N counts the lines loaded into the page, never the capture, which may hold a match further back.
+    N counts the loaded lines the other filters let through, never the capture, which may hold a match further back.
     Any longer explanation (the attach and `--sim` routes, that clearing keeps the capture) is the line's tooltip, as for every empty state (CAN, plots).
   - The pane footer says that double-click copies a line; on a paused pane it says instead whether scrolling to the top will load older lines from the capture.
     - One top hit reads at most 5 pages of 200 lines for rows the pane's filter matches.
@@ -1772,7 +1772,7 @@ Panels:
       While the capture may hold older lines, its footer says `older lines not loaded` and offers the same `search older`.
     - So does a live pane that shows no line; there the click pauses the pane first, as a scroll up does.
     - A pane takes at most about 5000 lines from the capture.
-      A walk that stops there says `view limit reached (5000 lines); older lines are in the capture`; `no older lines to load` means the capture holds none for that filter.
+      A walk that stops there says `view limit reached (5000 lines); older lines are in the capture`; `no older lines to load` means the capture holds none for that filter above the pane's clear point.
   - Lines are color-coded by channel (debug, cmd, resp, event, marker, sys) with `HH:MM:SS.mmm` timestamps.
     - When a pane's port filter is "all" and more than one port is attached, each line is prefixed with a small colored port tag.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.

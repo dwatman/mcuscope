@@ -1381,7 +1381,7 @@ function applyHoverCursor() {
     return;
   }
   // xval is in the same units the digital X() mapping uses (host seconds for host/rel, tick ms
-  // for tick - the reference digitalRightEdge() returns), so a terminal hover snaps #dCursor too.
+  // for tick - the reference digitalRightEdge() returns), so a terminal hover places #dCursor too.
   setDigitalCursorAt(xval);
   paintDigitalTag(xval);
   for (const chart of charts.values()) {

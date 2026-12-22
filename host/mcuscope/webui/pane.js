@@ -176,8 +176,8 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
     : `None of the ${scoped} loaded lines match`, OLDER_TITLE);
 }
 
-const OLDER_TITLE = "Only the lines loaded into this page were checked. While the capture holds older "
-  + "ones, search older (below) looks through them.";
+const OLDER_TITLE = "The count is of the lines loaded into this page. While the footer offers search older, "
+  + "the capture may hold older ones that match.";
 
 // The footer's hint: how to copy a clipped line while live, and whether scrolling to the top
 // of a paused pane will pull older lines from the capture.
