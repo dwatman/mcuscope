@@ -735,7 +735,8 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 ### 51. A boundary-triggered fetch whose empty result cannot re-fire the boundary
 - Invariant: a load fired by reaching an edge (scroll top, viewport intersection) and answered with nothing to show must itself walk on or end, because the edge is still reached and no further event will fire.
 - Bit: 2026-09-07, scroll-to-top history paging with a narrow pattern: a page the pane's filter emptied prepended nothing, the offset stayed at 0, and the walk stalled until the user scrolled away and back.
-- Sweep: `grep -n "scrollTop\b.*<\|IntersectionObserver\|atTop" host/mcuscope/webui/*.js`; for each handler that fetches, the empty-result path advances or ends the walk under a hop cap, or is exempt because the result cannot be empty.
+  - 2026-12-22: the edge that can never fire. A paused pane with too few rows to scroll, or none, was told to scroll to its top or that nothing older existed; it is now offered `search older`.
+- Sweep: `grep -n "scrollTop\b.*<\|IntersectionObserver\|atTop" host/mcuscope/webui/*.js`; for each handler that fetches, the empty-result path advances or ends the walk under a hop cap, or is exempt because the result cannot be empty. Then with content too short to reach the edge, the same load has a control of its own.
 
 ### 52. A new per-daemon artefact not keyed like the record it sits beside
 - Invariant: any file a daemon instance owns under the data dir carries the same host:port key as its pid record; an unkeyed sibling is shared by every instance and the next start truncates it.

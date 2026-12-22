@@ -1,5 +1,54 @@
 # Review round log
 
+## 2026-12-22 - Owed browser checks run, three web UI faults fixed, Linux
+
+Every browser check this log and `IMPLEMENTATION_PLAN.md` still listed was run on 463332b with Playwright's Chromium against the simulator; three faults came out, fixed in the same change.
+
+Passed:
+
+- The 2026-11-04 list: the "daemon refused: ..." chip (401 and 429; one line from 700 to 1600 px, wrapping inside the chip at 400 px), and the gap divider's tooltip wording and ellipsis (`not loaded` and `shed by the live stream`, singular and plural, down to a 180 px pane).
+- Fix re-checks owed by earlier rounds: R12-1, R19-1, R22-5, R23-1, R25-1, R25-2, R27-8, R27-9, R27-23, R34-1, R51-1, R57-1, R61-1, R72-1, N-JS-2, classes 72 and 80.
+  - R22-5 differs from its wording: baud and timeout refuse `0x10` and `1e3`, but a Settings number field drops the `x` as it is typed, so `0x10` reads `010` and saves as 10.
+- R77-1, the host clock stepped back 1 h, simulated by shifting the timestamps on their way to the page.
+- The UI served from an installed wheel, the colour picker's clean-up, the double-click copy flash, the scrollback after a clear and a filter change.
+- The light theme, by the owner from a screenshot.
+
+Failed, fixed:
+
+- **A paused pane too short to scroll** said "scroll to the top for older lines" (the 2026-11-04 aside, confirmed: wheel, Home and PageUp sent no history request). The footer now offers `search older` whenever the rows overflow the pane by less than one row, since a smaller scroll lands at the bottom and resumes it.
+- **A paused pane its filter emptied** said "no older lines to load" while the capture held a match (`pane.js` `historyIdTo` returned null for no rows). The walk now starts below the oldest line the freeze covers, or in the newest divider's hole when dividers are all the pane shows. `narrowGap` leaves alone a divider wholly below the page, which that second start reaches.
+- **The page was wider than the window from 861 to about 911 px** (885 px needed, 912 with the port select on `(offline)`), hiding the theme button. The command bar wraps at every width now, not only below 860 px.
+
+Tests: `terminal_history_stall.test.mjs` (2 new), `terminal_history.test.mjs`, `terminal_empty_state.test.mjs`, `style_layout_static.test.mjs`; mutants of each branch of the fixes, all killed.
+Re-driven in Chromium after the fixes: no overflow at 700, 861, 885, 911, 930, 1100 and 1600 px, healthy and refused; `search older` found the older lines from a short and from an empty pane.
+
+Independent review of the PR (a fresh agent given only the diff, CLAUDE.md and SPEC 9.1), fixed:
+
+- In a pane under about 380 px the footer wrapped once the button showed, which shrank the pane and could flip the decision at the next resize, back to the hint no scroll can honour. The footer is one line at every width now; the hint gives way first, then the count.
+- An empty pane's walk could start above the freeze when a fast stream had rotated the buffer past it (`historyIdTo` is bounded by `frozenId`).
+- Two tests did not pin what they claimed: the newest of two dividers, and the button after a walk that found nothing.
+- The divider tooltip and SPEC 9.1 now name `search older` beside the scroll.
+
+A second fresh agent over the fixed change, fixed:
+
+- Closing or adding a pane resized the others without dropping their cached height, so the hint could be decided on the old one. Each scrollback has a `ResizeObserver` now.
+- Older than this change, same symptom: a paused pane whose filter was cleared sat at its top and was told to scroll there. It is offered `search older`.
+- The footer's CSS test now pins which parts shrink, and the button's tooltip repeats the hint, which a 240 px pane has no room for.
+
+A third: the at-the-top check read `scrollTop` on every live flush and doubled the forced layouts (411 to 770 in 6 s over three live panes, Chromium). A live pane skips it now, with a test on the read order.
+
+Suite: 3442 passed; the 6 failures (`test_cli_closed_output.py` 3, `test_cli_contract.py`, `test_server_regex_budget.py`, `test_pjstream_target.py`) are the same 6 on the unchanged 463332b in this root container. Ruff clean.
+
+Not covered: Firefox, for anything above.
+
+Owed, Windows (the owner's desktop, not available for now):
+
+- [ ] `pytest tests/test_capture_lock.py tests/test_lockfile_identity.py`: last run there 2026-09-25, before the lock change of 2026-10-06 (cee6aec); green in CI since.
+- [ ] A second daemon on the same capture is refused.
+- [ ] A redirected CSV export is byte-identical to the `-o` one.
+- [ ] The stalled WebSocket client probe (passes on Linux).
+- [ ] By eye: no stray boxes around names in Chrome and Firefox; the pane toolbar and an EXT and RTR CAN row fit with classic scrollbars; optionally at 125% scaling.
+
 ## 2026-11-19 - CI flakes: stimuli and deadlines raced against request startup, Linux
 
 Three tests failed intermittently on GitHub Actions (Linux and Windows, Python 3.10 to 3.13) and passed on the same commit in the other run; none failed locally.
@@ -87,7 +136,7 @@ Re-read every hunk for Windows: no path, newline, socket or process behaviour ch
 
 ### Owed
 
-- Browser checks (owner's eyes): the gap divider tooltip wording and its ellipsis; the "daemon refused: ..." chip text width in the status bar; the paused short-pane hint above.
+- Browser checks: the gap divider tooltip wording and its ellipsis; the "daemon refused: ..." chip text width in the status bar; the paused short-pane hint above. Run 2026-12-22 (above): the first two passed, the hint failed and is fixed.
 - Windows leg: not run by hand; CI's Windows jobs (py3.10 to py3.13) passed on the round's commits, and nothing in the diff is platform-gated.
 - Owner rulings 2026-11-19: C77-1/C77-2 fixed; V71-1 accepted as is (an absurd hand-edited value); SPEC 3.4 corrected.
 - An independent review of the PR is filed below.
@@ -1110,13 +1159,13 @@ Not thought to check, now named:
 ### Open
 
 - [x] Push and confirm the three Windows CI jobs go green. Done 2026-08-28: run 33162457861 on 067bb5c, all eight jobs green including the three Windows test cells and the Windows wheel smoke.
-- [ ] Browser visual check of the reworked UI against the sim (terminal fast path, digital cursor, divider drags, hidden-tab suspend).
+- [x] Browser visual check of the reworked UI against the sim (terminal fast path, digital cursor, divider drags, hidden-tab suspend). Covered by the browser legs of 2026-09-16 and 2026-09-25; the hidden tab by the 2026-10-05 soak, emulated (headless Chromium never hides a real one).
 - [x] WS shed accounting at flood rate. Driven 2026-08-09 at a measured 5,019 lines/s against a zero-read client: the shed never engaged (+22.7 MB in 30 s, ws_dropped 0).
   - [x] Cause: uvicorn's websockets-sansio protocol defines no pause_writing/resume_writing, so its send never blocks and the backlog accumulates unbounded in the transport buffer.
   - [x] Fix: the two callbacks wired to the Event the protocol already gates on (`_enable_ws_backpressure`, server.py); after: shed engages in 3 s, `{"gap": 2683}` in-band, RSS flat.
   - [x] Regression test drives the callbacks directly, no sockets or clocks.
   - [x] Earlier probes missed it because a `websockets`-library client with `max_queue=1` still drains the socket, which is not a stall. Windows caveat added below.
-- [ ] The 2026-08-02 Windows machine checklist, unchanged below.
+- [x] The 2026-08-02 Windows machine checklist, unchanged below. Done with the Windows leg of 2026-09-25.
 - [ ] Windows: one run of the WS shed probe (scratchpad ws_shed_probe.py shape).
   - [ ] Proactor transports should call pause_writing at the same 64 KiB high-water, but the thresholds and the stalled-close behaviour differ and were not verifiable from Linux.
 
@@ -1136,9 +1185,11 @@ Suite 808 passed, 1 skipped; ruff clean.
 **Open leg: Windows.** Nothing here is platform-specific, but it has only been run on Linux.
 To be run on the Windows machine, with the two items carried from the 2026-08-02 round:
 
-- [ ] Full suite on Windows 10/11 (one test is inert on Linux: COM enumeration).
-- [ ] `SO_EXCLUSIVEADDRUSE` half of the daemon port probe - only Windows can settle it.
-- [ ] Class 8 and class 13 platform behaviour, currently emulated locally.
+Done with the Windows leg of 2026-09-25:
+
+- [x] Full suite on Windows 10/11 (one test is inert on Linux: COM enumeration).
+- [x] `SO_EXCLUSIVEADDRUSE` half of the daemon port probe - only Windows can settle it.
+- [x] Class 8 and class 13 platform behaviour, currently emulated locally. Class 13 has its own lines in that leg's `windows.md`; class 8 rests on its whole-suite run and the adapter unplugs.
 
 ## 2026-08-08 - Test-quality round (leg 6 and leg 4, run wide)
 

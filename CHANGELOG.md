@@ -15,6 +15,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 ### Fixed
 
 - Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
+- Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
+- Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
+- Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
 
 ### Changed
 

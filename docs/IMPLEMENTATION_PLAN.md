@@ -286,7 +286,9 @@ Several have landed since; the checklist below carries the current state, and th
   - [x] Settable `can stat` bus state and on-demand error-code injection so the full error table gets an e2e path.
 - [ ] Tests
   - [x] CLI-level coverage for `send`, `mark`, `attach`/`detach`, `ports`, `tail -f`, `log export`, `spi`, `gpio`, `adc`, `can tx/stat/filter`.
-  - [ ] A Windows run of the capture-lock suite has only ever happened in CI; no local Windows verification of `msvcrt.locking`.
+  - [ ] A local Windows run of the capture-lock suite, to verify `msvcrt.locking`.
+    - It ran within the full suite on the owner's desktop on 2026-09-25, but the lock code changed on 2026-10-06 (cee6aec) and has run on Windows only in CI since.
+    - The owner is to re-run it when next at that desktop (`docs/REVIEW_LOG.md` 2026-12-22).
   - [x] pytest-timeout so a hung socket fails fast instead of stalling CI: 90 s per test, `thread` method (reaches a stall inside a background reader thread and dumps every stack).
 - [ ] Firmware
   - [x] Compile-time assert that the worst-case plot line fits `g_out` so the bound survives limit changes.

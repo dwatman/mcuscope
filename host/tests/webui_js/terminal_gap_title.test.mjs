@@ -24,6 +24,7 @@ test("a reconnect gap says its lines are in the capture and how to load them", (
   assert.match(t, /^4000 lines /, "the count leads, as on the divider");
   assert.match(t, /in the capture/);
   assert.match(t, /scroll(ing)? to the top/i, "the recovery the pane offers");
+  assert.match(t, /search older/, "the one a pane too short to scroll offers");
   assert.match(t, /export/i);
   assert.equal(dividerTitle(g), t, "the rendered divider carries it");
 });
