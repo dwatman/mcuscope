@@ -105,7 +105,9 @@ body.stream-down .pill.live { color: var(--warn); border-color: color-mix(in srg
 /* The board behind the port reads as a different kind of name from the port path beside it. */
 .chip .meta.target { font-style: italic; }
 .chip .meta.target::before { content: "\2192  "; font-style: normal; }
-.chip.disc { opacity: .62; }
+/* Never dimmed with `opacity`: that makes the chip a stacking context, which traps its hover card
+   under the toolbar below. */
+.chip.disc .alias { color: var(--text-dim); }
 /* Hover card with the full port identity, one item per line and never wrapped. Suppressed
    while a button inside the chip is hovered, since those carry their own native titles. */
 .chip { position: relative; }

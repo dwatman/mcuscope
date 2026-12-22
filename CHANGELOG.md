@@ -18,6 +18,11 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+- Web UI: a pane that had loaded its limit of 5000 older lines said "no older lines to load"; it now says the view limit was reached and older lines are in the capture.
+- Web UI: a live pane whose filter matches none of the loaded lines read as if the capture held no match; it now says only the loaded lines were checked and offers `search older`.
+- Web UI: the digital lanes' cursor jumped to the nearest transition at any distance, so the readouts could show a state the board was not in at the time pointed at; it now stays at that time.
+- Web UI: hovering a terminal line from before a chart's data put the chart's cursor on the first sample with that sample's time; it now draws none.
+- Web UI: a disconnected port's hover card was hidden behind the toolbar; it shows, and the chip itself carries a short reason (`no device`, `open failed`).
 
 ### Changed
 

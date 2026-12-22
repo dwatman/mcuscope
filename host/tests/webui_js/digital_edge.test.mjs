@@ -61,7 +61,7 @@ test("the cursor carries the time under it, formatted as the analog legend does"
   state.anchorTs = 1000;
   state.timeMode = "rel";
   const cur = env.byId("dCursor");
-  dg.setDigitalCursorAt(1020);                 // snaps to the transition at 1020
+  dg.setDigitalCursorAt(1020);
   assert.equal(cur.hidden, false);
   assert.equal(cur.dataset.t, "20.000 s");
   assert.equal(cur.dataset.t, fmtTime(state, 1020), "one formatter for both cursors");
@@ -71,4 +71,27 @@ test("the cursor carries the time under it, formatted as the analog legend does"
   assert.equal(cur.classList.contains("flip"), false);
   state.timeMode = "host";
   state.anchorTs = null;
+});
+
+// It used to jump to the nearest transition at any distance and read the lanes there, so a pointer
+// on ARMED could read RUN, labelled with the transition's time.
+test("the cursor and the readouts stay at the time pointed at, not at the nearest transition", () => {
+  dg.clearAllDigital();
+  dg.digitalIngest("p1", [["npb", 0, ch]], { host: 1000, tick: 10 });
+  dg.digitalIngest("p1", [["npb", 4, ch]], { host: 1020, tick: 30 });
+  dg.digitalIngest("p1", [["npb", 4, ch]], { host: 1025, tick: 35 });
+  const lane = dg.digitalLanes.get("p1|npb");
+  lane.canvas.clientWidth = 300;
+  env.byId("digitalWrap").clientWidth = 430;   // the 30 s window is 995..1025, 10 px a second
+  state.anchorTs = 1000;
+  state.timeMode = "rel";
+  try {
+    for (const [t, want, px] of [[1019, "IDLE", 370], [1019.9, "IDLE", 379], [1020, "CHARGING", 380],
+                                 [1024, "CHARGING", 420], [997, "", 150]]) {
+      dg.setDigitalCursorAt(t);
+      assert.equal(lane.valEl.textContent, want, `at ${t}`);
+      assert.equal(env.byId("dCursor").dataset.t, fmtTime(state, t));
+      assert.ok(Math.abs(parseFloat(env.byId("dCursor").style.left) - px) < 0.01, `at ${t}`);
+    }
+  } finally { state.timeMode = "host"; state.anchorTs = null; }
 });

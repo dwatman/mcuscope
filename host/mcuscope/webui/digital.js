@@ -1,4 +1,4 @@
-import { $, root, state, hooks, nearestX, portColor, PLOT_CAP, PLOT_SLACK } from "./state.js";
+import { $, root, state, hooks, portColor, PLOT_CAP, PLOT_SLACK } from "./state.js";
 import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg.js";
 import { buildWindowButtons, colorFor, exitZoom, leaveZoom, openColorPicker, rgbToHex, saveColor,
          soloShow, PLOT_WINDOW_DEFAULT } from "./chrome.js";
@@ -809,37 +809,33 @@ function valueAt(lane, t) {
   return LANE_KINDS[lane.kind].fmt(lane, v);
 }
 
-// Place #dCursor at the time `tval`, snapped to the nearest transition across all lanes, and
-// refresh each lane's readout to the held value there. The overlay left accounts for the gutter
-// (waveform area = canvas, offset by the fixed name/value gutter). Returns the snapped time.
+// Place #dCursor at the time `tval` and refresh each lane's readout to the held value there.
+// Never snapped to a transition: the nearest one can be any distance away, and the readouts would
+// then give a state the board was not in at the time pointed at. The overlay left accounts for the
+// gutter (waveform area = canvas, offset by the fixed name/value gutter).
 function setDigitalCursorAt(tval) {
   const cur = $("dCursor");
-  if (!digitalLanes.size) { cur.hidden = true; return null; }
+  if (!digitalLanes.size) { cur.hidden = true; return; }
   const winSec = currentWindowSec();
   const xmax = digitalRightEdge();
-  if (xmax === null) { cur.hidden = true; return null; }
-  // Snap to the nearest transition across every lane (edges are dense enough on live bits).
-  let snapped = tval, best = Infinity, ref = null;
+  if (xmax === null) { cur.hidden = true; return; }
+  let ref = null;   // first visible lane; every width is read before the readouts are written
   for (const l of digitalLanes.values()) {
-    const { xs } = laneDrawData(l);   // snap to drawn transitions, not to post-freeze ones
-    const c = nearestX(xs, tval);
-    if (c != null) { const d = Math.abs(c - tval); if (d < best) { best = d; snapped = c; } }
-    if (!ref && l.canvas && l.canvas.clientWidth > 0) ref = l;   // first visible lane, no spread/find
+    if (l.canvas && l.canvas.clientWidth > 0) { ref = l; break; }
   }
-  for (const l of digitalLanes.values()) setLaneVal(l, valueAt(l, snapped));
+  for (const l of digitalLanes.values()) setLaneVal(l, valueAt(l, tval));
   cursorReadout = true;   // the readouts now show the cursor's time, not the live edge
-  if (!ref) { cur.hidden = true; return snapped; }
+  if (!ref) { cur.hidden = true; return; }
   const cw = ref.canvas.clientWidth;
   const gut = $("digitalWrap").clientWidth - cw;   // fixed name/value gutter width
-  const px = gut + laneWindow(winSec, xmax, cw).toPx(snapped);
+  const px = gut + laneWindow(winSec, xmax, cw).toPx(tval);
   if (px < gut - 0.5 || px > gut + cw + 0.5) { cur.hidden = true; }
   else {
     cur.style.left = px + "px";
-    cur.dataset.t = fmtTime(state, snapped);        // time tag, drawn by .dcursor::after
+    cur.dataset.t = fmtTime(state, tval);           // time tag, drawn by .dcursor::after
     cur.classList.toggle("flip", px > gut + cw / 2);   // tag on the side with room for it
     cur.hidden = false;
   }
-  return snapped;
 }
 
 // The text of the marker at time `tval` on the shown lanes: their ports differ in where they

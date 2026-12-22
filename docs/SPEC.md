@@ -1729,6 +1729,7 @@ Panels:
     - Its dropped-line and `write_failures` counts (a port that receives but cannot send is critical, as `mcu status` calls it DEGRADED).
     - In its hover: description, the requested device string when it differs, baud, `last_write_error`, and a disconnected port's `disconnect_reason` in plain English.
     - Those sit in the hover so a by-id path cannot wrap the bar.
+    - While disconnected, a short reason on the chip itself (`no device`, `open failed`, `link lost`, `opening`, `disconnected`), in the warning colour when it is a fault.
   - The chip's dot is the connect switch: green -> click disconnects (`POST /ports/{alias}/disconnect`, held, red); red -> click reconnects.
   - Detach button per port; a chip disconnected by device loss also offers **reconnect** (`POST /ports/{alias}/reconnect`), which skips the remaining backoff wait after a replug.
   - A light/dark theme toggle sits in the bar.
@@ -1761,13 +1762,17 @@ Panels:
     Scrolling to the top of a pane whose oldest row is a divider (or `search older`, where it cannot scroll) loads the lines below its oldest line, which is what fills the hole the divider names.
     Once a page reaches the bottom of that hole, or the walk ends, the divider goes; a partly filled hole keeps its divider ahead of the page, counting only the lines still missing.
   - A pane with no lines says why in one line.
-    The reasons: no ports attached, waiting for the first line, cleared, no channels ticked, nothing on the ticked channels or port, or N lines in scope with none matching the regex.
+    The reasons: no ports attached, waiting for the first line, cleared, no channels ticked, no loaded line on the ticked channels or port, or `None of the N loaded lines match` the regex.
+    N counts the lines loaded into the page, never the capture, which may hold a match further back.
     Any longer explanation (the attach and `--sim` routes, that clearing keeps the capture) is the line's tooltip, as for every empty state (CAN, plots).
   - The pane footer says that double-click copies a line; on a paused pane it says instead whether scrolling to the top will load older lines from the capture.
     - One top hit reads at most 5 pages of 200 lines for rows the pane's filter matches.
       A walk that found none says `no match in the last N lines` and offers `search older`, which reads the next 5 pages: the view is already at the top, where no scroll can ask again.
     - A paused pane whose lines do not overflow it, that its filter leaves empty, or whose view is already at its top cannot be scrolled there.
       While the capture may hold older lines, its footer says `older lines not loaded` and offers the same `search older`.
+    - So does a live pane that shows no line; there the click pauses the pane first, as a scroll up does.
+    - A pane takes at most about 5000 lines from the capture.
+      A walk that stops there says `view limit reached (5000 lines); older lines are in the capture`; `no older lines to load` means the capture holds none for that filter.
   - Lines are color-coded by channel (debug, cmd, resp, event, marker, sys) with `HH:MM:SS.mmm` timestamps.
     - When a pane's port filter is "all" and more than one port is attached, each line is prefixed with a small colored port tag.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
@@ -2062,7 +2067,9 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - After the step the host-base labels read the pre-step clock's continuation, until clear-all, or a reload whose seed (above) no longer holds rows from before the step; a reload whose seed still does continues the same way.
     - A smaller step is read as a reordered burst: later samples are nudged just past the previous one. 10 s is the daemon's stamp-order slack (3.4): across ports a later id can carry an earlier `ts` by the depth of the daemon's queues.
     - The CAN table continues the same way: a row more than 10 s behind the newest stamp it holds, or a `/status` `now` more than 10 s behind its clock, moves every row it holds back by the step, so ages, periods and the least-recently-seen eviction carry across it.
-  The plot cursor is linked across all charts (shared x) and can also be driven by hovering a line in the terminal, which places every chart's cursor at that line's time.
+  The plot cursor is linked across all charts (shared x) and can also be driven by hovering a line in the terminal, which places every chart's cursor at the sample nearest that line's time.
+  A line from before a chart's first sample, or past its last, draws no cursor there.
+  A pointer over a chart or the lanes keeps its place at such a time, and the chips read `--`.
 - **Digital / enum panel**: enum and packed-bit channels (2.5) do not belong on an auto-ranged y axis.
   - They render as logic-analyser lanes below the charts, in the same scroller and on the same time base.
   - Bits draw as square waves, enums as a bus envelope with X-crossings and the label centred in each segment; packed lanes are grouped under their parent channel name.
@@ -2077,6 +2084,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
   - Its export offers a `Port` choice when the shown lanes come from more than one port, and exports that port's shown lanes.
   - The live right edge is the newest sample seen, not the newest transition: a held level stores no vertex, so the lanes scroll while the signal is constant.
   - The cursor line carries the time under it, formatted as the analog legend formats its x readout.
+    It sits at exactly the time pointed at, never snapped to a transition, and each lane's readout is the value held at that time.
   - Per-lane show/hide and colour, both keyboard-operable.
 - Overlaying channels from different streams on one chart is nice-to-have: implement only if trivial, otherwise leave as **[P2]**.
 - **Markers on the charts**: every `marker` row draws as a vertical line on every chart and digital lane, on the shared x axis.

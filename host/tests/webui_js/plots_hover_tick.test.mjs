@@ -6,7 +6,7 @@
 //   host time, so it took the new offset on top of an estimate that already continues from the
 //   old tick, and landed a whole uptime to the right;
 // - an estimate crossing the 2^32 wrap was wrapped back to a small tick, left of everything.
-// Both read on a lane whose values sit far apart, so the cursor's snap cannot hide a wrong x.
+// Both read on a lane whose values sit far apart, so a wrong x reads another value.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -65,7 +65,7 @@ test("a line read with the first sample after a reset takes the offset once", ()
 test("a line estimated across the 2^32 wrap stays on the continued axis", () => {
   fresh();
   ps(0xFFFFFF00, "01", 100);      // RUN at x 4294967040
-  const line = debugLine(101);    // no tick; its estimate crosses the wrap
+  const line = debugLine(101.3);  // no tick; its estimate, 4294968340, crosses the wrap
   ps(944, "02", 101.2);           // ERR at x 4294968240
   ps(60944, "00", 161.2);         // IDLE
   try {

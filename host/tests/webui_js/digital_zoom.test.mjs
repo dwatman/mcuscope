@@ -40,15 +40,14 @@ lane.canvas.clientWidth = 400;
 env.byId("digitalWrap").clientWidth = 440;
 
 const cursorPx = (t) => {
-  const snapped = setDigitalCursorAt(t);
+  setDigitalCursorAt(t);
   assert.equal(env.byId("dCursor").hidden, false, "the cursor must be on screen for " + t);
-  return [parseFloat(env.byId("dCursor").style.left), snapped];
+  return parseFloat(env.byId("dCursor").style.left);
 };
 
 test("with no zoom a lane projects its right-anchored window", () => {
   const edge = vertices.at(-1);
-  const [px, snapped] = cursorPx(edge);
-  assert.equal(snapped, edge, "the edge is a vertex, so the snap is a no-op");
+  const px = cursorPx(edge);
   assert.ok(Math.abs(px - 440) < 0.01, `the newest sample sits at the right edge, got ${px}`);
 });
 
@@ -62,19 +61,19 @@ function zoomAndPause() {
 
 test("a zoom the charts are frozen on is the window the lanes draw too", () => {
   const v = zoomAndPause();
-  const [px, snapped] = cursorPx(v);
-  assert.equal(snapped, v);
+  const px = cursorPx(v);
   assert.ok(Math.abs(px - 240) < 0.5,
     `a vertex at the middle of the zoom must draw at the middle of the canvas, got ${px}`);
 });
 
 test("a zoom recorded in another time mode does not move the lanes", () => {
   const v = zoomAndPause();
-  const [px] = cursorPx(v);   // where the host zoom draws v
+  const px = cursorPx(v);   // where the host zoom draws v
   assert.ok(Math.abs(px - 240) < 0.5, `precondition: the host zoom is in force, got ${px}`);
   state.timeMode = "tick";
   try {
-    setDigitalCursorAt(v);
+    setDigitalCursorAt(11);   // vertex 10's tick
+    assert.equal(env.byId("dCursor").hidden, false);
     assert.notEqual(parseFloat(env.byId("dCursor").style.left), px,
       "tick mode reads the tick array, so the host-second range cannot still be in force");
   } finally {
@@ -90,7 +89,7 @@ test("a live panel ignores the zoom, so it cannot draw a frozen window while scr
   // laneWindow is belt and braces for this path.
   setDigitalPaused(false);
   assert.equal(getZoom(), null, "resuming the lanes leaves the zoom");
-  const [px] = cursorPx(vertices.at(-1));
+  const px = cursorPx(vertices.at(-1));
   assert.ok(Math.abs(px - 440) < 0.01, `back on the tail window, got ${px}`);
   setZoom(null);
 });
