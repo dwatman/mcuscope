@@ -3733,6 +3733,10 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         except PortError as exc:
             return _bad_request(str(exc))
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
+    # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
+    lost_before = ports.rx_dropped_before(port_filter)
+    opened = time.monotonic()
+    watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
     started = loop.time()
     checked = 0
     stored_gaps: list[str] = []
@@ -3759,10 +3763,6 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     except BaseException:
         watch.close()
         raise
-    lost_before = ports.rx_dropped_before(port_filter)
-    opened = time.monotonic()
-    watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
-
     def live_gaps() -> list[str]:
         """From the counters, not the sys rows: an episode writes no row per lost line."""
         if not from_board:

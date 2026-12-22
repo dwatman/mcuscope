@@ -257,3 +257,15 @@ def test_a_trim_older_than_last_ms_is_no_gap(c) -> None:
     body = {"port": "b", "forbid": ["PANIC"], "timeout_ms": 0, "since_id": mark}
     assert _post(c, "/assert", **body)["status"] == "incomplete"
     assert _post(c, "/assert", **body, last_ms=60_000)["status"] == "pass"
+
+
+def test_a_loss_during_the_stored_search_is_a_gap(c, monkeypatch) -> None:
+    mark = _mark(c)
+    _add(c, "fine")
+
+    async def lose() -> None:
+        c.app.state.ports.get("b").rx_dropped += 1
+
+    _during_the_search(c, monkeypatch, lose)
+    out = _post(c, "/assert", port="b", forbid=["PANIC"], since_id=mark)
+    assert out["status"] == "incomplete" and "lost 1 received line" in out["gaps"][0], out
