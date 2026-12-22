@@ -350,6 +350,7 @@ let portsSig = null;
 // counter that moves on every poll, so it must stay OUT of portsSig or the chips would be
 // rebuilt - and focus dropped - every 5 s.
 let rateCells = new Map();
+let polled = [];              // the ports of the last /status
 let quietCells = new Map();   // the same for what a port with no new lines is doing
 let prevRx = null;      // alias -> lines_rx at the previous poll
 let prevRxAt = 0;       // Date.now() of that poll
@@ -674,6 +675,7 @@ async function pollStatus() {
     renderDaemon(s);
     if (ended && ended.gen !== state.captureGen) setEndedHidden(true);   // its id names another run now
     if (activeSession) endedOvertaken(activeSession);
+    polled = s.ports || [];
     renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false);
     renderPortRates(s.ports || []);
     // Null-prototyped, not plain: an alias is wire data, and `constructor` / `toString` are
@@ -755,6 +757,8 @@ async function openAttach(pt = null) {
   pickBaud(pt ? pt.baud : DEFAULT_BAUD);
   $("devCustom").value = "";
   syncBaudCustom();
+  const own = attachBody();
+  $("saveToConfig").disabled = !!pt;   // until the config says what it is
   // Open from the click and fill when /devices answers: opened after the await (up to
   // STATUS_TIMEOUT_MS), the dialog took focus from wherever the user had gone meanwhile.
   if (!dlg.hasAttribute("open")) showDlg(dlg);
@@ -765,7 +769,10 @@ async function openAttach(pt = null) {
   if (pt) {
     pickDevice(pt);
     editing.saved = $("saveToConfig").checked = saved;
-    editing.before = JSON.stringify(attachBody());
+    $("saveToConfig").disabled = false;
+    // Only the device is new here: the other fields could be edited while it loaded.
+    const { baud, eol, identify, serial_number } = own;
+    editing.before = JSON.stringify({ ...attachBody(), baud, eol, identify, serial_number });
   }
   devicesLoading = false;
   $("dlgAttach").disabled = false;
@@ -789,9 +796,9 @@ function pickBaud(baud) {
 }
 
 // The device `pt` was attached with. A by-id path is the listed device with the bind box
-// ticked; a serial number leaves the device to the daemon, so the port it landed on is shown.
+// ticked; a port bound by serial number alone reports that until it has landed on a device.
 function pickDevice(pt) {
-  const want = pt.serial_number ? pt.resolved_device || "" : pt.device;
+  const want = pt.device === pt.serial_number ? "" : pt.device;
   const byId = devices.find((d) => d.by_id && d.by_id === want);
   $("bindById").checked = !!byId;
   const value = byId ? byId.device : want;
@@ -923,7 +930,8 @@ async function submitAttach() {
   const save = auto || !!(editing && editing.saved);   // unticking it is a change to write too
   // Attaching again closes the port and opens it, so not for a tick in the other box alone.
   const unchanged = !!editing && JSON.stringify(body) === editing.before;
-  if (editing && editing.pt.held) body.held = true;    // released: not opened under a flasher
+  // Released, perhaps since the dialog opened: not opened under a flasher.
+  if (editing && (polled.find((p) => p.alias === alias) || editing.pt).held) body.held = true;
   const gen = attachGen;
   const btn = $("dlgAttach");
   btn.disabled = true;

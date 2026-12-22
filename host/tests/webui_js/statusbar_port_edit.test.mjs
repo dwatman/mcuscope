@@ -12,7 +12,7 @@ const PORT = { alias: "brd", device: "/dev/ttyACM0", resolved_device: "/dev/ttyA
 const ENTRY = { alias: "brd", device: "/dev/ttyACM0", baud: 9600, autoconnect: true };
 const OTHER = { alias: "z", device: "COM9", baud: 9600, autoconnect: true };
 
-let port = PORT, saved = [], refuse = null, configDown = false;
+let port = PORT, saved = [], refuse = null, configDown = false, hold = null;
 const sent = [];
 globalThis.fetch = async (path, opt = {}) => {
   const p = String(path), method = opt.method || "GET";
@@ -21,6 +21,7 @@ globalThis.fetch = async (path, opt = {}) => {
   if (method === "POST" && refuse) return { ok: false, status: 400, json: async () => ({ error: refuse }) };
   if (p === "/status") return ok({ version: "1", uptime_s: 1, ports: [port] });
   if (p === "/devices") {
+    if (hold) await hold;
     return ok({ devices: [{ device: "/dev/ttyACM0", by_id: BY_ID }, { device: "/dev/ttyACM1" }] });
   }
   if (p === "/config" && configDown) throw new Error("down");
@@ -98,6 +99,31 @@ test("a released port stays released", async () => {
   assert.equal(body("POST /ports").held, true);
 });
 
+test("a port released while the dialog was open stays released too", async () => {
+  await openFor({});
+  port = { ...port, held: true, connected: false };
+  await refreshStatus(true);
+  el("baudSel").value = "115200";
+  await apply();
+  assert.equal(body("POST /ports").held, true);
+});
+
+test("an edit made while the device list loads is applied, not taken for the old value", async () => {
+  let release;
+  hold = new Promise((r) => { release = r; });
+  await openFor({}, [ENTRY]);
+  assert.equal(el("saveToConfig").disabled, true, "not to be ticked before its value is known");
+  el("baudSel").value = "115200";
+  el("attachIdentify").checked = true;
+  hold = null;
+  release();
+  await settle();
+  assert.deepEqual([el("saveToConfig").disabled, el("saveToConfig").checked], [false, true]);
+  await apply();
+  assert.deepEqual(body("POST /ports"), { alias: "brd", device: "/dev/ttyACM0", baud: 115200,
+                                          eol: "crlf", identify: true });
+});
+
 test("each way of naming the device is filled in as it was attached", async () => {
   await openFor({ device: BY_ID });
   assert.deepEqual([el("devSel").value, el("bindById").checked], ["/dev/ttyACM0", true]);
@@ -108,6 +134,9 @@ test("each way of naming the device is filled in as it was attached", async () =
   assert.deepEqual([el("baudSel").value, el("baudCustom").value], ["custom", "12345"]);
   await openFor({ device: "SN1", serial_number: "SN1", resolved_device: null, connected: false });
   assert.deepEqual([el("attachSerial").value, el("devCustom").value], ["SN1", ""]);
+  await openFor({ device: "COM7", serial_number: "SN1", resolved_device: null, connected: false });
+  assert.equal(el("devCustom").value, "COM7", "a device named beside the serial number is kept");
+  await openFor({ device: "SN1", serial_number: "SN1", resolved_device: null, connected: false });
   el("baudSel").value = "115200";
   await apply();
   assert.deepEqual(body("POST /ports"), { alias: "brd", baud: 115200, eol: "crlf", identify: false,

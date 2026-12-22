@@ -331,6 +331,8 @@ async def test_send_raw_returns_the_tx_echo_row(tmp_path) -> None:
     (b"done\r\n\x1b[1;32muart:~$ \x1b[m", {"bytes": 18, "text": "uart:~$"}),
     (b"\x81\x02\xfe" * 100, {"bytes": 300, "text": None}),
     (b"ok " * 50, {"bytes": 150, "text": ("ok " * 50)[-80:].strip()}),
+    (b"Progress 10%\rProgress 20%\r", {"bytes": 26, "text": "Progress 20%"}),
+    (b"name:\tok> hel\x08\x1b[J\x07", {"bytes": 18, "text": "name: ok> hel"}),
     (b"a" * (RX_SAFETY_CAP + 1), {"bytes": RX_SAFETY_CAP + 1, "text": None}),
 ])
 async def test_what_has_no_line_ending_yet_is_reported(tmp_path, data, pending) -> None:

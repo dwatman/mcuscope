@@ -80,7 +80,7 @@ COMPORTS_TTL_S = 0.3      # shared cache window over list_ports.comports()
 RX_SAFETY_CAP = 4096    # drop a partial line longer than this (SPEC: 4 KB host cap)
 RX_PENDING_S = 1.0      # an unterminated line this long without a byte is not one in flight
 RX_PENDING_TEXT = 80    # how much of its end /status shows
-_PENDING_CSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")   # a prompt's colour and cursor codes
+_PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, cursor, bell, backspace
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
@@ -1635,10 +1635,10 @@ class SerialPort:
         row holds it, so a prompt or a wrong baud rate would look like silence (SPEC 3.4)."""
         if not self._rx_open or (idle < RX_PENDING_S and self._rx_open <= p.MAX_LINE_BYTES):
             return None
-        # Its end, where a prompt is. None when it is not text, which is what a wrong baud
-        # rate reads as, and when the cap has dropped it.
+        # Its end, where a prompt is, as a terminal would show it. None when it is not text,
+        # which is what a wrong baud rate reads as, and when the cap has dropped it.
         tail = bytes(self._rx_bytes[-RX_PENDING_TEXT:]).decode("ascii", "replace")
-        text = _PENDING_CSI.sub("", tail).strip()
+        text = _PENDING_CTL.sub("", tail).replace("\t", " ").rstrip("\r ").split("\r")[-1].strip()
         return {"bytes": self._rx_open, "text": text if text and text.isprintable()
                 and "\ufffd" not in text else None}
 
