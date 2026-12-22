@@ -3572,7 +3572,7 @@ class Store:
                 hi = low - 1
                 continue
             top = int(newest[0])
-            lo = max(floor, self._bucket_start(c, top, newest[1], width))
+            lo = max(floor, self._bucket_start(c, port, top, newest[1], width))
             for name in names:
                 args = (name, lo, top, port)
                 for pick in (
@@ -3626,13 +3626,16 @@ class Store:
         return floor
 
     @staticmethod
-    def _bucket_start(c: sqlite3.Connection, top: int, ts: float, width: float) -> int:
+    def _bucket_start(
+        c: sqlite3.Connection, port: str, top: int, ts: float, width: float,
+    ) -> int:
         """The first line of the `width`-second bucket the sample at line `top` is in.
 
         A bucket is a run of ids, so a row stamped a little out of order stays with its
         neighbours. It is searched for down from `top` and not through the `ts` index: where the
         clock stepped back, the index also finds lines of the same times from the other side of
-        the step, and one bucket would take in everything between.
+        the step, and one bucket would take in everything between. Only `port`'s lines are
+        looked at: another port's can be stamped behind them.
         """
         if width <= 0:
             return top
@@ -3641,7 +3644,8 @@ class Store:
 
         def inside(line_id: int) -> bool:
             at = c.execute(
-                "SELECT ts FROM lines WHERE id >= ? ORDER BY id LIMIT 1", (line_id,),
+                "SELECT ts FROM lines WHERE port = ? AND id >= ? ORDER BY id LIMIT 1",
+                (port, line_id),
             ).fetchone()
             return start <= at[0] <= end
 

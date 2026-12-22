@@ -173,6 +173,7 @@ let activeSession = null;
 
 const SESSION_STARTS_MAX = 20;
 function renderSession(session) {
+  state.sessionKnown = true;
   const starts = state.sessionStarts;   // what a chart's session window runs from (timewindow.js)
   if (session && Number.isFinite(session.started_ts) && !starts.includes(session.started_ts)) {
     starts.push(session.started_ts);

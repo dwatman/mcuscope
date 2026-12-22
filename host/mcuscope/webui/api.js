@@ -435,7 +435,7 @@ async function seedPlotHistory(gen, anchor, cleared, rows) {
     const listed = await seedChannelList();
     // A session window's length comes with the first /status answer, which the page asks for as it
     // connects: give it a moment, or a stream that stopped early in the session is left out.
-    for (let i = 0; i < SESSION_WAITS && showsSession() && !state.sessionStarts.length; i++) {
+    for (let i = 0; i < SESSION_WAITS && showsSession() && !state.sessionKnown; i++) {
       await new Promise((ok) => setTimeout(ok, 100));
     }
     if (gen !== undefined && gen !== wsGen) return;

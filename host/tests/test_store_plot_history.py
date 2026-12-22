@@ -150,6 +150,18 @@ async def test_buckets_stay_small_where_the_clock_ran_the_same_times_twice(
         await store.stop()
 
 
+async def test_another_ports_late_stamps_do_not_cut_the_buckets(tmp_path) -> None:
+    store = await _store(tmp_path)
+    try:
+        for i in range(200):
+            await _add(store, T0 + i / 100, v=i)
+            await _add(store, T0 + i / 100 - 3, port="b", v=i)
+        page = store.query_plot_history(names=["v"], port="a", bucket_ms=1000)
+        assert _values(page) == [0, 99, 100, 199]
+    finally:
+        await store.stop()
+
+
 async def test_a_window_edge_the_clock_passed_twice_keeps_the_samples_before_the_step(
     tmp_path) -> None:
     store = await _store(tmp_path)

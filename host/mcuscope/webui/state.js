@@ -150,6 +150,7 @@ const sidebar = $("sidebar");
 // read before it name the old capture.
 export const state = { timeMode: "host", anchorTs: null, anchorTick: null, maxId: 0, knownAliases: [],
                        captureGen: 0,
+                       sessionKnown: false,                // a /status poll has answered, or failed
                        sessionStarts: [],                  // host times the last few sessions started at, newest last
                        portEol: Object.create(null),       // alias -> the port's own eol, from /status
                        portTarget: Object.create(null) };  // alias -> `<name>` from OK monitor, null before it answers

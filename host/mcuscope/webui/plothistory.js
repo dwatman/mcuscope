@@ -149,7 +149,7 @@ export function takePage(h, src, need, page) {
     forget(h, src);
   } else {
     h.rows = rows.concat(h.rows);
-    h.fromId = page.from_id;
+    h.fromId = Math.min(h.fromId, page.from_id);   // a floor above it says there is nothing older
     h.bucket = Math.max(h.bucket, need.bucket);
     if (page.from_id - 1 <= floorId) h.start = true;
   }

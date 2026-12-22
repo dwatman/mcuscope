@@ -61,6 +61,7 @@ test("under a session window the seed asks for whole ms, never less than the def
   buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
   const seedWith = async (starts) => {
     state.sessionStarts = starts;
+    state.sessionKnown = true;
     connectWs();
     const sock = env.sockets.at(-1);
     state.maxId = 0;
@@ -81,6 +82,7 @@ test("under a session window the seed waits for the session's start", async () =
   const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
   buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
   state.sessionStarts = [];
+  state.sessionKnown = false;
   state.maxId = 0;
   P.clearAllCharts();
   connectWs();
@@ -89,8 +91,23 @@ test("under a session window the seed waits for the session's start", async () =
   await settle();
   assert.equal(series.length, before);
   state.sessionStarts = [1000 - 9000];   // the /status answer
+  state.sessionKnown = true;
   await tick(150);
   await settle();
   assert.ok(series.length > before);
   assert.equal(lastMs(), 9000000);
+});
+
+test("with no session running the seed does not wait for one", async () => {
+  const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
+  buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
+  state.sessionStarts = [];
+  state.sessionKnown = true;
+  state.maxId = 0;
+  P.clearAllCharts();
+  connectWs();
+  const before = series.length;
+  env.sockets.at(-1).onopen();
+  await settle();
+  assert.ok(series.length > before);
 });

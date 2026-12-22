@@ -60,6 +60,14 @@ test("a page with no sample still moves the read back", () => {
   assert.equal(H.historyNeed(h, s).params.id_to, 699);
 });
 
+test("a page that starts above the samples held does not have them read again", () => {
+  const h = fresh(), s = src({ span: 3600 });
+  answer(h, s, H.historyNeed(h, s));
+  const wider = src({ span: 3600, low: T0 + 20 });
+  H.takePage(h, wider, H.historyNeed(h, wider), { rows: [], from_id: 700, more: false });
+  assert.equal(H.historyNeed(h, src({ span: 3600, low: T0 + 10 })).params.id_to, 499);
+});
+
 test("nothing older stored: the window is not asked for again", () => {
   const h = fresh(), s = src({ low: T0 - 1000, span: 9900 });
   answer(h, s, H.historyNeed(h, s));
