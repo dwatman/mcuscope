@@ -8,6 +8,7 @@ id, a time) is replaced by what the simulator has.
 from __future__ import annotations
 
 import datetime
+import json
 import re
 import shlex
 import time
@@ -21,9 +22,8 @@ from tests.test_cli import run_mcu
 
 READY = "vbat="            # the simulator's first line of text, 2 s after it starts
 RESET = "target reset?"
-BOOTED = "state: IDLE -> ARMED"      # once per boot, 6 s after it, then not for 36 s
 # Keyword to the example it stands for, where that is no identifier.
-EXAMPLES = {"ready": "app: ready", "id": "N", "start": "14:02:10", "end": "14:02:20"}
+EXAMPLES = {"id": "N", "start": "14:02:10", "end": "14:02:20"}
 
 
 def _recipe(number: int) -> list[str]:
@@ -81,34 +81,40 @@ def test_the_guide_opens_with_three_recipes() -> None:
 
 
 def test_after_flashing(demo: Stack) -> None:
-    release, mark, reconnect, booted, mark_up, no_fault, one_boot, read = _recipe(1)
+    release, reconnect, mark, booted, no_fault, one_boot, ping, read = _recipe(1)
     _run(demo, release)
+    _run(demo, reconnect)
     n = _marker(_run(demo, mark))
     # Not up yet: the wait ends with the timeout code, not a pass.
-    _run(demo, booted.replace("--timeout 10000", "--timeout 200"), expect_rc=2, id=n, ready=BOOTED)
-    _run(demo, reconnect)          # a new link is a freshly started simulator
-    _wait(demo, "--since-id", n, "--match", BOOTED)
+    _run(demo, booted.replace("--timeout 10000", "--timeout 200"), expect_rc=2, id=n)
+    _say(demo, "app: ready")
+    _say(demo, "app: running")
     # The line is already stored: only --since-id can still see it.
-    assert BOOTED in _run(demo, booted, id=n, ready=BOOTED)
-    m = _marker(_run(demo, mark_up))
+    line = json.loads(_run(demo, booted, id=n))["line"]
+    assert line["raw"] == "app: ready"
+    first = str(line["id"])
     began = time.monotonic()
     assert "PASS" in _run(demo, no_fault, id=n)
     assert time.monotonic() - began >= 5          # it watched, and did not just look back
-    assert "PASS" in _run(demo, one_boot, M=m, ready=BOOTED)
+    assert "PASS" in _run(demo, one_boot, L=first)
+    assert "monitor 1" in _run(demo, ping)
     out = _run(demo, read, id=n)
-    assert BOOTED in out and "!ps" not in out and "!can" not in out
+    assert "app: ready" in out and "!ps" not in out and "!can" not in out
 
-    # The failing side: a second boot, then each fault the recipe names.
-    _say(demo, BOOTED)
-    assert "FAILED" in _run(demo, one_boot, expect_rc=1, M=m, ready=BOOTED)
+    # The failing side: a second boot, each fault the recipe names, and a board that is gone.
+    _say(demo, "app: ready")
+    assert "FAILED" in _run(demo, one_boot, expect_rc=1, L=first)
     for fault in ("PANIC at 0x08001234", "HardFault"):
         since = _marker(_run(demo, mark))
         _say(demo, fault)
         assert fault in _run(demo, no_fault, expect_rc=1, id=since)
+    demo.stop_sim()
+    assert demo.wait_connected(False)
+    _run(demo, ping, expect_rc=1)
 
 
 def test_it_sometimes_crashes(demo: Stack) -> None:
-    start, stop, context, before, no_fault, no_reset, status = _recipe(2)
+    start, stop, context, before, no_fault, no_reset, ping = _recipe(2)
     _run(demo, start)
     _wait(demo, "--match", READY)
     _say(demo, "PANIC at 0x08001234")
@@ -144,14 +150,14 @@ def test_it_sometimes_crashes(demo: Stack) -> None:
     _run(demo, stop)
     assert "PASS" in _run(demo, no_fault)
     assert "PASS" in _run(demo, no_reset)
-    assert re.search(r"board .* connected", _run(demo, status))
+    assert "monitor 1" in _run(demo, ping)
     # A board that said nothing is no pass.
     demo.stop_sim()
     assert demo.wait_connected(False)
     _run(demo, start)
     _run(demo, stop)
     _run(demo, no_fault, expect_rc=1)
-    assert "disconnected" in _run(demo, status)
+    _run(demo, ping, expect_rc=1)
 
 
 def _reset_ts(stack: Stack) -> float:

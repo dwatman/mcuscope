@@ -3607,22 +3607,24 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
   examples: use your firmware's own. With several boards attached add -p ALIAS.
 
   1. AFTER FLASHING: did the new firmware boot, and stay up?
+     If the flasher uses this same UART, flash between these two; what the board prints
+     meanwhile is not captured, so it needs one more reset afterwards:
        mcu release board
-     only when the flasher uses this same UART. Then, just before flashing:
-       mcu mark "flashing"
-     prints "marker N". Flash (check the flasher's own exit code), and if you released the port:
        mcu reconnect board
-     and reset the board once more, since nothing it printed before that was captured. Then:
-       mcu wait --since-id N --match "app: ready" --timeout 10000
-     Exit 0: it booted, however fast. Best match a text only the new build prints, such as its
-     version: the old firmware's lines after N count too. Exit 2: it did not; go to the last
-     command. Now mark again (prints M), watch for 5 s more, and see whether it booted twice:
-       mcu mark "up"
+     Mark just before what boots the new firmware: that extra reset, or else the flash itself.
+       mcu mark "flashing"
+     prints "marker N". Reset or flash (check the flasher's own exit code), then:
+       mcu wait --since-id N --match "app: ready" --timeout 10000 --json
+     Exit 0: it booted, however fast; note the "id" in "line" as L. Best match a text only the
+     new build prints, such as its version: the old firmware's lines after N count too.
+     Exit 2: it did not boot; go to the last command. Now watch for 5 s more:
        mcu assert --since-id N --forbid "PANIC|HardFault" --timeout 5000
-       mcu assert --since-id M --forbid "app: ready" --allow-empty
-     Both exit 0: no fault since N, and no second boot (a reset loop fails the last one if it
-     comes round within the 5 s). The first one's note that the tick went back is the flash's
-     own reset. On any failure read what the board said:
+       mcu assert --since-id L --forbid "app: ready" --allow-empty
+       mcu cmd ping
+     All exit 0: no fault since N, no second boot since L, and the board still answers. A
+     fault or reset slower than your watch is not seen: raise --timeout, or use recipe 2.
+     Without the monitor firmware ping times out (exit 2) on a healthy board too: check
+     instead that new lines still arrive. On any failure read what the board said:
        mcu lines --since-id N --no-data --limit 500
 
   2. "IT SOMETIMES CRASHES": what comes before each reset?
@@ -3641,10 +3643,10 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
      absent elsewhere. To check a fix, soak again; all three must hold:
        mcu assert --session soak --forbid "PANIC|HardFault"
        mcu assert --session soak --chan sys --forbid "target reset" --allow-empty
-       mcu status
+       mcu cmd ping
      The first fails a fault, or a board that said nothing. The second passes any board that
-     sends no ticks: forbid its boot banner in the first instead. A port that status calls
-     "silent" (no byte for 10 s) or not connected has hung or gone, which neither assert sees.
+     sends no ticks: forbid its boot banner in the first instead. Neither sees a board
+     that hung after its last line; ping does (for firmware without the monitor, see 1).
 
   3. A NOISY BOARD: read it without the plot and CAN lines
        mcu lines --no-data
