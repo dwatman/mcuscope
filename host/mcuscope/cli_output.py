@@ -842,6 +842,7 @@ def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
 def note_truncated(
     body: dict[str, Any], limit: int, opt: str = "--limit",
     fallback: str = "use 'mcu log export' for every row", beyond: str = "older",
+    unit: str = "rows",
 ) -> None:
     """Warn on stderr when /lines capped the result set.
 
@@ -855,14 +856,15 @@ def note_truncated(
     limit did this" and offered "raise --limit" where raising it changes nothing. That
     remedy is only offered when the user's own limit was the binding cap.
     `opt` and `fallback` come from the caller: the remedy names options its command has.
-    `beyond` is "newer" for a `--since-id` page, which walks upwards.
+    `beyond` is "newer" for a `--since-id` page, which walks upwards; `unit` is what the
+    limit counts.
     """
     if not body.get("truncated"):
         return
     rows = body.get("lines")
     got = len(rows) if isinstance(rows, list) else 0
     remedy = f"raise {opt} or {fallback}" if got == limit else fallback
-    err(f"note: results truncated at {got} rows; {beyond} matches exist ({remedy})")
+    err(f"note: results truncated at {got} {unit}; {beyond} matches exist ({remedy})")
 
 
 # Typer vendors its own copy of click (`typer._click`), so a control-flow exception raised

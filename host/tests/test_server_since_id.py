@@ -269,3 +269,26 @@ def test_a_loss_during_the_stored_search_is_a_gap(c, monkeypatch) -> None:
     _during_the_search(c, monkeypatch, lose)
     out = _post(c, "/assert", port="b", forbid=["PANIC"], since_id=mark)
     assert out["status"] == "incomplete" and "lost 1 received line" in out["gaps"][0], out
+
+
+@pytest.mark.parametrize("path", ["/wait", "/assert"])
+def test_a_pattern_over_its_budget_is_the_callers_400(c, path) -> None:
+    mark = _mark(c)
+    for _ in range(3):
+        _add(c, "a" * 4000 + "b")
+    slow = "(a|aa)+$"
+    pattern = {"match": slow} if path == "/wait" else {"expect": [slow]}
+    r = c.post(path, json={"since_id": mark, "timeout_ms": 500, **pattern})
+    assert r.status_code == 400 and "budget" in r.json()["error"], r.text
+    assert not c.app.state.store._subscribers, "the watch was left open"
+
+
+@pytest.mark.parametrize("live", [0, 100])
+def test_a_trim_is_a_gap_on_a_host_channel_too(c, live) -> None:
+    mark = _mark(c)
+    gone = _add(c, "port b disconnected", dir="-", chan="sys")
+    _add(c, "port b connected", dir="-", chan="sys")
+    c.post("/purge", json={"id_from": gone, "id_to": gone})
+    out = _post(c, "/assert", port="b", chan="sys", forbid=["disconnected"], since_id=mark,
+                timeout_ms=live)
+    assert out["status"] == "incomplete" and len(out["gaps"]) == 1, out

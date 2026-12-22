@@ -1372,6 +1372,7 @@ def lines(
         return
     show_port = bool(rows) and _port_column(s, body["lines"])   # no rows, no question
     shown = rows[::-1] if order == "desc" else rows
+    unit = "matches" if context else "rows"
     if context:
         _print_groups(shown, show_port)
         # The matches --limit counted, newest first: one past them is only in view as context.
@@ -1381,11 +1382,11 @@ def lines(
         for row in shown:
             print(fmt_line(row, show_port))
     if since_id is None:
-        note_truncated(body, limit)
+        note_truncated(body, limit, unit=unit)
     else:
         newest = body["lines"][0].get("id") if body["lines"] else since_id
         note_truncated(body, limit, fallback=f"call again with --since-id {newest}",
-                       beyond="newer")
+                       beyond="newer", unit=unit)
 
 
 @app.command()

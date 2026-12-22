@@ -2763,7 +2763,12 @@ class Store:
         def select(port_value: str | None, chan: str | None = None) -> tuple[str, list[Any]]:
             terms, args = list(clauses), list(params)
             index = _lines_index(port_value, chans if chan is None else [chan])
-            if chan == "event":   # only `per_chan`; the text that makes the index usable
+            if chan == "event" and port_value == "":
+                # The daemon writes no event rows, and the index below would be walked to the
+                # end of the window to learn it, once per match in query_lines_context.
+                terms[:0] = [NOT_DATA_SQL, "chan = 'event'"]
+                index = _lines_index(port_value, [chan])
+            elif chan == "event":   # only `per_chan`; the text that makes the index usable
                 terms.insert(0, NOT_DATA_SQL)
                 index = " INDEXED BY idx_lines_plain_event"
             elif chan is not None:

@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mcuscope import protocol as p
-from tests.support import Stack, add_row, mk_app, on_loop, started_store
+from tests.support import Stack, add_row, captured_plan, mk_app, on_loop, started_store
 from tests.test_cli import run_mcu
 
 
@@ -104,6 +104,7 @@ def test_the_cli_prints_groups_and_says_where_to_go_on(stack: Stack) -> None:
     # The note names the match it stopped at, not a context line past it.
     out = run_mcu(stack, *base, "--match", "CTX", "-C", "1", "--limit", "1")
     assert f"--since-id {first + 1})" in out.stderr, out.stderr
+    assert "truncated at 1 matches" in out.stderr
     out = run_mcu(stack, "--json", *base, "--match", "CTX", "-C", "1")
     body = json.loads(out.stdout)
     assert [(r["raw"], r["match"]) for r in body["lines"]][:2] == [("e", False), ("CTX 2", True)]
@@ -163,5 +164,16 @@ async def test_a_match_stored_after_the_match_query_is_not_context(tmp_path) -> 
             lambda pat, raw: pat in raw, 1, match="HIT", since_id=None, id_to=None, limit=10,
             order="asc")
         assert [(r["raw"], r["match"]) for r in rows] == [("HIT 1", True)] and not truncated
+    finally:
+        await store.stop()
+
+
+async def test_the_daemons_event_rows_are_not_searched_for_through_the_boards(tmp_path) -> None:
+    store = await started_store(tmp_path / "c.db")
+    try:
+        plans = captured_plan(store, lambda: store.query_lines(port="board", data=False))
+        assert any("idx_lines_port_chan_id (port=? AND chan=?" in p for p in plans), plans
+        await store.add_line(ts=1.0, port="", dir="-", chan="event", seq=None, raw="own")
+        assert [r["raw"] for r in store.query_lines(port="board", data=False)[0]] == ["own"]
     finally:
         await store.stop()

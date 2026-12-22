@@ -3135,6 +3135,9 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
             }
         else:
             trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
+    except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
+        watch.close()
+        raise
     except StoreError as exc:
         watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
@@ -3717,7 +3720,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         }
         started = time.monotonic()
         checked = await judge_stored(scope)
-        gaps = await _stored_gaps(request, body, win) if from_board else []
+        gaps = await _stored_gaps(request, body, win, from_board)
         return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps)
 
     # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
@@ -3750,13 +3753,16 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 return any(h is not None for h in forbid_hits)
 
             top = await watch.open_after(body.since_id, search)
-            if from_board:   # after the search, which a trim can cut
-                stored_gaps = await _stored_gaps(request, body, _Window(
-                    {"id_from": None, "id_to": top, "floor_ts": None, "ceil_ts": None},
-                    None, None, None))
+            # After the search, which a trim can cut.
+            stored_gaps = await _stored_gaps(request, body, _Window(
+                {"id_from": None, "id_to": top, "floor_ts": None, "ceil_ts": None},
+                None, None, None), from_board)
             if any(h is not None for h in forbid_hits):
                 watch.close()
                 return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps)
+    except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
+        watch.close()
+        raise
     except StoreError as exc:
         watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
@@ -3855,8 +3861,14 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         watch.close()
 
 
-async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list[str]:
-    """What the capture lost inside an /assert's stored window, one text per cause."""
+async def _stored_gaps(
+    request: Request, body: AssertBody, win: _Window, from_board: bool
+) -> list[str]:
+    """What the capture lost inside an /assert's stored window, one text per cause.
+
+    Without `from_board` (a channel only the host writes) no received line is missing from
+    it, though a trim still takes its rows.
+    """
     store, ports = _store(request), _ports(request)
     gaps: list[str] = []
     ended = False
@@ -3877,6 +3889,8 @@ async def _stored_gaps(request: Request, body: AssertBody, win: _Window) -> list
             window["floor_ts"] is None or first >= store._window_id_floor(window["floor_ts"]))
         if inside and store.trimmed_above(body.since_id):
             gaps.append(f"the lines after line {body.since_id} were lost to retention or a purge")
+    if not from_board:
+        return gaps
     # After the window is frozen and before the query: a row committing in between is then
     # seen by at least one of them.
     pending = ports.unrecorded_loss(body.port)
