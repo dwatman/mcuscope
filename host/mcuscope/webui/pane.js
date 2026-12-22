@@ -133,10 +133,21 @@ export function asciiSpaces(src) {
 // type falls back to the default a fresh pane takes, and unknown channel names are dropped.
 export function paneCfgFromStorage(c) {
   const o = c && typeof c === "object" ? c : {};
+  const port = (v) => (typeof v === "string" && v ? v : "all");
+  const text = (v) => (typeof v === "string" ? v : "");
+  // What `unfilter` puts back, only for a pane still holding what a CAN id click applied.
+  const k = o.can && typeof o.can === "object" ? o.can : null;
+  const prev = k && k.prev && typeof k.prev === "object" ? k.prev : null;
+  const clicked = prev !== null && text(k.pattern) !== "" && k.pattern === o.regex;
   return {
-    port: typeof o.port === "string" && o.port ? o.port : "all",
+    port: port(o.port),
     channels: Array.isArray(o.channels) ? o.channels.filter((ch) => ALL_CHANS.includes(ch)) : ALL_CHANS,
-    regex: typeof o.regex === "string" ? o.regex : "",
+    regex: text(o.regex),
+    can: !clicked ? null : {
+      pattern: k.pattern,
+      port: typeof k.port === "string" ? k.port : null,
+      prev: { regex: text(prev.regex), port: port(prev.port), event: prev.event !== false },
+    },
   };
 }
 

@@ -91,3 +91,27 @@ test("a refused stop offers nothing", async () => {
   stop = 200;
   assert.equal(strip.hidden, true);
 });
+
+test("a run started by another client ends the offer, dismissed or not", async () => {
+  for (const dismiss of [false, true]) {
+    await endRun();
+    if (dismiss) env.byId("sessionDoneDismiss").emit("click", {});
+    await refreshStatus();
+    assert.equal(loadRange().session, "3", "the automatic session after it changes nothing");
+    status = { ...status, session: { id: 6, name: "cli-run", auto: false } };
+    await refreshStatus();
+    assert.equal(strip.hidden, true);
+    assert.equal(loadRange().session, null);
+  }
+});
+
+test("dismissing or downloading from the keyboard leaves the focus on the session button", async () => {
+  for (const id of ["sessionDoneDismiss", "sessionDoneGet"]) {
+    await endRun();
+    env.byId(id).focus();
+    env.byId(id).emit("click", {});
+    await settle();
+    assert.equal(strip.hidden, true);
+    assert.equal(document.activeElement, env.byId("sessionBtn"));
+  }
+});

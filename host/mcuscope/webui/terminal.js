@@ -912,10 +912,22 @@ function closePane(pane) {
   persistState();
 }
 
+// A pane's CAN id click with what it replaced, as stored and as copied to a new pane, or null.
+function canStash(pane) {
+  if (pane.canFilter === null) return null;
+  return { pattern: pane.canFilter, port: pane.canFilterPort, prev: pane.canFilterPrev };
+}
+
+function setCanStash(pane, can) {
+  pane.canFilter = can.pattern;
+  pane.canFilterPort = can.port;
+  pane.canFilterPrev = can.prev;
+}
+
 function persistState() {
   const st = {
     timeMode: state.timeMode,
-    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], regex: p.regexSrc })),
+    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], regex: p.regexSrc, can: canStash(p) })),
   };
   try { localStorage.setItem("termState", JSON.stringify(st)); } catch { /* private mode */ }
 }
@@ -947,7 +959,11 @@ function loadState() {
   else if (st && st.rel === true) state.timeMode = "rel";   // migrate the old boolean
   let cfgs = st && Array.isArray(st.panes) ? st.panes.map(paneCfgFromStorage) : null;
   if (!cfgs || !cfgs.length) cfgs = [{ port: "all", channels: ALL_CHANS, regex: "" }];
-  for (const c of cfgs) addPane(c);
+  for (const c of cfgs) {
+    const pane = addPane(c);
+    if (pane && c.can) { setCanStash(pane, c.can); showCanUnfilter(true); }
+  }
+  persistState();   // the stashes, which addPane's own save came too early for
   syncTimeSeg();
 }
 
@@ -957,9 +973,8 @@ function initTerminal() {
     const pane = addPane(last ? { port: last.port, channels: [...last.channels], regex: last.regexSrc } : {});
     // A clone of a pane a CAN id click filtered is one too, so unfilter restores both.
     if (pane && last && last.canFilter !== null) {
-      pane.canFilter = last.canFilter;
-      pane.canFilterPort = last.canFilterPort;
-      pane.canFilterPrev = last.canFilterPrev;
+      setCanStash(pane, canStash(last));
+      persistState();
     }
   });
   document.querySelectorAll("#timeSeg button").forEach((b) =>

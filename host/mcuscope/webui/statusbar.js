@@ -214,10 +214,12 @@ async function toggleSession() {
 // The run just ended, offered as a download on its own line until dismissed, saved, followed by
 // another run or left behind by a capture reset. Export is pointed at it too: the session the
 // daemon opens next is automatic, and exporting that saves the lines after the run.
-let ended = null;   // {id, gen: the captureGen it belongs to}
+let ended = null;     // {id, gen: the captureGen it belongs to}
+let endedId = null;   // the run Export was pointed at, which outlives a dismissed offer
 
 function offerEnded(session) {
-  preferSession(String(session.id));
+  preferSession(session.id);
+  endedId = session.id;
   ended = { id: session.id, gen: state.captureGen };
   const text = $("sessionDoneText"), name = userText(session.name);
   text.textContent = `${name} ended`;
@@ -243,14 +245,26 @@ function setEndedHidden(hidden) {
   const strip = $("sessionDone");
   if (hidden) ended = null;
   if (strip.hidden === hidden) return;
+  const at = document.activeElement;
   strip.hidden = hidden;
+  // Hiding the focused button drops the focus to the page, where the next Space pauses all.
+  if (hidden && (at === $("sessionDoneGet") || at === $("sessionDoneDismiss"))) $("sessionBtn").focus();
   scheduleResizeRedraw();   // the workspace row changed height
+}
+
+// Another run is recording, started here or by any other client: the offer is over, and Export
+// goes back to the open run.
+function dropEnded() {
+  endedId = null;
+  setEndedHidden(true);
+  preferSession(null);
 }
 
 async function downloadEnded() {
   const btn = $("sessionDoneGet"), run = ended;
   if (!run || btn.disabled) return;
-  btn.disabled = true;
+  const focused = document.activeElement === btn;
+  btn.disabled = true;   // which drops its focus
   const g = failGen;
   try {
     const err = await downloadPath(`/sessions/${run.id}/bundle`, "bundle.zip", "bundle export");
@@ -259,6 +273,9 @@ async function downloadEnded() {
     if (ended === run) setEndedHidden(true);
   } finally {
     btn.disabled = false;
+    if (focused && document.activeElement === document.body) {
+      (ended ? btn : $("sessionBtn")).focus();
+    }
   }
 }
 
@@ -286,8 +303,7 @@ async function startSession() {
   try {
     await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
-    setEndedHidden(true);
-    preferSession(null);   // Export preselects the open run: this one
+    dropEnded();
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
     refreshStatus(true);   // after an action: not a poll that predates it
   } catch (e) {
@@ -587,6 +603,7 @@ async function pollStatus() {
   try {
     renderDaemon(s);
     if (ended && ended.gen !== state.captureGen) setEndedHidden(true);   // its id names another run now
+    if (endedId !== null && activeSession && activeSession.id !== endedId) dropEnded();
     renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false);
     renderPortRates(s.ports || []);
     // Null-prototyped, not plain: an alias is wire data, and `constructor` / `toString` are

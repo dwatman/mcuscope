@@ -855,6 +855,7 @@ Returns `{"ids": [{"port":, "bus":, "can_id":, "ext":, "count":, "period_ms":, "
 `count` is the frames of that id in the window; `last_id`, `last_ts`, `rtr`, `dlc` and `data_hex` are its newest frame's, with `last_id` that frame's line id.
 `period_ms` is the median gap between the ticks of its newest 21 frames, so one missed frame or one long silence does not move it; a backwards tick is skipped, and it is null without two usable ticks.
 `limit` is clamped to 0..1000, and `truncated` is true when more ids exist.
+Every frame in the window is counted, so a read still running after 10 s is stopped and answered 400, asking for a shorter window.
 
 `GET /lines/export?format=text|jsonl|csv` plus every `/lines` filter (`port`, `chan`, `match`, `since_id`, `since_ts`, `until_ts`, `last_ms`, `session`, `id_to`) : the capture as a downloadable stream.
 Every matching row, ascending by id, streamed a page at a time; no `limit` and no row cap.
@@ -1863,7 +1864,7 @@ Panels:
   - A filter box in the head shows only ids whose displayed hex contains the typed text (case and a `0x` prefix ignored); it applies to a paused table's snapshot and survives `clear`.
   - Clicking an id filters the last terminal pane to that id's raw frames (the pane's regex, in `!can` grammar: either id case, `!can1` for bus 1, runs of spaces, and standard told from extended).
     The click also sets that pane's port to the row's port and turns its event channel on, since the frames are event lines of that port.
-    - `unfilter` in the panel head restores the pattern, port and event channel the first click replaced, on each pane still showing the clicked pattern, including a pane added as a copy of one.
+    - `unfilter` in the panel head restores the pattern, port and event channel the first click replaced, on each pane still showing the clicked pattern, including a pane added as a copy of one, and after a reload.
       It goes once no open pane holds a clicked pattern.
     - It leaves a pane whose pattern was edited since alone, and a port picked since.
   - The table is a pause-all surface like the panes, the charts and the digital panel.
@@ -1900,6 +1901,9 @@ Panels:
   - The chosen range is remembered across panels and page loads, saved on Export and not on Cancel.
     - It is kept in localStorage, validated on read so a hand-edited value cannot export a span nobody picked.
     - Ending a named run from the status bar points it at that run, and starting one points it back at the open session, so Export never lands on the automatic session that follows a run.
+      A run started by any other client counts too.
+      The page alone holds this, until a reload or an Export of another choice.
+      A capture reset drops it, and a remembered session with it, since its id then names another run.
     - A `reset range` control returns it to the default, which preselects the open session.
   - A paused panel's freeze watermark rides along as `id_to` in **every** mode, not just the shown window: the daemon intersects every bound it is given, so no range can export past what a frozen surface shows.
   - Clock bounds the wrong way round are refused inline, not sent.

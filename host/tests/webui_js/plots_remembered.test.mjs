@@ -79,3 +79,9 @@ test("the hidden store is bounded, dropping the oldest choices", () => {
   assert.equal(isHidden("charts", "p9|adhoc|n1499"), true);
   assert.equal(isHidden("charts", "p9|adhoc|n0"), false);
 });
+
+test("what another tab stored since is kept by the next write", () => {
+  env.store.set("mcuscope.hidden", JSON.stringify({ charts: ["other|adhoc|x"], lanes: [] }));
+  saveShown("charts", [["mine|adhoc|y", false]]);
+  assert.deepEqual(stored("mcuscope.hidden").charts, ["other|adhoc|x", "mine|adhoc|y"]);
+});

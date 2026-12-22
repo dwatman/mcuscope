@@ -102,6 +102,7 @@ from .store import (
     CaptureMark,
     MatchBudgetExceeded,
     PatternTooLarge,
+    ReadBudgetExceeded,
     Store,
     StoreError,
     compile_user_regex,
@@ -2258,9 +2259,12 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return bad
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
-        rows, truncated = await store.query_can_ids_safe(
-            port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
-        )
+        try:
+            rows, truncated = await store.query_can_ids_safe(
+                port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
+            )
+        except ReadBudgetExceeded as exc:
+            return _bad_request(str(exc))
         return {"ids": rows, "truncated": truncated}
 
     # Meta learned from stored `!pd` rows for a port the manager has no decoder for, kept

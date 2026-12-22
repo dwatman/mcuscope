@@ -94,12 +94,20 @@ export function openColorPicker(value, onInput, onChange) {
 // "lanes"; the key names the port and stream as well as the channel, so a name hidden on one
 // board stays shown on another. Capped, since a solo hides a whole device-named set at a click.
 const HIDDEN_MAX = 1000;
-const hidden = (() => {
-  try { return parseHidden(localStorage.getItem(HIDDEN_KEY)); } catch { return parseHidden(null); }
-})();
+let hidden = parseHidden(null);
+// Read again before each write too: another tab may have stored its own since, and a write of
+// what this one loaded would undo it.
+function readHidden() {
+  try {
+    const raw = localStorage.getItem(HIDDEN_KEY);
+    if (raw !== null) hidden = parseHidden(raw);
+  } catch { /* private mode: this page's own stand */ }
+}
+readHidden();
 export function isHidden(kind, key) { return hidden[kind].has(key); }
 // `entries` is [key, shown] for every row the click may have moved.
 export function saveShown(kind, entries) {
+  readHidden();
   const set = hidden[kind];
   for (const [key, shown] of entries) {
     if (shown) set.delete(key); else set.add(key);
@@ -117,14 +125,21 @@ const windowGroups = new Map();
 // The last shift-clicked span: a group state, so a chart created later (a new stream, after
 // clear-all or a capture reset, both of which keep it, as they keep the pause-all latch) takes it.
 // Remembered per browser with each panel's own plain click, which a shift-click replaces.
-const windows = (() => {
-  const parse = (raw) => parseWindows(raw, PLOT_WINDOWS.map(([secs]) => secs), PLOT_WINDOW_DEFAULT);
-  try { return parse(localStorage.getItem(WINDOWS_KEY)); } catch { return parse(null); }
-})();
+const parseStoredWindows = (raw) =>
+  parseWindows(raw, PLOT_WINDOWS.map(([secs]) => secs), PLOT_WINDOW_DEFAULT);
+let windows = parseStoredWindows(null);
+function readWindows() {   // before each write too, as readHidden
+  try {
+    const raw = localStorage.getItem(WINDOWS_KEY);
+    if (raw !== null) windows = parseStoredWindows(raw);
+  } catch { /* private mode */ }
+}
+readWindows();
 export function panelWindow(key) { return windows.own[key] ?? windows.group; }
 // The widest span any panel may come up with: what the history seed asks for.
 export function widestWindow() { return Math.max(windows.group, ...Object.values(windows.own)); }
 function saveWindow(key, secs, all) {
+  readWindows();
   if (all) { windows.group = secs; windows.own = Object.create(null); }
   else if (key === null) return;
   else if (secs === windows.group) delete windows.own[key];

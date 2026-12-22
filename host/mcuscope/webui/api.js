@@ -7,6 +7,7 @@ import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, rebuild, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
+import { preferSession } from "./exportrange.js";
 
 // The trailing api() arguments of a request no user action makes (the stream's seeds and
 // backfills): a 401 shows the token badge instead of opening a prompt (state.js setTokenNeeded).
@@ -199,6 +200,7 @@ function noteCapture(id) {
 // again. Pane filters and live/paused state are kept; the relative-time/tick zeros re-anchor.
 function resetForDbReset() {
   state.captureGen++;
+  preferSession(null);   // session ids restart too: the remembered one names another run now
   buffer.length = 0;
   state.maxId = 0;
   canFloor = 0; chartFloor = 0;   // ids of the old capture (see dropStaging)

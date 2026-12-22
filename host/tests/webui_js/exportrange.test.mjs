@@ -163,8 +163,10 @@ test("validate round-trips through storage twice without drifting", () => {
 
 test("preferSession points the remembered range at a run, and null back at the open one", () => {
   saveRange({ mode: "clock", session: "2", fromTs: 10, toTs: 20 });
-  preferSession("9");
+  preferSession(9);
   assert.deepEqual(loadRange(), { mode: "session", session: "9", fromTs: 10, toTs: 20 });
+  assert.equal(JSON.parse(env.store.get(KEY)).session, "2",
+    "not stored: the id would name another run in the next capture");
   saveRange({ mode: "clock", session: "9", fromTs: 10, toTs: 20 });
   preferSession(null);
   assert.deepEqual(loadRange(), { mode: "clock", session: null, fromTs: 10, toTs: 20 },

@@ -28,20 +28,26 @@ export function validate(o) {
 }
 
 export function loadRange() {
-  try { return validate(JSON.parse(localStorage.getItem(KEY))); } catch { return defaultRange(); }
+  let range;
+  try { range = validate(JSON.parse(localStorage.getItem(KEY))); } catch { range = defaultRange(); }
+  if (preferred !== null) { range.mode = "session"; range.session = preferred; }
+  return range;
 }
 
 export function saveRange(range) {
+  preferred = null;
   try { localStorage.setItem(KEY, JSON.stringify(validate(range))); } catch { /* private mode */ }
 }
 
-// Point the remembered range at one session until another is chosen: the run just ended in the
-// status bar. Null names none, so the dialog preselects the open run.
+// Point the range at one session until an Export saves another choice: the run just ended in the
+// status bar. Held by this page only, since a stored id would name another run once the capture
+// is replaced. Null names none and drops a stored session too, so the dialog preselects the
+// open run.
+let preferred = null;
 export function preferSession(id) {
-  const range = loadRange();
-  if (id !== null) range.mode = "session";
-  range.session = id;
-  saveRange(range);
+  if (id !== null) { preferred = String(id); return; }
+  preferred = null;
+  saveRange({ ...loadRange(), session: null });
 }
 
 // Clock bounds the wrong way round select nothing; the dialog refuses them inline rather

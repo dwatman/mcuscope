@@ -265,6 +265,9 @@ WINDOW_TS_SLACK_S = 10.0
 # period is taken over.
 CAN_IDS_MAX = 1000
 CAN_PERIOD_GAPS = 20
+# How long that read may take. It counts every frame in the window (2.4 s per million), and each
+# one running holds one of the few threads the other analytical reads share.
+CAN_IDS_BUDGET_S = 10.0
 
 
 def _tick_period(ticks: list[int | None]) -> float | None:
@@ -397,6 +400,10 @@ class CaptureUnreadable(StoreError):
 
 class CaptureLocked(StoreError):
     """Another process's write lock refused a delete; the rows before it stay deleted."""
+
+
+class ReadBudgetExceeded(StoreError):
+    """A read over too wide a window was stopped at its time budget: a 400, as below."""
 
 
 class MatchBudgetExceeded(StoreError):
@@ -3024,6 +3031,24 @@ class Store:
         """
         conn = conn if conn is not None else self._conn
         assert conn is not None
+        deadline = time.monotonic() + CAN_IDS_BUDGET_S
+        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        try:
+            return self._can_ids_on(conn, port, bus, since_id, limit, window)
+        except sqlite3.OperationalError as exc:
+            if time.monotonic() <= deadline:
+                raise
+            raise ReadBudgetExceeded(
+                f"counting the CAN ids took over {CAN_IDS_BUDGET_S:g} s; ask for a shorter window "
+                "(last_ms, since_ts or session)"
+            ) from exc
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    def _can_ids_on(
+        self, conn: sqlite3.Connection, port: str | None, bus: int | None, since_id: int | None,
+        limit: int, window: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], bool]:
         limit = max(0, min(int(limit), CAN_IDS_MAX))
         clauses, params = self._window_terms(
             port=port, conn=conn, id_col="cf.line_id", port_col="l.port", ts_col="l.ts", **window,

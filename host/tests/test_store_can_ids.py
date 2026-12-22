@@ -114,3 +114,13 @@ def test_the_limit_is_capped_and_says_so(client, monkeypatch) -> None:
         _frame(client, i, 0x100 + i)
     body = client.get("/can/ids", params={"limit": 500}).json()
     assert len(body["ids"]) == 2 and body["truncated"] is True
+
+
+def test_a_read_past_its_budget_is_stopped_and_says_what_to_narrow(client, monkeypatch) -> None:
+    for i in range(3000):   # enough rows for the progress handler to run
+        _frame(client, i * 0.001, 0x100 + i % 50)
+    monkeypatch.setattr(store_mod, "CAN_IDS_BUDGET_S", -1.0)
+    r = client.get("/can/ids")
+    assert r.status_code == 400 and "shorter window" in r.json()["error"]
+    monkeypatch.undo()
+    assert len(_ids(client)) == 50, "the connection is reused with no handler left on it"
