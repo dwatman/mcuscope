@@ -82,7 +82,6 @@ Root-cause class across FW1/FW2/FW3 and the i2c/spi partial-fill: the monitor re
 - FW9 (LOW) RULING: fix: parse_plot_body refuses non-printable unit bytes (7-bit printable only).
 - FW10 (LOW) RULING: SPEC edit: 5.4 wins; 2.1 notes the parser tolerates low control bytes mid-line.
 - FW11 (LOW) RULING: INTEGRATION example made self-contained (tick var), plus one sentence on where volatile runs out (dual-core needs DMB).
-- Downstream: charger-test vendors this module; note in the round close that monitor.c/monitor_cmds.c/monitor.h/INTEGRATION.md changed and need re-vendoring.
 
 ## sim-protocol leg
 

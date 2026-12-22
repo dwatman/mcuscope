@@ -202,8 +202,7 @@ write the daemon has to refuse"`.
 `docs/SPEC.md:1152-1156`.
 
 E2 made whitespace-only text a `MONITOR_ERR_BADARG`. The header comment and SPEC 5's mirror
-of it both still say the refusal is for "empty or NULL" plus the tick-sigil case. Three
-downstream projects vendor this header by hand and read exactly that comment; a caller
+of it both still say the refusal is for "empty or NULL" plus the tick-sigil case. A caller
 passing `"\t"` now gets a non-zero return the documentation says cannot happen (class 41's
 "the contract states the obligation in the header that declares it", from the other side).
 
@@ -272,7 +271,7 @@ Minimal fix: `self._socket_drain = device.lower().startswith("socket://")`.
 
 E1 took class 41's caller-side arm (pre-set plus a NULL re-check) and left the contract
 silent, so the next shim author has no way to know whether `*state` must be written. One
-clause on the declaration closes it for the three vendored copies too.
+clause on the declaration closes it.
 
 Minimal fix: `const char **state);  // init; state = current, may be left untouched`.
 

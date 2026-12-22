@@ -25,7 +25,7 @@ No clang or libFuzzer here, and hypothesis is not installed, so every fuzzer is 
 - Failure: the cut lands anywhere, so the last `name=value` pair of an ad-hoc plot line keeps a prefix of its digits.
   The host parses the result as a well-formed sample: `current_ma=123456` is stored as `12`.
   SPEC 2.3 refuses to truncate OK payloads for exactly this reason ("a cut hex payload cannot be distinguished from a short one"), and events hit the same problem.
-  A 20-cell pack on the charger boards is a realistic way to exceed 255 bytes.
+  A 20-cell battery pack is a realistic way to exceed 255 bytes.
 - Repro: `trunc.c` emits `!p 4000000000 cell00=1000 ... cell18=1018 current_ma=123456` (257 bytes) through `monitor_eventf`.
   The wire carries `... current_ma=12` (255 bytes), and `protocol.parse_plot_adhoc` returns 20 points ending `('current_ma', 12.0)`.
 - Fix (owner should pick): cut an over-long event back to its last space, so a whole token is dropped rather than altered.
@@ -165,7 +165,6 @@ The x86-64 `.bss` figure stands: 1300 bytes (1128 + 172) at `-O2` and `-Os`, aga
 
 - The Cortex-M figures are measured in the Footprint section below, with the STM32CubeIDE arm-none-eabi-gcc 13.3. Not measured: xtensa, IAR/Keil, and anything run on target (stack figures are static `-fstack-usage` plus prologue reads).
 - No clang, so no libFuzzer or MSan. Coverage-guided fuzzing was not done; the harnesses are random and grammar-aware.
-- The vendoring projects (charger-test, charger_control, relay_control) are not checked out here, so whether their ISRs copy the FIRMWARE-1 pattern is unchecked.
 - Windows: nothing in this aspect is platform-specific beyond the sim's socket layer, which was not exercised.
 - `can.js` (browser CAN view) receives decoded frames from the daemon rather than raw lines, and was not fuzzed.
 
@@ -249,7 +248,7 @@ Variants:
 | full (app calls `monitor_eventf`) | 8864 → 9256 (+392) | 8820 → 9120 (+300) |
 
 - It also cuts the worst stack chain from 688 to 440 B plus the SPI shim (FIRMWARE-14), and it removes FIRMWARE-13 whenever the application never calls `monitor_eventf`.
-- The trade-off: it saves 2.1 to 2.4 KB and 412 B RAM for a board with no printf, and costs about 0.3 to 0.4 KB for a board that already has one, which is what SPEC 2.2 assumes the owner's boards have.
+- The trade-off: it saves 2.1 to 2.4 KB and 412 B RAM for a board with no printf, and costs about 0.3 to 0.4 KB for a board that already has one, which is what SPEC 2.2 assumes boards have.
   A leaner appender than this scratch one would narrow that cost.
 
 ## FIRMWARE-16 LOW CONFIRMED: two divisions pull the 276 B libgcc divide helper into printf-free M0+ builds

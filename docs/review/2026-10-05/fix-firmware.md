@@ -42,7 +42,6 @@ None.
 ## Not done
 
 - `firmware/monitor/monitor.h` and `port_template` untouched.
-- The vendored copies (charger-test, charger_control, relay_control) need a re-vendor.
 
 ## Doubts
 

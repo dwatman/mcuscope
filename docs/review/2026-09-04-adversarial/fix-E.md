@@ -63,7 +63,7 @@ The T3 mutation now also trips `spi max length response`: with F4 in place `MON_
 - Monitor sources only, `-std=c99 -Wall -Wextra -Wconversion -Wsign-conversion -Wshadow -Wcast-qual -Wpointer-arith -O2`: zero warnings.
 - Full suite under `-fsanitize=address,undefined -fno-sanitize-recover=all`: 247/247, no sanitizer reports. One `-Wconversion` warning at `monitor.c:660` (`plot_reject`) appears at `-O1` with sanitizers on; it is present identically on `HEAD:firmware/monitor/monitor.c`, so it is pre-existing and not caused by this batch.
 
-## Requires re-vendoring (charger-test, charger_control, relay_control)
+## Changes to the monitor
 
 Behaviour changes:
 
@@ -80,4 +80,4 @@ Comment-only, safe to take or skip:
 
 - F5 was deliberately not tightened (E4 chose the comment), so `ping`, `info` and `can stat` still accept extra tokens.
 - T4 and T5 from the report's Test quality section (mutations it did not build): the DEL / control-byte tolerance case and the CR-mid-line case. Out of the batch's scope, which named only the verified-surviving mutations.
-- The report's "second question" items (diffing the three vendored copies, greppable SPEC 5.1 freestanding checks) are outside this batch.
+- The report's "second question" items (greppable SPEC 5.1 freestanding checks) are outside this batch.

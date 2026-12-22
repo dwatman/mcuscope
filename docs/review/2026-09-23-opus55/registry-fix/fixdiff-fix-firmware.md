@@ -40,7 +40,6 @@ Scratch: `~/tt-data/mcuscope-2026-09-25/fix-fixdiff-firmware/` (`mutate.py`, `mu
 
 - Windows: nothing platform-specific changed. The webui_smoke docstring's Windows claim is taken from the fix-diff report, not driven.
 - No `.github/workflows/*` change was needed: the fix-diff report found the CI YAML clean. The apt `gcc-arm-none-eabi -Werror` build and the pwsh `check_dist.py serve` step were not run in CI.
-- The three projects that vendor `firmware/monitor` (charger-test, charger_control, relay_control) now differ from upstream and need to be re-copied.
 
 ## CHANGELOG lines
 

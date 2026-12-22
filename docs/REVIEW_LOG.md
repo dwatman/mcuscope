@@ -132,7 +132,6 @@ Owed:
 
 - Windows: settled by CI on 912ad0f (FD-CORE2-1, FD-STORE-2, MODULES-2, lock identity); `-o NUL` and FD-CLI-4 became Windows-only tests 2026-10-06.
 - Owner picks FD-SERVER-7, FD-EDGE-2 and V94-4 were ruled and applied 2026-10-06 (`triage.md`, end).
-- The vendored monitors (charger-test, charger_control, relay_control) need re-copying: `monitor.c` and `INTEGRATION.md` (this branch), `monitor_cmds.c` (`backlog/2026-10-05`).
 
 Orchestrator slip: one mutation check on `cli.py` ran while the cli batch was still editing it, and the restore removed the batch's purge refusal; the batch re-applied it and its final copies were compared byte for byte (all five files equal).
 
@@ -152,7 +151,6 @@ Fixes, nine batches partitioned by file from `fix-brief.md` (`fix-*.md`), each r
 
 - 84d57eb daemon, 0f5b206 link, 3ea4a45 tests, a49e52d firmware, dd39ee1 link tokenizer, 95e2442 web UI chrome and panes, aba6292 store, CLI and server, e3361bc docs.
 - Reports: 4e618e6 (aspect reports, triage), b994076 (store, CLI and server fix reports).
-- The vendored monitors (charger-test, charger_control, relay_control) were re-copied from a49e52d.
 
 Fix-diff leg 1 over 6e4f6f7..b994076, seven reviewers (`fixdiff-*.md`): 67 items plus 3 link nits, 2 HIGH.
 
@@ -314,15 +312,13 @@ Six opus agents by class range from `registry-brief.md`; verdict lists, findings
 ### Owed
 
 - Browser checks for the owner: `browser/owner.md`.
-- charger-test's vendored monitor shim owes two edits (`registry-fix/vendor.md`).
 
 ### Closed
 
 - Overnight decisions, open picks and judgement calls: ruled by the owner 2026-09-25 (`registry-triage/decisions.md`, last sections).
 - Registry leg follow-up:
   - fixed 2026-09-25: eight batches (a597ae6, reports `registry-fix/`), fix-diff daemon and CLI findings (66611e1); class 87 filed; whole suite green (2937 passed);
-  - web UI and firmware fix-diff fixed (5f16d7c); class 78 JS residue ruled, 8 fixed; class 43 floor run: whole suite green at the floors on 3.10 (`registry-fix/class43-floor.md`);
-  - monitor re-vendored into the three downstream projects (`registry-fix/vendor.md`).
+  - web UI and firmware fix-diff fixed (5f16d7c); class 78 JS residue ruled, 8 fixed; class 43 floor run: whole suite green at the floors on 3.10 (`registry-fix/class43-floor.md`).
   - Windows leg run 2026-09-25 on the owner's desktop (results at the end of `windows.md`): everything done and passing (R18-4 with the owner unplugging the adapter), except three finds. The symlink tests in `test_cli_export_files.py` failed on an account without admin (fixed: they skip). A losing concurrent `daemon start` leaves its child alive long enough to take over after the winner stops (fixed). On Windows, pyserial reports a break on a vanished USB adapter as sent (fixed: the Win32 results are checked). New registry classes 88 (a privilege the runner has), 89 (a spawned child outliving its failed command) and 90 (a library discarding an OS failure), each swept clean.
   - Fix-diff of the Windows fixes 2026-09-26 (`windows-fixdiff*.md`, `windows-fixbatch-*.md`), six review rounds to no finding above LOW, all fixed: a start knows its own daemon by a per-start id; the pid record is create-if-absent and compare-and-remove; a short serial write fails. Class 91 filed (`flake-ctrl-c-follow.md`).
   - The last Windows lines ran 2026-09-26 on the desktop, all passing (results at the end of `windows.md`): the venv launcher test on Store Python 3.10, `daemon stop` with the pid record held open, and the J1 sharing-violation retry with its positive control.
@@ -597,7 +593,6 @@ New registry classes: 45 (a client PUTs a collection back without the fields it 
 - S11 (`/plot/export` has no `port=` scope, so two boards declaring one channel interleave in the CSV): a SPEC gap acknowledged at SPEC 9.2, not a defect; left for the owner.
 - F5 (`ping`, `info`, `can stat` accept extra tokens): kept as SPEC 2.4 leniency, with a comment at each site.
 - `/break` bypasses the write-health streak, so a port whose breaks all fail still reads healthy; noted by the fix-diff leg, not built.
-- Three firmware behaviour changes (`can stat` NULL state, whitespace-only `monitor_mark`, `emit_hex_resp` wire-budget clamp) require re-vendoring to charger-test, charger_control and relay_control.
 
 ### The two questions (round close)
 Q1, least confident: the socket break claim rested on reading pyserial source; the fix-diff leg then drove it against a real listener (zero bytes to the peer, `send_break` returning True), and a real socket:// attach in test_break.py now pins the 400. Second: the `_repeat_send` fix catches `Exception`; a `CancelledError` is a `BaseException` on 3.8+ so the cancel path is unaffected, verified by `test_no_repeat_task_outlives_the_response` still passing.
@@ -605,7 +600,7 @@ Q2, the gap: the round reviewed the daemon against a bad client and never the cl
 
 ### Windows leg (2026-09-05)
 CI run 33888050575 on windows-latest 3.10 to 3.13: green. The first push failed one test on 3.10 and 3.13, the repeat backfill test's gap floor (class 21's shape: `time.monotonic` ticks at 15.6 ms on Windows 3.10, and a loaded runner stalls the loop); replaced by a write-count bound in dc3d1d9, revert-verified against the backfill mutation (30 writes against a 25 cap).
-Firmware re-vendored the same day to all three downstream copies (comment-stripped identical before the copy, syntax clean after); `/plot/export` port scoping built in fc75005.
+`/plot/export` port scoping built in fc75005.
 
 ### Carried open
 - The checklist at the top of the 2026-08-31 entry.
@@ -613,7 +608,7 @@ Firmware re-vendored the same day to all three downstream copies (comment-stripp
 
 ## 2026-09-01 - Bench-feedback round (commit 9dd2290 and its fix-up)
 
-Trigger: ten items from a real bench day (`~/Syncthing/auto-charger/mcuscope-feedback-2026-09-01.md`) implemented in 9dd2290; adversarial review of that commit.
+Trigger: ten items from a real bench day implemented in 9dd2290; adversarial review of that commit.
 Legs: fix-diff (opus, read-only hunk review against the registry), test-quality (opus, 38 Python and 6 C mutations revert-verified in a worktree), measurement (sonnet, real `mcuscoped --sim` on a throwaway config through the installed CLI), plus the orchestrator's own class 20/37/40 rulings on the diff.
 Yield: 0 blocking, 1 HIGH (`--decode` primed its definitions from the window's *end*, so a same-width mid-window `!pd` redefinition renamed every earlier sample silently), 11 MED, 10 LOW from the fix-diff leg; 8 test-quality findings (2 tautologies that survived the whole suite: "only busy is retried", the parse-time clock callback); 1 measurement anomaly (`--from` after `--to` silently empty).
 Repeat-class instances: class 40 (write-health attributes written from the `to_thread` worker as four separate stores, read on the loop), class 17/new 44 (`--last-ms` re-evaluated per page), class 20 (unbounded `^!pd ` regex scan for decoder priming), class 21 (a new test computing `time.time() - 3600` twice across a second boundary).
@@ -676,12 +671,11 @@ Measurement claim corrected by A2: none further.
 Q1, least confident, re-checked where possible:
 - The web UI repaint (W-M2) and cursor-readout (W-M3) fixes are verified only through the DOM stub; the browser visual check is an open leg and owns final confirmation.
 - serve_pty's stall-drop was driven with an absent reader, not a slow one; the slow-reader case is reasoned, not measured.
-- RG-F15's ruling masks an out-of-width CAN id rather than refusing the frame; a buggy shim's frames now decode with a truncated id instead of landing as generic events. Deliberate (mirrors the dlc clamp), noted for the downstream re-vendor.
+- RG-F15's ruling masks an out-of-width CAN id rather than refusing the frame; a buggy shim's frames now decode with a truncated id instead of landing as generic events. Deliberate (mirrors the dlc clamp).
 - The class-19 fixture covers the plot grammar only; !m and !can mirrors are not yet fixture-driven.
 
 Q2, the gap not thought about:
 - No leg drove the web UI against a REAL pre-0.2.1 capture file with duplicate plot_points rows; the seed-duplicate fix is probe-verified against synthetic duplicates only.
-- monitor_mark's void-to-int change is silent for charger-test until re-vendored (done 2026-08-28); nothing in this repo can catch a downstream caller ignoring the new return.
 - The WS shed at flood rate is now unrun for the third consecutive round; it needs a deliberately stalled consumer, not more ingest rate.
 
 ### Carried open (unchanged owners)
@@ -689,7 +683,6 @@ Q2, the gap not thought about:
 - Browser web UI visual check, including the two webui manual-verify items (cursor pixel alignment, color-picker focus cleanup).
 - Bench board (STLINK-V3): real-UART path, drain_counted, /dev/serial/by-id enumeration.
 - WS shed at flood rate; /can/frames EXPLAIN plan comparison.
-- Downstream: charger-test re-vendor of firmware/monitor **done 2026-08-28** (charger-test 4b978ef, straight copy over pristine 99eab7c-era files, syntax-check clean; no shim changes needed, reflash pending).
 
 ### Evidence (docs/review/2026-08-28-whole-project/, one file per leg or batch)
 
@@ -1245,7 +1238,7 @@ Surfaces enumerated: 30 routes / 13 request models / 50 fields (3.4); 14 config 
 **Nine code defects, not documentation drift.** SPEC won each time:
 
 - the C monitor registered `!pd` bodies the host silently refuses (`ax:s2X`, `1ax:s2`, `ax:s2*bogus`, `ax:s2:`), so samples became generic events forever and `monitor_plot()` returned 0.
-  - The firmware was the loose side, tightened to the SPEC 2.5 grammar, with the same 23 bodies pinned on both sides. **`charger-test` vendors this file and needs re-vendoring.** (Done 2026-08-28.)
+  - The firmware was the loose side, tightened to the SPEC 2.5 grammar, with the same 23 bodies pinned on both sides.
 - the sim stayed silent on a seq with no verb where SPEC 2.1 and the firmware answer `ERR 1 badcmd`, and it accepted i2c addresses past 0x7F
 - `/assert` accepted 32 patterns where SPEC 3.4 bounds the total at 16
 - `/plot/export` silently truncated at 1000000 rows: a short CSV is byte-indistinguishable from a complete one, and the headers are gone before the cap bites; it now refuses up front with a 400
@@ -1560,7 +1553,7 @@ The end-to-end test floods a real subscriber's queue over a real WebSocket; reve
 
 **F1(e) (closed by ruling, no code).** The reference firmware's `mon_parse_dec_u32` has no length bound, so it accepts an RTR dlc of `08` that SPEC and the host reject.
 SPEC now says senders emit one digit and receivers may be tolerant, both conformant.
-A firmware change would have cost a downstream re-vendor (`charger-test` vendors `firmware/monitor/` by hand) to fix a token nothing sends.
+A firmware change would have made every user of `firmware/monitor/` copy it again to fix a token nothing sends.
 The tolerance is explicitly bounded to ASCII `0`-`9`, so it cannot be read as licence to accept another script's digits, which is class 22's whole subject.
 
 **Rejected, on measurement.** `before_ts` as the bound: on `plot_points` a ts bound lands on the joined `lines` table and bounds nothing against `idx_plot_name_line (name, line_id)`, giving a plan identical to no bound at all.
@@ -2344,7 +2337,7 @@ Exposure is small: `mcu can -f` passes `since_id` in its poll loop (cli.py:1092)
 ### Bench session: real STM32 over ST-Link (added after the first pass)
 
 Board: ST-Link VCP on COM5, `0483:3754`, serial `0033003F3235511738363730`.
-Firmware identifies as `monitor 1 charger-test` and predates the `mark` command.
+The firmware speaks monitor protocol 1 and predates the `mark` command.
 No CAN node on the bus.
 This closes the "no board speaking the monitor protocol" gap listed below.
 
@@ -2464,5 +2457,5 @@ The old behaviour was luck-dependent - a given load showed a partial chart, an e
   - That single visual check produced the one defect no probe in this leg had found, the argument for keeping a human in this tier. The settings dialog remains unverified.
 - ~~No board speaking the monitor protocol.~~ Closed by the bench session above.
 - **`/plot/series` was not measured** - the probe's parameters were rejected (422) and it was not retried.
-- **No plot or digital channels on the bench board.** `charger-test` emits no `!p`/`!pd`, so the real-hardware plot path is still unexercised; the plot numbers above are all sim or synthetic.
+- **No plot or digital channels on the bench board.** Its firmware emits no `!p`/`!pd`, so the real-hardware plot path is still unexercised; the plot numbers above are all sim or synthetic.
 - **`can stat` semantics are unpinned in SPEC 5** (see the CAN entry above). Not a defect found, but a spec gap this session surfaced.

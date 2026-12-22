@@ -119,7 +119,7 @@ CAN_BUS = (
     (0x321, 0.2, False, False, 1),   # 5 Hz, 1-byte payload
     (0x400, 2.0, False, True, 8),    # 0.5 Hz, remote request, dlc 8
 )
-# Bus 2's standing traffic, same tuple shape: relay-board-shaped 11-bit ids.
+# Bus 2's standing traffic, same tuple shape: 11-bit ids.
 CAN_BUS2 = (
     (0x610, 0.5, False, False, 4),   # 2 Hz, 4-byte payload
     (0x611, 1.0, False, False, 2),   # 1 Hz, 2-byte payload

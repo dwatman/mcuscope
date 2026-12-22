@@ -558,18 +558,18 @@ test("the chip names the board behind the port, and a new board repaints it", as
   // chip could not show. The trap is portsSig: without `target` in it the chip is only
   // rebuilt when something else moves, so the old board's name stays on screen indefinitely.
   status = baseStatus({ ports: [{ alias: "probe", device: "/dev/ttyACM0",
-    resolved_device: "/dev/ttyACM0", baud: 115200, connected: true, target: "charger-test" }] });
+    resolved_device: "/dev/ttyACM0", baud: 115200, connected: true, target: "board-a" }] });
   await refreshStatus();
   let chip = env.byId("ports").children[0];
-  assert.ok(chip.textContent.includes("charger-test"), `chip reads ${chip.textContent}`);
-  assert.ok(chip.dataset.tip.includes("monitor reports: charger-test"));
+  assert.ok(chip.textContent.includes("board-a"), `chip reads ${chip.textContent}`);
+  assert.ok(chip.dataset.tip.includes("monitor reports: board-a"));
 
-  status.ports[0].target = "relay-control";   // the probe was moved; nothing else changed
+  status.ports[0].target = "board-b";   // the probe was moved; nothing else changed
   await refreshStatus();
   chip = env.byId("ports").children[0];
-  assert.ok(chip.textContent.includes("relay-control"),
+  assert.ok(chip.textContent.includes("board-b"),
     "a target-only change must repaint the chip, or it names the wrong board for good");
-  assert.ok(!chip.textContent.includes("charger-test"));
+  assert.ok(!chip.textContent.includes("board-a"));
 
   status.ports[0].target = null;              // a port that has not answered OK monitor
   await refreshStatus();

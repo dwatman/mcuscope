@@ -105,7 +105,7 @@ Recommendation: 1. One bound at the source covers every consumer, the overflow s
    - This costs a few dozen bytes of flash.
 3. **Keep the mask** and correct SPEC to say so. This is a silent alteration, which the no-silent-data rule forbids.
 
-Recommendation: 1. SPEC is the contract, the code changed without it (0b5eed9), nothing is lost, and it costs no flash. The vendored monitors (charger-test, charger_control, relay_control) need a re-vendor either way.
+Recommendation: 1. SPEC is the contract, the code changed without it (0b5eed9), nothing is lost, and it costs no flash.
 
 ### OP-4 (FUZZ-3): should the plot registry and the overflow notice link only when used?
 
@@ -116,7 +116,7 @@ Recommendation: 1. SPEC is the contract, the code changed without it (0b5eed9), 
 2. **Overflow half only** (`src_ovfhook`): 312 B and 16 B saved on core, 80 B and 12 B added on plot builds.
 3. **Leave as is.**
 
-Recommendation: 1, if command-only boards are a real target (charger_control and relay_control look like ones). Otherwise 3.
+Recommendation: 1, if command-only boards are a real target. Otherwise 3.
 
 ### OP-5 (FUZZ-5): what happens to received bytes above 0x7F?
 

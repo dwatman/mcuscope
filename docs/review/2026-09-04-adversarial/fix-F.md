@@ -45,7 +45,7 @@ Test: `test_ai_guide_names_every_flag`, which now sees the root group.
 
 ### R7 - `monitor_mark`'s whitespace-only refusal (MEDIUM)
 
-Identical clause in `firmware/monitor/monitor.h` and its mirror in `docs/SPEC.md` 5: "text that emits nothing: NULL, empty, or only spaces and tabs, and (on a port with no tick_ms) text whose first word is itself an `@<digits>` tick sigil". Text only; three downstream projects vendor the header.
+Identical clause in `firmware/monitor/monitor.h` and its mirror in `docs/SPEC.md` 5: "text that emits nothing: NULL, empty, or only spaces and tabs, and (on a port with no tick_ms) text whose first word is itself an `@<digits>` tick sigil". Text only.
 
 ### R8 - `/plot/export` window freeze (MEDIUM-LOW)
 
