@@ -44,6 +44,7 @@ export function saveRange(range) {
 // is replaced. Null names none and drops a stored session too, so the dialog preselects the
 // open run.
 let preferred = null;
+export function preferredSession() { return preferred; }
 export function preferSession(id) {
   if (id !== null) { preferred = String(id); return; }
   preferred = null;

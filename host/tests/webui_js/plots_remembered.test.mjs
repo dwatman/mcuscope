@@ -84,4 +84,8 @@ test("what another tab stored since is kept by the next write", () => {
   env.store.set("mcuscope.hidden", JSON.stringify({ charts: ["other|adhoc|x"], lanes: [] }));
   saveShown("charts", [["mine|adhoc|y", false]]);
   assert.deepEqual(stored("mcuscope.hidden").charts, ["other|adhoc|x", "mine|adhoc|y"]);
+  env.store.set("mcuscope.plotWindows", JSON.stringify({ group: 30, own: { "other|adhoc": 5 } }));
+  ingest("!p 1000 a=1", "p9");
+  charts.get("p9|adhoc").el.querySelectorAll("button").find((b) => b.dataset.secs === "300").emit("click", {});
+  assert.deepEqual(stored("mcuscope.plotWindows").own, { "other|adhoc": 5, "p9|adhoc": 300 });
 });

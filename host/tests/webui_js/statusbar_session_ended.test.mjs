@@ -105,13 +105,33 @@ test("a run started by another client ends the offer, dismissed or not", async (
   }
 });
 
-test("dismissing or downloading from the keyboard leaves the focus on the session button", async () => {
-  for (const id of ["sessionDoneDismiss", "sessionDoneGet"]) {
+test("an Export of another choice, and a late poll naming an older run, are left alone", async () => {
+  await endRun();
+  status = { ...status, session: { id: 2, name: "older", auto: false } };
+  await refreshStatus();
+  assert.equal(strip.hidden, false);
+  assert.equal(loadRange().session, "3");
+  saveRange({ mode: "session", session: "2", fromTs: null, toTs: null });
+  status = { ...status, session: { id: 6, name: "cli-run", auto: false } };
+  await refreshStatus();
+  assert.equal(strip.hidden, true);
+  assert.equal(loadRange().session, "2");
+});
+
+test("the focus never falls to the page, nor onto a button, when the strip hides under it", async () => {
+  await endRun();
+  env.byId("sessionDoneDismiss").focus();
+  env.byId("sessionDoneDismiss").emit("click", {});
+  assert.equal(document.activeElement, env.byId("brand"));
+
+  // A browser drops the focus of a button that is disabled while the bundle is fetched.
+  for (const [code, lands] of [[500, "sessionDoneGet"], [200, "brand"]]) {
     await endRun();
-    env.byId(id).focus();
-    env.byId(id).emit("click", {});
+    bundle = code;
+    env.byId("sessionDoneGet").focus();
+    env.byId("sessionDoneGet").emit("click", {});
+    document.body.focus();
     await settle();
-    assert.equal(strip.hidden, true);
-    assert.equal(document.activeElement, env.byId("sessionBtn"));
+    assert.equal(document.activeElement, env.byId(lands), String(code));
   }
 });

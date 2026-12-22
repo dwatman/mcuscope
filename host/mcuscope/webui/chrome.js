@@ -94,10 +94,12 @@ export function openColorPicker(value, onInput, onChange) {
 // "lanes"; the key names the port and stream as well as the channel, so a name hidden on one
 // board stays shown on another. Capped, since a solo hides a whole device-named set at a click.
 const HIDDEN_MAX = 1000;
+let storeRefuses = false;   // a write failed: what is stored is older than what this page holds
 let hidden = parseHidden(null);
 // Read again before each write too: another tab may have stored its own since, and a write of
 // what this one loaded would undo it.
 function readHidden() {
+  if (storeRefuses) return;
   try {
     const raw = localStorage.getItem(HIDDEN_KEY);
     if (raw !== null) hidden = parseHidden(raw);
@@ -115,7 +117,7 @@ export function saveShown(kind, entries) {
   for (const key of set) { if (set.size <= HIDDEN_MAX) break; set.delete(key); }
   try {
     localStorage.setItem(HIDDEN_KEY, JSON.stringify({ charts: [...hidden.charts], lanes: [...hidden.lanes] }));
-  } catch { /* private mode */ }
+  } catch { storeRefuses = true; }
 }
 
 // Every selector built so far -> {onSelect, secs, chip}. A shift-click drives them all,
@@ -129,6 +131,7 @@ const parseStoredWindows = (raw) =>
   parseWindows(raw, PLOT_WINDOWS.map(([secs]) => secs), PLOT_WINDOW_DEFAULT);
 let windows = parseStoredWindows(null);
 function readWindows() {   // before each write too, as readHidden
+  if (storeRefuses) return;
   try {
     const raw = localStorage.getItem(WINDOWS_KEY);
     if (raw !== null) windows = parseStoredWindows(raw);
@@ -144,7 +147,7 @@ function saveWindow(key, secs, all) {
   else if (key === null) return;
   else if (secs === windows.group) delete windows.own[key];
   else windows.own[key] = secs;
-  try { localStorage.setItem(WINDOWS_KEY, JSON.stringify(windows)); } catch { /* private mode */ }
+  try { localStorage.setItem(WINDOWS_KEY, JSON.stringify(windows)); } catch { storeRefuses = true; }
 }
 
 // The shared drag zoom's chip text, or null while there is none. A selector whose surface is

@@ -6,7 +6,7 @@ import { saveAttachedPortToConfig } from "./settings.js";
 import { scheduleResizeRedraw } from "./plots.js";
 import { enterSubmits } from "./chrome.js";
 import { noteDaemonNow } from "./can.js";
-import { preferSession } from "./exportrange.js";
+import { preferSession, preferredSession } from "./exportrange.js";
 
 // ---- status / setup bar ------------------------------------------------------------
 
@@ -214,12 +214,10 @@ async function toggleSession() {
 // The run just ended, offered as a download on its own line until dismissed, saved, followed by
 // another run or left behind by a capture reset. Export is pointed at it too: the session the
 // daemon opens next is automatic, and exporting that saves the lines after the run.
-let ended = null;     // {id, gen: the captureGen it belongs to}
-let endedId = null;   // the run Export was pointed at, which outlives a dismissed offer
+let ended = null;   // {id, gen: the captureGen it belongs to}
 
 function offerEnded(session) {
   preferSession(session.id);
-  endedId = session.id;
   ended = { id: session.id, gen: state.captureGen };
   const text = $("sessionDoneText"), name = userText(session.name);
   text.textContent = `${name} ended`;
@@ -247,17 +245,22 @@ function setEndedHidden(hidden) {
   if (strip.hidden === hidden) return;
   const at = document.activeElement;
   strip.hidden = hidden;
-  // Hiding the focused button drops the focus to the page, where the next Space pauses all.
-  if (hidden && (at === $("sessionDoneGet") || at === $("sessionDoneDismiss"))) $("sessionBtn").focus();
+  if (hidden && (at === $("sessionDoneGet") || at === $("sessionDoneDismiss"))) parkFocus();
   scheduleResizeRedraw();   // the workspace row changed height
 }
 
-// Another run is recording, started here or by any other client: the offer is over, and Export
-// goes back to the open run.
-function dropEnded() {
-  endedId = null;
-  setEndedHidden(true);
-  preferSession(null);
+// Where the focus goes when the strip hides from under it. Left to the page, the next Space
+// would pause all; on a button, the same key press repeating would press that one, and the
+// session button ends a run.
+function parkFocus() { $("brand").focus(); }
+
+// Another run is recording, started by any client: the offer is over, and Export goes back to
+// the open run unless the user has exported another choice since. Ids only climb within a
+// capture, so a poll answered late, naming an older run, is not one.
+function endedOvertaken(run) {
+  if (ended && run.id > ended.id) setEndedHidden(true);
+  const pointed = preferredSession();
+  if (pointed !== null && run.id > Number(pointed)) preferSession(null);
 }
 
 async function downloadEnded() {
@@ -274,7 +277,7 @@ async function downloadEnded() {
   } finally {
     btn.disabled = false;
     if (focused && document.activeElement === document.body) {
-      (ended ? btn : $("sessionBtn")).focus();
+      if (ended === run) btn.focus(); else parkFocus();
     }
   }
 }
@@ -303,7 +306,8 @@ async function startSession() {
   try {
     await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
-    dropEnded();
+    setEndedHidden(true);
+    preferSession(null);   // Export preselects the open run: this one
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
     refreshStatus(true);   // after an action: not a poll that predates it
   } catch (e) {
@@ -603,7 +607,7 @@ async function pollStatus() {
   try {
     renderDaemon(s);
     if (ended && ended.gen !== state.captureGen) setEndedHidden(true);   // its id names another run now
-    if (endedId !== null && activeSession && activeSession.id !== endedId) dropEnded();
+    if (activeSession) endedOvertaken(activeSession);
     renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false);
     renderPortRates(s.ports || []);
     // Null-prototyped, not plain: an alias is wire data, and `constructor` / `toString` are
