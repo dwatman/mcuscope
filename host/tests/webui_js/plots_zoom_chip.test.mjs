@@ -37,6 +37,8 @@ function fresh() {
   plotIngest({ id: ++nextId, ts: 1000, port: "p1", chan: "event", raw: "!pd 1 s:u1:=0=LO,1=HI" });
   plotIngest({ id: ++nextId, ts: 1000, port: "p2", chan: "event", raw: "!pd 0 v:u2" });
   feed(40);
+  // Every head on 30 s, whatever a chart of the same key was last given (the pick is remembered).
+  charts.get("p1|s0").winEl.children[1].emit("click", { shiftKey: true });
 }
 
 // uPlot's selection over pixels 20..30 of a 0..100 px axis mapping onto the fed host times.

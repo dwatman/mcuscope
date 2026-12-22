@@ -10,7 +10,7 @@ import { connectWs, setAuthFailed } from "./api.js";
 import { canRows, canVisible, renderCan, initCan, setPaneFilter } from "./can.js";
 import { initCmdBar } from "./cmdbar.js";
 import { initPlots, resizePlots, scheduleResizeRedraw, applyHoverCursor } from "./plots.js";
-import { filterPaneTo, initTerminal } from "./terminal.js";
+import { filterPaneTo, focusFilter, initTerminal } from "./terminal.js";
 import { initExportDialog } from "./exportdlg.js";
 import {
   CAN_CAP_DEFAULT, LAYOUT_KEY, SIDE_W_DEFAULT, clampSideW, nudgeCanCap, nudgeSideW, parseLayout, sideWidthFor,
@@ -41,11 +41,14 @@ function setView(v) {
   if ((v === "can" || v === "both") && canRows.size) renderCan();
 }
 document.querySelectorAll("#sideSeg button").forEach((b) =>
-  b.addEventListener("click", () => setView(b.dataset.view)));
-setRadios($("sideSeg"), (x) => x.dataset.view === sidebar.getAttribute("data-view"));
+  b.addEventListener("click", () => {
+    setView(b.dataset.view);
+    layout.view = b.dataset.view;
+    saveLayout();
+  }));
 rovingRadios($("sideSeg"));
 
-// The sidebar's width, expand, hide and CAN cap are remembered per browser, like the pane
+// The sidebar's view, width, expand, hide and CAN cap are remembered per browser, like the pane
 // layout; layout.js validates what comes back, since localStorage is hand-editable and may
 // have been written in a wider window.
 const layout = (() => {
@@ -66,6 +69,8 @@ function applySideWidth() {
   r.setAttribute("aria-valuemax", String(Math.max(now, clampSideW(Infinity, ws.clientWidth))));
   $("popoutBtn").textContent = layout.expanded ? "↔ restore" : "↔ expand";
 }
+sidebar.setAttribute("data-view", layout.view);
+setRadios($("sideSeg"), (x) => x.dataset.view === layout.view);
 if (layout.hidden) ws.classList.add("collapsed");
 applySideWidth();
 // A narrowed window re-clamps the sidebar (and re-derives the expanded share).
@@ -203,6 +208,24 @@ canPlotDivider.addEventListener("dblclick", () => {
   applyCanCap();
   saveLayout();
   scheduleResizeRedraw();
+});
+
+// ---- keyboard shortcuts (SPEC 9.1) --------------------------------------------------
+//
+// Three keys, none of them taken from a field being typed in or from an open dialog. Space acts
+// only with nothing focused: on a focused button it is that button's own key, and in a
+// scrollback it pages.
+document.addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if ([...document.querySelectorAll("dialog")].some((d) => d.hasAttribute("open"))) return;
+  const at = document.activeElement;
+  if (at && (["INPUT", "TEXTAREA", "SELECT"].includes(at.tagName) || at.isContentEditable)) return;
+  if (e.key === "/") focusFilter();
+  else if (e.key === ":") $("cmdInput").focus();
+  else if (e.key === " " && !e.shiftKey && (!at || at === document.body)) {
+    if (!e.repeat) $("pauseAllBtn").click();
+  } else return;
+  e.preventDefault();
 });
 
 // ---- boot --------------------------------------------------------------------------

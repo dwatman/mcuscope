@@ -1,8 +1,8 @@
 import { $, root, state, hooks, nearestX, lineTick, tickAnchors, sidebar, isDecimalToken, portColor,
          splitTokens, PLOT_CAP, PLOT_SLACK } from "./state.js";
 import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg.js";
-import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, groupWindow, onZoomControls,
-         openColorPicker, paintWindowGroups, rgbToHex, saveColor, showZoom,
+import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, onZoomControls,
+         openColorPicker, paintWindowGroups, panelWindow, rgbToHex, saveColor, saveShown, showZoom,
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
@@ -485,7 +485,7 @@ function ensureChart(key, port, sid) {
   chart = {
     key, port, sid, xsHost: [], xsTick: [], ids: [], lastHost: null, lastTick: null, prevTick: null,
     names: [], ys: new Map(), unit: new Map(), show: new Map(), isInt: new Map(),
-    window: groupWindow(), paused: false, frozen: null, frozenMaxId: null,
+    window: panelWindow(key), paused: false, frozen: null, frozenMaxId: null,
     collapsed: false, uplot: null, dirty: false, theme: null,
   };
   buildChartDom(chart);
@@ -681,12 +681,17 @@ function breakChart(chart) {
 
 function breakCharts() { for (const chart of charts.values()) breakChart(chart); }
 
+const hiddenKey = (chart, name) => chart.key + "|" + name;
+function rememberShown(chart) {
+  saveShown("charts", chart.names.map((n) => [hiddenKey(chart, n), chart.show.get(n)]));
+}
+
 function addChannel(chart, name, unit, isInt) {
   const backfill = new Array(chart.xsHost.length - 1).fill(null);
   chart.ys.set(name, backfill);
   chart.names.push(name);
   chart.unit.set(name, unit || null);
-  chart.show.set(name, true);
+  chart.show.set(name, !isHidden("charts", hiddenKey(chart, name)));
   chart.isInt.set(name, isInt);
   plotChannelMeta.set(chart.key + "|" + name, chart);   // for the total-channel count
 }
@@ -736,7 +741,7 @@ function buildChartDom(chart) {
 
   // applies even while paused (redraw honours the freeze slice)
   const win = buildWindowButtons(chart.window, (secs) => { chart.window = secs; chart.dirty = true; },
-                                 () => chart.paused);   // chartZoom: only a paused chart draws it
+                                 () => chart.paused, chart.key);   // chartZoom: only a paused chart draws it
   chart.winEl = win;
   const pause = document.createElement("button");
   pause.className = "iconbtn"; pause.textContent = "pause";
@@ -819,6 +824,7 @@ function renderChans(chart) {
       // Alt-click (Shift+Enter from makeSpanButton) solos instead of toggling.
       if (e && (e.altKey || e.shiftKey)) {
         chart.show = soloShow(chart.names, chart.show, name);
+        rememberShown(chart);
         chart.dirty = true;
         renderChans(chart);   // every row's state moved, not just this one
         buildUplot(chart);    // the shown count crossed the single-trace y-axis boundary
@@ -826,6 +832,7 @@ function renderChans(chart) {
       }
       const on = !chart.show.get(name);
       chart.show.set(name, on);
+      rememberShown(chart);
       lab.classList.toggle("off", !on);
       txt.setAttribute("aria-pressed", on ? "true" : "false");
       syncExportBtn(chart);   // above the uplot guard: a collapsed chart still has a button

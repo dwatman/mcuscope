@@ -1,11 +1,12 @@
 import { $, api, intField, state, MAX_BAUD, fillEolOptions, DEFAULT_EOL, STATUS_TIMEOUT_MS,
-         userText, offlineText } from "./state.js";
+         userText, offlineText, downloadPath } from "./state.js";
 import { setKnownPorts } from "./terminal.js";
 import { syncCmdEol, syncCmdMode, setCmdOffline } from "./cmdbar.js";
 import { saveAttachedPortToConfig } from "./settings.js";
 import { scheduleResizeRedraw } from "./plots.js";
 import { enterSubmits } from "./chrome.js";
 import { noteDaemonNow } from "./can.js";
+import { preferSession } from "./exportrange.js";
 
 // ---- status / setup bar ------------------------------------------------------------
 
@@ -201,12 +202,64 @@ async function toggleSession() {
   if (!activeSession) { openSessionDialog(); return; }
   const g = failGen;
   try {
-    await api("POST", "/sessions/stop", {});
+    const body = await api("POST", "/sessions/stop", {});
     clearFailureSince(g);
+    if (body && body.session) offerEnded(body.session);
   } catch (e) {
     flashDaemonError("session: " + e.message);
   }
   refreshStatus(true);   // after an action: not a poll that predates it
+}
+
+// The run just ended, offered as a download on its own line until dismissed, saved, followed by
+// another run or left behind by a capture reset. Export is pointed at it too: the session the
+// daemon opens next is automatic, and exporting that saves the lines after the run.
+let ended = null;   // {id, gen: the captureGen it belongs to}
+
+function offerEnded(session) {
+  preferSession(String(session.id));
+  ended = { id: session.id, gen: state.captureGen };
+  const text = $("sessionDoneText"), name = userText(session.name);
+  text.textContent = `${name} ended`;
+  text.title = name;
+  setEndedHidden(false);
+  countEnded(ended, `${name} ended`);
+}
+
+// The stop's answer carries no line count, so it is read off the list: the run and whatever has
+// opened since. A failure leaves the offer without one.
+async function countEnded(run, text) {
+  try {
+    const body = await api("GET", "/sessions?limit=5", undefined, AbortSignal.timeout(STATUS_TIMEOUT_MS),
+                           { background: true });
+    const row = (body.sessions || []).find((s) => s.id === run.id);
+    if (row && ended === run) {
+      $("sessionDoneText").textContent = `${text}, ${row.lines} line${row.lines === 1 ? "" : "s"}`;
+    }
+  } catch { /* the count is a nicety */ }
+}
+
+function setEndedHidden(hidden) {
+  const strip = $("sessionDone");
+  if (hidden) ended = null;
+  if (strip.hidden === hidden) return;
+  strip.hidden = hidden;
+  scheduleResizeRedraw();   // the workspace row changed height
+}
+
+async function downloadEnded() {
+  const btn = $("sessionDoneGet"), run = ended;
+  if (!run || btn.disabled) return;
+  btn.disabled = true;
+  const g = failGen;
+  try {
+    const err = await downloadPath(`/sessions/${run.id}/bundle`, "bundle.zip", "bundle export");
+    if (err) { flashDaemonError(err); return; }
+    clearFailureSince(g);
+    if (ended === run) setEndedHidden(true);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 const sesDlg = $("sessionDlg");
@@ -233,6 +286,8 @@ async function startSession() {
   try {
     await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
+    setEndedHidden(true);
+    preferSession(null);   // Export preselects the open run: this one
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
     refreshStatus(true);   // after an action: not a poll that predates it
   } catch (e) {
@@ -531,6 +586,7 @@ async function pollStatus() {
   // this runs every 5 s, so a deterministic fault would otherwise fill the console.
   try {
     renderDaemon(s);
+    if (ended && ended.gen !== state.captureGen) setEndedHidden(true);   // its id names another run now
     renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false);
     renderPortRates(s.ports || []);
     // Null-prototyped, not plain: an alias is wire data, and `constructor` / `toString` are
@@ -761,6 +817,8 @@ $("aliasInput").addEventListener("input", () => { aliasTyped = $("aliasInput").v
 $("baudSel").addEventListener("change", syncBaudCustom);
 dlg.addEventListener("cancel", (e) => { e.preventDefault(); closeAttach(); });
 enterSubmits(dlg, () => $("dlgAttach"));
+$("sessionDoneGet").addEventListener("click", downloadEnded);
+$("sessionDoneDismiss").addEventListener("click", () => setEndedHidden(true));
 $("sesStart").addEventListener("click", startSession);
 $("sesCancel").addEventListener("click", () => closeDlg(sesDlg));
 $("sesClose").addEventListener("click", () => closeDlg(sesDlg));

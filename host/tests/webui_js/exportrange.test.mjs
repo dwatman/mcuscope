@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { installDom, webuiUrl } from "./dom_stub.mjs";
 
 const env = installDom();
-const { defaultRange, validate, loadRange, saveRange, reset, inverted, params, MODES, SHOWN_EDGE_S } =
+const { defaultRange, validate, loadRange, saveRange, reset, inverted, params, preferSession, MODES, SHOWN_EDGE_S } =
   await import(webuiUrl("exportrange.js"));
 
 const KEY = "mcuscope.exportRange";
@@ -159,4 +159,14 @@ test("validate round-trips through storage twice without drifting", () => {
   assert.deepEqual(loadRange(), once, "a second save must not renumber or re-type anything");
   assert.equal(validate(r).session, "12", "a numeric session id is kept as its string ref");
   env.localStorage.clear();
+});
+
+test("preferSession points the remembered range at a run, and null back at the open one", () => {
+  saveRange({ mode: "clock", session: "2", fromTs: 10, toTs: 20 });
+  preferSession("9");
+  assert.deepEqual(loadRange(), { mode: "session", session: "9", fromTs: 10, toTs: 20 });
+  saveRange({ mode: "clock", session: "9", fromTs: 10, toTs: 20 });
+  preferSession(null);
+  assert.deepEqual(loadRange(), { mode: "clock", session: null, fromTs: 10, toTs: 20 },
+    "a run starting must not drop a clock range");
 });

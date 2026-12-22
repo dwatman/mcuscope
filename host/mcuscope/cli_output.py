@@ -30,7 +30,7 @@ from . import protocol as p
 
 # fmt_line is re-exported for cli.py; the daemon imports it from render directly.
 from .render import fmt_line as fmt_line
-from .render import fmt_ts
+from .render import fmt_ts, one_line
 
 if TYPE_CHECKING:
     from .cli_client import Settings
@@ -762,6 +762,25 @@ def fmt_frame(fr: dict[str, Any]) -> str:
     return (
         f"{fmt_ts(fr['ts'])}  {tag}id={fr['can_id']:X} {flags} "
         f"dlc={fr['dlc']} data={fr['data_hex'] or '-'}"
+    )
+
+
+def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
+    """One /can/ids row (SPEC 3.4) as `mcu can ids` prints it; ids and buses as fmt_frame."""
+    port = f"[{one_line(row['port']) or '-'}] " if show_port else ""
+    tag = f"bus={row['bus']} " if row["bus"] != 1 else ""
+    period = row["period_ms"]
+    if period is None:
+        every = "-"
+    elif period < 1000:
+        every = f"{period:g}ms"
+    else:
+        every = f"{period / 1000:.1f}s"
+    data = "remote" if row["rtr"] else row["data_hex"] or "-"
+    return (
+        f"{port}{tag}id={row['can_id']:X} {'x' if row['ext'] else '-'} n={row['count']} "
+        f"period={every} last={fmt_ts(row['last_ts'])} age={fmt_age(now - row['last_ts'])} "
+        f"dlc={row['dlc']} data={data}"
     )
 
 

@@ -207,6 +207,7 @@ mcu can stat                      # -> rx=614 tx=1 err=0 state=active
 mcu can dump -n 20                # the 20 newest received frames
 mcu can dump --id 100 -f          # follow one id live
 mcu can dump --csv --last-ms 60000 -o can.csv
+mcu can ids                       # every id seen: frames, period, last seen
 mcu can filter 100 700            # software receive filter: id 0x100, mask 0x700
 mcu can filter all
 ```

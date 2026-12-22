@@ -11,6 +11,12 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
+- `mcu can ids` lists every CAN id seen with its frame count, typical period, last-seen time and newest data, over the whole capture or a window; `GET /can/ids` is the endpoint behind it.
+- Web UI: the CAN table is filled from the last 5 minutes of the capture when the page loads, so an id sent every 40 s is there at once.
+- Web UI: hidden channels and lanes, each chart's time window, the sidebar view and the command bar's port survive a reload.
+- Web UI: ending a named session offers its bundle for download, and the export dialog preselects that session instead of the automatic one that follows it.
+- Web UI: the export dialog says which of the pane's filters apply.
+- Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
 ### Fixed
 
@@ -23,6 +29,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: the digital lanes' cursor jumped to the nearest transition at any distance, so the readouts could show a state the board was not in at the time pointed at; it now stays at that time.
 - Web UI: hovering a terminal line from before a chart's data put the chart's cursor on the first sample with that sample's time; it now draws none.
 - Web UI: a disconnected port's hover card was hidden behind the toolbar; it shows, and the chip itself carries a short reason (`no device`, `open failed`).
+- Web UI: clicking a CAN id gave an empty pane when the pane showed another port or had events off; the click now sets both, and `unfilter` puts them back.
 
 ### Changed
 

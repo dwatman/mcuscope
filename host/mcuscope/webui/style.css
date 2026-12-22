@@ -58,9 +58,13 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 .daemon.flash-err { border-color: var(--crit); color: var(--crit); }
 /* the last failed action's reason, on its own line under the bar until dismissed (statusbar.js) */
 .action-err { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--crit) 45%, var(--border)); border-radius: var(--r); background: color-mix(in srgb, var(--crit) 10%, transparent); color: var(--crit); font-family: var(--font-mono); font-size: 11.5px; }
+/* a run ended in the status bar and its download, in the same place (statusbar.js) */
+.action-done { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r); background: var(--accent-soft); color: var(--text); font-family: var(--font-mono); font-size: 11.5px; }
+.action-done #sessionDoneText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-done .iconbtn { flex: none; }
 .action-err #actionErrText { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.action-err .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
-.action-err .x:hover { color: var(--text); }
+.action-err .x, .action-done .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
+.action-err .x:hover, .action-done .x:hover { color: var(--text); }
 /* stream (WebSocket) health: shown while the capture stream is down/reconnecting, so the "live"
    pills can not keep reading green when no data is actually flowing */
 .stream-warn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: 100px; color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); font-family: var(--font-mono); font-size: 11px; }
@@ -420,7 +424,7 @@ dialog::backdrop { background: rgba(4,8,12,.55); backdrop-filter: blur(2px); }
 .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
 .field label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
 .field select, .field input, .field textarea { font-family: var(--font-mono); font-size: 12.5px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px 10px; width: 100%; }
-.field .hint { font-size: 10.5px; color: var(--text-faint); }
+.field .hint, #expNote { font-size: 10.5px; color: var(--text-faint); }
 .field textarea { resize: vertical; }
 .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .inline-err { color: var(--crit); font-size: 11.5px; min-height: 1em; }

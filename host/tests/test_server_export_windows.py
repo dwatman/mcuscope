@@ -273,7 +273,7 @@ def test_a_session_that_holds_no_lines_still_answers_empty(client) -> None:
 # -- non-finite and out-of-range time bounds ----------------------------------------------
 
 
-TIME_BOUND_ROUTES = ["/lines", "/lines/export", "/can/frames", "/plot/export"]
+TIME_BOUND_ROUTES = ["/lines", "/lines/export", "/can/frames", "/can/ids", "/plot/export"]
 
 
 @pytest.mark.parametrize("field", ["since_ts", "until_ts"])

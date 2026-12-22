@@ -850,6 +850,12 @@ Returns `{"frames": [{"line_id":, "ts":, "port":, "tick_ms":, "bus":, "can_id":,
 `format=csv` streams the same selection as CSV instead: header `id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data`, ascending by line id, every matching frame (`limit` is ignored, as an export has no cap - see `/lines/export`).
 `id` is the line id, `can_id` is decimal and `ext`/`rtr` are 0/1, so the CSV carries the JSON row's values unchanged; there is no `port` column, and `port=` is how one board is selected.
 
+`GET /can/ids?port=&bus=&last_ms=&since_ts=&until_ts=&since_id=&id_to=&session=&limit=1000` : one row per CAN id in the window.
+Returns `{"ids": [{"port":, "bus":, "can_id":, "ext":, "count":, "period_ms":, "last_id":, "last_ts":, "rtr":, "dlc":, "data_hex":}, ...], "truncated": bool}`, the most recently seen first; two rows differ in port, bus, id or standard/extended.
+`count` is the frames of that id in the window; `last_id`, `last_ts`, `rtr`, `dlc` and `data_hex` are its newest frame's, with `last_id` that frame's line id.
+`period_ms` is the median gap between the ticks of its newest 21 frames, so one missed frame or one long silence does not move it; a backwards tick is skipped, and it is null without two usable ticks.
+`limit` is clamped to 0..1000, and `truncated` is true when more ids exist.
+
 `GET /lines/export?format=text|jsonl|csv` plus every `/lines` filter (`port`, `chan`, `match`, `since_id`, `since_ts`, `until_ts`, `last_ms`, `session`, `id_to`) : the capture as a downloadable stream.
 Every matching row, ascending by id, streamed a page at a time; no `limit` and no row cap.
 `text` is the rendering `mcu log export` writes (`<hh:mm:ss.mmm> <chan>| <raw>`, and `<hh:mm:ss.mmm> [<port>] <chan>| <raw>` when no `port=` is given and the attached ports and the ports with stored rows together number more than one (the daemon's own rows: `[-]`); each line boundary inside `raw` shown as `\xNN`/`\uNNNN`), `jsonl` is one `/lines` row object per line, `csv` has header `id,ts,port,dir,chan,seq,raw`.
@@ -864,7 +870,7 @@ The first page is read before the headers are sent, so a `match` that exceeds it
 `GET /plot/channels?port=&limit=1000` (9.2) lists at most `limit` channels, clamped to 0..1000.
 Past it the most recently sampled stay, still in name order, and `truncated` is true.
 
-`port=` on `/lines`, `/lines/export`, `/can/frames`, `/plot/channels`, `/plot/series`, `/plot/export`, a retrospective `/assert` and `/marker` must name an attached port or one that some stored row carries; anything else is a 400 `no such port: X`.
+`port=` on `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/channels`, `/plot/series`, `/plot/export`, a retrospective `/assert` and `/marker` must name an attached port or one that some stored row carries; anything else is a 400 `no such port: X`.
 A mistyped alias would otherwise scope the answer to nothing, which reads like a quiet board; a detached board's history stays addressable.
 An empty `port=` on these names the daemon's own port `""` (its sys and marker rows), not every port.
 A `port=` filter on a read also returns the daemon's own rows (port `""`); `/wait` and `/assert` judge only the named port's rows.
@@ -1006,13 +1012,13 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
     - No device traffic means only what the host wrote: `sys` rows, its own markers (`dir` `-`) and the commands it sent (`cmd`, including the connect-time `ping`); a firmware `!m` arrives on `dir` `rx` and does count, as does any response.
     A daemon started with no board attached is not a run, and a list full of those would bury the ones that are. Its lines stay; only the label goes.
 
-  `/lines`, `/lines/export`, `/can/frames`, `/plot/series` and `/plot/export` accept `session=<id|name>` (a name resolves to the newest match).
+  `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `session=<id|name>` (a name resolves to the newest match).
   A reference that resolves to no session is a 400 saying `no such session: X`, as it already is on `/assert`, `/purge` and the session exports.
   It never widens to the whole capture, and it is not an empty 200 either: "this run captured nothing" and "you typed the name wrong" must not be the same answer.
   A session that exists and holds no lines is still a 200 with nothing in it.
 
-`/lines`, `/lines/export`, `/can/frames`, `/plot/series` and `/plot/export` accept `since_id=<line id>`, an exclusive lower bound; it intersects every other bound given.
-`/lines`, `/can/frames`, `/plot/series` and `/plot/export` accept `id_to=<line id>`, an **inclusive** upper bound: only rows at or below that line id are returned.
+`/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `since_id=<line id>`, an exclusive lower bound; it intersects every other bound given.
+`/lines`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `id_to=<line id>`, an **inclusive** upper bound: only rows at or below that line id are returned.
 It exists so a client can fetch or export exactly what a paused surface shows, by recording the highest line id it had ingested at the moment of pause and passing it back.
 Note the deliberate asymmetry with `since_id`, which is an exclusive cursor ("everything after what I have"), where `id_to` is a freeze ("everything up to and including what I show").
 Every surface that can be paused records that bound and sends it: an export from a paused surface that runs to the live edge is a defect, not a variation.
@@ -1025,7 +1031,7 @@ A `last_ms` window also has a ceiling: rows stamped more than the 10 s window sl
 "The last N ms" therefore holds no rows captured before a backwards clock step larger than the slack, until the clock is again within the slack of their stamps; from then on those rows are inside it by timestamp.
 Intersecting a frozen id range with a now-anchored window otherwise returns almost nothing, and this also settles what `last_ms` combined with an *ended* session means, which previously returned an empty window rather than that session's tail.
 
-`/lines`, `/lines/export`, `/can/frames` and `/plot/export` accept `since_ts=` and `until_ts=<epoch seconds>`: `since_ts` is the exclusive lower time bound `/lines` has always had (`ts > since_ts`), `until_ts` the **inclusive** upper one (`ts <= until_ts`).
+`/lines`, `/lines/export`, `/can/frames`, `/can/ids` and `/plot/export` accept `since_ts=` and `until_ts=<epoch seconds>`: `since_ts` is the exclusive lower time bound `/lines` has always had (`ts > since_ts`), `until_ts` the **inclusive** upper one (`ts <= until_ts`).
 Every bound given is applied, so `until_ts` intersects `session=`, `id_to=` and `last_ms=` rather than replacing any of them.
 `until_ts` below `since_ts` is a 400 saying `until_ts is before since_ts`: an inverted window selects nothing, which is indistinguishable from an empty capture.
 No other crossing is refused: a bound past a session's `started_ts`/`ended_ts` or past a `last_ms` window is answered like any other window, since rows are scoped by id and those stamps are not row bounds.
@@ -1293,6 +1299,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 | `mcu purge (--session S \| --before-days N \| --id-from A --id-to B \| --all) [--dry-run] [-y]` | Delete captured lines deliberately; the prompt shows the count, `-y` skips it, and a prompt refused for a non-terminal stdin shows none (`--dry-run` does); `--id-from` above `--id-to` is a usage error; a real delete that finds nothing prints `nothing to delete`, with `--json` `deleted: 0` and `dry_run: false` |
 | `mcu can tx ID [DATA] [--ext] [--rtr N] [--bus N] [--retry-ms MS]` | Sugar for `cmd "can tx ..."`; `--bus 2` sends `can2 tx ...`, the default 1 sends the unmarked form |
 | `mcu can dump [--bus N] [-i/--id ID]... [--last-ms MS] [--from T] [--to T] [--session S] [-n N] [-f] [--csv] [-o FILE]` | Decoded CAN frames from capture; `-n` and every `-f` poll page down `id_to` past the endpoint's 1000-frame cap, and a poll moves the follow past the answer's `next_since_id` (3.4) even when it held no frame (a stderr note says when older frames exist beyond `-n`); `-n 0` with `-f` means no backfill, follow only; rows print `bus=N` only for a bus other than 1. `--id` is repeatable and selects any of the ids. `--csv` (implied by `-o`) streams every matching frame from `/can/frames?format=csv`: no `-n` limit, and it does not follow. `--to` with `-f` is a usage error: the follow is live and has no upper bound to honour; `-f` with `--session` follows inside the session. With `-o`, `--json` prints `{"file", "frames", "bytes"}`; `--csv` with `--json` and no `-o` is a usage error |
+| `mcu can ids [--bus N] [--last-ms MS] [--from T] [--to T] [--session S]` | One line per port, bus and id from `/can/ids` (3.4), sorted by them: `id=` (hex), `-` or `x` (extended), `n=` frames, `period=`, `last=` seen and its `age=`, `dlc=` and `data=` of the newest frame. `bus=N` prints only for a bus other than 1, and `[port]` only with more than one board. With no frame it prints `no CAN frames in this window`, exit `0`; a cut list says so on stderr. `--json` prints the endpoint's object |
 | `mcu can stat [--bus N]` / `mcu can filter [--bus N] ...` | Pass-through sugar, one bus per call (default 1) |
 | `mcu devices` | List serial devices the host can see, with VID/PID/serial |
 | `mcu plotjuggler [on\|off] [DEST] [--save]` (alias `mcu pj`) | Show or set the PlotJuggler UDP stream (3.7); `--save` also writes the config |
@@ -1312,7 +1319,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 `--from`/`--to` take `[YYYY-MM-DDT]HH:MM[:SS[.fff]]`, local time, today unless a date is given (an overnight window needs the date form); `--from` after `--to` is a usage error.
 `--from` maps to `since_ts` and `--to` to `until_ts`, both applied by the daemon (3.4); `--last-ms` is converted to one absolute `since_ts` before paging, counted back from the daemon's clock (`/status` `now`) or an ended `--session`'s newest line, so a walk that takes time does not slide its old edge; that anchor plus the 10 s window slack becomes its `until_ts` (the smaller of it and `--to`), the ceiling the daemon gives a `last_ms` window (3.4).
 `--last-ms` takes 0 to 10^15 (1 to 10^15 on `mcu assert`, whose daemon refuses an empty retrospective window); outside that range it is a usage error.
-The bounds are not alternatives: every one given is applied, so `--session`, `--last-ms`, `--from` and `--to` intersect rather than replace one another (9.2), on `mcu lines`, `mcu log export`, `mcu can dump` and `mcu plot export` alike.
+The bounds are not alternatives: every one given is applied, so `--session`, `--last-ms`, `--from` and `--to` intersect rather than replace one another (9.2), on `mcu lines`, `mcu log export`, `mcu can dump`, `mcu can ids` and `mcu plot export` alike.
 `--decode` renders `!ps` rows as `s<sid> name=value ...` from the stream's `!pd`: enum labels, bit lanes joined by `|` (`-` when none set), unit appended (`vbat=25.54V`); an ad-hoc `!p` row renders as `p:<names> name=value ...`.
 `!pd` rows themselves are dropped and a sample with no known definition is shown raw.
 Definitions are taken as of the window's first row, the newest per port and sid (looking back at most 20000 rows, as the daemon does, and past a `--session` start), and every `!pd` inside the window is applied as it is passed, including those a `--match`/`--chan` filtered out of the output, so a stream redefined mid-window decodes each part with its own definition.
@@ -1693,7 +1700,7 @@ It is purely another client of the REST/WS API and must not add any code paths t
 Technology constraints: static files in `host/mcuscope/webui/` mounted by FastAPI at `/ui` (redirect `/` to `/ui`).
 `index.html` is served with the daemon's version in `<meta name="mcuscope-version">` (its `__MCUSCOPE_VERSION__` placeholder) and an ETag of the stamped page, so a page restored from cache knows which build it is.
 **No build step, no npm, no CDN or network fetches** (must work offline): one `index.html`, one `style.css`, and vanilla-JS ES modules split by panel.
-The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and chart titles remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
+The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
 No framework.
 Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
 The original "roughly 1200 lines total" guidance has been overtaken by the digital/enum panel and the plot work; treat the no-build-step, no-network rule as the hard constraint and the size as advisory.
@@ -1705,7 +1712,13 @@ Layout is a terminal column beside a resizable right sidebar holding the CAN tab
 Sidebar chrome: a CAN / Plots / Both switch, hide (with a reopen tab), an expand toggle that widens the sidebar for chart work, and draggable dividers that double-click back to their defaults.
 The sidebar divider is also a focusable separator: Left and Right resize it by 20 px (100 with Shift), clamped and remembered like a drag.
 Below 860 px the sidebar stacks under the terminal and is always shown; a saved hide applies again in a wider window.
-The sidebar width, the expand and hide state, and the CAN cap persist per browser (localStorage), validated on read: a width saved in a wider window is clamped to leave the terminal its column, expand is a share of the current window, and the CAN cap is a percent of the sidebar body.
+The sidebar view (CAN / Plots / Both), its width, the expand and hide state, and the CAN cap persist per browser (localStorage), validated on read: a width saved in a wider window is clamped to leave the terminal its column, expand is a share of the current window, and the CAN cap is a percent of the sidebar body.
+
+Three keys work from anywhere but a text box, a select or an open dialog, and never with Ctrl, Alt or Meta; the tooltip of what each reaches names it:
+
+- `/` puts the caret in a pane's regex box: the pane holding the focus, else the last one.
+- `:` puts it in the command box.
+- Space presses pause-all, only while nothing has the focus: on a focused button it is that button's key, and in a scrollback it pages.
 
 Panels:
 
@@ -1822,6 +1835,8 @@ Panels:
     cmd mode trims the typed text; raw mode sends the line exactly as typed, an empty line included.
     The mode is remembered per port alias in the browser; a port never picked for defaults to cmd once it has answered `OK monitor` (`target` in `/status` non-null) and to raw otherwise, so a plain console does not get a seq and a timeout on every line.
   - Up/down arrow history, persisted in localStorage.
+  - The picked port persists per browser.
+    It is taken up from the first list of attached ports the page sees, and only when it is in that list; otherwise the bar starts on `auto` and a later attach does not move it.
   - The port select's `auto` entry is labelled with the port it resolves to in brackets (`(sim)`), or `(auto)` when it resolves to none, or `(offline)` while `/status` is failing.
     - It resolves to the sole attached port, and to none while several are attached.
       With several attached, a command or raw line under `auto` is refused in the bar until a port is picked, as a write without a port is at the daemon (section 4).
@@ -1831,8 +1846,10 @@ Panels:
   - The timeout box keeps its space in raw mode, so switching mode does not reflow the bar.
 - **CAN panel**: live table keyed by (port, bus, CAN id, standard/extended), built client-side from `!can` and `!can<n>` events on the WebSocket.
   - Columns: id (hex, ext/rtr flags), dlc, latest data, `period` (EWMA of inter-arrival), `age` since last seen; every header has a title saying what it holds.
-    Period and age share units (`ms` below a second, then `s`, then `m`); the message count since the last clear is in the row's hover.
+    Period and age share units (`ms` below a second, then `s`, then `m`); the message count since the table was filled or last cleared is in the row's hover.
     The columns fit the default 360 px sidebar. Data wraps only before the fifth or seventh byte: an 8-byte payload reads as one line when the column has room, else 6 + 2, else 4 + 4.
+  - On a page load, and after a capture reset, the table is filled from `GET /can/ids` over the 5 minutes before the page's first lines, so an id sent every 40 s is listed at once.
+    Such a row shows the daemon's period and counts its frames in those minutes; its age takes a colour only once the page has measured 3 gaps itself.
   - The table repaints once a second.
     A byte is highlighted when it changed in any frame of that id since the last repaint, so a byte that changed and changed back still lights.
     A payload length change or a remote frame lights nothing; a data frame after a remote frame is diffed against the last data frame.
@@ -1845,9 +1862,10 @@ Panels:
   - This gives the classic CAN-tool "latest state per id" view.
   - A filter box in the head shows only ids whose displayed hex contains the typed text (case and a `0x` prefix ignored); it applies to a paused table's snapshot and survives `clear`.
   - Clicking an id filters the last terminal pane to that id's raw frames (the pane's regex, in `!can` grammar: either id case, `!can1` for bus 1, runs of spaces, and standard told from extended).
-    - `unfilter` in the panel head restores the pattern the first click replaced, on each pane still showing the clicked pattern, including a pane added as a copy of one.
+    The click also sets that pane's port to the row's port and turns its event channel on, since the frames are event lines of that port.
+    - `unfilter` in the panel head restores the pattern, port and event channel the first click replaced, on each pane still showing the clicked pattern, including a pane added as a copy of one.
       It goes once no open pane holds a clicked pattern.
-    - It leaves a pattern edited since alone.
+    - It leaves a pane whose pattern was edited since alone, and a port picked since.
   - The table is a pause-all surface like the panes, the charts and the digital panel.
     - Its own pause button freezes the rendered rows and their ages at a snapshot.
     - Its export then carries that freeze as `id_to` and offers the shown-window mode over the span the frozen table covers.
@@ -1867,6 +1885,7 @@ Panels:
 - **Export dialog**: one dialog for every panel, opened by that panel's `export` button.
   - The range sits on top and the panel's own options below it.
   - Its heading names what is exported (terminal lines, plot data, CAN frames).
+    From a filtered pane a line below the range says which of its port, channel and regex filters apply.
   - The range is one of three:
     - A recorded session, from `GET /sessions?limit=200`, the open run preselected and marked.
       A remembered session that is no longer in the list says so before falling back to the newest.
@@ -1880,6 +1899,7 @@ Panels:
       A terminal pane sends its host-time edges and `since_id` one below its first row's id.
   - The chosen range is remembered across panels and page loads, saved on Export and not on Cancel.
     - It is kept in localStorage, validated on read so a hand-edited value cannot export a span nobody picked.
+    - Ending a named run from the status bar points it at that run, and starting one points it back at the open session, so Export never lands on the automatic session that follows a run.
     - A `reset range` control returns it to the default, which preselects the open session.
   - A paused panel's freeze watermark rides along as `id_to` in **every** mode, not just the shown window: the daemon intersects every bound it is given, so no range can export past what a frozen surface shows.
   - Clock bounds the wrong way round are refused inline, not sent.
@@ -1906,6 +1926,8 @@ Panels:
   Starting opens a dialog for the name (default `run-<local time>`) and an optional note, as `mcu session start --note` takes.
   The daemon's automatic session does not read as "running" here: it was not started by anyone, it covers the whole daemon run, and treating it as running would leave the button permanently offering "stop" with no way to name a run.
   - The running session's name on the button is clipped to one row.
+  - Ending a named run from the button shows `<name> ended, N lines` on a line of its own, with a `download bundle` button for the run's zip.
+    It stays until dismissed or downloaded, another run starts, or the capture is reset.
   - Session names and notes, and device strings and descriptions, are shown with every default-ignorable code point and bidi control written out as `<U+XXXX>` (an emoji presentation selector right after a non-ASCII emoji excepted), and bidi-isolated.
     This covers the button, the port chips and their hovers, tooltips, the device lists, the export dialog and the settings list, so a direction override can neither disguise the text nor reorder what is around it.
 - **Settings page**: edits the saved config via the 3.3.1 endpoints, so a fresh install is fully configurable from the browser.
@@ -1930,7 +1952,7 @@ Panels:
   - The dialog opens from the click, reading "loading..." with every daemon-side Save and the fields it writes disabled until `/config` answers; a close before then leaves it closed and unfilled.
     Held rather than editable, because the answer renders the file's values over anything typed meanwhile and marks the section clean.
   - Against an unreachable daemon, or one that has not answered within 2 s, the dialog stays read-only, saying so: every daemon-side Save and field stays disabled and only the access token (browser-side) can be entered and saved.
-  - A line under the path says that theme, colours, layout and export range are kept per browser, not in the config file.
+  - A line under the path says that theme, colours, layout, hidden channels, chart windows, command port and export range are kept per browser, not in the config file.
   - The sessions section lists recent runs with their line counts and offers per-run **export** and **delete**.
     - Export downloads a standalone capture database.
       With no token it is not preflighted by a GET of the copy (the daemon builds the whole copy before answering): it asks `GET /sessions/{ref}/export?check=1&wait=1` (3.4) and shows the refusal the download would get (`no such session: <id>`, or a full queue) instead of navigating.
@@ -2026,7 +2048,10 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - The cursor line carries the time under it, formatted as the lane cursor's.
     - A collapsed chart's head lists its shown channel names.
     - Alt-click (and Shift+Enter) on a channel name shows only that channel, and shows them all again when it is already the only one; the digital lane gutter does the same.
+    - Hidden channels and lanes persist per browser, keyed by port, stream and name (a lane by port and name), the newest 1000 of each; they stay hidden across a reload, a clear-all and a capture reset.
     - Shift-click on a window button sets that span for every chart and the digital lanes, and a chart created later (a new stream, after clear-all or a capture reset) comes up with it; a plain click sets its own panel only.
+      Both persist per browser: a panel comes up with its own last plain click (keyed by port and stream), else the group's span, and a shift-click replaces every panel's own.
+      The history seed covers the widest span remembered.
     - Also pause/resume.
     A per-channel swatch recolours the trace, persisted per browser, keyed by name and shared with the digital lanes.
     Palette slots are handed out per name on first sight, so a chart's first channel and the first lane do not share a colour.

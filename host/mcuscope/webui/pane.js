@@ -47,7 +47,8 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyGen: 0,        // bumped when the rows are replaced; a page fetched before that is dropped
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
-    canFilterPrev: "",    // the pattern it replaced, which unfilter puts back
+    canFilterPort: null,  // the port it applied
+    canFilterPrev: null,  // {regex, port, event} it replaced, which unfilter puts back
     sizeObs: null,        // the ResizeObserver on its scrollback (terminal.js createPane)
     tsCol: null,          // timestamp column width {mode, ch} (see tsColumnWidth)
     tickZero: null,       // the state.anchorTick its tick stamps were drawn at (terminal.js render)

@@ -35,6 +35,15 @@ export function saveRange(range) {
   try { localStorage.setItem(KEY, JSON.stringify(validate(range))); } catch { /* private mode */ }
 }
 
+// Point the remembered range at one session until another is chosen: the run just ended in the
+// status bar. Null names none, so the dialog preselects the open run.
+export function preferSession(id) {
+  const range = loadRange();
+  if (id !== null) range.mode = "session";
+  range.session = id;
+  saveRange(range);
+}
+
 // Clock bounds the wrong way round select nothing; the dialog refuses them inline rather
 // than sending a request the daemon would 400.
 export function inverted(range) {
