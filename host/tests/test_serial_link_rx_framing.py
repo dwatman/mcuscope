@@ -194,6 +194,9 @@ class _StalledStore:
 
     writer_alive = False
 
+    def max_queued_id(self) -> int:
+        return self.take
+
     async def add_line(self, **kw):
         self.sys.append(kw["raw"])
         return {"id": 0, **kw}
@@ -214,8 +217,8 @@ async def test_lines_in_a_consumer_batch_cancelled_by_detach_are_counted() -> No
     await port.stop()
     assert store.taken == k
     assert port.rx_dropped == n - k
-    assert (f"port board: dropped {n - k} received lines not yet stored at detach (after line 0)"
-            in store.sys)
+    assert (f"port board: dropped {n - k} received lines not yet stored at detach "
+            f"(after lines 0 to {k})" in store.sys)
 
 
 async def test_a_second_oversized_episode_is_reported_again(tmp_path) -> None:

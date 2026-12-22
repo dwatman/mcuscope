@@ -135,3 +135,18 @@ async def test_a_row_of_one_place_and_a_time_floor(tmp_path) -> None:
             assert bool(found) is inside, after
     finally:
         await store.stop()
+
+
+async def test_a_time_floor_after_ids_a_failed_commit_used_up(tmp_path) -> None:
+    """The id below the window's first line can be one no line ever got."""
+    store = await started_store(tmp_path / "u.db")
+    try:
+        old = (await add_row(store, time.time() - 100, "old"))["id"]
+        store._next_id += 5
+        first = (await add_row(store, time.time(), "new"))["id"]
+        assert first == old + 6
+        await _sys(store, LOSSES[3] + f" (after line {old})")
+        window = {**_window(), "floor_ts": time.time() - 50}
+        assert store.rx_loss(port="board", **window)[0], "lost between the two lines"
+    finally:
+        await store.stop()

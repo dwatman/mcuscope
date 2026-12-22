@@ -2413,6 +2413,11 @@ class Store:
             return self._next_id - 1
         return self._max_id_sql(conn if conn is not None else self._conn)
 
+    def max_queued_id(self) -> int:
+        """The highest id a row already handed to the writer can be given."""
+        queued = self._queue.qsize() if self._queue is not None else 0
+        return self.max_id() + queued + _MAX_BATCH_ROWS   # the batch in the writer's hand
+
     @staticmethod
     def _max_id_sql(c: sqlite3.Connection | None) -> int:
         assert c is not None
@@ -2769,7 +2774,10 @@ class Store:
                 "SELECT id FROM lines WHERE id >= ? AND ts >= ? ORDER BY id LIMIT 1",
                 (max(lo, self._window_id_floor(floor_ts, conn)), floor_ts),
             ).fetchone()
-            lo = max(lo, first[0] - 1 if first is not None else self.max_id(conn))
+            # The stored line, not the id below: a failed commit leaves its ids unused.
+            before = first and c.execute(
+                "SELECT id FROM lines WHERE id < ? ORDER BY id DESC LIMIT 1", first).fetchone()
+            lo = max(lo, self.max_id(conn) if first is None else before[0] if before else 0)
         found: dict[str, tuple[str, int]] = {}
         for name in [port] if port is not None else self.stored_ports(conn=c):
             globs = [g.format(port=name) for g in _RX_LOSS_GLOBS]

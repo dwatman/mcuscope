@@ -75,9 +75,10 @@ A received line the capture refuses is counted in `rx_dropped`; the sys row come
 Every episode's row text is also logged at WARNING when the episode closes.
 Any other loss of received lines (over the line cap, unterminated past it, the rx queue full, cut off by a disconnect) writes a sys row at its first occurrence, and when the episode ends with more lost than that row counts, a closing row `port X: dropped N more received lines between A and B (after lines F to L)`.
 Every one of these rows ends its description with where the loss is, `(after lines F to L)` or `(after line F)`: the newest stored line ids when the first line was lost and once the lines received before the last one were stored. The row itself can be written later.
-- A row the store refuses is not lost with it: its count goes into the next closing row.
+- A row the store refuses is not lost with it: its count goes into the next closing row, on the next attach of the alias when the port was detached meanwhile. Until then the daemon holds it in memory only.
+- A line cut off by a disconnect whose place is not known by the next connect is announced before that connect's row, and a closing row gives the place.
 - An unterminated line that ends only after other rows were stored gets a second row, `port X: dropped the rest of an unterminated line`.
-- A session export holds the rows of its own id range, so a loss row written after the session ended is not in the copy.
+- A loss row written after a session ended belongs to the rows after it: a session export does not copy it, and a purge or retention that takes those rows takes the record with them.
 The opening words of these rows are fixed, since `/assert` reads them back to judge a stored window (3.4).
 An episode still open at detach, reconnect or shutdown closes then: its row is recorded if the store takes it, and the log line is the record if not.
 
@@ -944,6 +945,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
     Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
     A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
+    The verdict covers what had been stored or lost when it was given: a line still queued then is in neither.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines.
   - A disconnect alone is not a gap, though a partial line cut off by one is a dropped line.

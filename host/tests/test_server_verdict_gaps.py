@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mcuscope import serial_link
+from mcuscope import store as store_mod
 from mcuscope.link import SourceLink
 from mcuscope.serial_link import RX_SAFETY_CAP
 from mcuscope.store import StoreError
@@ -358,11 +359,16 @@ def test_a_loss_no_row_could_record_outlives_the_detach(c, monkeypatch, caplog) 
         mp.setattr(store, "add_line", refuse)
         on_loop(c, _bytes(c, b"hello\n" + LONG))
         c.delete("/ports/b")
-    assert "row not stored: port b: dropped 1 " in caplog.text
+    assert "row not confirmed stored: port b: dropped 1 " in caplog.text
     c.post("/sessions/stop", json={})
     c.post("/sessions", json={"name": "next"})
     assert _status(c, "s") == "incomplete"
     assert _status(c, "next", allow_empty=True) == "pass"
+    # The next attach writes it, so a restarted daemon knows of it too.
+    on_loop(c, c.app.state.ports.attach("b", "sim://x", identify=False))
+    on_loop(c, _bytes(c, b"hello\n"))
+    assert c.app.state.ports.unrecorded_loss("b") == {"b": []}
+    assert _status(c, "s") == "incomplete" and _status(c, "next") == "pass"
 
 
 def test_a_row_committing_during_the_queries_is_not_missed(c, monkeypatch) -> None:
@@ -427,7 +433,9 @@ def test_a_window_opened_inside_a_discarded_line_is_incomplete(c, monkeypatch) -
     assert live["status"] == "incomplete", live
     on_loop(c, _bytes(c, head))
     c.post("/sessions", json={"name": "s"})
-    assert _status(c, "s", allow_empty=True) == "incomplete"
+    assert _status(c, "s", allow_empty=True) == "pass", "nothing more of it has arrived"
+    assert _assert(c, timeout_ms=100, port="b", forbid=["PANIC"], allow_empty=True)[
+        "status"] == "pass"
     on_loop(c, _bytes(c, tail))
     assert _status(c, "s") == "incomplete"
     # Positive control: the line ended with that session.
@@ -500,3 +508,91 @@ def test_a_refused_line_keeps_its_reason_when_the_port_stops(c, monkeypatch) -> 
     on_loop(c, detach())
     (row,) = c.get("/lines", params={"chan": "sys", "match": "could not be stored"}).json()["lines"]
     assert row["raw"].endswith(": disk full")
+
+
+def _hold_commits(c: TestClient, monkeypatch, seconds: float) -> None:
+    """The writer stalls before each commit, as behind another process's lock."""
+    store = c.app.state.store
+    real = store._insert_when_unlocked
+
+    async def held(batch) -> None:
+        await asyncio.sleep(seconds)
+        await real(batch)
+
+    monkeypatch.setattr(store, "_insert_when_unlocked", held)
+
+
+@pytest.mark.parametrize("stall", [0.3, 1.5])
+def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
+    c, monkeypatch, stall
+) -> None:
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"in hand\n")
+        while port._rx_lines:
+            await asyncio.sleep(0)
+        port._on_bytes(time.time(), b"PANIC\n")
+        await c.app.state.ports.detach("b")
+
+    with monkeypatch.context() as mp:
+        _hold_commits(c, mp, stall)
+        on_loop(c, feed())
+        time.sleep(0.2)
+    (kept,) = c.get("/lines", params={"port": "b", "match": "^in hand$"}).json()["lines"]
+    (row,) = c.get("/lines", params={"port": "b", "match": "stranded|not yet stored"}).json()[
+        "lines"]
+    span = store_mod._RX_SPAN_RE.search(row["raw"])
+    assert int(span[2] or span[1]) >= kept["id"], (row["raw"], kept["id"])
+    assert _assert(c, last_ms=60_000, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+def test_a_line_refused_while_the_port_stops_is_counted(c, monkeypatch) -> None:
+    port, store = c.app.state.ports.get("b"), c.app.state.store
+
+    async def feed() -> None:
+        fut = asyncio.get_running_loop().create_future()
+        with monkeypatch.context() as mp:
+            mp.setattr(store, "submit_line_nowait", lambda **kw: fut)
+            port._on_bytes(time.time(), b"PANIC\n")
+            while port._rx_lines:
+                await asyncio.sleep(0)
+        asyncio.get_running_loop().call_later(0.2, fut.set_exception, StoreError("full"))
+        await c.app.state.ports.detach("b")
+
+    on_loop(c, feed())
+    assert c.app.state.ports.rx_dropped("b") == {"b": 1}
+    assert _assert(c, port="b", forbid=["PANIC"], allow_empty=True)["status"] == "incomplete"
+
+
+def test_a_cut_line_is_announced_before_the_reconnect(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"one\npart")
+        port._on_disconnect()                       # with "one" still being stored
+        port._on_connect("/dev/x")
+        port._on_bytes(time.time(), b"two\n")
+        await _stored(port)
+
+    on_loop(c, feed())
+    lines = c.get("/lines", params={"chan": "sys", "port": "b"}).json()["lines"]
+    rows = [r["raw"] for r in sorted(lines, key=lambda r: r["id"])][-3:]
+    assert rows[0].startswith("port b disconnected (dropped a 4-byte partial line)"), rows
+    assert rows[1] == "port b connected: /dev/x", rows
+    assert rows[2].startswith("port b: dropped 1 more received line "), rows
+
+
+def test_a_stalled_overflow_gets_one_closing_row(c, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 40)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 5)
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        for _ in range(12):                         # no await: the consumer takes nothing
+            port._on_bytes(time.time(), b"".join(b"%d\n" % i for i in range(10)))
+        await _stored(port)
+
+    on_loop(c, feed())
+    rows = c.get("/lines", params={"chan": "sys", "port": "b", "match": "more received"}).json()
+    assert [r["raw"][:17] for r in rows["lines"]] == ["port b: dropped 7"], rows

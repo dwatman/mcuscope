@@ -3587,6 +3587,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
     lost_before = ports.rx_dropped_before(port_filter)
+    opened = time.monotonic()
+    watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
 
     def live_gaps() -> list[str]:
         """From the counters, not the sys rows: an episode writes no row per lost line."""
@@ -3594,6 +3596,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             return []
         lost = {alias: n - lost_before.get(alias, 0)
                 for alias, n in ports.rx_dropped(port_filter).items()}
+        for pt in watched:   # a line counted before the window, still arriving inside it
+            if pt.discarded_at >= opened:
+                lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
         return [f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
                 "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0]
 
