@@ -57,6 +57,8 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyNext: null,    // upper bound for the next page; null means "below the oldest row"
     historyGen: 0,        // bumped when the rows are replaced; a page fetched before that is dropped
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
+    seek: null,           // the jump the pane is showing, not its own newest lines (terminal.js seekPane)
+    markId: null,         // the line a jump or a chart click landed on, drawn highlighted
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
     canFilterPort: null,  // the port it applied
     canFilterPrev: null,  // {regex, port, event, data} it replaced, which unfilter puts back
@@ -227,11 +229,29 @@ export function paneHint(pane, scrolls = true, loaded = []) {
   if (pane.autoscroll) {
     return offersOlder(pane, scrolls, loaded) ? "older lines not loaded" : "dbl-click a line to copy";
   }
+  if (pane.seek && pane.seek.loading) return "loading lines...";
+  if (pane.seek && pane.seek.newerBusy) return "loading newer lines...";
   if (pane.historyBusy) return "loading older lines...";
+  if (scrolls && pane.seek) return seekHint(pane);
   if (pane.historySpent) return `view limit reached (${HISTORY_MAX} lines); older lines are in the capture`;
   if (historyIdTo(pane) === null) return "no older lines to load";
   if (pane.historyMiss) return `no match in the last ${pane.historyMiss} lines`;
   return scrolls ? "scroll to the top for older lines" : "older lines not loaded";
+}
+
+// The hint of a pane showing a jump, which pages both ways, away from its top.
+function seekHint(pane) {
+  const s = pane.seek;
+  if (offersNewer(pane)) return `no match in the next ${s.newerMiss} lines`;
+  if (s.newerSpent) return `view limit reached (${HISTORY_MAX} lines); go to a later time for more`;
+  return s.newerNext === null ? "scroll up for older lines, latest for newer" : "scroll up or down for more lines";
+}
+
+// Whether the footer offers "search newer": a walk down that its filter emptied stops with the view
+// at the bottom, where no scroll event can ask again.
+export function offersNewer(pane) {
+  const s = pane.seek;
+  return !!s && !s.loading && !s.newerBusy && s.newerMiss > 0 && s.newerNext !== null;
 }
 
 // Whether the footer offers "search older": where scrolling cannot ask for the next page. On a
@@ -295,6 +315,10 @@ export const HISTORY_PAGE = 200;
 export const HISTORY_MAX = 5000;   // rows a pane may hold from the capture past the live set
 export const HISTORY_HOPS = 5;     // pages one top hit may walk when the filter empties them
 
+// The id paging stops above: the clear point, but not under a jump. That was asked for by time or
+// line, so it shows lines from before the clear too.
+export function historyFloor(pane) { return pane.seek ? 0 : pane.clearId || 0; }
+
 // The upper bound (inclusive) for the next page, or null when there is nothing to ask for:
 // no lines yet, a fetch in flight, the walk finished, or the oldest line is the first past the
 // pane's clear point (a cleared pane must not refill with what it cleared; the capture's first
@@ -305,8 +329,8 @@ export const HISTORY_HOPS = 5;     // pages one top hit may walk when the filter
 // The snapshot holds the buffer whole, so on a fast stream it can lie past the freeze entirely.
 // A live pane has no snapshot: `loaded`, the buffer a pause would snapshot, stands in for it.
 export function historyIdTo(pane, loaded = []) {
-  if (pane.historyBusy || pane.historyDone) return null;
-  const floor = (pane.clearId || 0) + 1;
+  if (pane.historyBusy || pane.historyDone || (pane.seek && pane.seek.loading)) return null;
+  const floor = historyFloor(pane) + 1;
   if (pane.historyNext != null) return pane.historyNext >= floor ? pane.historyNext : null;
   let oldest = pane.rows.find(isLine);
   if (!oldest) {
@@ -337,6 +361,50 @@ export function planHistoryPage({ lines, truncated, served, loaded, oldestServed
   if (spent) rows.unshift(gapRow(rows[0], rows[0].id - 1 - floor));
   return { rows, done: exhausted || full, spent,
            nextIdTo: oldestServedId == null ? null : oldestServedId - 1 };
+}
+
+// ---- jumping to a line or a time ----------------------------------------------------
+//
+// A jump (terminal.js seekPane) replaces a paused pane's rows with a page of the capture either
+// side of one line, and pages on from there both ways. These are its decisions.
+
+// planHistoryPage for the way down: `lines` as served (oldest first) after the pane's own filter,
+// `newestServedId` the largest id served. `nextSinceId` is the next page's lower bound
+// (exclusive), or null where the walk ends: at the pane's freeze, or with the budget `spent`.
+export function planNewerPage({ lines, truncated, served, loaded, newestServedId }) {
+  const exhausted = newestServedId == null || (!truncated && served < HISTORY_PAGE);
+  const spent = !exhausted && loaded + lines.length >= HISTORY_MAX;
+  return { nextSinceId: exhausted || spent ? null : newestServedId, spent };
+}
+
+const CLOCK_RE = /^(?:(\d{4})-(\d\d)-(\d\d)[T ]+)?(\d\d?):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?$/;
+
+// What the "go to" box holds: {id} for `#1234`, {ts} for a host time in the forms `mcu lines
+// --from` takes, or null. A time with no date is the latest one not after `now` (epoch seconds),
+// so 23:50 typed after midnight is last night's.
+export function parseMoment(text, now) {
+  const s = text.trim();
+  if (/^#\d{1,15}$/.test(s)) return { id: Number(s.slice(1)) };
+  const m = CLOCK_RE.exec(s);
+  if (!m) return null;
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map((v) => (v === undefined ? 0 : Number(v)));
+  if (h > 23 || mi > 59 || sec > 59) return null;
+  const at = new Date(now * 1000);
+  if (m[1]) {
+    at.setFullYear(y, mo - 1, d);
+    if (at.getMonth() !== mo - 1 || at.getDate() !== d) return null;   // 02-31 rolls over
+  }
+  const clock = () => at.setHours(h, mi, sec, 0) / 1000 + Number("0." + (m[7] || "0"));
+  let ts = clock();
+  if (!m[1] && ts > now) { at.setDate(at.getDate() - 1); ts = clock(); }
+  return { ts };
+}
+
+// A line's host date and time in the form parseMoment reads.
+export function momentText(ts) {
+  const d = new Date(ts * 1000);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return `${p(d.getFullYear(), 4)}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hostTime(ts)}`;
 }
 
 // ---- colour codes, levels and copied text --------------------------------------------

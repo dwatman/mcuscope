@@ -1,7 +1,8 @@
 import { $, api, hooks, state, buffer, portColor, lineTick, noteRowTick,
          tickAnchors, userText } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
-         planHistoryPage, narrowGap, emptyPaneText, paneHint, offersOlder, tsColumnWidth, paneCfgFromStorage,
+         historyFloor, planHistoryPage, planNewerPage, parseMoment, momentText, narrowGap, emptyPaneText,
+         paneHint, offersOlder, offersNewer, tsColumnWidth, paneCfgFromStorage,
          regexDialectIssue, asciiSpaces, gapTitle, isDataRow, hiddenDataText, DATA_TITLE, matchesRaw,
          withoutSgr, sgrRuns, textPieces, lineLevel, hostTime, copyLine } from "./pane.js";
 import { estimateTick, fmtDelta, noteTickAnchor, TIME_AXIS_LABELS } from "./timewindow.js";
@@ -110,6 +111,12 @@ function notePorts(pane, rows) {
 }
 
 function buildLine(pane, row, prev) {
+  const d = lineEl(pane, row, prev);
+  if (row.id === pane.markId && row.chan !== "gap") d.classList.add("sought");
+  return d;
+}
+
+function lineEl(pane, row, prev) {
   const chan = row.chan || "debug";
   const d = document.createElement("div");
   d.__row = row;   // let a hover drive the plot cursor to this line's time (see initTerminal)
@@ -209,8 +216,9 @@ function buildLine(pane, row, prev) {
 // as they passed the pattern too. The data lines the pane leaves out are counted beside it.
 function updateShown(pane) {
   syncHint(pane);
-  const { total, hidden } = scopeCounts(pane);
-  pane.shownEl.textContent = pane.regexSrc ? `${pane.rows.length} / ${pane.historyLoaded + total} lines`
+  // A jump's rows are not the page's loaded lines, so there is no count to set them against.
+  const { total, hidden } = pane.seek ? { total: 0, hidden: 0 } : scopeCounts(pane);
+  pane.shownEl.textContent = pane.regexSrc && !pane.seek ? `${pane.rows.length} / ${pane.historyLoaded + total} lines`
     : pane.rows.length + " lines";
   if (!pane.dataEl) return;
   pane.dataEl.hidden = !hidden;
@@ -256,6 +264,8 @@ function syncHint(pane) {
     if (pane.olderBtn) pane.olderBtn.title = `${t}: read the next pages of the capture for lines this pane's filter matches`;
   }
   if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls, buffer);
+  if (pane.newerBtn) pane.newerBtn.hidden = !offersNewer(pane);
+  if (pane.backBtn) pane.backBtn.hidden = !pane.seek;
 }
 
 function updateJump(pane) {
@@ -331,7 +341,8 @@ function renderEmpty(pane) {
     if (inScope(pane, row)) scoped += 1;
     else if (hiddenData(pane, row)) hidden += 1;
   }
-  const msg = emptyPaneText({ total, scoped, cleared: pane.clearId > 0,
+  const msg = pane.seek ? { text: pane.seek.loading ? "Loading lines" : "No line in the capture matches these filters", title: "" }
+    : emptyPaneText({ total, scoped, cleared: pane.clearId > 0,
     ports: state.knownAliases.length, port: pane.port, channels: pane.channels.size,
     regex: !!pane.regex, hidden });
   if (!msg) { pane.vlist.replaceChildren(); return; }
@@ -410,6 +421,7 @@ function setAutoscroll(pane, on) {
   if (!on && !pane.autoscroll) return;
   // Resume-all and the end of a zoom reach panes already live, whose frozenId is an old pause's.
   if (on && pane.autoscroll) { freezeChanged(); return; }
+  if (on) { leaveSeek(pane); pane.markId = null; }   // back to the pane's own rows, which the resume adds to
   pane.autoscroll = on;
   pane.pending = 0;
   pane.pill.textContent = on ? "live" : "paused";
@@ -424,17 +436,21 @@ function setAutoscroll(pane, on) {
     catchUp(pane, pane.frozenId);   // fold in whatever arrived while frozen, then snap to the latest
     fillPane(pane);
   } else {
-    pane.frozenId = drawnTop(pane);   // the pane freezes here; rebuild may not reach past it
-    // Snapshot what the freeze covers: the shared buffer is a ring, so the rows behind
-    // frozenId eventually rotate out and a rebuild would find nothing left to show. Row
-    // objects are shared, so this is a list of references.
-    pane.frozenRows = buffer.filter((row) => row.id > pane.clearId);
-    pane.frozenAnchors = snapshotAnchors(pane.frozenRows);
+    freezeAt(pane, drawnTop(pane));
     updateJump(pane);
     pane.jumpBtn.classList.add("show");
     syncHint(pane);
   }
   freezeChanged();   // as the other two surfaces do: this also ends the pause-all latch
+}
+
+// The pane freezes at line `id`; rebuild may not reach past it. Snapshot what the freeze covers:
+// the shared buffer is a ring, so the rows behind frozenId eventually rotate out and a rebuild
+// would find nothing left to show. Row objects are shared, so this is a list of references.
+function freezeAt(pane, id) {
+  pane.frozenId = id;
+  pane.frozenRows = buffer.filter((row) => row.id > pane.clearId);
+  pane.frozenAnchors = snapshotAnchors(pane.frozenRows);
 }
 
 // Where a pause freezes a pane: the newest row its filter has seen (fedId), drawn or filtered
@@ -485,6 +501,8 @@ function countPending(pane) {
 }
 
 function rebuild(pane) {
+  // Showing a jump, the rows are the capture's around one line, so a filter change asks again there.
+  if (pane.seek) { loadSeek(pane); return; }
   const top = pane.autoscroll ? Infinity : pane.frozenId;
   // A frozen pane re-filters its own snapshot: the shared buffer has moved on past the freeze.
   const src = pane.autoscroll ? buffer : (pane.frozenRows || buffer);
@@ -571,7 +589,7 @@ function catchUp(pane, from = pane.fedId) {
 // paused one keeps its rows, less any a clear now covers, and only its "N new" is counted again.
 // `since`: the newest id the page held before those rows.
 function refresh(pane, since = Infinity) {
-  if (pane.rows.length && pane.rows[0].id <= pane.clearId) {
+  if (!pane.seek && pane.rows.length && pane.rows[0].id <= pane.clearId) {
     pane.rows = pane.rows.filter((r) => r.id > pane.clearId);
     pane.selfScroll = true;   // as in rebuild
   }
@@ -701,7 +719,14 @@ function spendRegex(pane, ms) {
 // the rows in view stay put.
 // Every path that replaces a pane's rows (clear, clear-all, rebuild and so resume, the capture
 // reset in api.js) must come through here: the generation bump drops a page still in flight.
+// It ends a jump too, whose own rows are gone with the rest.
 function resetHistory(pane) {
+  if (pane.seek) { const own = ownFilters(pane); pane.seek = null; applyFilters(pane, own); }
+  pane.markId = null;
+  resetPaging(pane);
+}
+
+function resetPaging(pane) {
   pane.historyDone = false; pane.historySpent = false; pane.historyLoaded = 0; pane.historyNext = null; pane.historyMiss = 0;
   pane.historyGen += 1;
   pane.scope = null;   // the footer's counts (scopeCounts) re-derive with the rows
@@ -712,7 +737,7 @@ function resetHistory(pane) {
 // page the pane's own filter empties prepends nothing, and with the offset still at the
 // top no further scroll event would ever ask for the next one.
 async function loadHistory(pane) {
-  if (pane.historyBusy) return;
+  if (pane.historyBusy || (pane.seek && pane.seek.loading)) return;
   pane.historyBusy = true;
   try {
     for (let hop = 0; hop < HISTORY_HOPS; hop++) {
@@ -733,39 +758,52 @@ function searchOlder(pane) {
   return loadHistory(pane);
 }
 
+// One page of the capture under the pane's filters: {served, truncated}. `bounds` are its /lines
+// params. A pattern the daemon refuses is left to the filter here.
+async function fetchPage(pane, bounds, opts) {
+  const q = new URLSearchParams({ limit: String(HISTORY_PAGE) });
+  for (const [k, v] of Object.entries(bounds)) q.set(k, String(v));
+  paneFilterParams(pane, q);
+  let body;
+  try {
+    body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
+  } catch (e) {
+    if (!q.has("match")) throw e;
+    q.delete("match");
+    body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
+  }
+  return { served: ((body && body.lines) || []).filter((r) => r && typeof r.id === "number"),
+           truncated: !!(body && body.truncated) };
+}
+
+// The page's own ticks, as anchors for the tick estimate of the lines around them.
+function notePageAnchors(pane, served) {
+  for (const r of served) {
+    const t = noteRowTick(r);
+    // A paused pane reads its snapshot (anchorsFor), so the page's anchors go there too,
+    // uncapped: the snapshot is bounded by what the walk loads (HISTORY_MAX), not a ring.
+    const f = pane.frozenAnchors;
+    if (t !== null && f) noteTickAnchor(f.map, r.port || "-", r.id, r.ts, t, Infinity);
+  }
+}
+
 // Fetch and prepend one page below `idTo`; true once rows landed or the walk is over.
 // `opts` goes to api(): a page nobody asked for must not open the token prompt.
 async function loadHistoryPage(pane, idTo, opts) {
   const gen = pane.historyGen;
   try {
-    const q = new URLSearchParams({ order: "desc", limit: String(HISTORY_PAGE), id_to: String(idTo) });
-    if (pane.clearId > 0) q.set("since_id", String(pane.clearId));   // never what was cleared
-    paneFilterParams(pane, q);
-    let body;
-    try {
-      body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
-    } catch (e) {
-      if (!q.has("match")) throw e;
-      q.delete("match");
-      body = await api("GET", "/lines?" + q.toString(), undefined, undefined, opts);
-    }
+    const floor = historyFloor(pane);   // never what was cleared
+    const { served, truncated } = await fetchPage(pane, { order: "desc", id_to: idTo, ...(floor > 0 && { since_id: floor }) }, opts);
     // The page was asked for rows this pane no longer holds: writing any of it would graft
     // them onto whatever replaced them. The walk ends; the next top hit starts over.
     if (pane.historyGen !== gen) return true;
-    const served = ((body && body.lines) || []).filter((r) => r && typeof r.id === "number");
-    for (const r of served) {   // older anchors, for the tick estimate
-      const t = noteRowTick(r);
-      // A paused pane reads its snapshot (anchorsFor), so the page's anchors go there too,
-      // uncapped: the snapshot is bounded by what the walk loads (HISTORY_MAX), not a ring.
-      const f = pane.frozenAnchors;
-      if (t !== null && f) noteTickAnchor(f.map, r.port || "-", r.id, r.ts, t, Infinity);
-    }
+    notePageAnchors(pane, served);
     refillRegexBudget(pane);   // one page is one filtering episode
     const lines = served.filter((r) => matches(pane, r));
     let oldestServedId = null;
     for (const r of served) if (oldestServedId === null || r.id < oldestServedId) oldestServedId = r.id;
-    const step = planHistoryPage({ lines, truncated: !!(body && body.truncated), served: served.length,
-                                   loaded: pane.historyLoaded, oldestServedId, floor: pane.clearId });
+    const step = planHistoryPage({ lines, truncated, served: served.length,
+                                   loaded: pane.historyLoaded, oldestServedId, floor });
     pane.historyDone = step.done;
     pane.historySpent = step.spent;
     pane.historyNext = step.nextIdTo;
@@ -779,7 +817,7 @@ async function loadHistoryPage(pane, idTo, opts) {
     if (!step.rows.length && !lead) return step.done;
     const ts = step.rows.length ? step.rows[0].ts : pane.rows[0].ts;
     const gaps = step.done ? [] : pane.rows.slice(0, lead)
-      .map((g) => narrowGap(g, oldestServedId, pane.clearId || 0, ts)).filter(Boolean);
+      .map((g) => narrowGap(g, oldestServedId, floor, ts)).filter(Boolean);
     pane.historyLoaded += lines.length;
     pane.rows.splice(0, lead, ...gaps, ...step.rows);
     notePorts(pane, step.rows);
@@ -794,6 +832,242 @@ async function loadHistoryPage(pane, idTo, opts) {
     hooks.reportError("history failed: " + e.message);
     return true;   // the next attempt is the user's next top hit, not a retry loop
   }
+}
+
+// ---- jumps: show around a line, go to a time (pane.js planNewerPage / parseMoment) -----
+//
+// `pane.seek` while the pane shows the capture around one line instead of its own rows:
+//   id / ts   where: a line, or a host time until loadSeek has found its line
+//   own       {channels, regex} "show around this" took off, or null; put back on leaving
+//   stash     the pane's own view (stashView), which `back` and a resume return to
+//   loading   the pages either side are out; newer* page down as pane.history* page up
+// The pane stays frozen where it was paused: a jump reads the capture up to there and no further,
+// so its export bound and its "N new" count hold.
+
+// Take a pane to `at` ({id} or {ts}), pausing it. `around` also turns its regex and channel
+// filters off, to show the line's neighbours. Resolves to the row landed on, or null.
+async function seekPane(pane, at, around = false) {
+  const live = pane.autoscroll;
+  setAutoscroll(pane, false);
+  freezeUpTo(pane, at);
+  if (!pane.seek) pane.seek = { own: null, stash: stashView(pane, live) };
+  if (around) {
+    const { channels, regex } = ownFilters(pane);
+    pane.seek.own = { channels, regex };
+    applyFilters(pane, { channels: new Set(ALL_CHANS), data: pane.data, regex: "" });
+  }
+  pane.seek.id = at.id ?? null;
+  pane.seek.ts = at.ts ?? null;
+  persistState();
+  return loadSeek(pane);
+}
+
+// A jump past the pane's freeze moves the freeze up to now, or the pane could not show it.
+function freezeUpTo(pane, at) {
+  const from = pane.frozenId;
+  if (state.maxId <= from) return;
+  if (at.id != null) { if (at.id <= from) return; }
+  else {
+    const last = (pane.frozenRows || []).findLast((r) => r.id <= from);
+    if (last && at.ts <= last.ts) return;
+  }
+  freezeAt(pane, state.maxId);
+  pane.fedId = state.maxId;
+  pane.queue.length = 0;
+  if (pane.seek) pane.seek.stash.rows = null;   // short of the new freeze: leaving rebuilds
+  else if (!pane.frozenRows.length || pane.frozenRows[0].id > from + 1) rebuild(pane);
+  else {
+    refillRegexBudget(pane);
+    const fresh = pane.frozenRows.filter((r) => r.id > from && matches(pane, r));
+    pane.rows = pane.rows.concat(fresh);
+    notePorts(pane, fresh);
+    pane.scope = null;
+  }
+  pane.pending = 0;
+  updateJump(pane);
+}
+
+const PAGING = ["historyDone", "historySpent", "historyLoaded", "historyNext", "historyMiss", "markId"];
+
+function stashView(pane, live) {
+  const { port, channels, data, regexSrc } = pane;
+  return { live, rows: pane.rows, top: pane.scrollEl.scrollTop, filter: filterKey(pane),
+           filters: { port, channels: new Set(channels), data, regex: regexSrc },
+           paging: Object.fromEntries(PAGING.map((k) => [k, pane[k]])) };
+}
+
+const filterKey = ({ port, channels, data, regexSrc }) => JSON.stringify([port, [...channels].sort(), data, regexSrc]);
+
+// The filters the pane goes back to when it leaves a jump: what "show around this" took off, unless
+// the user has set that filter since. They are what is stored, and what a copy of the pane gets.
+function ownFilters(pane) {
+  const own = pane.seek && pane.seek.own;
+  let { channels, data, regexSrc: regex } = pane;
+  if (own && channels.size === ALL_CHANS.length) channels = own.channels;
+  if (own && !regex) regex = own.regex;
+  return { channels: new Set(channels), data: data && channels.has("event"), regex };
+}
+
+function applyFilters(pane, { channels, data, regex }) {
+  pane.channels = channels;
+  pane.data = data;
+  syncChips(pane);
+  pane.matchInput.value = regex;
+  applyRegex(pane, regex);
+  clearTimeout(pane.regexTimer);   // as setPaneRegex
+}
+
+// Put the pane's own rows back, under `own`: the filters to go on with. The caller renders.
+function leaveSeek(pane, own = ownFilters(pane)) {
+  if (!pane.seek) return;
+  const { stash } = pane.seek;
+  pane.seek = null;
+  applyFilters(pane, own);
+  if (!stash.rows || stash.filter !== filterKey(pane)) { rebuild(pane); return; }
+  resetPaging(pane);   // a page still out belongs to the jump
+  Object.assign(pane, stash.paging);
+  pane.rows = stash.rows.filter((r) => r.id > pane.clearId);
+  notePorts(pane, pane.rows);
+  refillRegexBudget(pane);
+  pane.pending = countPending(pane);   // counted under the jump's filters until now
+  updateJump(pane);
+}
+
+// The footer's back button: the view the jump replaced, filters and all, live again if it was.
+function seekBack(pane) {
+  if (!pane.seek) return;
+  const { live, top, filters } = pane.seek.stash;
+  if (pane.port !== filters.port) setPanePort(pane, filters.port);
+  leaveSeek(pane, filters);
+  if (live) setAutoscroll(pane, true); else scrollPane(pane, top);
+}
+
+// Two renders, as loadHistoryPage: the first sets the scroll extent, the second draws the window
+// at the new offset.
+function scrollPane(pane, top) {
+  render(pane);
+  pane.selfScroll = true;
+  pane.scrollEl.scrollTop = Math.max(0, top);
+  render(pane);
+}
+
+// Highlight the row at `index` and bring it to the middle of the pane.
+function markRow(pane, index) {
+  pane.markId = pane.rows[index].id;
+  const viewH = pane.viewH || pane.scrollEl.clientHeight || 300;
+  scrollPane(pane, Math.round((index + 0.5) * LINE_H - viewH / 2));
+}
+
+// Load the pages either side of the jump's line under the pane's filters, and land on it, or on
+// the first line after it that they let through. The rows shown stay until the new ones are here.
+async function loadSeek(pane) {
+  const s = pane.seek;
+  resetPaging(pane);
+  Object.assign(s, { loading: true, newerBusy: false, newerNext: null, newerSpent: false, newerLoaded: 0, newerMiss: 0 });
+  const gen = pane.historyGen, hadRegex = pane.regex !== null;
+  pane.pending = countPending(pane);
+  updateJump(pane);
+  syncHint(pane);
+  try {
+    if (s.id === null) {
+      // since_ts is exclusive; a time after the last line lands on that one.
+      const q = new URLSearchParams({ since_ts: String(s.ts - 1e-6), id_to: String(pane.frozenId), order: "asc", limit: "1" });
+      const body = await api("GET", "/lines?" + q.toString());
+      if (pane.historyGen !== gen) return null;
+      const first = body && body.lines && body.lines[0];
+      s.id = first ? first.id : pane.frozenId + 1;
+    }
+    const [older, newer] = await Promise.all([
+      fetchPage(pane, { order: "desc", id_to: Math.min(s.id - 1, pane.frozenId) }),
+      fetchPage(pane, { order: "asc", since_id: s.id - 1, id_to: pane.frozenId }),
+    ]);
+    if (pane.historyGen !== gen) return null;
+    notePageAnchors(pane, older.served);
+    notePageAnchors(pane, newer.served);
+    refillRegexBudget(pane);
+    const above = older.served.filter((r) => matches(pane, r));
+    const below = newer.served.filter((r) => matches(pane, r));
+    if (hadRegex && pane.regex === null) return loadSeek(pane);   // dropped part-way: unfiltered now
+    s.loading = false;
+    const up = planHistoryPage({ lines: above, truncated: older.truncated, served: older.served.length,
+                                 loaded: 0, oldestServedId: older.served.length ? older.served.at(-1).id : null });
+    pane.historyDone = up.done;
+    pane.historyNext = up.nextIdTo;
+    pane.historyLoaded = above.length;
+    takeNewer(pane, newer, below);
+    pane.rows = [...up.rows, ...below];
+    notePorts(pane, pane.rows);
+    if (!pane.rows.length) { pane.markId = null; render(pane); return null; }
+    const at = Math.min(up.rows.length, pane.rows.length - 1);
+    markRow(pane, at);
+    return pane.rows[at];
+  } catch (e) {
+    if (pane.historyGen !== gen) return null;
+    leaveSeek(pane);
+    render(pane);
+    persistState();
+    hooks.reportError("jump failed: " + e.message);
+    return null;
+  }
+}
+
+// Note what a page down came to; `kept` are its rows the pane's filter lets through.
+function takeNewer(pane, { served, truncated }, kept) {
+  const s = pane.seek;
+  const step = planNewerPage({ lines: kept, truncated, served: served.length, loaded: s.newerLoaded,
+                               newestServedId: served.length ? served.at(-1).id : null });
+  s.newerNext = step.nextSinceId;
+  s.newerSpent = step.spent;
+  s.newerLoaded += kept.length;
+  s.newerMiss = kept.length ? 0 : s.newerMiss + served.length;
+}
+
+// The bottom of a jump: append the next page of the capture, as loadHistory prepends one at the top.
+async function loadNewer(pane) {
+  const s = pane.seek;
+  if (!s || s.loading || s.newerBusy) return;
+  const gen = pane.historyGen;
+  try {
+    for (let hop = 0; hop < HISTORY_HOPS && s.newerNext !== null; hop++) {
+      s.newerBusy = true;
+      syncHint(pane);
+      const page = await fetchPage(pane, { order: "asc", since_id: s.newerNext, id_to: pane.frozenId });
+      if (pane.historyGen !== gen) return;
+      notePageAnchors(pane, page.served);
+      refillRegexBudget(pane);
+      const kept = page.served.filter((r) => matches(pane, r));
+      takeNewer(pane, page, kept);
+      if (!kept.length) continue;
+      pane.rows = pane.rows.concat(kept);
+      notePorts(pane, kept);
+      break;
+    }
+  } catch (e) {
+    if (pane.historyGen === gen) hooks.reportError("history failed: " + e.message);
+  } finally {
+    if (pane.historyGen === gen) { s.newerBusy = false; render(pane); }
+  }
+}
+
+// The toolbar's "go to" box: every pane at one moment, each under its own filters.
+async function goTo(input) {
+  const at = parseMoment(input.value, Date.now() / 1000);
+  input.classList.toggle("invalid", !at);
+  if (!at) { input.setAttribute("aria-invalid", "true"); return; }
+  input.removeAttribute("aria-invalid");
+  const landed = (await Promise.all(panes.map((p) => seekPane(p, { ...at })))).find(Boolean);
+  // The date and time landed on, since a pane shows no date and the nearest line can be days off.
+  if (landed) input.value = momentText(landed.ts);
+}
+
+// "Show around this" is one button per pane, put into the line under the pointer, so that it stays
+// with that line when the rows move. Only a pane whose regex or channels leave lines out has
+// anything around a line to show.
+function offerAround(pane, target) {
+  const btn = pane.aroundBtn, ln = target && target.closest ? target.closest(".ln") : null;
+  if (!ln || !ln.__row || ln.__row.chan === "gap" || !(pane.regex || pane.channels.size < ALL_CHANS.length)) {
+    btn.remove();
+  } else if (btn.parentNode !== ln) ln.appendChild(btn);
 }
 
 // The pane's port, channel and regex filters as /lines and /lines/export take them, for the
@@ -865,11 +1139,13 @@ function exportPane(pane) {
     if (r.id < firstId) firstId = r.id;
   }
   const sinceId = Number.isFinite(firstId) ? firstId - 1 : null;
+  // A jump can end short of the freeze, inside a burst that shares one timestamp.
+  const lastId = pane.seek && pane.rows.length ? { idTo: pane.rows[pane.rows.length - 1].id } : {};
   openExportDialog({
     kind: "lines",
     note: filterNote(pane),
     watermark: pane.autoscroll ? null : pane.frozenId,
-    shown: pane.autoscroll || !(toTs >= fromTs) ? null : { fromTs, toTs, sinceId },
+    shown: pane.autoscroll || !(toTs >= fromTs) ? null : { fromTs, toTs, sinceId, ...lastId },
     options: [
       { name: "format", type: "select", label: "Format", choices: ["text", "jsonl", "csv"],
         value: "text" },
@@ -936,6 +1212,9 @@ function createPane(cfg) {
     dataEl: el.querySelector(".hidden-data"),
     hintEl: el.querySelector(".hint"),
     olderBtn: el.querySelector(".older"),
+    newerBtn: el.querySelector(".newer"),
+    backBtn: el.querySelector(".back"),
+    aroundBtn: document.createElement("button"),
   });
 
   pane.dataEl.title = DATA_TITLE;
@@ -973,6 +1252,7 @@ function createPane(cfg) {
     pane.rows = []; pane.queue.length = 0; pane.pending = 0;
     resetHistory(pane);
     pane.selfScroll = true; render(pane); updateJump(pane);
+    persistState();   // a clear ends a jump, which puts the pane's own filters back
   });
   el.querySelector(".exportpane").addEventListener("click", () => exportPane(pane));
   el.querySelector(".closepane").addEventListener("click", () => closePane(pane));
@@ -986,7 +1266,8 @@ function createPane(cfg) {
     pane.seenTop = sc.scrollTop;
     if (pane.selfScroll) { pane.selfScroll = false; return; }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < LINE_H;
-    if (atBottom && !pane.autoscroll) setAutoscroll(pane, true);
+    if (atBottom && pane.seek) { scheduleRender(pane); loadNewer(pane); }   // only the buttons leave a jump
+    else if (atBottom && !pane.autoscroll) setAutoscroll(pane, true);
     else if (!atBottom && pane.autoscroll) { setAutoscroll(pane, false); scheduleRender(pane); }
     else if (!pane.autoscroll) scheduleRender(pane);   // re-virtualize the visible window
     // At the top of a paused pane: pull one older page from the capture.
@@ -998,17 +1279,29 @@ function createPane(cfg) {
   pane.scrollEl.addEventListener("dblclick", (e) => {
     const ln = e.target && e.target.closest ? e.target.closest(".ln") : null;
     const clip = globalThis.navigator && globalThis.navigator.clipboard;
-    if (!ln || !ln.__row || !clip) return;
+    if (!ln || !ln.__row || !clip || e.target === pane.aroundBtn) return;
     clip.writeText(withoutSgr(ln.__row.raw)).then(() => {
       ln.classList.add("copied");
       setTimeout(() => ln.classList.remove("copied"), 400);
     }, () => {});
   });
 
-  pane.scrollEl.addEventListener("mousemove", paneMouseMove);
-  pane.scrollEl.addEventListener("mouseleave", paneMouseLeave);
+  pane.scrollEl.addEventListener("mousemove", (e) => { paneMouseMove(e); offerAround(pane, e.target); });
+  pane.scrollEl.addEventListener("mouseleave", () => { paneMouseLeave(); pane.aroundBtn.remove(); });
+  pane.aroundBtn.type = "button";
+  pane.aroundBtn.className = "iconbtn around";
+  pane.aroundBtn.textContent = "show around";
+  pane.aroundBtn.title = "Show the lines around this one, with the regex and channel filters off. The footer's back button returns here";
+  pane.aroundBtn.addEventListener("click", () => {
+    const ln = pane.aroundBtn.closest(".ln");
+    if (!ln || !ln.__row) return;
+    pane.scrollEl.focus();   // the button goes with the rows it is in
+    seekPane(pane, { id: ln.__row.id }, true);
+  });
 
   pane.olderBtn.addEventListener("click", () => searchOlder(pane));
+  pane.newerBtn.addEventListener("click", () => loadNewer(pane));
+  pane.backBtn.addEventListener("click", () => { seekBack(pane); persistState(); pane.scrollEl.focus(); });
   pane.pill.addEventListener("click", () => setAutoscroll(pane, !pane.autoscroll));
   pane.jumpBtn.addEventListener("click", () => setAutoscroll(pane, true));
   if (typeof ResizeObserver === "function") {
@@ -1112,7 +1405,10 @@ function setCanStash(pane, can) {
 function persistState() {
   const st = {
     timeMode: state.timeMode,
-    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], data: p.data, regex: p.regexSrc, can: canStash(p) })),
+    panes: panes.map((p) => {
+      const { channels, data, regex } = ownFilters(p);   // a jump's own do not outlive it
+      return { port: p.port, channels: [...channels], data, regex, can: canStash(p) };
+    }),
   };
   try { localStorage.setItem("termState", JSON.stringify(st)); } catch { /* private mode */ }
 }
@@ -1156,7 +1452,8 @@ function initTerminal() {
   document.addEventListener("copy", copyRows);
   $("addPaneBtn").addEventListener("click", () => {
     const last = panes[panes.length - 1];
-    const pane = addPane(last ? { port: last.port, channels: [...last.channels], data: last.data, regex: last.regexSrc } : {});
+    const own = last && ownFilters(last);
+    const pane = addPane(last ? { port: last.port, channels: [...own.channels], data: own.data, regex: own.regex } : {});
     // A clone of a pane a CAN id click filtered is one too, so unfilter restores both.
     if (pane && last && last.canFilter !== null) {
       setCanStash(pane, canStash(last));
@@ -1183,6 +1480,11 @@ function initTerminal() {
     clearAllCharts();     // destroy the analog charts (plots.js)
     clearAllDigital();    // clear + reset the digital panel (digital.js)
     updateShared();
+    persistState();   // as a pane's own clear
+  });
+  const goBox = $("gotoTime");
+  goBox.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); goTo(goBox); }
   });
   window.addEventListener("resize", () => {
     scheduleResizeRedraw();   // rAF-coalesced, as the divider drags are
@@ -1209,6 +1511,7 @@ export function filterPaneTo(pattern, port = null) {
   if (!pattern) {
     for (const pane of panes) {
       if (pane.canFilter === null) continue;
+      leaveSeek(pane);
       const restore = pane.regexSrc === pane.canFilter;
       const prev = pane.canFilterPrev, clickedPort = pane.canFilterPort;
       pane.canFilter = null; pane.canFilterPort = null; pane.canFilterPrev = null;
@@ -1222,6 +1525,7 @@ export function filterPaneTo(pattern, port = null) {
   }
   const pane = panes[panes.length - 1];
   if (!pane) return;
+  leaveSeek(pane);   // the click filters the pane's own view
   if (pane.canFilter === null || pane.regexSrc !== pane.canFilter) {
     pane.canFilterPrev = { regex: pane.regexSrc, port: pane.port, event: pane.channels.has("event"),
                            data: pane.data };
@@ -1282,5 +1586,5 @@ export function focusFilter() {
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
          panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
-         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane,
+         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

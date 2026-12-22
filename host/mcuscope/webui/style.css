@@ -162,13 +162,14 @@ button:focus-visible, .iconbtn:focus-visible, input:focus-visible, select:focus-
 .terminal-col { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
 .term-shared { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .terminal-area { display: flex; min-width: 0; min-height: 0; overflow-x: auto; }
+#gotoTime { flex: 0 1 178px; min-width: 60px; }
 .pane { flex: 1 1 0; min-width: 240px; display: grid; grid-template-rows: auto 1fr auto; min-height: 0; position: relative; }
 .pane + .pane { border-left: 1px solid var(--border); }
 .jump { position: absolute; right: 14px; bottom: 40px; z-index: 4; display: none; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 11px; color: #04222a; background: var(--accent); border: none; border-radius: 100px; padding: 5px 12px; cursor: pointer; box-shadow: var(--shadow); }
 :root[data-theme="light"] .jump { color: #fff; }
 .jump.show { display: inline-flex; }
 .port-sel { max-width: 110px; }
-input.match.invalid { border-color: var(--crit); color: var(--crit); }
+input.match.invalid, #gotoTime.invalid { border-color: var(--crit); color: var(--crit); }
 .ln .port-tag { flex: none; min-width: 46px; font-weight: 600; }
 /* the port colour makes the light theme's six-colour terminal busy; dim it there */
 :root[data-theme="light"] .ln .port-tag { color: var(--text-dim) !important; }
@@ -207,9 +208,11 @@ input.mini::placeholder { color: var(--text-faint); }
 .vlist { padding: 0; }   /* paddingTop/Bottom set by the virtualizer to stand in for off-screen rows */
 /* Fixed 18px rows (must equal LINE_H in app.js): the virtualizer renders only the visible
    screenful, so the scrollback stays a ~50-node DOM no matter how many lines are buffered. */
-.ln { display: flex; gap: 12px; padding: 0 14px; white-space: pre; height: 18px; line-height: 18px; overflow: hidden; }
+.ln { position: relative; display: flex; gap: 12px; padding: 0 14px; white-space: pre; height: 18px; line-height: 18px; overflow: hidden; }
 .ln:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .ln.copied { background: var(--accent-soft); }   /* brief flash after a double-click copy */
+.ln.sought { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }   /* where a jump landed */
+.ln .around { position: absolute; z-index: 1; background: var(--panel); right: 6px; top: 0; height: 18px; padding: 0 6px; line-height: 16px; font-size: 10.5px; user-select: none; }
 .ln .msg mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: inherit; border-radius: 2px; }
 /* --ts-ch: the widest stamp the pane has drawn in this time base (terminal.js), right-aligned
    so digits line up as a stamp grows from 9.901s to 11.901s */
@@ -248,6 +251,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .term-footer .hidden-data { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; cursor: help; }
 .term-footer .hint { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* gives way first */
 .term-footer .older { padding-block: 0; }
+.term-footer .newer, .term-footer .back { padding-block: 0; }
 .pill { font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border-radius: 100px; border: 1px solid var(--border); cursor: pointer; user-select: none; background: transparent; }
 .pill:hover { border-color: var(--border-strong); }
 .pill.live { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); }
