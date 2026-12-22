@@ -124,6 +124,18 @@ test("an edit made while the device list loads is applied, not taken for the old
                                           eol: "crlf", identify: true });
 });
 
+test("a new attach after an edit cancelled while loading has the reconnect box", async () => {
+  let release;
+  hold = new Promise((r) => { release = r; });
+  await openFor({}, [ENTRY]);
+  el("dlgCancel").emit("click", {});
+  hold = null;
+  el("attachBtn").emit("click", {});
+  release();
+  await settle();
+  assert.deepEqual([el("saveToConfig").disabled, el("saveToConfig").checked], [false, false]);
+});
+
 test("each way of naming the device is filled in as it was attached", async () => {
   await openFor({ device: BY_ID });
   assert.deepEqual([el("devSel").value, el("bindById").checked], ["/dev/ttyACM0", true]);

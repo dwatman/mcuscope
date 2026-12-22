@@ -759,7 +759,7 @@ SQLite keeps freed pages for reuse rather than returning them all at once, so th
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
 `rx_bytes` counts every byte a port read, ending in a line or not, and like `lines_rx` it survives a re-attach.
 `last_rx_ts` is when the last one came and `rx_idle_s` how long ago that was (measured without the wall clock), both null until this attachment reads one.
-`rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, what follows the last CR in its last 80 characters, without terminal codes, null when that is not printable ASCII or were discarded over the byte cap.
+`rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, the text after the last CR that has any, in its last 80 characters, without terminal codes, null when that is not printable ASCII or was discarded over the byte cap.
 It is not captured: no row holds it until its line ends.
 A port that shows no lines is thus quiet (`rx_idle_s` grows), at a prompt (`text`), or probably at the wrong baud rate (`bytes` without `text`).
 A port's `device` is the device string it was attached with; a port attached by `serial_number` reports the device that serial number resolved to once it has connected, and the serial number until then.
