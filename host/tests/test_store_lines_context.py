@@ -21,7 +21,7 @@ def c(tmp_path):
 
 
 def _fill(target, raws: list[str], port: str = "b", chan: str = "debug") -> int:
-    """Store `raws`; the id of the first, so `raws[i]` is row `first + i`."""
+    """Store `raws`; the id of the first, so `raws[i]` is row `first + i` with no port attached."""
     store = target.app.state.store
     ids = [on_loop(target, store.add_line(
         ts=time.time(), port=port, dir="rx", chan=chan, seq=None, raw=r))["id"] for r in raws]
@@ -102,8 +102,10 @@ def test_the_cli_prints_groups_and_says_where_to_go_on(stack: Stack) -> None:
     rows = [ln[:2] + ln.split("| ")[-1] if ln != "--" else ln for ln in out.stdout.splitlines()]
     assert rows == ["  a", "> CTX 1", "  b", "--", "  d", "> CTX 2", "  e"]
     # The note names the match it stopped at, not a context line past it.
+    # Its id is read back: the simulator stores rows of its own in between.
+    hit = json.loads(run_mcu(stack, "--json", *base, "--match", "CTX 1").stdout)["lines"][0]["id"]
     out = run_mcu(stack, *base, "--match", "CTX", "-C", "1", "--limit", "1")
-    assert f"--since-id {first + 1})" in out.stderr, out.stderr
+    assert f"--since-id {hit})" in out.stderr, out.stderr
     assert "truncated at 1 matches" in out.stderr
     out = run_mcu(stack, "--json", *base, "--match", "CTX", "-C", "1")
     body = json.loads(out.stdout)
