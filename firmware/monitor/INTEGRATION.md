@@ -264,7 +264,7 @@ Leave a comment at the edit site, so a future update of the shared file does not
 ### A shim that is ignored
 
 If a bus you implemented still answers `ERR 7 nosup`, the linker kept the weak default.
-This happens without a warning when the shim is alone in a source file that goes into a static library (an ESP-IDF component, a Zephyr or Arduino library, a CMake `STATIC` library).
+This happens without a warning when the shim is alone in a source file that goes into a static library (an ESP-IDF component, a CMake `STATIC` library, an Arduino library with `dot_a_linkage=true`).
 The linker takes a file out of a library only to resolve a missing symbol, and the weak default means none is missing.
 
 - Keep the shims in the same file as `monitor_port_init()`: your application calls that, so the file is always linked.
@@ -768,7 +768,8 @@ void app_start(void) {
 ```
 
 - Size `MONITOR_TASK_STACK` from the stack figures in [Footprint](#7-footprint), plus your deepest shim or handler. FreeRTOS counts it in words, ESP-IDF in bytes.
-- The RX ring must hold what arrives between two polls: 115200 baud is about 12 bytes per millisecond, so 120 bytes at a 100 Hz tick.
+- Make the RX ring at least 256 bytes, so that it holds a whole command line.
+  - A poll reads at most 64 bytes. At a 100 Hz tick and 115200 baud about 115 bytes arrive between two polls, so a long command waits in the ring while it is read.
 - A command handler holds the mutex until it returns, so a slow one also delays every task that emits. It must not wait for a task that is itself waiting to emit.
 
 What to expect in each environment:
@@ -778,8 +779,8 @@ What to expect in each environment:
 | STM32 superloop, LL or registers | the target of this guide | sections 1 to 6 |
 | STM32 superloop, HAL | same | write the RX and TX rings yourself: HAL has none |
 | FreeRTOS | not tested on hardware | the mutex and the task above |
-| ESP-IDF | not tested | as FreeRTOS, on its UART driver; keep the shims [in the port file](#a-shim-that-is-ignored) |
-| Zephyr | not tested | `k_mutex` is recursive; keep the shims [in the port file](#a-shim-that-is-ignored) |
+| ESP-IDF | not tested | as FreeRTOS; keep the shims [in the port file](#a-shim-that-is-ignored); `uart_write_bytes` waits for space, so return `false` first if `uart_get_tx_buffer_free_size` reports too little |
+| Zephyr | not tested | the same structure with a `k_mutex`, which is recursive |
 | Arduino | not tested | name the port file `monitor_port.cpp`; `uart_write` returns `false` unless `Serial.availableForWrite() >= len` |
 
 On Arduino the core's TX buffer is often 64 bytes, which refuses every longer line.

@@ -1,11 +1,12 @@
 // monitor_port.c - port file template. Copy monitor_port.c.txt into your project as
 // monitor_port.c (the .txt keeps an IDE that builds every .c file from compiling the
 // template too) and fill it in against your own drivers. Everything here is a stub: every
-// bus shim returns MONITOR_ERR_NOSUP, so out of the box the monitor answers "ERR 7 nosup" to every bus
-// command while `ping`/`info` and the line protocol already work. Implement only the
-// buses you actually have; delete the stubs you replace (or leave them: your strong
-// definition overrides the weak default in monitor_cmds.c either way). A bus the board
-// does not have can instead be built out with -DMON_NO_<FAMILY> (INTEGRATION.md, 1).
+// bus shim returns MONITOR_ERR_NOSUP, so out of the box the monitor answers
+// "ERR 7 nosup" to every bus command while `ping`/`info` and the line protocol already
+// work. Implement only the buses you actually have; delete the stubs you replace (or
+// leave them: your strong definition overrides the weak default in monitor_cmds.c either
+// way). A bus the board does not have can instead be built out with -DMON_NO_<FAMILY>
+// (INTEGRATION.md, 1).
 //
 // See INTEGRATION.md for wiring details. The three port callbacks (uart_read,
 // uart_write, tick_ms) are the only mandatory glue; they sit on top of your UART

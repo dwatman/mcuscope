@@ -74,8 +74,8 @@ families-asan: $(FAM_SRC) ../monitor/monitor.h
 
 # The port template with every shim block enabled, copied beside monitor.h as monitor_port.c
 # the way INTEGRATION.md says and built from there, then the same checks over the weak
-# defaults alone. -Wmissing-prototypes catches a shim the
-# template still defines after monitor.h dropped it.
+# defaults alone. -Wmissing-prototypes catches a shim the template still
+# defines after monitor.h dropped it.
 TPL_SRC   := ../monitor/port_template/monitor_port.c.txt
 TPL_DIR   := port_build
 TPL_FLAGS := $(CSTD) $(WARN) -Wmissing-prototypes -O2
