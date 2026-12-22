@@ -19,9 +19,19 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - `can tx`, `i2c wr` and `spi xfer` take data bytes with spaces: `mcu can tx 123 01 02`.
 - `mcu --help` groups its commands, and a guessed name (`mcu grep`, `mcu connect`, `mcu tail --last-ms`) is answered with the command to use.
 - A `--decode --match` query that finds nothing says that `--match` reads the captured line, not the decoded text.
+- A `!p`, `!pd` or `!ps` line that is not plotted now says why: one `sys` row per episode naming the token (`!p not plotted: bad value "21.5C" for temp`), and a `plot_undecodable` count per port on `/status`.
+  The `!can decode failure` row gives its reason too.
+- `mcu detach` leaves a `sys` row, `port X detached`, so a later reader does not take the silence for a hung board.
+- `mcu session list` marks a session whose oldest lines were trimmed `(trimmed)` (`trimmed` on `/sessions`).
+- A `sys` row when a board's monitor speaks a newer protocol version than this MCUscope knows.
 
 ### Fixed
 
+- **Upgrade:** `mcu assert` and `/assert` answer `incomplete`, exit 1, where they passed over a window with lines missing from the capture itself: received lines dropped before storage (over-long, unterminated, a full queue, a failing store, cut off by a disconnect), or a `--session` whose oldest lines are gone.
+  - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
+  - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
+- **Upgrade:** a pattern (`mcu lines`, `log export`, `wait`, `assert`) matches a line as captured or with its colour codes removed, so `--forbid '^<err>'` sees an error printed in red. Patterns that name the escape still match.
+- "restart daemon to apply" no longer shows for good on a daemon started with `--port` or `--host`: only a value saved since the start raises it.
 - Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.

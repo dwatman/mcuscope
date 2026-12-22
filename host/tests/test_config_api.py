@@ -6,6 +6,7 @@ endpoints, the network write-protection rule, and restart_required reporting.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ from mcuscope.config import (
     save_storage,
 )
 from mcuscope.server import create_app
-from tests.support import Stack, on_loop, stack_client
+from tests.support import Stack, free_port, on_loop, stack_client
 from tests.test_config_api_revision import BODIES
 
 # -- write-back unit tests -------------------------------------------------------------
@@ -730,3 +731,48 @@ def test_a_config_write_failure_is_a_500_naming_the_failure(
         stack.app.state.config_path = saved
     assert r.status_code == 500
     assert "config save failed" in r.json()["error"]
+
+
+def test_a_command_line_override_is_not_a_pending_restart(tmp_path: Path) -> None:
+    """`mcuscoped --port 8610` with nothing saved showed "restart daemon to apply" for good:
+    the file was compared with the override, which no restart the same way would change."""
+    config = Config(
+        server=ServerConfig(host="127.0.0.1", port=8610),        # what --port made it
+        storage=StorageConfig(db_path=str(tmp_path / "cap.db")),
+    )
+    save_storage(tmp_path / "config.toml", str(tmp_path / "cap.db"), 10, 0, 5, True)
+    app = create_app(config, config_path=tmp_path / "config.toml",
+                     saved_server=ServerConfig(host="127.0.0.1", port=8558))
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 1)) as c:
+        assert c.get("/config").json()["restart_required"] is False
+
+        def save(port: int, host: str = "127.0.0.1") -> bool:
+            put = c.put("/config/server", json={"host": host, "port": port}).json()
+            assert c.get("/config").json()["restart_required"] is put["restart_required"]
+            return put["restart_required"]
+
+        assert save(9000) is True                  # changed since the start
+        assert save(8610) is False                 # already running
+        assert save(8558) is False                 # as it was at the start
+        assert save(8558, "0.0.0.0") is True
+
+
+def test_the_daemon_hands_over_the_server_table_it_read(tmp_path: Path, monkeypatch) -> None:
+    from mcuscope import daemon
+
+    (tmp_path / "config.toml").write_text(
+        f"[server]\nport = 8700\n[storage]\ndb_path = '{tmp_path / 'cap.db'}'\n",
+        encoding="utf-8", newline="\n")
+    seen: dict = {}
+
+    class _Stop(Exception):
+        pass
+
+    def spy(config, **kw):
+        seen.update(kw, running=config.server.port)
+        raise _Stop
+
+    monkeypatch.setattr(daemon, "create_app", spy)
+    with contextlib.suppress(_Stop):
+        daemon.main(["--config", str(tmp_path / "config.toml"), "--port", str(free_port())])
+    assert seen["saved_server"].port == 8700 and seen["running"] != 8700

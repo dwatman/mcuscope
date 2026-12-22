@@ -71,8 +71,15 @@ A firmware also sanitizes each outgoing line: any byte outside printable ASCII i
 
 The daemon stores a received debug line as ASCII, with U+FFFD for each byte above 0x7F.
 It counts the lines that carried one (`rx_replaced` on `/status` and in `mcu ports`) and writes one sys row per episode, ended by the first burst with none; a baud mismatch looks like this.
-A received line the capture refuses is counted in `rx_dropped`; the sys row comes when a line stores again ("port X: N rx lines could not be stored between A and B: reason"), since the failing store would refuse the row too.
+A received line the capture refuses is counted in `rx_dropped`; the sys row comes when a line stores again ("port X: N rx lines could not be stored between A and B (after lines F to L): reason"), since the failing store would refuse the row too.
 Every episode's row text is also logged at WARNING when the episode closes.
+Any other loss of received lines (over the line cap, unterminated past it, the rx queue full, cut off by a disconnect) writes a sys row at its first occurrence, and when the episode ends with more lost than that row counts, a closing row `port X: dropped N more received lines between A and B (after lines F to L)`.
+Every one of these rows ends its description with where the loss is, `(after lines F to L)` or `(after line F)`: the newest stored line ids when the first line was lost and once the lines received before the last one were stored. The row itself can be written later.
+- A row the store refuses is not lost with it: its count goes into the next closing row, on the next attach of the alias when the port was detached meanwhile. Until then the daemon holds it in memory only.
+- A line cut off by a disconnect whose place is not known by the next connect is announced before that connect's row, and a second row, `port X: dropped the partial line cut off above`, gives the place.
+- An unterminated line that ends only after other rows were stored gets a second row, `port X: dropped the rest of an unterminated line`.
+- A loss row written after a session ended belongs to the rows after it: a session export does not copy it, and a purge or retention that takes those rows takes the record with them.
+The opening words of these rows are fixed, since `/assert` reads them back to judge a stored window (3.4).
 An episode still open at detach, reconnect or shutdown closes then: its row is recorded if the store takes it, and the log line is the record if not.
 
 PC to MCU traffic other than `>` commands is permitted (raw lines via the daemon's `send` API, for talking to non-monitor firmware); the monitor silently ignores lines that do not start with `>`.
@@ -134,6 +141,7 @@ Handlers are allowed to block briefly (a few ms bus timeout) inside the superloo
 ### 2.4 v1 command set
 
 `ping` : Response: `OK monitor 1 <name>` where 1 is the protocol version and `<name>` is a short project identifier from the port layer.
+A version above the one the host implements writes one sys row per connect naming both; the port works as before.
 
 `info` : Response: `OK up=<ms> can=<n> <extra...>` where extra tokens come from an optional port hook (e.g. reset cause, firmware version).
 `can=<n>` is the number of CAN buses the monitor addresses (1 to 9, see the bus selector below); a response without it means 1.
@@ -299,6 +307,10 @@ Typed streams (definition plus samples):
 
 - The firmware re-emits `!pd` for each active stream roughly every 5 s, so a late-joining consumer (or restarted daemon) is blind for at most that long.
 - Consumers cache the latest `!pd` per sid and decode `!ps` against it; an `!ps` with no known definition (or a token-count/width mismatch) is stored as a generic event row and skipped for decoding.
+- A `!p`, `!pd` or `!ps` line that decodes to nothing is stored as a generic event and counted in `plot_undecodable` on `/status`.
+  - One sys row per episode and line type says why, naming the token: `port X: !p not plotted: bad value "21.5C" for temp`.
+    An episode ends after 10 s with no such line, or at a reconnect; a line that decodes does not end it, so a good and a bad `!p` printed in turn are one row, not one per line.
+  - A `!ps` with no definition yet is expected in the first 7 s after a connect (a definition repeats about every 5 s), and is neither counted nor announced then.
 - A non-finite value drops that point only: an `f4` carrying inf or NaN, or a value its `*<scale>` carries past the float range.
   - The rest of the sample is decoded and stored as usual; a sample left with no point is stored as a generic event.
 - Recovering definitions from stored lines is a bridge over that rebroadcast gap, not a source of truth, so both recovery scans are bounded.
@@ -449,7 +461,7 @@ This keeps IRQ context out of the monitor entirely.
      - The individual attempts go to the daemon log at debug level instead.
 2.
    Split the RX byte stream into lines, classify each (`debug`, `resp`, `event`, and `marker` for a well-formed `!m`), timestamp on arrival, decode known events (CAN, plot, markers), and append everything to SQLite.
-   Also log every TX line (`cmd` or raw `send`) and internal notices (`sys` channel: port opened/lost, daemon start/stop) and annotations (`marker` channel: session boundaries, `POST /marker` from a client, and `!m` lines from firmware).
+   Also log every TX line (`cmd` or raw `send`) and internal notices (`sys` channel: port opened/lost, `port X detached`, daemon start/stop) and annotations (`marker` channel: session boundaries, `POST /marker` from a client, and `!m` lines from firmware).
    Above about 200 lines/s (averaged over about half a second) commits are held to one per 100 ms, since each commit rewrites every index's newest page; a row then reaches readers up to 100 ms after it arrives.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
@@ -631,7 +643,9 @@ The daemon can edit its own config file so the whole setup is drivable from the 
   - An interactive UI should refuse nonsense; a hand-edited file is held to the looser loader bounds above so an out-of-range value degrades to a warning rather than to a daemon that will not start.
 - Saved config vs running state: edits take effect live where possible (`retention_days`, `max_db_bytes`, `min_sessions`, `auto_session`, and the ports list on next attach).
   - `server.host`, `server.port`, and `storage.db_path` only apply on restart.
-  - Responses and `GET /config` carry `restart_required: true` whenever a saved value differs from the running one; the UI shows a persistent "restart to apply" badge.
+  - Responses and `GET /config` carry `restart_required: true` whenever a restart would apply a saved value; the UI shows a persistent "restart to apply" badge.
+    - `db_path`: the saved one names another file than the running one.
+    - `host` and `port`: the saved value is neither the running one nor the one the file held when the daemon started. A `--host` or `--port` override therefore raises nothing by itself: the file is as it was, and a restart the same way would change nothing.
   - The daemon does not restart itself.
 - **Revision**: `GET /config` carries `revision`, the hex sha256 of the file's bytes (`""` when the file does not exist).
   - Every `PUT /config/*` body accepts an optional `revision`; one that no longer matches the file is refused with 409 `config file changed since it was read; reload it and try again`, and nothing is written or applied.
@@ -718,7 +732,7 @@ A long soak is watched with repeated calls rather than one held request, so a st
             "connected": true, "held": false,
             "disconnect_reason": "connecting" | "manual" | "no_device" | "open_failed" | "read_error" | null,
             "resolved_device": "/dev/ttyACM0" | null, "description": "STLINK-V3PWR" | null,
-            "lines_rx": n, "lines_tx": n, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n,
+            "lines_rx": n, "lines_tx": n, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n, "plot_undecodable": n,
             "write_failures": n, "last_write_error": "Write timeout" | null,
             "last_write_error_ts": ts | null, "write_failing_since": ts | null,
             "target": "charger" | null}]}
@@ -747,6 +761,7 @@ A port's `device` is the device string it was attached with; a port attached by 
 `mcu status` shows the value in brackets after the state (`disconnected (no_device)`), and the web UI carries it in the port chip's hover.
 Unlike the `sys` rows above it is not latched: the next retry's outcome replaces it, so a link that dropped and is now unplugged reads `read_error` and then `no_device` within one retry interval.
 `rx_replaced` counts received lines that carried a byte above 0x7F (2.2), and `plot_name_refused` the plot lines (`!p`, `!ps`) refused past the per-port plot name cap (2.5).
+`plot_undecodable` counts the `!p`, `!pd` and `!ps` lines that did not decode (2.5).
 `rx_dropped` is the running count of received lines a port could not capture: shed under back pressure (SPEC 3.2 drop-oldest), over the line cap, refused by the store, or cut off mid-line by a disconnect or detach.
 `write_failures` is the count of consecutive writes that failed (timeout, closed handle, cut short), `write_failing_since` when that streak began, and `last_write_error`/`last_write_error_ts` the most recent failure, which stay on record after the streak; the next write that lands ends the streak, as does a disconnect.
 A port whose RX keeps flowing while every write times out (an ST-LINK VCP after a target power cycle) is `connected` on every other field; `mcu status` shows such a port as `DEGRADED` with the streak, and a failed `/cmd` names the streak in its message from the second failure on.
@@ -830,7 +845,9 @@ Returns:
 A command still waiting when the daemon stops answers `503 {"error": "daemon is shutting down; the command was cut short"}` (CLI exit 3); the command may already have reached the target.
 
 `GET /lines?port=&chan=&match=&since_id=&since_ts=&until_ts=&last_ms=&id_to=&limit=100&order=desc` : Query the capture.
-`match` is a Python regex applied to `raw`.
+`match` is a Python regex. It matches a line when it matches `raw` as captured, or `raw` with its colour (SGR) sequences removed (`ESC [`, then any of `0-9 ; :`, then `m`).
+So `^<err>` finds a line the firmware printed in red, and a pattern that names the escape still matches. Stored text and output are unchanged.
+The same rule holds for every user pattern: `/lines/export`, `/wait` and `/assert`.
 `chan` may repeat.
 Returns `{"lines": [{"id":, "ts":, "port":, "dir":, "chan":, "seq":, "raw":}, ...], "truncated": bool}`.
 `match` is bounded by `MAX_MATCH_LEN` (200 characters; longer is a 400), and by the size `regex` expands it to: counted repeats multiply through their nesting and siblings add, and past 100,000 it is a 400 `match regex too large: repeats expand to N (max 100000)` (`\d{65535}` is legal).
@@ -924,11 +941,19 @@ It is a total because each pattern costs one query retrospectively, or one searc
   `checked_lines` counts only the rows `/wait`'s rule makes candidates, so a marker or a sys notice in a silent board's window leaves it `empty`.
   A window that checked no lines while `dropped` is non-zero stays `empty` whatever `allow_empty` says: lines came and nothing judged them, which is not a quiet window.
   A window that checked lines while `dropped` is non-zero is `incomplete`: a shed row may have held a forbidden or the expected line.
+  So is a window the capture itself lost lines of, listed in `gaps`, whether or not it checked any:
+  - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
+    Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
+    A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
+    The verdict covers what had been stored or lost when it was given: a line still queued then is in neither.
+    `chan` `cmd` and `sys` are exempt: only the host writes those rows.
+  - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines.
+  - A disconnect alone is not a gap, though a partial line cut off by one is a dropped line.
   Two outcomes are decided anyway: a `forbid` that matched (`fail`), and no `forbid` with every `expect` matched (`pass`).
-  `allow_dropped: true` judges it as `pass`/`fail` anyway.
+  `allow_dropped: true` judges it as `pass`/`fail` anyway (`gaps` is still reported).
 
-  Returns `{"status": "pass" | "fail" | "empty" | "incomplete", "reason": "..." | null, "expect": [{"pattern":, "matched": bool, "line": {...} | null}, ...], "forbid": [...same shape...], "checked_lines":, "elapsed_ms":, "dropped":, "cmd_result": {...} | null}`.
-  `reason` says why a verdict is not the patterns' own: `send answered ERR <code> <name> <detail>`, `send got no response in <timeout_ms> ms`, `no lines were checked in the window`, `no lines were judged: N dropped unjudged`, or `N lines were dropped unjudged; retry, or set allow_dropped`.
+  Returns `{"status": "pass" | "fail" | "empty" | "incomplete", "reason": "..." | null, "expect": [{"pattern":, "matched": bool, "line": {...} | null}, ...], "forbid": [...same shape...], "checked_lines":, "elapsed_ms":, "dropped":, "gaps": ["..."], "cmd_result": {...} | null}`.
+  `reason` says why a verdict is not the patterns' own: `send answered ERR <code> <name> <detail>`, `send got no response in <timeout_ms> ms`, `no lines were checked in the window`, `no lines were judged: N dropped unjudged`, the `gaps` texts, or `N lines were dropped unjudged; retry, or set allow_dropped` (joined with `; ` when both apply).
   `cmd_result` is the `/cmd`-shaped result of a `cmd`-mode `send`, as on `/wait`, and null otherwise.
 
 `POST /marker {port=null, text}` : Insert an annotation row (chan `marker`, `dir` `-`).
@@ -988,6 +1013,7 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
   List rows carry an extra `"lines": n`, the rows still stored in its span; the running session as reported by `active` below and by `/status` does not.
   `GET` returns `{"sessions": [...], "active": {...} | null}`, `limit` defaulting to 50 and clamped to 0..1000; `POST /sessions` and `POST /sessions/stop` return `{"session": {...}}`; `DELETE` returns `{"ok": true, "lines_deleted": n}`.
   `POST /sessions` strips the name and refuses one that is then empty (422), as it does a name over 128 characters; names need not be unique.
+  Each listed session carries `lines`, the number still stored, and `trimmed`, true when its first line is gone (retention, the size cap or a purge took its oldest lines); `mcu session list` shows `(trimmed)`.
   `GET /sessions?name=<id|name>` returns just that session (an empty list when there is none), resolved server-side through the sessions name index like every other session reference.
   A client resolving a name must use it: the list is capped at 1000 rows and has no cursor, so paging cannot reach a session older than that.
   `DELETE` addresses a session by id alone and never by name, unlike `/export`, so a lookup for a missing id cannot land on a session merely named that number and delete its lines.
@@ -1147,7 +1173,7 @@ CREATE TABLE meta(                       -- small key/value side table
 
 Port `''` rows are context for every board: a `port=` read returns them beside the named port's (3.4), while `/wait` and `/assert` judge only the named port's rows.
 
-A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure once per burst, not per line.
+A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure and its reason (`port X: !can decode failure: id "800" does not fit 11 bits`) once per burst, not per line.
 
 A fourth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
 
