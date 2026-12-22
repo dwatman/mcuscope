@@ -4,9 +4,10 @@ import { buildWindowButtons, colorFor, exitZoom, isHidden, leaveZoom, openColorP
          rgbToHex, saveColor, saveShown, soloShow } from "./chrome.js";
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
          fmtTime, hostBetween, hostEpochAt, hostTsAt, onPlainClick, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
-         windowFor, zoomFor,
+         clearHostClock, clearTickClocks, windowFor, windowSecs, zoomFor,
          TIME_AXIS_LABELS } from "./timewindow.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
+import { fillHistory, historyFloorId, historyNote, historyView, hostOfTick, laneView, newHistory } from "./plothistory.js";
 import { drawMarkerLines, heldMarkers, lineNear, markerLines, paintTag, placeMarker } from "./markers.js";
 
 // ---- digital / enum panel: canvas lanes below the analog charts ---------------------
@@ -49,6 +50,7 @@ const hostClock = newHostClock();
 let digitalCollapsed = false;       // lanes hidden via the header collapse button
 let digitalPauseBtn = null;         // header pause/resume button (built in buildDigitalHead)
 let digitalPausedTag = null;        // header "paused" tag
+let digitalHistoryTag = null;       // header note while the window's stored part loads
 let digitalExportBtn = null;        // header export button (disabled while no lane is shown)
 
 // Each lane sample's drawn tick, host time and line id, per stream, for the shown-window export:
@@ -57,7 +59,8 @@ let digitalExportBtn = null;        // header export button (disabled while no l
 // Host times are nudged apart as addSample nudges a chart's, so a stream's chart and lanes
 // place a burst alike. Capped at PLOT_CAP samples per stream; once trimmed, a window edge
 // before the oldest kept sample is exported by time instead (digitalShownWindow).
-const laneIds = new Map();          // stream -> {port, ticks, hosts, ids, trimmed, frozen}
+// `history` is what the store holds behind them (plothistory.js), for a window reaching further back.
+const laneIds = new Map();          // stream -> {port, ticks, hosts, ids, trimmed, frozen, history}
 
 // Lane names, like channel names, are unique only within a port (SPEC 9.2).
 function laneKey(port, name) { return port + "|" + name; }
@@ -89,6 +92,7 @@ function digitalIngest(port, points, x, stream) {
       }
       lane = addDigitalLane(port, name, ch);
     }
+    lane.stream = stream;
     const prev = lane.prevTick;
     const c = continueTick(tickClocks, port, prev, x.tick, x.host);
     lane.prevTick = c;
@@ -151,7 +155,7 @@ function noteLaneId(stream, port, tick, host, id) {
   if (!ix) {
     // Born after the freeze: none of it is on the frozen view (as addDigitalLane).
     const empty = () => ({ ticks: [], hosts: [], ids: [], trimmed: false });
-    ix = { port, ...empty(), frozen: digitalPaused ? empty() : null };
+    ix = { port, ...empty(), frozen: digitalPaused ? empty() : null, history: newHistory() };
     laneIds.set(stream, ix);
   }
   const n = ix.ticks.length;
@@ -188,9 +192,71 @@ function anchorDigitalFreeze() {
 // The vertex arrays a redraw (and the cursor/readout paths) must consume: the pause-time
 // snapshot while frozen, the live rings otherwise. The one seam every consumer goes through,
 // so a paused view can never be re-derived from a ring that rotated past the freeze.
-function laneDrawData(lane) {
+// `low`: the earliest drawn time asked about. Before the ring's first vertex the stored history
+// goes in front (joined once per change).
+function laneDrawData(lane, low = Infinity) {
   const src = digitalPaused && lane.frozen ? lane.frozen : lane;
-  return { xs: state.timeMode === "tick" ? src.xsTick : src.xsHost, vs: src.vs };   // rel shares host
+  const pick = (s) => ({ xs: state.timeMode === "tick" ? s.xsTick : s.xsHost, vs: s.vs });   // rel shares host
+  const own = pick(src), n = own.xs.length, ix = laneIds.get(lane.stream);
+  if (!ix || !n || !(low < own.xs[0])) return own;
+  const at = streamHistorySrc(ix), view = at && historyView(ix.history, at);
+  if (!view) return own;
+  const j = lane.joined;
+  if (j && j.view === view && j.src === src && j.n === n && j.x0 === own.xs[0]) return pick(j.data);
+  const past = laneView(view, lane.name), keep = firstAtOrAfter(past.xsHost, src.xsHost[0], past.vs.length);
+  const join = (k) => past[k].slice(0, keep).concat(src[k]);
+  const data = { xsHost: join("xsHost"), xsTick: join("xsTick"), vs: join("vs") };
+  lane.joined = { view, src, n, x0: own.xs[0], data };
+  return pick(data);
+}
+
+// The samples a stream's lanes are drawn from here, as plothistory.js asks for them (plots.js
+// chartHistorySrc). Null with no sample.
+function streamHistorySrc(ix) {
+  const s = digitalPaused && ix.frozen ? ix.frozen : ix, edge = digitalRightEdge();
+  if (!s.ids.length || edge === null) return null;
+  const first = { id: s.ids[0], host: s.hosts[0], tick: s.ticks[0] };
+  const tick = state.timeMode === "tick", secs = currentWindowSec();
+  const z = digitalPaused ? zoomFor(getZoom(), state.timeMode) : null;
+  const toHost = (x) => (tick ? hostOfTick(ix.history, x, first) : x);
+  return { port: ix.port, names: ix.names, hold: false, first, clocks: { hostClock, tickClocks },
+           low: toHost(z ? z.min : edge - spanFor(state.timeMode, secs)), high: z ? toHost(z.max) : null,
+           span: z ? (z.max - z.min) / (tick ? 1000 : 1) : secs };
+}
+
+// Ask for whatever stored history the lanes' window lacks (each redraw), and for its markers.
+function fillLanes() {
+  let note = "";
+  for (const [stream, ix] of laneIds) {
+    ix.names = [...digitalLanes.values()].filter((l) => l.stream === stream).map((l) => l.name);
+    const src = () => (laneIds.get(stream) === ix ? streamHistorySrc(ix) : null);
+    fillHistory(ix.history, src, () => { for (const l of digitalLanes.values()) if (l.stream === stream) l.dirty = true; });
+    note = note || historyNote(ix.history);
+    const s = src();
+    if (s && s.low < s.first.host) hooks.fillMarkers(s.low);
+  }
+  paintHistoryTag(digitalHistoryTag, note);
+}
+
+// A panel head's note that its window's stored part is loading, or could not be.
+function historyTag() {
+  const el = document.createElement("span");
+  el.className = "history-tag"; el.hidden = true;
+  return el;
+}
+function paintHistoryTag(el, text) {
+  if (!el || el.textContent === text) return;
+  el.textContent = text;
+  el.hidden = !text;
+  el.classList.toggle("bad", text === "history not loaded");
+  el.title = !text ? "" : text === "loading history" ? "Reading the older part of this window from the capture"
+    : "The daemon did not answer for the older part of this window. It is asked again; the capture still holds it";
+}
+
+// Markers were loaded behind the ones held: the frozen panel takes those up to its freeze.
+export function digitalMarkersFilled() {
+  if (digitalFrozenMarkers) digitalFrozenMarkers.rows = heldMarkers().filter((r) => r.id <= digitalFrozenId);
+  for (const l of digitalLanes.values()) l.dirty = true;
 }
 
 // Single writer for a lane's gutter readout, so an unchanged value costs no DOM write
@@ -361,7 +427,10 @@ function updateDigitalCount() {
 }
 
 // The digital panel has its OWN window (independent of the analog charts, like each chart).
-function currentWindowSec() { return digitalWindow; }
+function currentWindowSec() {
+  const edge = digitalPaused ? digitalFrozen : digitalLast;
+  return windowSecs(digitalWindow, state.sessionStarts, edge ? edge.host : 0);
+}
 
 // The window a lane draws and both cursor projections use: the shared drag zoom (plots.js
 // onSelect, which freezes every panel) while the panel is frozen on it, else the tail
@@ -398,6 +467,7 @@ function buildDigitalHead() {
   const ptag = document.createElement("span");
   ptag.className = "paused-tag"; ptag.textContent = "paused"; ptag.hidden = !digitalPaused;
   digitalPausedTag = ptag;
+  digitalHistoryTag = historyTag();
 
   const spacer = document.createElement("div"); spacer.className = "spacer";
 
@@ -419,7 +489,7 @@ function buildDigitalHead() {
 
   const ctl = document.createElement("div"); ctl.className = "plot-ctl";
   ctl.append(win, pause, exp);
-  head.append(collapse, title, count, ptag, spacer, ctl);
+  head.append(collapse, title, count, ptag, digitalHistoryTag, spacer, ctl);
 }
 
 // No lane shown, nothing to export: say so on the button rather than letting the click do
@@ -446,14 +516,16 @@ function digitalShownWindow(port) {
   const tick = state.timeMode === "tick";
   const z = digitalPaused ? zoomFor(getZoom(), state.timeMode) : null;
   // The tail ends at the newest sample, whose host time a burst's nudge can carry past the edge.
-  const lo = z ? z.min : (tick ? edge.tick : edge.host) - spanFor(state.timeMode, digitalWindow);
+  const lo = z ? z.min : (tick ? edge.tick : edge.host) - spanFor(state.timeMode, currentWindowSec());
   const hi = z ? z.max : Infinity;
   let sinceId = null, idTo = null, loCut = false, hiCut = false;
   for (const ix of laneIds.values()) {
     if (ix.port !== port) continue;
     const s = digitalPaused && ix.frozen ? ix.frozen : ix, xs = tick ? s.ticks : s.hosts, ids = s.ids;
-    if (s.trimmed && lo < xs[0]) loCut = true;
-    if (s.trimmed && hi < xs[0]) hiCut = true;
+    // Stored samples behind the index are drawn but not in it, and a reduction names no exact row.
+    const past = s.trimmed || ix.history.view;
+    if (past && lo < xs[0]) loCut = true;
+    if (past && hi < xs[0]) hiCut = true;
     const n = xs.length, first = firstAtOrAfter(xs, lo, n);
     let last = first;
     while (last < n && xs[last] <= hi) last++;
@@ -463,7 +535,10 @@ function digitalShownWindow(port) {
   }
   const hostAt = (t) => hostTsAt(hostClock, tick ? hostAtTick(port, t) : t);   // drawn x to ts
   // A cut upper side implies a cut lower one: the same index starts after both edges.
-  if (loCut) return hiCut ? { fromTs: hostAt(lo), toTs: hostAt(hi) } : { fromTs: hostAt(lo), idTo };
+  if (loCut) {   // never what was cleared, which no time says
+    const cut = { fromTs: hostAt(lo), ...(historyFloorId() && { sinceId: historyFloorId() }) };
+    return hiCut ? { ...cut, toTs: hostAt(hi) } : { ...cut, idTo };
+  }
   return idTo === null ? null : { sinceId, idTo };
 }
 
@@ -486,6 +561,9 @@ function laneNeighbours(port, v, byTick) {
   }
   // The index holds every sample, so a marker (2000 of them a redraw) reads the lanes only where
   // a trim has taken the index's older ones.
+  if (byTick || !below) for (const ix of laneIds.values()) {
+    if (ix.port === port && ix.history.view) near(ix.history.view.xsTick, ix.history.view.xsHost);
+  }
   if (byTick || !below) for (const l of digitalLanes.values()) {
     if (l.port !== port) continue;
     const s = digitalPaused && l.frozen ? l.frozen : l;
@@ -545,6 +623,7 @@ function exportDigital() {
 // so the caller can skip re-projecting the shared cursor on idle ticks.
 function redrawDigital() {
   if (!digitalLanes.size) return false;
+  if (!digitalCollapsed) fillLanes();
   let drew = false;
   const winSec = currentWindowSec();
   // One shared right edge for every lane (frozen on pause, else the newest sample across all
@@ -658,7 +737,8 @@ function drawDigitalLane(lane, winSec, xmax, w, axis) {
     g.stroke();
   }
   if (!lane.show) return;   // disabled via the name click: leave the lane cleared
-  const data = laneDrawData(lane);   // pause-time snapshot while frozen, live ring otherwise
+  // The pause-time snapshot while frozen, the live ring otherwise, behind any stored history.
+  const data = laneDrawData(lane, xmax != null ? laneWindow(winSec, xmax, w).xmin : Infinity);
   if (!data.xs.length) return;
   // Shared edge (already in this state.timeMode's units); fall back to this lane's last vertex only
   // if no edge is available (should not happen once any lane has samples).
@@ -797,7 +877,7 @@ function digitalRightEdge() {
 // The held value of a lane at time t: the last stored vertex at or before t (levels hold
 // forward). Returns "" before the first sample. Enum values map through the label table.
 function valueAt(lane, t) {
-  const { xs, vs } = laneDrawData(lane);   // frozen snapshot while paused, like the draw path
+  const { xs, vs } = laneDrawData(lane, t);   // frozen snapshot while paused, like the draw path
   const n = xs.length;
   if (!n || t < xs[0]) return "";
   // Binary-search the held level: the largest index i with xs[i] <= t (levels hold forward).
@@ -1005,8 +1085,8 @@ export function clearAllDigital() {
     digitalLanes.clear();
     laneIds.clear();
     laneGroups.clear();
-    tickClocks.clear();   // the reset offsets describe samples that no longer exist
-    hostClock.epochs.length = 0; hostClock.top = null;   // and so do the host steps
+    clearTickClocks(tickClocks);   // the reset offsets describe samples that no longer exist
+    clearHostClock(hostClock);   // and so do the host steps
     $("digitalLanes").textContent = "";
     digitalCursorX = null;
     pendingCursorX = null;
@@ -1022,7 +1102,7 @@ export function clearAllDigital() {
     freezeChanged();          // no lanes, so no longer a live surface
 }
 
-export { digitalIngest, digitalLanes, breakLanes, setDigitalPaused, exportDigital, markDigitalDirty,
+export { historyTag, paintHistoryTag, digitalIngest, digitalLanes, breakLanes, setDigitalPaused, exportDigital, markDigitalDirty,
          redrawDigital, setDigitalCursorAt, refreshDigitalReadouts, buildDigitalHead, initDigitalCursorSync,
          makeSpanButton, laneDrawData, digitalRightEdge, laneKey, onLanesChanged, onSeedBump,
          setLanePortTags, tickClocks, hostClock,

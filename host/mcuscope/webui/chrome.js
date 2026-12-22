@@ -1,13 +1,14 @@
-import { HIDDEN_KEY, WINDOWS_KEY, parseHidden, parseWindows } from "./layout.js";
+import { HIDDEN_KEY, SESSION_WINDOW, WINDOWS_KEY, parseHidden, parseWindows } from "./layout.js";
+import { windowSecs } from "./timewindow.js";
 
 // ---- chart chrome: the colour store and the shared window selector -------------------
 //
 // The analog charts and the digital lanes share a colour palette, a native colour picker
-// with a documented Firefox workaround, and a 5s/30s/5m window selector. Here rather than
+// with a documented Firefox workaround, and a window selector. Here rather than
 // in state.js, which every module reads, so colour persistence is not filed beside the
 // auth token's retry budget.
 
-const PLOT_WINDOWS = [[5, "5s"], [30, "30s"], [300, "5m"]];
+const PLOT_WINDOWS = [[5, "5s"], [30, "30s"], [300, "5m"], [3600, "1h"], [SESSION_WINDOW, "session"]];
 // What a chart, the digital panel and the history seed all come up showing. Shared so
 // the seed pulls the span the UI is about to draw, rather than its own guess at it.
 export const PLOT_WINDOW_DEFAULT = 30;
@@ -142,7 +143,10 @@ function readWindows() {   // before each write too, as readHidden
 readWindows();
 export function panelWindow(key) { return windows.own[key] ?? windows.group; }
 // The widest span any panel may come up with: what the history seed asks for.
-export function widestWindow() { return Math.max(windows.group, ...Object.values(windows.own)); }
+// `now` (epoch seconds) is where a whole-session span ends.
+export function widestWindow(starts = [], now = 0) {
+  return Math.max(...[windows.group, ...Object.values(windows.own)].map((w) => windowSecs(w, starts, now)));
+}
 function saveWindow(key, secs, all) {
   readWindows();
   if (all) { windows.group = secs; windows.own = Object.create(null); }
@@ -165,7 +169,7 @@ export function onZoomControls({ leave, exit }) { zoomLeave = leave; zoomExit = 
 export function leaveZoom() { zoomLeave(); }
 export function exitZoom() { zoomExit(); }
 
-// Shared window selector (5s/30s/5m) for both the analog chart heads and the digital head.
+// Shared window selector for both the analog chart heads and the digital head.
 // `current` is the selected seconds; `onSelect(secs, event)` fires on click; `onZoom()` says
 // whether the surface draws a standing zoom (it is frozen). Picking a span also leaves a drag
 // zoom, since the span is then what the panel should draw; the freeze stays, which is the pause
@@ -181,7 +185,8 @@ export function buildWindowButtons(current, onSelect, onZoom = () => true, key =
     b.setAttribute("role", "radio");
     b.textContent = label;
     b.dataset.secs = String(secs);
-    b.title = `Show the last ${label}; shift-click to set every chart and the digital lanes`;
+    b.title = (secs === SESSION_WINDOW ? "Show everything since the session started" : `Show the last ${label}`)
+      + "; shift-click to set every chart and the digital lanes";
     b.addEventListener("click", (e) => {
       saveWindow(key, secs, !!(e && e.shiftKey));
       const hit = e && e.shiftKey ? [...windowGroups.values()] : [group];

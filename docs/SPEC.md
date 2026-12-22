@@ -892,7 +892,7 @@ The first page is read before the headers are sent, so a `match` that exceeds it
 `GET /plot/channels?port=&limit=1000` (9.2) lists at most `limit` channels, clamped to 0..1000.
 Past it the most recently sampled stay, still in name order, and `truncated` is true.
 
-`port=` on `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/channels`, `/plot/series`, `/plot/export`, a retrospective `/assert` and `/marker` must name an attached port or one that some stored row carries; anything else is a 400 `no such port: X`.
+`port=` on `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/channels`, `/plot/series`, `/plot/history`, `/plot/export`, a retrospective `/assert` and `/marker` must name an attached port or one that some stored row carries; anything else is a 400 `no such port: X`.
 A mistyped alias would otherwise scope the answer to nothing, which reads like a quiet board; a detached board's history stays addressable.
 An empty `port=` on these names the daemon's own port `""` (its sys and marker rows), not every port.
 A `port=` filter on a read also returns the daemon's own rows (port `""`); `/wait` and `/assert` judge only the named port's rows.
@@ -1048,8 +1048,8 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
   It never widens to the whole capture, and it is not an empty 200 either: "this run captured nothing" and "you typed the name wrong" must not be the same answer.
   A session that exists and holds no lines is still a 200 with nothing in it.
 
-`/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `since_id=<line id>`, an exclusive lower bound; it intersects every other bound given.
-`/lines`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `id_to=<line id>`, an **inclusive** upper bound: only rows at or below that line id are returned.
+`/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series`, `/plot/history` and `/plot/export` accept `since_id=<line id>`, an exclusive lower bound; it intersects every other bound given.
+`/lines`, `/can/frames`, `/can/ids`, `/plot/series`, `/plot/history` and `/plot/export` accept `id_to=<line id>`, an **inclusive** upper bound: only rows at or below that line id are returned.
 It exists so a client can fetch or export exactly what a paused surface shows, by recording the highest line id it had ingested at the moment of pause and passing it back.
 Note the deliberate asymmetry with `since_id`, which is an exclusive cursor ("everything after what I have"), where `id_to` is a freeze ("everything up to and including what I show").
 Every surface that can be paused records that bound and sends it: an export from a paused surface that runs to the live edge is a defect, not a variation.
@@ -1746,9 +1746,9 @@ It is purely another client of the REST/WS API and must not add any code paths t
 Technology constraints: static files in `host/mcuscope/webui/` mounted by FastAPI at `/ui` (redirect `/` to `/ui`).
 `index.html` is served with the daemon's version in `<meta name="mcuscope-version">` (its `__MCUSCOPE_VERSION__` placeholder) and an ETag of the stamped page, so a page restored from cache knows which build it is.
 **No build step, no npm, no CDN or network fetches** (must work offline): one `index.html`, one `style.css`, and vanilla-JS ES modules split by panel.
-The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
+The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `plothistory.js` for the stored samples behind the ones the page holds, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
 No framework.
-Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
+Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `plothistory.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
 The original "roughly 1200 lines total" guidance has been overtaken by the digital/enum panel and the plot work; treat the no-build-step, no-network rule as the hard constraint and the size as advisory.
 Dark theme default (it is a terminal, after all).
 In both themes hint text (`--text-faint`) meets WCAG AA (4.5:1) on every surface it sits on and stays quieter than label text (`--text-dim`).
@@ -2076,6 +2076,13 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
   - `GET /plot/series?name=&port=&last_ms=&since_id=&id_to=&limit=10000&decimate=N`: history.
     `decimate` > 1 reduces a long window by **min/max** decimation: buckets of N points, each contributing its lowest and highest sample, so a transient still shows as a spike instead of aliasing away between kept samples.
     A bucket yields up to 2 points, so the reduction is about N/2.
+  - `GET /plot/history?names=a,b&port=&from_ts=&since_id=&id_to=&bucket_ms=0`: a long window of one port's channels, for a chart to draw.
+    - Unlike `/plot/series` it returns whole samples, `[line_id, ts, tick_ms, [value or null per name]]` in line order, so the channels share one x array and an enum or bit lane keeps its edges.
+    - Every channel names its first, last, lowest and highest sample of each `bucket_ms` of time, and every line named by any of them is returned with all its values. 0 returns every sample.
+    - Newest first, in pages: `more` says the read stopped before the window's start, `from_id` is the lowest line id it covers, and the next page is `id_to = from_id - 1`.
+      A page ends after about 0.4 s of reading or 20000 samples, so one request never holds a reader for a whole session.
+    - `from_ts` is inclusive and approximate: a page may hold samples up to the 10 s window slack (3.4) older. A value that is not finite is a 400.
+    - `names` takes 1 to 64 names, none twice (else 400), and `port` is required, since names are unique only within one. A name nothing stored carries has null values.
   - Live data comes from the existing WebSocket; no new streaming path.
   - `limit` clamps to 0..100000 and `decimate` floors at 1, as on every list endpoint (3.4); `limit=0` returns no rows and is a deliberate "follow only, no backfill" request, not an error.
 - **Channel names are unique only within a port.** `plot_points` stores no port of its own; each row is attributed through the line it came from.
@@ -2128,7 +2135,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - The range is held in the units of the time base it was dragged in.
   - Streams may have very different sample rates, and every point carries its own timestamp, so per-stream charts are the default organization, not a correctness requirement.
   - Open charts share the height the plots column leaves empty: 150 px each at least, 420 px at most. Past that the column scrolls.
-  - Within each chart: channel chips (auto-discovered from incoming events and `/plot/channels`) showing the name, the value and the unit, selectable time window (5 s, 30 s, 5 min).
+  - Within each chart: channel chips (auto-discovered from incoming events and `/plot/channels`) showing the name, the value and the unit, selectable time window (5 s, 30 s, 5 min, 1 h, the session).
     - A chip's value is the one under the chart's cursor while it has one, else the newest drawn; uPlot's own legend is off.
     - A stream restored by the history seed lists its chips and lanes in its `!pd` field order, taken from the newest `!pd` among the rows the page loads with, or else from the stored one before them.
     - The cursor line carries the time under it, formatted as the lane cursor's.
@@ -2138,6 +2145,14 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - Shift-click on a window button sets that span for every chart and the digital lanes, and a chart created later (a new stream, after clear-all or a capture reset) comes up with it; a plain click sets its own panel only.
       Both persist per browser: a panel comes up with its own last plain click (keyed by port and stream), else the group's span, and a shift-click replaces every panel's own.
       The history seed covers the widest span remembered.
+    - `session` runs from the start of the newest recording session that began before the chart's newest sample to that sample; with none known it is an hour.
+    - A window reaching further back than the samples the page holds is filled from the store (`/plot/history`), after a reload as well as after a longer window is picked.
+      - A long window is a reduction: about 1000 buckets across it (fewer with many channels), each keeping every channel's first, last, lowest and highest sample. The chips and the cursor read those real samples.
+      - A zoom into a reduced stretch loads it again in the detail its width can show.
+      - The markers over that stretch load with it, the newest 1000.
+      - What clear-all removed is never loaded back.
+      - The chart's head says `loading history` while a read takes longer than 0.4 s, and `history not loaded` when one failed; it is asked for again after 5 s, then at growing intervals up to a minute.
+      - Exporting the shown window sends the edges over stored samples as times (`since_ts`, `until_ts`), since a reduction names no exact row. The CSV holds every stored sample, not the reduction.
     - Also pause/resume.
     A per-channel swatch recolours the trace, persisted per browser, keyed by name and shared with the digital lanes.
     Palette slots are handed out per name on first sight, so a chart's first channel and the first lane do not share a colour.
@@ -2186,6 +2201,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
 - **Digital / enum panel**: enum and packed-bit channels (2.5) do not belong on an auto-ranged y axis.
   - They render as logic-analyser lanes below the charts, in the same scroller and on the same time base.
   - Bits draw as square waves, enums as a bus envelope with X-crossings and the label centred in each segment; packed lanes are grouped under their parent channel name.
+  - A window reaching behind the page's own samples fills from the store as a chart's does.
   - One vertex per value change, not per sample.
     Changes closer together than about 1.5 px draw as one filled block.
   - An enum value listed twice takes its last label, as the CLI and the exports read it.

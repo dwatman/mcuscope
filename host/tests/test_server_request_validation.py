@@ -110,6 +110,7 @@ def test_a_json_integer_still_fills_a_float_field(c) -> None:
 @pytest.mark.parametrize("path, extra", [
     ("/lines", {}), ("/lines/export", {}), ("/can/frames", {}),
     ("/plot/series", {"name": "v"}), ("/plot/export", {"names": "v"}),
+    ("/plot/history", {"names": "v", "port": ""}),
 ])
 def test_a_since_id_below_the_sqlite_range_is_a_422(c, path, extra) -> None:
     below = c.get(path, params={**extra, "since_id": MIN_LINE_ID - 1})
@@ -389,6 +390,8 @@ def test_query_and_path_params_hold_their_grammar(c) -> None:
         ("GET", "/can/frames?bus=%D9%A3", "bus"),        # U+0663
         ("GET", "/plot/series?name=x&decimate=2.0", "decimate"),
         ("GET", "/plot/export?names=x&decode=on", "decode"),
+        ("GET", "/plot/history?names=x&port=b&bucket_ms=1.5", "bucket_ms"),
+        ("GET", "/plot/history?names=x&port=b&from_ts=1_0", "from_ts"),
         ("GET", "/sessions/1/export?wait=True", "wait"),
     ):
         r = c.request(method, url)

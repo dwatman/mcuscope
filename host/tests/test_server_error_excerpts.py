@@ -46,6 +46,8 @@ SITES = [
     ("can_id", "get", f"/can/frames?id={LONG}", None, f"bad can id: {CUT}"),
     ("names_twice", "get", f"/plot/export?names={LONG},{LONG}", None,
      f"names lists {CUT} twice"),
+    ("history_twice", "get", f"/plot/history?port=b&names={LONG},{LONG}", None,
+     f"names lists {CUT} twice"),
     ("plot_channel", "get", f"/plot/export?names={LONG}", None,
      f"no such plot channel: {CUT}; see /plot/channels"),
     ("deadband_shape", "get", f"/plot/export?names=x&decode=true&changes=true&deadband={LONG}",

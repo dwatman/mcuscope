@@ -150,6 +150,7 @@ const sidebar = $("sidebar");
 // read before it name the old capture.
 export const state = { timeMode: "host", anchorTs: null, anchorTick: null, maxId: 0, knownAliases: [],
                        captureGen: 0,
+                       sessionStarts: [],                  // host times the last few sessions started at, newest last
                        portEol: Object.create(null),       // alias -> the port's own eol, from /status
                        portTarget: Object.create(null) };  // alias -> `<name>` from OK monitor, null before it answers
 
@@ -162,7 +163,7 @@ const BUFFER_SLACK = 512;  // overshoot tolerated before trimming (see pushBuffe
 // adhocTick, can.js: canTick), since this module is the dependency-graph leaf and cannot
 // import them. Each returns the tick of a line its decoder accepts, else null; until a
 // module loads, its lines carry no tick, which is the safe answer.
-export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment: () => {}, reportError: () => {},
+export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment: () => {}, fillMarkers: () => {}, reportError: () => {},
                        plotSampleTick: () => null, adhocTick: () => null, canTick: () => null };
 
 // Text from outside the page (a session name, a device string) as the chrome shows it. Every

@@ -139,6 +139,8 @@ PLOT_CHANNELS_MAX = 1000
 MAX_LINE_ID = 2**63 - 1
 MIN_LINE_ID = -(2**63)   # `since_id` is a cursor, so below every row is legal down to here
 MAX_MS = 10**15
+# What the web UI draws of one kind, charts or lanes (SPEC 9.2), so what one request may ask for.
+MAX_HISTORY_NAMES = 64
 MAX_DECIMATE = 10**9
 
 # How far into the future a purge `before_ts` may sit before it is refused. Small enough
@@ -1279,6 +1281,15 @@ def _bad_request(msg: str) -> JSONResponse:
     return JSONResponse(status_code=400, content={"error": msg})
 
 
+def _check_names(names: list[str]) -> JSONResponse | None:
+    """400 for a `names=` selection that is empty or lists a channel twice, else None."""
+    if not names:
+        return _bad_request("names is required")
+    twice = next((n for i, n in enumerate(names) if n in names[:i]), None)
+    # Every value would be sent in two columns.
+    return None if twice is None else _bad_request(f"names lists {_excerpt(twice)} twice")
+
+
 def _unknown_port(request: Request, port: str | None) -> JSONResponse | None:
     """400 for a `port` that no attached port and no captured row carries (SPEC 3.4).
 
@@ -2377,6 +2388,30 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         )
         return {"name": name, "port": port, "points": points}
 
+    @app.get("/plot/history")
+    async def plot_history(
+        request: Request,
+        names: str,
+        port: str,
+        since_id: UrlInt | None = Query(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID),  # noqa: B008
+        from_ts: UrlFloat | None = None,
+        id_to: UrlUInt | None = Query(default=None, ge=0, le=MAX_LINE_ID),  # noqa: B008
+        bucket_ms: Annotated[UrlUInt, Query(ge=0, le=MAX_MS)] = 0,  # noqa: B008
+    ) -> Any:
+        name_list = [n for n in names.split(",") if n]
+        if from_ts is not None and not math.isfinite(from_ts):
+            return _bad_request("from_ts must be a finite number")
+        bad = _check_names(name_list) or _unknown_port(request, port)
+        if bad is not None:
+            return bad
+        if len(name_list) > MAX_HISTORY_NAMES:
+            return _bad_request(f"names: at most {MAX_HISTORY_NAMES}")
+        page = await _store(request).query_plot_history_safe(
+            names=name_list, port=port, id_from=None if since_id is None else since_id + 1,
+            id_to=id_to, from_ts=from_ts, bucket_ms=bucket_ms,
+        )
+        return {"names": name_list, "port": port, **page}
+
     @app.get("/plot/export")
     async def plot_export(
         request: Request,
@@ -2396,12 +2431,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # `port` scopes to one board: channel names are unique only within a port (SPEC
         # 9.2), so two boards declaring the same name otherwise interleave in one column.
         name_list = [n for n in names.split(",") if n]
-        if not name_list:
-            return _bad_request("names is required")
-        twice = next((n for i, n in enumerate(name_list) if n in name_list[:i]), None)
-        if twice is not None:
-            # Every value would be exported in two columns of one file.
-            return _bad_request(f"names lists {_excerpt(twice)} twice")
+        if (bad := _check_names(name_list)) is not None:
+            return bad
         if format not in ("long", "wide"):
             return _bad_request("format must be 'long' or 'wide'")
         bad = _check_window(since_ts, until_ts) or _unknown_port(request, port)

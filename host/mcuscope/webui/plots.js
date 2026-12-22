@@ -5,15 +5,17 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          openColorPicker, paintWindowGroups, panelWindow, rgbToHex, saveColor, saveShown, showZoom,
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
-         getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, zoomFor,
+         getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, windowSecs, zoomFor,
          estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
-import { digitalIngest, digitalLanes, laneKey, setDigitalCursorAt, refreshDigitalReadouts,
+import { digitalIngest, digitalLanes, historyTag, laneKey, paintHistoryTag, setDigitalCursorAt, refreshDigitalReadouts,
          getDigitalCursorX, getChartHoverX, buildDigitalHead, initDigitalCursorSync, markDigitalDirty,
          onLanesChanged, onSeedBump, redrawDigital, makeSpanButton, setLanePortTags,
-         tickClocks, hostClock, isDigitalPaused, paintDigitalTag, hideDigitalCursor } from "./digital.js";
-import { clearMarkers, drawMarkerLines, heldMarkers, lineNear, markerIngest, markerLines, paintTag,
+         tickClocks, hostClock, digitalMarkersFilled, isDigitalPaused, paintDigitalTag, hideDigitalCursor } from "./digital.js";
+import { clearHistory, fillHistory, historyFloorId, historyNote, historyView, hostOfTick, joinHistory,
+         newHistory } from "./plothistory.js";
+import { clearMarkers, drawMarkerLines, fillMarkers, heldMarkers, lineNear, markerIngest, markerLines, paintTag,
          placeMarker, sampleNeighbours, seedMarkers } from "./markers.js";
 
 // ---- realtime plots (sidebar): uPlot strip charts, one per stream (SPEC 9.2) --------
@@ -486,7 +488,7 @@ function ensureChart(key, port, sid) {
     key, port, sid, xsHost: [], xsTick: [], ids: [], lastHost: null, lastTick: null, prevTick: null,
     names: [], ys: new Map(), unit: new Map(), show: new Map(), isInt: new Map(),
     window: panelWindow(key), paused: false, frozen: null, frozenMaxId: null,
-    collapsed: false, uplot: null, dirty: false, theme: null,
+    collapsed: false, uplot: null, dirty: false, theme: null, history: newHistory(),
   };
   buildChartDom(chart);
   charts.set(key, chart);
@@ -738,6 +740,7 @@ function buildChartDom(chart) {
   const ptag = document.createElement("span");
   ptag.className = "paused-tag"; ptag.textContent = "paused"; ptag.hidden = true;
   chart.pausedTag = ptag;
+  chart.historyTag = historyTag();
 
   // applies even while paused (redraw honours the freeze slice)
   const win = buildWindowButtons(chart.window, (secs) => { chart.window = secs; chart.dirty = true; },
@@ -756,7 +759,7 @@ function buildChartDom(chart) {
   // One group, so a head too narrow for one line wraps the controls together, not "export" alone.
   const ctl = document.createElement("div"); ctl.className = "plot-ctl";
   ctl.append(win, pause, exp);
-  head.append(collapse, title, port, names, ptag, spacer, ctl);
+  head.append(collapse, title, port, names, ptag, chart.historyTag, spacer, ctl);
   syncChartTitle(chart);
 
   const body = document.createElement("div");
@@ -901,7 +904,7 @@ function onChartCursor(chart, u, xval = null) {
 // The marker lines a chart draws over `win` ({xmin, xmax, toPx}), from its frozen markers and
 // samples while paused.
 function chartMarkerLines(chart, win) {
-  const src = chartDrawData(chart);
+  const src = chartSamples(chart);
   const near = sampleNeighbours(src.xsHost, src.xsTick);
   return markerLines(src.markers || heldMarkers(),
                      (row) => placeMarker(row, chart.port, near, state.timeMode, src.clocks || { hostClock, tickClocks }), win);
@@ -1028,7 +1031,7 @@ function xRangeFor(chart) {
   return (u, dmin, dmax) => {
     const z = chartZoom(chart);
     if (!z && !Number.isFinite(dmax)) return [0, 1];
-    const w = windowFor(z, state.timeMode, chart.window, dmax);
+    const w = windowFor(z, state.timeMode, chartSpan(chart), dmax);
     return [w.xmin, w.xmax];
   };
 }
@@ -1178,7 +1181,7 @@ function buildUplot(chart) {
 
 // A click at drawn x takes the paused panes to that time (terminal.js showMoment).
 function clickChart(chart, x) {
-  const src = chartDrawData(chart);
+  const src = chartSamples(chart);
   const host = state.timeMode === "tick" ? hostBetween(sampleNeighbours(src.xsTick, src.xsHost)(x), x) : x;
   if (Number.isFinite(host)) hooks.goToMoment(hostTsAt(src.clocks ? src.clocks.hostClock : hostClock, host));
 }
@@ -1209,10 +1212,62 @@ function chartDrawData(chart) {
   return chart.paused && chart.frozen ? chart.frozen : chart;
 }
 
+// The window's width in seconds: the selector's, or the session's up to the newest sample drawn.
+function chartSpan(chart) { return windowSecs(chart.window, state.sessionStarts, chartDrawData(chart).xsHost.at(-1)); }
+
+// What the chart draws, as plothistory.js asks for it: its stream, its oldest sample here, and the
+// window's edges on the host axis.
+function chartHistorySrc(chart) {
+  const src = chartDrawData(chart), i = src.ids.findIndex((id) => id !== null);
+  if (i < 0) return null;
+  const first = { id: src.ids[i], host: src.xsHost[i], tick: src.xsTick[i] };
+  const z = chartZoom(chart), tick = state.timeMode === "tick", secs = chartSpan(chart);
+  const toHost = (x) => (tick ? hostOfTick(chart.history, x, first) : x);
+  const edge = (tick ? src.xsTick : src.xsHost).at(-1);
+  return { port: chart.port, names: chart.names, hold: chart.sid === null, first, clocks: { hostClock, tickClocks },
+           low: toHost(z ? z.min : edge - spanFor(state.timeMode, secs)), high: z ? toHost(z.max) : null,
+           span: z ? (z.max - z.min) / (tick ? 1000 : 1) : secs };
+}
+
+// The samples to draw: chartDrawData's, behind the stored ones where the window reaches further
+// back than they do. Joined once per change, since the draw, the markers and a click all read it.
+function chartSamples(chart) {
+  const src = chartDrawData(chart), at = chartHistorySrc(chart);
+  const view = at && historyView(chart.history, at);
+  if (!view) { chart.joined = null; return src; }
+  const j = chart.joined;
+  if (j && j.view === view && j.src === src && j.n === src.ids.length && j.first === src.ids[0]
+      && j.names === chart.names.length) return { ...src, ...j.data };
+  const { xsHost, xsTick, ids, ys } = joinHistory(view, src, chart.names);
+  chart.joined = { view, src, n: src.ids.length, first: src.ids[0], names: chart.names.length, data: { xsHost, xsTick, ids, ys } };
+  return { ...src, xsHost, xsTick, ids, ys };
+}
+
+// Ask for whatever stored history the chart's window lacks (each redraw), and for its markers.
+function fillChart(chart) {
+  const src = () => (charts.get(chart.key) === chart ? chartHistorySrc(chart) : null);
+  fillHistory(chart.history, src, () => { chart.dirty = true; });
+  paintHistoryTag(chart.historyTag, historyNote(chart.history));
+  const s = src();
+  if (s && s.low < s.first.host) fillPlotMarkers(s.low);
+}
+
+// Markers for a window from drawn host time `low`, on every surface: a frozen one takes those up
+// to its freeze.
+export function fillPlotMarkers(low) {
+  fillMarkers(hostTsAt(hostClock, low), historyFloorId(), () => {
+    for (const c of charts.values()) {
+      if (c.paused && c.frozen) c.frozen.markers = heldMarkers().filter((r) => r.id <= c.frozenMaxId);
+      c.dirty = true;
+    }
+    digitalMarkersFilled();
+  });
+}
+
 function currentData(chart, width = 0) {
   // host and rel share the host-time array (rel only shifts the display labels); tick uses
   // the MCU-tick array. Keeping data monotonic and shifting only labels avoids re-scaling.
-  const src = chartDrawData(chart);
+  const src = chartSamples(chart);
   const xsAll = state.timeMode === "tick" ? src.xsTick : src.xsHost;
   const total = xsAll.length;
   if (total === 0) return [[], ...chart.names.map(() => [])];
@@ -1224,7 +1279,7 @@ function currentData(chart, width = 0) {
   // A drag-zoom ships the selected range (plus the same one-sample margins) instead of the
   // tail window; the chart is paused, so the frozen snapshot is what it slices.
   const z = chartZoom(chart);
-  const span = spanFor(state.timeMode, chart.window);
+  const span = spanFor(state.timeMode, chartSpan(chart));
   const xmax = xsAll[total - 1];
   const winMin = z ? z.min : xmax - span, winMax = z ? z.max : xmax;   // xRangeFor's window
   let lo = firstAtOrAfter(xsAll, winMin, total);
@@ -1287,6 +1342,7 @@ function redrawPlots() {
   let changed = false;
   for (const [chart, w] of measureCharts()) {
     if (w <= 0) continue;   // section hidden or chart collapsed; nothing to draw
+    fillChart(chart);
     const need = !chart.uplot
       || chart.uplot.series.length - 1 !== chart.names.length
       || chart.theme !== themeNow;
@@ -1486,17 +1542,24 @@ registerSurface("charts", {
 // host times, under every time base: addSample nudges the x of each sample sharing a burst's
 // timestamp, so a drawn edge falls inside a burst the daemon cannot split by time. Null when
 // the window holds no sample. A reset's gap point carries no id and is skipped.
+// Where stored samples are drawn before the chart's own, the edges there go as times: a reduction
+// of the store names no exact row.
 function chartShownWindow(chart) {
   const src = chartDrawData(chart), xs = state.timeMode === "tick" ? src.xsTick : src.xsHost;
   const n = xs.length;
   if (!n) return null;
-  const z = chartZoom(chart);
-  let first = firstAtOrAfter(xs, z ? z.min : xs[n - 1] - spanFor(state.timeMode, chart.window), n);
+  const z = chartZoom(chart), at = chartHistorySrc(chart);
+  const past = at && historyView(chart.history, at);
+  const tsOf = (host) => hostTsAt(hostClock, host);
+  const from = past ? { fromTs: tsOf(at.low), ...(historyFloorId() && { sinceId: historyFloorId() }) } : null;
+  if (past && z && at.high < at.first.host) return { ...from, toTs: tsOf(at.high) };
+  let first = firstAtOrAfter(xs, z ? z.min : xs[n - 1] - spanFor(state.timeMode, chartSpan(chart)), n);
   let last = n - 1;
   if (z) { last = firstAtOrAfter(xs, z.max, n); if (last === n || xs[last] > z.max) last--; }
   while (first <= last && src.ids[first] == null) first++;
   while (last >= first && src.ids[last] == null) last--;
-  return first <= last ? { sinceId: src.ids[first] - 1, idTo: src.ids[last] } : null;
+  if (first > last) return null;
+  return from ? { ...from, idTo: src.ids[last] } : { sinceId: src.ids[first] - 1, idTo: src.ids[last] };
 }
 
 // An ad-hoc chart's channels can come from several streams, so wide (one shared x column)
@@ -1612,7 +1675,7 @@ let seedGen = 0;
 export function plotSeedGen() { return seedGen; }
 // The lanes are fed through plotIngest, so a digital-only clear invalidates a seed in flight the
 // same way; digital.js clearAllDigital bumps it through the callback registered at onSeedBump.
-function bumpSeedGen() { seedGen += 1; }
+function bumpSeedGen() { seedGen += 1; clearHistory(); }
 
 // Clear the analog charts (see terminal.js clear-all): destroy each uPlot, drop the DOM,
 // and restore the empty state once the lanes are gone too (syncPlotsChrome).

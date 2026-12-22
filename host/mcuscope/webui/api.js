@@ -2,6 +2,7 @@ import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchor
          clearPortColors, hooks } from "./state.js";
 import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
+import { raiseHistoryFloor } from "./plothistory.js";
 import { widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
@@ -368,7 +369,7 @@ const SEED_MAX_MS = 3600000;
 function seedLastMs(lastTs, anchorTs) {
   const idle = Number.isFinite(lastTs) && Number.isFinite(anchorTs)
     ? Math.max(0, anchorTs - lastTs) * 1000 : 0;
-  return Math.min(Math.round(idle) + widestWindow() * 1000, SEED_MAX_MS);
+  return Math.min(Math.round(idle) + widestWindow(state.sessionStarts, anchorTs) * 1000, SEED_MAX_MS);
 }
 
 // The channels to seed, one entry per (port, name). An unfiltered /plot/channels names only
@@ -663,6 +664,8 @@ async function runBackfill(gen) {
     }
     const canCleared = clears.can !== canClearGen();
     const chartsCleared = chartsToken !== plotSeedGen();
+    // A clear before the page held any line covers this history, which no id said at the time.
+    if (chartsCleared && rows.length) raiseHistoryFloor(rows[rows.length - 1].id);
     for (const row of rows) {
       if (!row || typeof row.id !== "number" || row.id <= state.maxId) continue;
       const chartsHidden = chartsCleared || row.id <= chartFloor;   // floors: see dropStaging
@@ -879,6 +882,7 @@ function dropStaging() {
   for (const [p, id] of st.floor.panes) p.clearId = Math.max(p.clearId, id);
   canFloor = Math.max(canFloor, st.floor.can);
   chartFloor = Math.max(chartFloor, st.floor.charts);
+  raiseHistoryFloor(chartFloor);
 }
 
 // A control object carrying the capture identity (SPEC 3.4): no id, so it is not a line.

@@ -86,7 +86,7 @@ test("tick base: a window starting before the trimmed index exports its whole sp
   const ids = trimmed((i) => Math.floor(i / 100) % 2);   // a vertex every 100 samples, all kept
   zoom("tick", 50.5, TOTAL + 1);
   const q = await exportShown(D.exportDigital);
-  assert.equal(q.has("since_id"), false);
+  assert.ok(Number(q.get("since_id")) < ids[0], "only the clear point bounds the lower side by id");
   assert.equal(q.get("id_to"), String(ids.at(-1)), "the upper side is still an id");
   assert.deepEqual(span(selected(q)), ticksIn(ids, 51, TOTAL - 1), "ticks 51 on, not the index's newest 100k");
 });
@@ -96,7 +96,7 @@ test("tick base: a window ending before the trimmed index goes by time on both s
   const ids = trimmed((i) => Math.floor(i / 100) % 2);
   zoom("tick", 50.5, 150.5);
   const q = await exportShown(D.exportDigital);
-  assert.equal(q.has("since_id"), false);
+  assert.ok(Number(q.get("since_id")) < ids[0], "only the clear point bounds the lower side by id");
   assert.equal(q.get("id_to"), String(state.maxId), "only the freeze bounds the ids");
   assert.deepEqual(span(selected(q)), ticksIn(ids, 51, 150));
 });
@@ -114,7 +114,7 @@ test("host base: a window starting before the trimmed index exports by its host 
   const ids = trimmed((i) => Math.floor(i / 100) % 2);
   zoom("host", host(50) + 0.0005, host(TOTAL));
   const q = await exportShown(D.exportDigital);
-  assert.equal(q.has("since_id"), false);
+  assert.ok(Number(q.get("since_id")) < ids[0], "only the clear point bounds the lower side by id");
   assert.equal(q.get("id_to"), String(ids.at(-1)));
   assert.deepEqual(span(selected(q)), ticksIn(ids, 51, TOTAL - 1));
 });

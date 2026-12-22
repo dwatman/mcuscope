@@ -91,12 +91,12 @@ test("window selectors are radiogroups, and the zoom chip is the stop while it s
   let left = 0;
   onZoomControls({ leave: () => { left += 1; showZoom(null); }, exit: () => showZoom(null) });
   const win = buildWindowButtons(30, () => {});
-  const [s5, s30, s5m, chip] = win.children;
+  const [s5, s30, s5m, , , chip] = win.children;
   assert.equal(win.getAttribute("role"), "radiogroup");
   assert.deepEqual([s5, chip].map((b) => b.getAttribute("role")), ["radio", "radio"]);
   assert.equal(s30.tabIndex, 0);
   showZoom("1.20 s");
-  assert.deepEqual(win.children.map((b) => b.tabIndex), [-1, -1, -1, 0]);
+  assert.deepEqual(win.children.map((b) => b.tabIndex), [-1, -1, -1, -1, -1, 0]);
   assert.equal(chip.getAttribute("aria-checked"), "true");
   assert.equal(s30.getAttribute("aria-checked"), "false");
   win.emit("keydown", { key: "ArrowRight", target: chip, preventDefault() {} });
