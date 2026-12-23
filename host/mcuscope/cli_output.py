@@ -46,8 +46,12 @@ def err(msg: str) -> None:
 
 # SGR (colour) sequences, kept on a terminal; every other C0 or C1 control but TAB and LF
 # is shown escaped, so a target's cursor moves, clipboard writes (OSC 52) and bells never
-# act on the operator's terminal.
-_CONTROLS = re.compile(r"(\x1b\[[0-9;:]*m)|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# act on the operator's terminal. So are the bidirectional format characters, which reorder
+# the row they stand in: a session name carrying one could disguise the rest of its line.
+_CONTROLS = re.compile(
+    r"(\x1b\[[0-9;:]*m)|[\x00-\x08\x0b-\x1f\x7f-\x9f"
+    r"\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
 
 
 _SGR = re.compile(r"\x1b\[[0-9;:]*m")
@@ -55,13 +59,18 @@ _SGR_RESET = "\x1b[0m"
 _RESETS = (_SGR_RESET, "\x1b[m")
 
 
+def _escaped(m: re.Match[str]) -> str:
+    code = ord(m.group())
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
 def visible(text: str) -> str:
-    """`text` for a terminal: SGR kept, any other control byte as `\\xNN`.
+    """`text` for a terminal: SGR kept, any other control as `\\xNN` or `\\uNNNN`.
 
     A line whose last kept SGR is not a reset gets one before its LF (or at the end), so a
     colour a row sets cannot restyle the next row, a prompt, or the operator's shell.
     """
-    out = _CONTROLS.sub(lambda m: m.group(1) or f"\\x{ord(m.group()):02x}", text)
+    out = _CONTROLS.sub(lambda m: m.group(1) or _escaped(m), text)
     if "\x1b" not in out:          # every other ESC was escaped, so only kept SGRs remain
         return out
     return "\n".join(
@@ -199,6 +208,18 @@ def _field(body: Any, key: str, optional: bool = False) -> Any:
         return None
     if not isinstance(val, dict):
         die_daemon(f"unexpected response from daemon: {key!r} is not an object")
+    return val
+
+
+def number_field(row: dict[str, Any], key: str) -> Any:
+    """One documented number of a daemon row, or exit 1 with a clean message.
+
+    For the values a row formatter computes with or formats as a number: the scalar level of
+    what _list_field and _field check.
+    """
+    val = row[key]
+    if not isinstance(val, (int, float)):
+        die_daemon(f"unexpected response from daemon: {key!r} is not a number")
     return val
 
 
@@ -834,8 +855,9 @@ def fmt_frame(fr: dict[str, Any]) -> str:
     # Bus 1 is unmarked, as on the wire (SPEC 2.4); a row from before the column reads as 1.
     bus = fr.get("bus", 1)
     tag = f"bus={bus} " if bus != 1 else ""
+    ts, can_id = number_field(fr, "ts"), number_field(fr, "can_id")
     return (
-        f"{fmt_ts(fr['ts'])}  {tag}id={fr['can_id']:X} {flags} "
+        f"{fmt_ts(ts)}  {tag}id={can_id:X} {flags} "
         f"dlc={fr['dlc']} data={fr['data_hex'] or '-'}"
     )
 
@@ -844,7 +866,8 @@ def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
     """One /can/ids row (SPEC 3.4) as `mcu can ids` prints it; ids and buses as fmt_frame."""
     port = f"[{one_line(row['port']) or '-'}] " if show_port else ""
     tag = f"bus={row['bus']} " if row["bus"] != 1 else ""
-    period = row["period_ms"]
+    can_id, last = number_field(row, "can_id"), number_field(row, "last_ts")
+    period = None if row["period_ms"] is None else number_field(row, "period_ms")
     if period is None:
         every = "-"
     elif period < 1000:
@@ -853,8 +876,8 @@ def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
         every = f"{period / 1000:.1f}s"
     data = "remote" if row["rtr"] else row["data_hex"] or "-"
     return (
-        f"{port}{tag}id={row['can_id']:X} {'x' if row['ext'] else '-'} n={row['count']} "
-        f"period={every} last={fmt_ts(row['last_ts'])} age={fmt_age(now - row['last_ts'])} "
+        f"{port}{tag}id={can_id:X} {'x' if row['ext'] else '-'} n={row['count']} "
+        f"period={every} last={fmt_ts(last)} age={fmt_age(now - last)} "
         f"dlc={row['dlc']} data={data}"
     )
 

@@ -98,6 +98,7 @@ from .cli_output import (
     hex_bytes,
     json_mode,
     note_truncated,
+    number_field,
     out_json,
     output_failed,
     parse_clock,
@@ -247,7 +248,7 @@ def status(ctx: typer.Context) -> None:
     expired = body.get("lines_expired", 0)
     trim += f"  expired={expired}" if expired else ""   # deleted for age (retention_days)
     print(
-        f"mcuscoped {body['version']}  up {fmt_num(body['uptime_s'])}s  "
+        f"mcuscoped {one_line(body['version'])}  up {fmt_num(body['uptime_s'])}s  "
         f"db {body['db_path']}{_capture_size(body)}{trim}"
     )
     print(f"  web UI: {_ui_url(s)}")
@@ -257,7 +258,7 @@ def status(ctx: typer.Context) -> None:
     if body.get("capture_error"):
         cause = str(body["capture_error"])
         then = "then restart" if MOVE_ASIDE in cause else "restart"
-        print(f"  CAPTURE STOPPED: {cause}; {then} the daemon (mcu daemon restart)")
+        print(f"  CAPTURE STOPPED: {one_line(cause)}; {then} the daemon (mcu daemon restart)")
     elif body.get("writer_alive", True) is False:
         print("  CAPTURE STOPPED: the store writer is not running; no lines are being saved")
     if body.get("write_errors"):
@@ -283,27 +284,28 @@ def status(ctx: typer.Context) -> None:
         # Debian/Ubuntu system python refuses it under PEP 668), so it must not be the
         # command the tool itself hands people.
         print(
-            f"  update available: mcuscope {upd['latest']}  "
+            f"  update available: mcuscope {one_line(upd['latest'])}  "
             f"(uv tool upgrade mcuscope, or pipx upgrade mcuscope)"
         )
     sess = _field(body, "session", optional=True)
     if sess:
         # With the start time: a named session outlives daemon runs, so one left open for
         # a week is worth noticing here (it also holds the retention floor there).
-        print(f"  session: {sess['name']} (id {sess['id']}, running since "
-              f"{fmt_datetime(sess['started_ts'])})")
+        print(f"  session: {one_line(sess['name'])} (id {sess['id']}, running since "
+              f"{fmt_datetime(number_field(sess, 'started_ts'))})")
     # Quiet when off, like drops and write errors: only an active stream is news.
     pj = _field(body, "plotjuggler", optional=True)
     if pj and pj.get("enabled"):
-        print(f"  plotjuggler: streaming to {pj['dest']}")
+        print(f"  plotjuggler: streaming to {one_line(pj['dest'])}")
     ports = _list_field(body, "ports")
     if not ports:
         print("  no ports attached (see 'mcu devices', then 'mcu attach DEV')")
     for pt in ports:
         state = _port_state(pt)
         print(
-            f"  {pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}  "
-            f"rx={pt['lines_rx']} tx={pt['lines_tx']}{_port_losses(pt)}{quiet_text(pt)}"
+            f"  {one_line(pt['alias']):<10} {_port_name(pt)}  @{pt['baud']}  {state}"
+            f"{_port_target(pt)}  rx={pt['lines_rx']} tx={pt['lines_tx']}"
+            f"{_port_losses(pt)}{quiet_text(pt)}"
         )
 
 
@@ -336,7 +338,7 @@ def _port_name(pt: dict) -> str:
     """The port it landed on, with pyserial's description; the requested string is in --json."""
     name = pt.get("resolved_device") or pt["device"]
     desc = pt.get("description")
-    return f"{name} ({desc})" if desc else name
+    return one_line(f"{name} ({desc})" if desc else name)
 
 
 def _port_state(pt: dict) -> str:
@@ -346,7 +348,7 @@ def _port_state(pt: dict) -> str:
         reason = pt.get("disconnect_reason")
         if reason == "open_failed" and pt.get("disconnect_detail"):
             reason += f": {one_line(str(pt['disconnect_detail']))}"
-        return f"disconnected ({reason})" if reason else "disconnected"
+        return f"disconnected ({one_line(reason)})" if reason else "disconnected"
     if pt.get("write_failures"):
         # RX still flowing while every write times out is not "connected" in any useful
         # sense (a V3PWR VCP did this after a target power cycle); say so with the streak.
@@ -357,7 +359,7 @@ def _port_state(pt: dict) -> str:
 
 def _port_target(pt: dict) -> str:
     """` target=<name>` from the connect-time ping, or nothing when the board did not answer."""
-    return f" target={pt['target']}" if pt.get("target") else ""
+    return f" target={one_line(pt['target'])}" if pt.get("target") else ""
 
 
 @app.command()
@@ -374,8 +376,8 @@ def ports(ctx: typer.Context) -> None:
         return
     for pt in ports:
         state = _port_state(pt)
-        print(f"{pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}"
-              f"{_port_losses(pt)}{quiet_text(pt)}")
+        print(f"{one_line(pt['alias']):<10} {_port_name(pt)}  @{pt['baud']}  {state}"
+              f"{_port_target(pt)}{_port_losses(pt)}{quiet_text(pt)}")
 
 
 @app.command(name="plotjuggler")
@@ -413,7 +415,7 @@ def plotjuggler(
         return
     word = "on" if body["enabled"] else "off"
     saved = "  (saved to config)" if save and state is not None else ""
-    print(f"plotjuggler: {word}  dest {body['dest']}{saved}")
+    print(f"plotjuggler: {word}  dest {one_line(body['dest'])}{saved}")
 
 
 @app.command()
@@ -438,7 +440,7 @@ def devices(ctx: typer.Context) -> None:
         line = f"{d['device']:<16} {d['description'] or '-':<28} {vid_pid:<10} {serial:<16}"
         if by_id:
             line += f" {by_id}"
-        print(line)
+        print(one_line(line))   # the names come from the device's own USB descriptors
 
 
 def _derive_alias(device: str) -> str:
@@ -2213,7 +2215,7 @@ def _running_or_exit(client: Client, ref: str) -> int:
     active = _named_running(body)
     if active is None or active["id"] != row["id"]:
         running = "no named session is" if active is None \
-            else f"session {active['id']} ({active['name']}) is, and was left"
+            else f"session {active['id']} ({one_line(active['name'])}) is, and was left"
         die(f"session {ref} is not running; {running} running", 1)
     return row["id"]
 
@@ -2229,12 +2231,12 @@ def session_start(
     res = Client(s).post("/sessions", {"name": name, "note": note})
     closed = _field(res, "closed", optional=True)
     if closed is not None:
-        err(f"note: this ended the running session {closed['id']} ({closed['name']})")
+        err(f"note: this ended the running session {closed['id']} ({one_line(closed['name'])})")
     if s.json_out:
         out_json(res)
     else:
         sess = _field(res, "session")
-        print(f"session {sess['id']} started: {sess['name']}")
+        print(f"session {sess['id']} started: {one_line(sess['name'])}")
 
 
 @session_app.command("stop")
@@ -2254,7 +2256,7 @@ def session_stop(
         out_json(res)
     else:
         sess = _field(res, "session")
-        print(f"session {sess['id']} ended: {sess['name']} "
+        print(f"session {sess['id']} ended: {one_line(sess['name'])} "
               f"(lines {sess['start_id']}-{sess['end_id']})")
 
 
@@ -2283,11 +2285,12 @@ def session_list(
     for sess in sessions:
         state = "running" if sess["ended_ts"] is None else "ended"
         kind = "auto" if sess.get("auto") else "named"
-        note = f"  {sess['note']}" if sess["note"] else ""
+        note = f"  {one_line(sess['note'])}" if sess["note"] else ""
         # Its oldest lines went to retention, the size cap or a purge.
         trimmed = " (trimmed)" if sess.get("trimmed") else ""
         print(
-            f"{sess['id']:<5} {sess['name']:<26} {fmt_datetime(sess['started_ts'])} "
+            f"{sess['id']:<5} {one_line(sess['name']):<26} "
+            f"{fmt_datetime(number_field(sess, 'started_ts'))} "
             f"{kind:<6} {state:<8} {sess['lines']} lines{trimmed}{note}"
         )
     if cut:
@@ -2362,14 +2365,15 @@ def session_delete(
     match = _resolve_session(Client(s), name)
     if data and not yes:
         confirm_or_exit(
-            f"delete session {match['name']} and its {match['lines']} captured lines?"
+            f"delete session {one_line(match['name'])} and its {match['lines']} captured lines?"
         )
     res = Client(s).delete(f"/sessions/{match['id']}", params={"data": str(bool(data)).lower()})
     if s.json_out:
         out_json(res)
     else:
         kept = "" if data else " (its lines are kept; --data deletes them)"
-        print(f"deleted session {match['name']}; {res['lines_deleted']} lines deleted{kept}")
+        print(f"deleted session {one_line(match['name'])}; "
+              f"{res['lines_deleted']} lines deleted{kept}")
 
 
 def _refuse_stdout_token(out_file: str | None) -> None:
@@ -3212,15 +3216,15 @@ def plot_channels(
         return
     for ch in channels:
         sid = f"s{ch['sid']}" if ch["sid"] is not None else "adhoc"
-        unit = f" {ch['unit']}" if ch.get("unit") else ""
+        unit = f" {one_line(ch['unit'])}" if ch.get("unit") else ""
         typ = ch.get("type") or "-"
-        age = fmt_age(now - ch["last_ts"]) if ch.get("last_ts") else "?"
+        age = fmt_age(now - number_field(ch, "last_ts")) if ch.get("last_ts") else "?"
         # Through the --decode renderer's formatter: a raw float repr shows seventeen
         # significant figures of a 32-bit float next to a value that happens to round,
         # and the inconsistency reads as a fault in the capture. --json keeps the float.
         last = ch["last_value"]
         print(
-            f"{ch['name']:<16} {sid:<6} {typ:<3} "
+            f"{one_line(ch['name']):<16} {sid:<6} {typ:<3} "
             f"last={_fmt_value(last) if isinstance(last, float) else last}{unit}  "
             f"age={age}  n={ch['count']}"
         )
@@ -3750,7 +3754,8 @@ def daemon_status(ctx: typer.Context) -> None:
     if s.json_out:
         out_json({"running": True, "version": body["version"], "uptime_s": body["uptime_s"]})
     else:
-        print(f"running: mcuscoped {body['version']} up {body['uptime_s']:.0f}s")
+        print(f"running: mcuscoped {one_line(body['version'])} "
+              f"up {number_field(body, 'uptime_s'):.0f}s")
 
 
 config_app = typer.Typer(help="The daemon's config file.")

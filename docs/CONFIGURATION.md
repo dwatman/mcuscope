@@ -183,7 +183,7 @@ $env:MCUSCOPED_TOKEN = 'that-token'; mcu daemon start
 With a token set:
 
 - Clients on other machines must present it: `mcu --token ...` or `MCUSCOPE_TOKEN`. The web UI asks for it and remembers it.
-- Clients on the daemon's own machine never need it.
+- Clients on the daemon's own machine never need it. `mcu` still sends it when it is set, because `127.0.0.1` can be a tunnel to another machine. On a machine you share, leave it unset unless you use one: another user's program on that port would receive it.
 - Wrong tokens are rate limited per client address.
 
 Without a token, a daemon bound to the network serves its API to anyone who can reach it, with no authentication.
