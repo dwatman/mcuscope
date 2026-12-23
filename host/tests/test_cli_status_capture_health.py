@@ -68,6 +68,27 @@ def test_port_loss_counters_are_shown_when_non_zero(monkeypatch, capsys, argv) -
     assert line.endswith(" dropped=2 rx_replaced=5 plot_name_refused=7"), line
 
 
+@pytest.mark.parametrize("argv", [("status",), ("ports",)])
+@pytest.mark.parametrize(("fields", "said"), [
+    ({"rx_idle_s": 3.0}, ""),
+    ({"rx_idle_s": 600.0}, "  silent 10m"),
+    ({"rx_idle_s": None}, "  nothing received"),
+    ({"rx_idle_s": 2.0, "rx_pending": {"bytes": 812, "text": None}},
+     "  812 bytes received with no line ending (wrong baud rate?)"),
+    ({"rx_idle_s": 60.0, "rx_pending": {"bytes": 8, "text": "uart:~$"}},
+     "  8 bytes received with no line ending: uart:~$, silent 1m"),
+    ({"rx_idle_s": 600.0, "connected": False}, ""),
+])
+def test_a_port_without_new_lines_says_why(monkeypatch, capsys, argv, fields, said) -> None:
+    body = {"version": __version__, "uptime_s": 1.0, "db_path": "/x.db", "stored": [],
+            "ports": [{**PORT, **fields}]}
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, lambda r: httpx.Response(200, json=body),
+                                *argv)
+    line = next(ln for ln in out.splitlines() if ln.lstrip().startswith("b "))
+    tail = {"status": "tx=1", "ports": "connected"}[argv[0]]
+    assert rc == 0 and line.endswith(tail + said), line
+
+
 def test_a_move_aside_cause_says_then_restart(monkeypatch, capsys) -> None:
     cause = f"x; move /d-wal and /d-shm {cli.MOVE_ASIDE}"
     rc, out, _ = _status(monkeypatch, capsys, capture_error=cause)

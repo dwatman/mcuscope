@@ -125,6 +125,33 @@ class PlotJugglerConfig:
     dest: str = pjstream.DEFAULT_DEST
 
 
+def device_names(device: str | None) -> set[str]:
+    r"""`device` in forms that compare equal for one port: on POSIX with its link's target (a
+    by-id path), on Windows `COM7`, `com7` and `\\.\COM7` as one, without touching the port."""
+    if not device:
+        return set()
+    if os.name == "nt":
+        return {device.upper().removeprefix("\\\\.\\")}
+    return {device, os.path.realpath(device)}
+
+
+@dataclass(frozen=True)
+class HeldPorts:
+    """The ports `mcu daemon restart` found released, which the new daemon attaches unopened."""
+
+    aliases: frozenset[str] = frozenset()
+    names: frozenset[str] = frozenset()     # their devices, and "serial SN"
+    open: frozenset[str] = frozenset()      # aliases that shared one of those and were capturing
+
+    def __contains__(self, pc: PortConfig) -> bool:
+        if pc.alias in self.aliases:
+            return True
+        if not self.names or pc.alias in self.open:
+            return False
+        names = {f"serial {pc.serial_number}"} if pc.serial_number else device_names(pc.device)
+        return not self.names.isdisjoint(names)
+
+
 @dataclass
 class PortConfig:
     alias: str

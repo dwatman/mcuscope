@@ -1050,7 +1050,7 @@ def test_restart_starts_only_once_the_launcher_has_exited(win32, data_dir, monke
     reaper.start()
     seen: list[bool] = []
     monkeypatch.setattr(cli, "_start_daemon",
-                        lambda ctx, config, sim, wait_s, open_ui:
+                        lambda ctx, config, sim, wait_s, open_ui, restore:
                         seen.append(pid_running(shim.pid)))
     monkeypatch.setattr(cli_daemonctl, "DAEMON_STOP_GRACE_S", 10.0)
     fake = _ppid_daemon(lambda n: shim.pid, lambda: True, accept=True)

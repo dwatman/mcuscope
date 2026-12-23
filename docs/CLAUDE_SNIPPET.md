@@ -11,7 +11,7 @@ A local serial-to-hardware bridge is available via the `mcu` CLI (daemon `mcusco
 Use it to talk to the attached MCU.
 
 - Check it first: `mcu status` (exit 3 means the daemon is not running).
-- Learn the full interface on demand: `mcu ai-guide` (read its PITFALLS block first).
+- Learn the full interface on demand: `mcu ai-guide`. It opens with recipes for after flashing, for a board that sometimes crashes and for a noisy board; read its PITFALLS block before writing your own commands.
 - Typical loop:
   - `mcu cmd "<command>"` to send and get the response;
   - `mcu wait --match <regex>` to block until an async line arrives (`--send "<command>"` sends first);
@@ -20,7 +20,7 @@ Use it to talk to the attached MCU.
 - Decide pass/fail on an exit code rather than by reading the log:
   - `mcu assert --session <name> --expect "CALIB DONE" --forbid "ERR|retry"` judges a stored run (exit 0 pass, 1 fail);
   - `mcu assert --timeout MS --expect ...` (no `--session`) judges a live window instead.
-- Always pass `--json` for machine-readable output.
+- Pass `--json` when you parse or branch on the answer (`status`, `ports`, `cmd`, `wait`, `assert`); read log lines (`lines`, `tail`, `log export`) as text, which is about a third of the size.
 - Exit codes: 0 ok/match, 1 error (including a daemon that stopped answering), 2 a timeout the board or the wait reported, 3 daemon unreachable.
 - Pitfalls:
   - With more than one port attached, every write (`cmd`, `send`, `wait`/`assert --send`, bus commands) needs `-p <alias>`; reads without `-p` span every port.
