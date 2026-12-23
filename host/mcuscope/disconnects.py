@@ -23,13 +23,13 @@ RESET_LIMIT_S = 10.0
 class LinkDown:
     """One time a port's link was down, as the port saw it. Loop-side only."""
 
-    start: float               # monotonic
+    start: float               # time.perf_counter(): monotonic() steps by 16 ms on Windows
     start_ts: float
     after: int                 # the newest stored line then
     first: bool = False        # attached, and not open yet for the first time
     gone: bool = False         # the port was detached meanwhile
     until: int = 0             # the newest stored line when it ended
-    end: float | None = None   # monotonic; None while it lasts
+    end: float | None = None   # as `start`; None while it lasts
     end_ts: float | None = None
     write: list[asyncio.Future] = field(default_factory=list)   # its sys row's, once queued
 
@@ -69,7 +69,7 @@ def in_live_window(
     downs: dict[str, list[LinkDown]], opened: float, attached: set[str],
     since: tuple[int, list[Disconnect]] | None,
 ) -> list[Disconnect]:
-    """The disconnects of a live window that opened at `opened` (monotonic), over the ports
+    """The disconnects of a live window that opened at `opened` (perf_counter), over the ports
     `attached` then.
 
     With `since`, (N, what Store.disconnects read after line N as the call began), it began at

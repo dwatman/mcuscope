@@ -2971,6 +2971,16 @@ class Store:
         runs = [(r[0], r[1], None if r[2] == DAEMON_STOP_ROW else "start") for r in c.execute(
             "SELECT id, ts, raw FROM lines INDEXED BY idx_lines_port_chan_id WHERE port = '' "
             "AND chan = 'sys' AND raw IN (?, ?) ORDER BY id", (DAEMON_START_ROW, DAEMON_STOP_ROW))]
+        oldest = c.execute("SELECT MIN(id) FROM lines").fetchone()[0]
+        trimmed = oldest is not None and oldest > 1
+
+        def heard(name: str, above: float, upto: float) -> bool:
+            """Whether a line the board sent is stored there: the port was open then."""
+            return any(c.execute(
+                f"SELECT 1 FROM lines{_lines_index(name, [chan])} WHERE port = ? AND chan = ? "
+                "AND id > ? AND id <= ? LIMIT 1", (name, chan, above, min(upto, _MAX_LINE_ID)),
+            ).fetchone() for chan in ("debug", "resp", "event"))
+
         found: list[Disconnect] = []
         any_up = False
         for name in [port] if port is not None else self.stored_ports(conn=c):
@@ -2982,17 +2992,23 @@ class Store:
                     *c.execute(where + "> ? ORDER BY id", [*args, lo])]
             events = [(r[0], r[1], "up" if r[2].startswith(up_text)
                        else "gone" if r[2] == detached else "down") for r in rows]
-            first = events[0][0] if events else 0
-            events = sorted(events + [(i, ts, kind or "stop") for i, ts, kind in runs if i > first])
+            events = sorted(events + [(i, ts, kind or "stop") for i, ts, kind in runs])
             # None (no row yet), "" (not attached), "up", "down", or "off" (the daemon stopped)
             state: str | None = None
             down_row = None            # what put it down before the window
             now: Disconnect | None = None
             was_up = False
+            before_id = this_id = 0    # the event before this one
             for line_id, ts, kind in events:
                 if line_id > hi or (ceil_ts is not None and ts > ceil_ts):
                     continue
                 inside = line_id > lo and (floor_ts is None or ts >= floor_ts)
+                before_id, this_id = this_id, line_id
+                if inside and not state and kind in ("start", "stop", "gone") and (
+                        (state is None and trimmed) or heard(name, before_id, line_id)):
+                    state = "up"       # the row that said so is trimmed
+                if now is not None and not now.before and kind in ("start", "stop"):
+                    now = replace(now, daemon=True)
                 if inside and state in ("down", "off") and now is None:
                     now = Disconnect(name, None, before=True, daemon=state == "off",
                                      row_id=None if state == "off" else down_row)
@@ -3027,7 +3043,7 @@ class Store:
                 now = Disconnect(name, None, before=True, row_id=down_row)
             if now is not None:
                 found.append(now)
-            any_up = any_up or was_up or state == "up"
+            any_up = any_up or was_up or state == "up" or heard(name, lo, hi)
         return found, any_up
 
     async def disconnects_safe(self, **kwargs: Any) -> tuple[list[Disconnect], bool]:

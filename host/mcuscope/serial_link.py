@@ -435,13 +435,13 @@ class _LossLedger:
         """The link is down from now, unless it already was; the record of it. `after` is the
         newest stored line, `first` a port that has yet to open for the first time."""
         if not self.is_down:
-            self.downs.append(LinkDown(time.monotonic(), time.time(), after, first))
+            self.downs.append(LinkDown(time.perf_counter(), time.time(), after, first))
         return self.downs[-1]
 
     def up(self, newest: int) -> None:
         if self.is_down:
             down = self.downs[-1]
-            down.end, down.end_ts, down.until = time.monotonic(), time.time(), newest
+            down.end, down.end_ts, down.until = time.perf_counter(), time.time(), newest
 
     def pending(self) -> list[_Loss]:
         return [*([self.lost] if self.lost is not None else []), *self.rows.values()]

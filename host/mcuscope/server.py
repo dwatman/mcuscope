@@ -3805,7 +3805,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     cuts_before = ports.cuts(port_filter, before=True)
     resets_before = ports.resets_before(port_filter)
     stored_resets = 0
-    opened = time.monotonic()
+    opened, opened_pc = time.monotonic(), time.perf_counter()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
     started = loop.time()
     checked = 0
@@ -3819,7 +3819,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             return []
         attached = {pt.alias for pt in watched}
         found = disconnects.in_live_window(
-            ports.downs(port_filter), opened, attached,
+            ports.downs(port_filter), opened_pc, attached,
             None if body.since_id is None else (body.since_id, stored_down))
         away = {d.port for d in found if d.whole_window}
         return disconnects.of_window(found, port_filter, bool(attached - away))

@@ -465,6 +465,50 @@ def test_a_daemon_restart_inside_the_window_is_a_gap(c, stopped) -> None:
     assert late["status"] == "incomplete" and "the daemon was not running" in late["reason"], late
 
 
+@pytest.mark.parametrize("quiet", [True, False])
+def test_a_restart_after_the_older_rows_were_purged(c, quiet) -> None:
+    """The row that said the port was open is gone, and its record with the old daemon."""
+    store, now = c.app.state.store, time.time() - 100
+    on_loop(c, _rows(store, (now, "old", "port old connected: /dev/x"), (now + 1, "old", "hello")))
+    c.post("/purge", json={"all": True})
+    c.post("/sessions", json={"name": "s"})
+    on_loop(c, _rows(store, *([] if quiet else [(now + 2, "old", "hello")]),
+                     (now + 5, "", DAEMON_START_ROW),
+                     (now + 6, "old", "port old connected: /dev/x"), (now + 7, "old", "hello")))
+    c.post("/sessions/stop", json={})
+    for port in ("old", None):
+        out = _assert(c, session="s", port=port)
+        assert out["status"] == "incomplete", (port, out)
+        assert "the daemon was not running" in out["reason"], out
+
+
+def test_a_first_attach_after_a_restart_is_no_gap(c) -> None:
+    now = time.time() - 100
+    on_loop(c, _rows(c.app.state.store, (now, "", DAEMON_STOP_ROW), (now + 1, "", DAEMON_START_ROW),
+                     (now + 6, "new", "port new connected: /dev/x"), (now + 7, "new", "hello")))
+    assert _assert(c, port="new")["status"] == "pass"
+
+
+def test_a_port_whose_connect_row_was_purged_counts_as_up(c) -> None:
+    on_loop(c, _feed(c, b"hello\n"))
+    c.post("/purge", json={"all": True})
+    on_loop(c, _reset(c, back=False, alias="other"))
+    since = _mark(c)
+    on_loop(c, _feed(c, b"hello\n"))
+    assert _assert(c, port=None, since_id=since)["status"] == "pass"
+    assert _assert(c, port="other", since_id=since)["status"] == "incomplete"
+
+
+def test_a_daemon_stop_during_the_disconnect_is_not_a_planned_reset(c) -> None:
+    now = time.time() - 100
+    on_loop(c, _rows(c.app.state.store, (now, "old", "port old connected: /dev/x"),
+                     (now + 1, "old", "hello"), (now + 2, "old", "port old disconnected"),
+                     (now + 3, "", DAEMON_STOP_ROW), (now + 4, "", DAEMON_START_ROW),
+                     (now + 5, "old", "port old connected: /dev/x"), (now + 6, "old", "hello")))
+    out = _assert(c, port="old", expect_reset=True)
+    assert out["status"] == "incomplete" and "the daemon was not running" in out["reason"], out
+
+
 def test_a_restart_and_a_port_not_open_yet_are_one_gap(c) -> None:
     store, ports, now = c.app.state.store, c.app.state.ports, time.time() - 100
     mark = _mark(c)

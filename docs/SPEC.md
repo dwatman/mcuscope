@@ -1003,9 +1003,9 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines. With `since_id` inside the session, the lines straight after that id are what is checked instead, and only where the window's other bounds take them in.
   - A disconnect: a port that was not open for part of the window, since what the board sent then was never seen. A release, a re-attach or a detach inside the window counts like an unplugged board, and so does a daemon that was not running.
     - The text gives how long, or says that the port was not back when the window ended. There is one text per port.
-    - A port already down when the window opened counts from there. In a stored window a port that was detached, or not opened yet in that daemon run, does not: its part begins when it opens.
+    - A port already down when the window opened counts from there, one attached a moment earlier and not open yet included. In a stored window a port that was detached, or not opened yet in that daemon run, does not: its part begins when it opens.
     - Without a named port, one that was down throughout is left out, unless no port was up. Named, it counts.
-    - Live, the ports' own record is used. A stored window reads the sys rows (2.2, `daemon start`, `daemon stop`), and that record for what no row says yet.
+    - Live, the ports' own record is used. A stored window reads the sys rows (2.2, `daemon start`, `daemon stop`), and that record for what no row says yet. Where trimming took the rows from before a daemon restart in the window, the port is taken to have been open.
     - `chan` `cmd` and `sys` are exempt here too.
   `expect_reset: true` accepts a planned reset: a board whose own USB is the serial port disconnects at every one.
   - It accepts one disconnect in the whole window, over all the ports judged, which begins inside the window and ends within 10 s. Any other leaves every one a gap: a second, one already under way at the start, a daemon that was not running, a port that is not back.
