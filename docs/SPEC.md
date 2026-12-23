@@ -488,7 +488,9 @@ This keeps IRQ context out of the monitor entirely.
 2.
    Split the RX byte stream into lines, classify each (`debug`, `resp`, `event`, and `marker` for a well-formed `!m`), timestamp on arrival, decode known events (CAN, plot, markers), and append everything to SQLite.
    Also log every TX line (`cmd` or raw `send`) and internal notices (`sys` channel: port opened/lost, `port X detached`, daemon start/stop) and annotations (`marker` channel: session boundaries, `POST /marker` from a client, and `!m` lines from firmware).
-   Above about 200 lines/s (averaged over about half a second) commits are held to one per 100 ms, since each commit rewrites every index's newest page; a row then reaches readers up to 100 ms after it arrives.
+   Commits of received lines are held to one per 100 ms at any rate, since each commit rewrites every index's newest page.
+   The first line after 100 ms without a commit is committed at once and those behind it together, so a row reaches readers up to about 200 ms after it arrives: a port hands the store one batch at a time, and a line can wait for the batch before it and then for its own.
+   Nothing is held for a row its caller waits for (a command, a send, a marker, a session boundary), while a command waits for its response, or while a port has more lines queued than the batch it handed over.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
    - **Resets.** A tick more than 100 ms below the previous one of the same line type on the same port counts as a reset of the target (`resets`, 3.4), with one sys row: `port X: tick went back A -> B (target reset?)`.
@@ -900,6 +902,7 @@ Returns:
    "line_id": 12345,                            // lines.id of the response row, null on timeout
    "rx_lines": 12, "rx_bytes": 340, "ever_answered": false}   // when timeout
   ```
+`latency_ms` runs from the write to the arrival of the response line, and on a timeout to the timeout; the time the row took to commit is not in it.
 On a timeout, `rx_lines` and `rx_bytes` count what the port sent while the command waited, and `ever_answered` says whether a well-formed response has arrived on it since the daemon started or the alias was attached to another device.
 A command still waiting when the daemon stops answers `503 {"error": "daemon is shutting down; the command was cut short"}` (CLI exit 3); the command may already have reached the target.
 

@@ -4,6 +4,7 @@ episode and the ad-hoc name cap (SPEC 2.2, 2.5)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import pathlib
 import time
@@ -11,8 +12,11 @@ import time
 import pytest
 
 from mcuscope import protocol as p
+from mcuscope import serial_link
+from mcuscope import store as store_mod
 from mcuscope.serial_link import RX_SAFETY_CAP, SerialPort
 from mcuscope.store import Store
+from tests.support import until
 
 CASES = json.loads(
     (pathlib.Path(__file__).parent / "plot_grammar_cases.json").read_text(encoding="utf-8")
@@ -433,3 +437,51 @@ async def test_stranded_lines_are_logged_not_only_recorded(tmp_path, caplog) -> 
         assert "port board: dropped 2 received lines not yet stored at detach" in caplog.text
     finally:
         await store.stop()
+
+
+# -- commit holds (store._commit_hold) ---------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def _consuming(tmp_path):
+    """A port whose consumer runs, with no reader thread: the test is the reader."""
+    store, port = await _port(tmp_path)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        yield store, port
+    finally:
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+
+
+async def test_no_commit_is_held_while_lines_wait_behind_the_batch(tmp_path, monkeypatch) -> None:
+    # The writer sees its own queue only. Holding a batch for more rows while the port's
+    # next ones waited behind it capped two busy ports at one batch per hold, for good.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 10)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")      # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(25)))
+        await until(lambda: store.count_lines() == 21)
+        await asyncio.sleep(0.05)
+        assert store.count_lines() == 21, "the last 5 have nothing behind them: held"
+
+
+async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
+    # What a hold collects from a port sits in the port's queue until the batch before it
+    # commits. A hold that found the store's queue empty used to switch the holds off.
+    async with _consuming(tmp_path) as (store, port):
+        commits: list[str] = []
+        store._conn.set_trace_callback(
+            lambda s: commits.append(s) if s.strip().upper() == "COMMIT" else None)
+        t0 = time.monotonic()
+        for i in range(300):
+            port._on_bytes(time.time(), b"line %d\n" % i)
+            await asyncio.sleep(0.002)
+        await until(lambda: store.count_lines() == 300)
+        elapsed = time.monotonic() - t0
+        store._conn.set_trace_callback(None)
+        assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S + 2, (commits, elapsed)

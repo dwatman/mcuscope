@@ -1256,6 +1256,7 @@ class SerialPort:
                        self._queue_overflow)
         if not self._rx_wake.is_set():
             self._rx_wake.set()
+        self._store.rx_waiting = True   # a commit hold running now is collecting these
 
     async def _consume(self) -> None:
         while not self._last_burst:
@@ -1309,13 +1310,16 @@ class SerialPort:
                 raise
             except Exception as exc:
                 self._drop_rx_line(exc)
-        for prep in prepared:
-            try:
-                await self._settle_rx_line(prep)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._drop_rx_line(exc, prep.after)
+        # Lines still queued behind this batch are a backlog the store cannot see: a commit
+        # held for more rows while they wait capped each port at one batch per hold.
+        with self._store.no_hold() if self._rx_lines else contextlib.nullcontext():
+            for prep in prepared:
+                try:
+                    await self._settle_rx_line(prep)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._drop_rx_line(exc, prep.after)
 
     def _drop_rx_line(self, exc: Exception, after: int | None = None) -> None:
         """Account for one received line that could not be classified or stored.
@@ -1554,6 +1558,7 @@ class SerialPort:
                 await self._store.add_line(**line)
             else:
                 write.append(await self._store.submit_line(**line))
+                self._store.hurry()
                 await write[0]
         except StoreError as exc:
             # Nothing retrieves this task (see _spawn_sys), so a raise here reaches the user
@@ -1731,103 +1736,111 @@ class SerialPort:
         `eol` overrides the port's line ending for this command only; None is the default.
         """
         async with self._cmd_lock:
-            self._seq = p.next_seq(self._seq)
-            seq = self._seq
-            try:
-                line = p.format_command(seq, cmd_text)
-            except p.ProtocolError as exc:
-                # Everything else that rejects an outgoing line raises PortError, which the
-                # handlers map to 400 (see _encode_wire on the next line, and _write_bytes).
-                # format_command was the one validation on this path still raising
-                # ProtocolError, so an empty `cmd` reached FastAPI unmapped: the caller got a
-                # 500 for its own bad input, and the daemon log got a traceback for a routine
-                # typo - the log a real bug needs, spent on a rejected empty string.
-                raise PortError(str(exc)) from exc
-            # validates length, newlines, ASCII
-            payload = self._encode_wire(line, eol or self.eol)
-            fut: asyncio.Future = self._loop.create_future()
-            # Registered before the write, since the response can land before the write
-            # returns; sent_ts is replaced by when the write actually began.
-            pend = _Pending(seq, fut, time.time())
-            self._pending[seq] = pend
-            lines_before, bytes_before = self._rx_in, self.rx_bytes
-            try:
-                pend.sent_ts = await self._loop.run_in_executor(
-                    _write_pool, self._write_bytes, payload
-                )
-            except BaseException:
-                # BaseException, not PortError: the pool made this a cancellation point,
-                # and a CancelledError here (client disconnect mid-write) must not leak
-                # the entry it registered above.
-                self._pending.pop(seq, None)
-                _discard_pending_future(fut)
-                raise
-            self.lines_tx += 1
-            try:
-                await self._store.add_line(
-                    ts=pend.sent_ts, port=self.alias, dir="tx", chan="cmd", seq=seq, raw=line
-                )
-            except BaseException:
-                # Logging the tx line failed: drop the pending entry so a later
-                # disconnect or response does not touch a future nobody awaits.
-                # BaseException, so a cancellation delivered at this await (the entry is
-                # registered before it) leaks no differently from one at the wait below.
-                self._pending.pop(seq, None)
-                _discard_pending_future(fut)
-                raise
-            try:
-                resp, row = await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0)
-            except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
-                # Mark the seq dead: a late response will be logged but not delivered.
-                self._pending.pop(seq, None)
-                _discard_pending_future(fut)
-                return {
-                    "status": "timeout",
-                    "seq": seq,
-                    "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
-                    "line_id": None,
-                    # What the port did instead, which tells dead wiring from a wrong baud
-                    # rate from firmware with no monitor in it.
-                    "rx_lines": self._rx_in - lines_before,
-                    "rx_bytes": self.rx_bytes - bytes_before,
-                    "ever_answered": self.answered,
-                }
-            except BaseException:
-                # Same cleanup for the non-timeout exits. CancelledError (client
-                # disconnect, uvicorn cancelling the handler, Ctrl-C) is a BaseException
-                # and used to escape without popping, leaking one pending entry per
-                # cancelled command until the next disconnect cleared them.
-                self._pending.pop(seq, None)
-                _discard_pending_future(fut)
-                raise
-            latency = (time.time() - pend.sent_ts) * 1000.0
-            if resp is None:
-                return {
-                    "status": "err",
-                    "seq": seq,
-                    "err_code": p.ERROR_CODES["internal"],
-                    "err_name": "internal",
-                    "err_detail": "unparseable response",
-                    "latency_ms": latency,
-                    "line_id": row["id"],
-                }
-            if resp.ok:
-                return {
-                    "status": "ok",
-                    "seq": seq,
-                    "data": resp.data,
-                    "latency_ms": latency,
-                    "line_id": row["id"],
-                }
+            # The response is one of the port's own lines, and the writer cannot tell: no
+            # commit is held for more rows while a command waits for it.
+            with self._store.no_hold():
+                return await self._round_trip(cmd_text, timeout_ms, eol)
+
+    async def _round_trip(self, cmd_text: str, timeout_ms: int, eol: str | None) -> dict[str, Any]:
+        """send_command, with the command lock held."""
+        self._seq = p.next_seq(self._seq)
+        seq = self._seq
+        try:
+            line = p.format_command(seq, cmd_text)
+        except p.ProtocolError as exc:
+            # Everything else that rejects an outgoing line raises PortError, which the
+            # handlers map to 400 (see _encode_wire on the next line, and _write_bytes).
+            # format_command was the one validation on this path still raising
+            # ProtocolError, so an empty `cmd` reached FastAPI unmapped: the caller got a
+            # 500 for its own bad input, and the daemon log got a traceback for a routine
+            # typo - the log a real bug needs, spent on a rejected empty string.
+            raise PortError(str(exc)) from exc
+        # validates length, newlines, ASCII
+        payload = self._encode_wire(line, eol or self.eol)
+        fut: asyncio.Future = self._loop.create_future()
+        # Registered before the write, since the response can land before the write
+        # returns; sent_ts is replaced by when the write actually began.
+        pend = _Pending(seq, fut, time.time())
+        self._pending[seq] = pend
+        lines_before, bytes_before = self._rx_in, self.rx_bytes
+        try:
+            pend.sent_ts = await self._loop.run_in_executor(
+                _write_pool, self._write_bytes, payload
+            )
+        except BaseException:
+            # BaseException, not PortError: the pool made this a cancellation point,
+            # and a CancelledError here (client disconnect mid-write) must not leak
+            # the entry it registered above.
+            self._pending.pop(seq, None)
+            _discard_pending_future(fut)
+            raise
+        self.lines_tx += 1
+        try:
+            await self._store.add_line(
+                ts=pend.sent_ts, port=self.alias, dir="tx", chan="cmd", seq=seq, raw=line
+            )
+        except BaseException:
+            # Logging the tx line failed: drop the pending entry so a later
+            # disconnect or response does not touch a future nobody awaits.
+            # BaseException, so a cancellation delivered at this await (the entry is
+            # registered before it) leaks no differently from one at the wait below.
+            self._pending.pop(seq, None)
+            _discard_pending_future(fut)
+            raise
+        try:
+            resp, row = await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0)
+        except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
+            # Mark the seq dead: a late response will be logged but not delivered.
+            self._pending.pop(seq, None)
+            _discard_pending_future(fut)
+            return {
+                "status": "timeout",
+                "seq": seq,
+                "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
+                "line_id": None,
+                # What the port did instead, which tells dead wiring from a wrong baud
+                # rate from firmware with no monitor in it.
+                "rx_lines": self._rx_in - lines_before,
+                "rx_bytes": self.rx_bytes - bytes_before,
+                "ever_answered": self.answered,
+            }
+        except BaseException:
+            # Same cleanup for the non-timeout exits. CancelledError (client
+            # disconnect, uvicorn cancelling the handler, Ctrl-C) is a BaseException
+            # and used to escape without popping, leaking one pending entry per
+            # cancelled command until the next disconnect cleared them.
+            self._pending.pop(seq, None)
+            _discard_pending_future(fut)
+            raise
+        # To the response line's arrival, not to its commit: the figure is the board's.
+        latency = max(0.0, row["ts"] - pend.sent_ts) * 1000.0
+        if resp is None:
             return {
                 "status": "err",
                 "seq": seq,
-                "err_code": resp.err_code,
-                "err_name": resp.err_name,
-                "err_detail": resp.err_detail,
+                "err_code": p.ERROR_CODES["internal"],
+                "err_name": "internal",
+                "err_detail": "unparseable response",
                 "latency_ms": latency,
                 "line_id": row["id"],
             }
+        if resp.ok:
+            return {
+                "status": "ok",
+                "seq": seq,
+                "data": resp.data,
+                "latency_ms": latency,
+                "line_id": row["id"],
+            }
+        return {
+            "status": "err",
+            "seq": seq,
+            "err_code": resp.err_code,
+            "err_name": resp.err_name,
+            "err_detail": resp.err_detail,
+            "latency_ms": latency,
+            "line_id": row["id"],
+        }
 
     def _rx_pending(self, idle: float) -> dict[str, Any] | None:
         """What arrived since the last line ending, once it is more than a line in flight: no

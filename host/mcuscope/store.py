@@ -25,7 +25,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -417,23 +417,24 @@ _MAX_BATCH_ROWS = 1_000
 _SLOW_COMMIT_S = 0.1
 
 # Commit coalescing. Every commit rewrites the hot tail page of each index, so a commit per
-# small batch wrote the WAL at about 20x the captured bytes. Above this ingest rate the
-# writer holds a commit until `_COMMIT_INTERVAL_S` after the previous one; below it, and
-# whenever a full batch is already waiting, it commits at once. A hold that collected
-# nothing means the writes come from a caller awaiting each row in turn, which a hold only
-# slows, so holds then stop for `_HOLD_BACKOFF_S`.
-# The rate is an exponential average over `_RATE_TAU_S`, not one commit's lines over the
-# gap since the last: two commits a few ms apart (an awaited row beside a 50 lines/s
-# stream, or a 15.6 ms Windows monotonic tick reading 0) measured thousands of lines/s.
-_COALESCE_RATE = 200.0      # lines/s
-_RATE_TAU_S = 0.5
+# small batch wrote the WAL at about 20x the captured bytes, and a commit per line at about
+# 350x. The writer therefore holds a commit until `_COMMIT_INTERVAL_S` after the previous
+# one, at any rate: the first row after a quiet spell commits at once, the rows behind it
+# together. It does not hold
+# - a full batch, which is a backlog;
+# - while `Store.no_hold()` is entered (a port with lines queued behind the batch it handed
+#   over, a command in flight): the store's own queue does not show those;
+# - a row its caller awaits (`add_line`, `drain_writes`), which ends a running hold too.
+# A hold that ran out with nothing more queued here or received by a port means the rows
+# come from a caller awaiting each in turn, which a hold only slows, so holds then stop for
+# `_HOLD_BACKOFF_S`.
 _COMMIT_INTERVAL_S = 0.1
 _HOLD_BACKOFF_S = 1.0
 
 
-def _commit_hold(rate: float, since_commit: float, queued: int) -> float:
-    """Seconds the writer waits before its next batch (see _COALESCE_RATE)."""
-    if rate <= _COALESCE_RATE or queued >= _MAX_BATCH_ROWS:
+def _commit_hold(since_commit: float, queued: int) -> float:
+    """Seconds the writer waits before its next batch (see _COMMIT_INTERVAL_S)."""
+    if queued >= _MAX_BATCH_ROWS:
         return 0.0
     return max(0.0, _COMMIT_INTERVAL_S - since_commit)
 
@@ -922,10 +923,14 @@ class Store:
         # Next `lines.id` to hand out. The daemon owns this sequence (see _insert_batch);
         # it is seeded from the file at start() and only ever moves up (_resync_next_id).
         self._next_id = 1
-        # Commit coalescing state (see _commit_hold): the averaged rate as of the last commit.
-        self._ingest_rate = 0.0
+        # Commit coalescing state (see _commit_hold).
         self._last_commit = 0.0
         self._hold_off_until = 0.0
+        self._hurry = asyncio.Event()   # ends a running hold; cleared once its cause is in hand
+        self._no_hold = 0               # no_hold() contexts entered
+        # Set by a port that received lines while its last batch was with the writer: a hold
+        # that collected nothing here was still not kept for nothing.
+        self.rx_waiting = False
         # Stamp order (see _check_stamp_order): the newest `ts` stored, and the current
         # episode of rows committing past the window slack behind it.
         self._top_ts = 0.0
@@ -1360,6 +1365,7 @@ class Store:
             in_hand, gave_up = 0, False
             try:
                 self._queue.put_nowait(None)  # sentinel: flush and exit
+                self.hurry()
             except asyncio.QueueFull:
                 log.error("store writer queue full at shutdown; cancelling writer")
                 # Read before the cancel: a cancelled writer takes the count with it.
@@ -1519,18 +1525,20 @@ class Store:
                 _resolve_drain(req)   # nothing is in flight: the last batch is committed
                 continue
             now = time.monotonic()
-            hold = 0.0 if now < self._hold_off_until else _commit_hold(
-                self._ingest_rate, now - self._last_commit, self._queue.qsize() + 1
+            hold = 0.0 if self._no_hold or now < self._hold_off_until else _commit_hold(
+                now - self._last_commit, self._queue.qsize() + 1
             )
-            if hold:
+            if hold and not self._hurry.is_set():
+                self.rx_waiting = False
                 try:
-                    await asyncio.sleep(hold)
+                    await asyncio.wait_for(self._hurry.wait(), hold)
+                except asyncio.TimeoutError:   # not builtin TimeoutError on 3.10
+                    if self._queue.empty() and not self.rx_waiting:
+                        self._hold_off_until = time.monotonic() + _HOLD_BACKOFF_S
                 except asyncio.CancelledError:
                     # `req` is off the queue, so _fail_queued cannot reach it.
                     self._fail_write(req, StoreError("store writer exited"))
                     raise
-                if self._queue.empty():
-                    self._hold_off_until = time.monotonic() + _HOLD_BACKOFF_S
             batch = [req]
             stop = False
             drain: _Drain | None = None
@@ -1549,6 +1557,8 @@ class Store:
                     drain = nxt
                     break
                 batch.append(nxt)
+            if self._queue.empty():
+                self._hurry.clear()   # whatever asked for it is in this batch
             notice = self._check_stamp_order(batch)
             if notice is not None:
                 batch.append(notice)
@@ -1584,12 +1594,7 @@ class Store:
                     t0 = time.perf_counter()
                     self._conn.commit()  # single durability point for the whole batch
                     elapsed = time.perf_counter() - t0
-                    now = time.monotonic()
-                    self._ingest_rate = (
-                        self._ingest_rate * math.exp(-(now - self._last_commit) / _RATE_TAU_S)
-                        + len(batch) / _RATE_TAU_S
-                    )
-                    self._last_commit = now
+                    self._last_commit = time.monotonic()
                     if elapsed >= _SLOW_COMMIT_S:
                         log.warning(
                             "slow capture commit: %.0f ms for %d rows",
@@ -1979,8 +1984,28 @@ class Store:
         return req.future
 
     async def add_line(self, **kwargs: Any) -> dict[str, Any]:
-        """Enqueue a line and return the stored row (with its id): `submit_line` + await."""
-        return await (await self.submit_line(**kwargs))
+        """Enqueue a line and return the stored row (with its id): `submit_line` + await.
+
+        The caller waits for this row, so no commit hold is spent on it (see _commit_hold).
+        """
+        fut = await self.submit_line(**kwargs)
+        self.hurry()
+        return await fut
+
+    def hurry(self) -> None:
+        """The caller waits for a row it has queued: commit it without a hold."""
+        self._hurry.set()
+
+    @contextlib.contextmanager
+    def no_hold(self) -> Iterator[None]:
+        """While entered, the writer holds no commit (see _commit_hold) and ends a running
+        hold: for rows that wait where the write queue does not show them."""
+        self._no_hold += 1
+        self._hurry.set()
+        try:
+            yield
+        finally:
+            self._no_hold -= 1
 
     async def drain_writes(self) -> None:
         """Wait until every line queued before this call has been written and given its id.
@@ -1997,6 +2022,7 @@ class Store:
             return
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         await self._queue.put(_Drain(future=fut))
+        self.hurry()
         await fut
 
     # -- WebSocket fan-out ------------------------------------------------------------

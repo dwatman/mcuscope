@@ -9,6 +9,7 @@ while the device is absent, full backoff while it is present but unopenable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import os
 import threading
@@ -1289,6 +1290,8 @@ class _NoStore:
         if self.fail:
             raise RuntimeError("the row never landed")
         return {"id": 1}
+
+    no_hold = staticmethod(contextlib.nullcontext)
 
 
 class _Unretrieved:

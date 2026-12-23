@@ -4,6 +4,7 @@ lines shed at disconnect and detach (SPEC 2.1, SPEC 3.2 rx_dropped)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 
@@ -193,6 +194,7 @@ class _StalledStore:
         await asyncio.Event().wait()
 
     writer_alive = False
+    no_hold = staticmethod(contextlib.nullcontext)
 
     def max_queued_id(self) -> int:
         return self.take

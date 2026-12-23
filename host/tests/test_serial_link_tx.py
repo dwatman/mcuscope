@@ -14,9 +14,10 @@ import pytest
 import serial
 
 from mcuscope import sim as mcu_sim
+from mcuscope import store as store_mod
 from mcuscope.serial_link import PortError, SerialPort, _Pending
 from mcuscope.store import Store, StoreError
-from tests.support import UNOPENABLE, CommitBoom, Stack, add_sys
+from tests.support import UNOPENABLE, CommitBoom, Stack, add_sys, until
 
 
 class _RowStore:
@@ -31,6 +32,8 @@ class _RowStore:
             raise RuntimeError("the row never landed")
         self.rows.append(kw)
         return {"id": len(self.rows), **kw}
+
+    no_hold = staticmethod(contextlib.nullcontext)
 
 
 class _Wire:
@@ -110,6 +113,61 @@ async def test_a_queued_command_is_stamped_when_its_write_begins() -> None:
     # Measured from the write, so the wait behind the lock is not reported as latency.
     assert result["status"] == "timeout"
     assert result["latency_ms"] <= (done - released[0]) * 1000.0
+
+
+class _Answering(_Wire):
+    """Answers each command OK; the answer is stamped at the write and posted `late` s on."""
+
+    def __init__(self, port: SerialPort, late: float = 0.0) -> None:
+        super().__init__()
+        self.port, self.late = port, late
+
+    def write(self, data: bytes) -> None:
+        super().write(data)
+        seq = data[1:].split()[0].decode()
+        self.port._loop.call_soon_threadsafe(
+            self.port._loop.call_later, self.late, self.port._on_bytes, time.time(),
+            f"<{seq} OK pong\n".encode())
+
+
+@contextlib.asynccontextmanager
+async def _consuming(tmp_path, late: float = 0.0):
+    """A port on a real store with its consumer running and a board that answers."""
+    store = Store(str(tmp_path / "cmd.db"))
+    await store.start()
+    port = SerialPort(store, asyncio.get_running_loop(), "board", identify=False)
+    port._link = _Answering(port, late)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        yield store, port
+    finally:
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+
+
+async def test_a_command_on_a_streaming_port_waits_for_no_commit_hold(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"log 0\n")     # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"log 1\n")     # held, and the consumer waits for it
+        await asyncio.sleep(0.05)
+        assert store.count_lines() == 1
+        result = await asyncio.wait_for(port.send_command("ping", 5000), 10)
+        assert result["status"] == "ok", result
+        assert store.count_lines() == 4
+
+
+async def test_latency_is_measured_to_the_response_lines_arrival(tmp_path) -> None:
+    # The row commits (here: is posted) later than the line arrived; the board answered at once.
+    async with _consuming(tmp_path, late=0.4) as (_store, port):
+        result = await port.send_command("ping", 5000)
+        assert result["status"] == "ok", result
+        assert result["latency_ms"] < 200, result
 
 
 async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
