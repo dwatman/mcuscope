@@ -37,6 +37,18 @@ static char g_resp[MONITOR_LINE_MAX + 1];
 // TX lines rejected by uart_write (a line that does not fit is dropped and counted).
 static uint32_t g_tx_dropped;
 
+// "!e txdrop <n>" notice (SPEC 2.3): sent by monitor_poll once it fits, then held off so a
+// link that stays overloaded spends little of its room on notices. The hold time doubles
+// while lines keep being dropped, because on a ring with no room to spare the notice itself
+// makes the next line miss: the doubling slows that loop, and only spare room ends it.
+#define MON_TXDROP_HOLD_MS    1000u   // least time between two notices, before doubling
+#define MON_TXDROP_HOLD_POLLS 2000u   // the same on a clockless port, in monitor_poll calls
+#define MON_TXDROP_SHIFT_MAX  4u      // doublings: 16 times the above at most
+static uint32_t g_txdrop_told;     // the part of g_tx_dropped already announced
+static uint32_t g_txdrop_mark;     // tick of the last notice, or polls since it (clockless)
+static bool     g_txdrop_hold;     // a notice went out less than the hold time ago
+static uint8_t  g_txdrop_shift;    // doublings in force
+
 // Poll counter driving the clockless !pd rebroadcast (see MON_PLOT_PD_POLLS).
 static uint32_t g_pd_polls;
 
@@ -284,6 +296,42 @@ static void write_line(char *buf, size_t len) {
 		if (!g_port->uart_write((const uint8_t *)buf, len)) {
 			g_tx_dropped++;   // a rejected line is dropped and counted
 		}
+	}
+}
+
+// Announce the lines dropped since the last notice. Called at the start of a poll, so the
+// notice goes out ahead of whatever the poll sends and close to the gap. It has its own
+// buffer, since a nested poll may run while a caller's text is in use, and goes straight to
+// uart_write: a notice that does not fit is retried on the next poll, not counted as a
+// dropped line.
+static void txdrop_poll(void) {
+	if (g_txdrop_hold) {
+		if (g_port->tick_ms ? (uint32_t)(g_port->tick_ms() - g_txdrop_mark)
+								  < (MON_TXDROP_HOLD_MS << g_txdrop_shift)
+							: ++g_txdrop_mark < (MON_TXDROP_HOLD_POLLS << g_txdrop_shift)) {
+			return;
+		}
+		g_txdrop_hold = false;
+		if (g_tx_dropped == g_txdrop_told) {
+			g_txdrop_shift = 0;   // a whole hold time with nothing lost
+		} else if (g_txdrop_shift < MON_TXDROP_SHIFT_MAX) {
+			g_txdrop_shift++;
+		}
+	}
+	uint32_t dropped = g_tx_dropped;
+	if (dropped == g_txdrop_told) {
+		return;
+	}
+	char line[24];   // "!e txdrop " + 10 digits + "\n", and a NUL
+	mon_buf_t b;
+	mon_buf_init(&b, line, sizeof line);
+	mon_put_str(&b, "!e txdrop ");
+	mon_put_u32(&b, dropped - g_txdrop_told);
+	mon_put_ch(&b, '\n');
+	if (g_port->uart_write((const uint8_t *)line, (size_t)(b.p - line))) {
+		g_txdrop_told = dropped;
+		g_txdrop_mark = g_port->tick_ms ? g_port->tick_ms() : 0;
+		g_txdrop_hold = true;
 	}
 }
 
@@ -1273,6 +1321,9 @@ void monitor_init(const monitor_port_t *port) {
 	g_stage_len = 0;
 	g_stage_pos = 0;
 	g_tx_dropped = 0;
+	g_txdrop_told = 0;   // drops not yet announced are forgotten with the count
+	g_txdrop_hold = false;
+	g_txdrop_shift = 0;
 	if (g_plot_reset_hook) {
 		g_plot_reset_hook();
 	}
@@ -1286,6 +1337,8 @@ void monitor_poll(void) {
 	if (g_port == NULL) {
 		return;
 	}
+	txdrop_poll();
+
 	// One uart_read per poll; if the previous poll left staged bytes, consume those
 	// first. At most one command is dispatched per poll, and none from a poll nested in
 	// a handler (see g_in_dispatch).

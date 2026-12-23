@@ -112,7 +112,11 @@ static size_t port_uart_read(uint8_t *buf, size_t max) {
 
 Enqueue `len` bytes (one complete line, including the trailing `\n`) into your TX ring **atomically**: either the whole line goes in or none of it does.
 Return `false` if it does not fit right now; the monitor drops that line and counts it.
-`mcu cmd info` reports the count as `txdrop=<n>` once it is non-zero, and `monitor_tx_dropped()` returns it in the firmware.
+Once there is room again it sends `!e txdrop <n>`, the number of lines lost since the last such notice.
+Notices are at least 1 s apart, and up to 16 s while lines keep being lost.
+The notice needs up to 21 bytes of the ring itself, so leave at least that much room beyond what one loop pass sends; without it, each notice can cost another line.
+`mcu cmd info` reports the total as `txdrop=<n>` once it is non-zero, and `monitor_tx_dropped()` returns it in the firmware.
+Only the monitor's own lines are counted: if your `printf` drops text, the monitor cannot know.
 A TX ring smaller than the longest line (256 bytes with the `\n`) can never take that line, however idle the link is.
 Kick off TX (DMA or TXE IRQ) if idle.
 
@@ -140,10 +144,11 @@ Application debug lines must not begin with `<` or `!` (those first characters a
 Return a free-running millisecond counter.
 It wraps at 2^32; the monitor's timers use unsigned subtraction so the wrap is handled.
 
-`tick_ms` is the one callback you may leave NULL, at a cost in two places:
+`tick_ms` is the one callback you may leave NULL, at a cost in three places:
 
 - `monitor_mark()` emits no `@tick`. The host stamps arrival time instead, and marker text starting with a tick sigil is refused.
 - The 5 s `!pd` rebroadcast falls back to re-emitting every `MON_PLOT_PD_POLLS` calls to `monitor_poll()`, which is a poll count and not a period.
+- The least time between two `!e txdrop` notices is 2000 calls to `monitor_poll()` instead of 1 s.
 
 Wire up a tick unless you truly have none.
 
@@ -203,8 +208,9 @@ int main(void) {
 
 If `main` is C++ and `monitor_port.c` is C, declare it as `extern "C" void monitor_port_init(void);`.
 
-`monitor_poll()` does three things per call:
+`monitor_poll()` does four things per call:
 
+- announces lines dropped since the last notice (`!e txdrop <n>`), once that fits;
 - drains some RX and dispatches at most one command;
 - drains the CAN RX queue into `!can` events (up to 64 frames per poll);
 - rebroadcasts any active plot definitions when 5 s have elapsed.
@@ -218,7 +224,7 @@ Handlers may block briefly (a few milliseconds of bus timeout) inside the superl
 Keep it short so `application_step()` still runs often enough.
 
 A handler that waits longer may call `monitor_poll()` in its wait loop.
-That nested call still drains CAN and rebroadcasts plot definitions, but reads no RX, since `argv` points into the line buffer the next command would overwrite.
+That nested call still drains CAN, rebroadcasts plot definitions and announces dropped lines, but reads no RX, since `argv` points into the line buffer the next command would overwrite.
 The next command is read once the handler returns.
 
 ### Parser behavior worth knowing
@@ -669,7 +675,7 @@ monitor_mark("calibration start");      // -> "!m @<tick> calibration start"
 3. `mcu status` -> the port shows `connected`, `rx` climbing if you print anything.
 4. `mcu cmd ping` -> `monitor 1 myboard`.
 5. `mcu cmd info` -> `up=<ms> can=<n> mon=<version> ...`.
-   - A `txdrop=<n>` here means that many lines did not fit your TX ring: send less, raise the baud rate, or enlarge the ring.
+   - A `txdrop=<n>` here, or `!e txdrop <n>` in the log, means that many lines did not fit your TX ring: send less, raise the baud rate, or enlarge the ring.
 6. `mcu cmd 'i2c scan'` -> the addresses that actually ACK on your bus.
 7. Exercise one command per implemented bus (`i2c rd`, `spi xfer`, `gpio set/get`, `adc read`, `can tx`).
 8. If CAN is wired: send a frame from another node -> `mcu can dump` shows the decoded `!can` event with the right id and payload; check `mcu cmd 'can stat'`.
@@ -690,7 +696,7 @@ Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-s
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
-The flash figures predate release 0.6.0, whose `info` additions (`mon=`, `txdrop=`) cost about 80 bytes more.
+The flash figures predate release 0.6.0, whose `info` additions (`mon=`, `txdrop=`) cost about 80 bytes more, and whose `!e txdrop` notice costs about 260 (430 at -O2) and 10 bytes of RAM.
 
 RAM:
 

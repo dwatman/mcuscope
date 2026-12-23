@@ -97,10 +97,12 @@ typedef struct {
 // a re-init.
 void monitor_init(const monitor_port_t *port);
 // Call from the superloop. Drains RX, dispatches at most one command per call,
-// drains the CAN RX queue into events, rebroadcasts plot definitions. Cheap when idle.
+// drains the CAN RX queue into events, rebroadcasts plot definitions, announces dropped
+// lines. Cheap when idle.
 void monitor_poll(void);
 // Number of TX lines dropped because uart_write rejected them. Reset by monitor_init.
-// `info` reports it as txdrop=<n> once it is non-zero.
+// `info` reports it as txdrop=<n> once it is non-zero, and monitor_poll announces new drops
+// as "!e txdrop <n>" once that fits, at most once a second on a port with a tick (SPEC 2.3).
 uint32_t monitor_tx_dropped(void);
 
 // --- extending the command set (application code) ---
