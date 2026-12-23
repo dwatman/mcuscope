@@ -3159,6 +3159,7 @@ class CaptureWatch:
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
         self._store.watching += 1
+        self._store.hurry()     # a hold already running was set at the longer interval
         if not self._continues:
             self._mark_start()
 

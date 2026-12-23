@@ -353,6 +353,13 @@ def test_a_line_a_detached_port_left_unstored_is_reported_by_a_wait(
     assert (r["status"], r["dropped"]) == ("timeout", 1), r
 
 
+def test_a_mark_owed_nothing_settles_at_once() -> None:
+    # A stop that gave up before any line of its burst had reached the store.
+    mark = serial_link.RxMark(None, 3, 0)
+    mark.owe([], 7)
+    assert (mark.cut, mark.left) == (7, 0)
+
+
 def test_a_window_opened_over_a_backlog_still_matches_after_a_reattach(
     c, monkeypatch, lock, short_stop
 ) -> None:
@@ -379,12 +386,19 @@ async def _receive(c: TestClient, data: bytes) -> None:
         await asyncio.sleep(0)
 
 
-def test_a_live_window_does_not_wait_out_the_commit_hold(c, monkeypatch) -> None:
+@pytest.mark.parametrize("since", [False, True])
+def test_a_live_window_does_not_wait_out_the_commit_hold(c, monkeypatch, since) -> None:
     monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
-    on_loop(c, c.app.state.store.add_line(
+    now = on_loop(c, c.app.state.store.add_line(
         ts=time.time(), port="", dir="-", chan="marker", seq=None, raw="now"))
-    fed = on_subscribe(monkeypatch, lambda: _feed(c, b"ready\n"))
-    out = _post(c, "/wait", match="ready", timeout_ms=20_000)
-    fed.result(5)
+    if since:       # the hold is already running when the window opens
+        on_loop(c, _receive(c, b"ready\n"))
+        fed = None
+    else:
+        fed = on_subscribe(monkeypatch, lambda: _feed(c, b"ready\n"))
+    out = _post(c, "/wait", match="ready", timeout_ms=20_000,
+                **({"since_id": now["id"]} if since else {}))
+    if fed is not None:
+        fed.result(5)
     assert out["status"] == "match" and out["waited_ms"] < 15_000, out
     assert c.app.state.store.watching == 0

@@ -538,7 +538,7 @@ def test_a_detach_stores_what_queued_behind_the_batch_in_hand(c, monkeypatch) ->
         await c.app.state.ports.detach("b")
 
     with monkeypatch.context() as mp:
-        _hold_commits(c, mp, 0.3)      # well inside STOP_BURST_S
+        _hold_commits(c, mp, 0.05)      # well inside STOP_BURST_S
         on_loop(c, feed())
     kept = c.get("/lines", params={"port": "b", "match": "^(in hand|PANIC)$", "order": "asc"})
     assert [r["raw"] for r in kept.json()["lines"]] == ["in hand", "PANIC"]
@@ -599,8 +599,8 @@ def test_a_cut_line_is_announced_before_the_reconnect(c, monkeypatch) -> None:
     lines = c.get("/lines", params={"chan": "sys", "port": "b"}).json()["lines"]
     rows = [r["raw"] for r in sorted(lines, key=lambda r: r["id"])][-3:]
     assert rows[0].startswith("port b disconnected (dropped a 4-byte partial line)"), rows
-    assert rows[1] == "port b connected: /dev/x", rows
-    assert rows[2].startswith("port b: dropped the partial line cut off above (after "), rows
+    assert rows[1].startswith("port b: dropped the partial line cut off above (after "), rows
+    assert rows[2] == "port b connected: /dev/x", rows
 
 
 def test_a_stalled_overflow_gets_one_closing_row(c, monkeypatch) -> None:

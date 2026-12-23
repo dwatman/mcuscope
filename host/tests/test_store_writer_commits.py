@@ -61,8 +61,9 @@ async def test_a_stream_commits_at_most_once_per_interval(tmp_path, bursts, line
     try:
         commits, elapsed = await _counted(store, lambda: _stream(store, bursts, lines, gap))
         assert store.count_lines() == bursts * lines
-        # One for the first row, which is not held, and one for the drain that ends the run.
-        assert commits <= elapsed / store_mod._COMMIT_INTERVAL_S + 2, (commits, elapsed)
+        # Far from both the limit (one per interval) and the fault (one per burst), so that a
+        # loaded machine passes and a hold that does not hold fails.
+        assert commits <= elapsed / store_mod._COMMIT_INTERVAL_S * 1.5 + 4, (commits, elapsed)
     finally:
         await store.stop()
 

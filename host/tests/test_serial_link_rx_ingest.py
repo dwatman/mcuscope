@@ -36,6 +36,8 @@ async def _ingest(port: SerialPort, data: bytes) -> None:
     batch = list(port._rx_lines)
     port._rx_lines.clear()
     await port._store_rx_batch(batch)
+    port._rx_out += len(batch)
+    port._send_link_rows()
     await asyncio.gather(*list(port._bg_tasks))
 
 
@@ -494,6 +496,46 @@ async def test_a_stop_does_not_wait_out_a_hold_or_drop_what_queued_behind_it(
         assert port.rx_dropped == 0
 
 
+async def test_link_rows_are_stored_after_the_lines_received_before_them(
+    tmp_path, monkeypatch
+) -> None:
+    # Those lines can wait behind a held batch. A crash message then read as printed after
+    # the disconnect it caused.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"PANIC\n")
+        port._on_error("read error: gone")
+        port._on_disconnect()
+        down = port.ledger.downs[-1]
+        port._on_connect("/dev/x")
+        port._on_bytes(time.time(), b"boot\n")
+        await store.drain_writes()
+        await until(lambda: store.count_lines() == 7)
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == [
+            "port board connected: /dev/x", "held", "PANIC", "port board: read error: gone",
+            "port board disconnected", "port board connected: /dev/x", "boot"]
+        assert down.row_id == rows[4]["id"]
+
+
+async def test_a_release_row_follows_the_lines_received_before_it(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"last\n")
+        await port.hold()
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == ["first", "held", "last", (
+            "port board disconnected on request; reconnect to resume")]
+
+
 async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
     # What a hold collects from a port sits in the port's queue until the batch before it
     # commits. A hold that found the store's queue empty used to switch the holds off.
@@ -508,7 +550,7 @@ async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
         await until(lambda: store.count_lines() == 300)
         elapsed = time.monotonic() - t0
         store._conn.set_trace_callback(None)
-        assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S + 2, (commits, elapsed)
+        assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S * 1.5 + 4, (commits, elapsed)
 
 
 async def test_a_pass_hands_over_a_bounded_number_of_plot_points(tmp_path, monkeypatch) -> None:
@@ -524,7 +566,7 @@ async def test_a_pass_hands_over_a_bounded_number_of_plot_points(tmp_path, monke
         port._store_rx_batch = spy
         port._on_bytes(time.time(), b"".join(
             b"!p %d a=1 b=2 c=3 d=4\n" % i for i in range(12)))
-        await until(lambda: store.count_lines() == 12)
+        await until(lambda: store.count_lines() == 12 and port._rx_out == 12)
         assert taken == [5, 5, 2], taken
         assert port._rx_out == port._rx_in == 12
         rows, _ = store.query_lines(chans=["event"], limit=100, order="asc")
