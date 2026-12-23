@@ -1132,15 +1132,14 @@ def _clock_bounds(
 
 
 def _make_decoder(
-    s: Settings, decode: bool, changes: bool, names: str | None, id_to: int | None = None,
+    s: Settings, decode: bool, changes: bool, names: str | None, id_to: int,
     bands: dict[str, float] | None = None,
 ) -> LineDecoder | None:
     """A primed LineDecoder for --decode, or None when decoding is off.
 
     Primed with the newest definition per port and sid as of `id_to` (the window's first
-    row), so a run recorded before a reflash decodes
-    against the firmware that produced it, and a window shorter than the 5 s !pd rebroadcast
-    still decodes at all. Anything redeclared inside the window is learned as it streams
+    row), so a run recorded before a reflash decodes against the firmware that produced it,
+    and a window shorter than the 5 s !pd rebroadcast still decodes at all. Anything redeclared inside the window is learned as it streams
     past, which is why rows must be fed oldest first. No session bound: a definition declared
     just before a session started describes its samples, as on /plot/export (SPEC 9.2).
     """
