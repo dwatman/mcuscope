@@ -3261,6 +3261,11 @@ class Store:
             raise
         finally:
             with self._read_conns_lock:
+                if conn.cut:
+                    # A statement clears the interrupt, which would otherwise refuse the
+                    # checkpoint a close makes and leave the -wal behind.
+                    conn.cut = False
+                    conn.execute("SELECT 1").fetchone()
                 conn.busy = False
                 if call is not None:
                     call.conn = None

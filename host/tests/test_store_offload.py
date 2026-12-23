@@ -61,6 +61,8 @@ async def test_a_stop_cuts_a_running_read_and_closes_its_connection(tmp_path) ->
     with pytest.raises(ReadStopped, match="^daemon is shutting down"):
         await read
     assert not store._read_conns
+    # SQLite removes the -wal with the last connection, so every one is really gone.
+    assert not (tmp_path / "c.db-wal").exists()
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
     with pytest.raises(ReadStopped, match="^daemon is shutting down"):
