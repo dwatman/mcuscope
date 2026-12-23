@@ -14,6 +14,7 @@ import socket
 import struct
 import threading
 import time
+import types
 
 import pytest
 
@@ -417,7 +418,9 @@ def test_an_unsolicited_marker_every_15_s_parses_as_a_marker(sim: mcu_sim.Simula
     assert any(ln.endswith("sim marker 2") for ln in sim.poll_events()), "the count must climb"
 
 
-def test_a_long_stall_re_anchors_the_periodic_schedules(sim: mcu_sim.Simulator) -> None:
+def test_a_long_stall_re_anchors_the_periodic_schedules(
+    sim: mcu_sim.Simulator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A stalled sim must not resume by dumping its whole backlog in one pass.
 
     The heartbeat, CAN bus and plot loops caught up beat by beat with no cap,
@@ -426,9 +429,13 @@ def test_a_long_stall_re_anchors_the_periodic_schedules(sim: mcu_sim.Simulator) 
     enough to fill the send buffer. Windows' monotonic clock advances through suspend, so a
     suspend/resume reached this for real. The schedule is the sim's own state, so warping it
     is the deterministic way to model the stall: no sleeping, no wall-clock threshold.
+    The sim's clock is held still, or a runner that stalls between two passes makes the
+    second one owe beats.
     """
     sim.args.plot = True
     now = time.monotonic()
+    monkeypatch.setattr(sim_module, "time", types.SimpleNamespace(
+        monotonic=lambda: now, monotonic_ns=time.monotonic_ns))
     stall = 3600.0
     sim.next_heartbeat = now - stall
     for cid in sim.next_can:
@@ -451,7 +458,7 @@ def test_a_long_stall_re_anchors_the_periodic_schedules(sim: mcu_sim.Simulator) 
     # is due nothing, and one period later exactly one beat.
     assert sim.poll_events() == []
     assert sim.next_heartbeat > now
-    sim.next_heartbeat -= 0.1
+    sim.next_heartbeat = now
     assert _heartbeats(sim.poll_events()) == 1
 
 
