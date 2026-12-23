@@ -57,7 +57,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - `mcu assert --expect-reset` accepts the one disconnect of a planned reset, for a board whose own USB is the serial port: it must begin in the window and be over within 10 s (`expect_reset` on `/assert`). `disconnects` in the answer lists when a port was not open.
   It has been tested with a simulated port, and not yet with a real board on its own USB.
 
-- **Upgrade:** every CSV export now starts with a `time` column, the local date and time, so a script that finds columns by position must move one to the right. Reading them by name works as before.
+- **Upgrade:** every CSV export now starts with a `time` column, the local date and time (all but the web UI's snapshot of its CAN table), so a script that finds columns by position must move one to the right. Reading them by name works as before.
 - **Upgrade:** a text export (`mcu log export`, the web UI, a bundle's `lines.txt`) that covers more than one day starts each line with the date.
 - Exports say more about each row. CAN and plot CSVs have the `port`; the long plot CSV has the `unit`; the CAN CSV has a `frame` column (`123#1E05`) that a spreadsheet does not turn into a number.
 - `mcu can dump --candump` writes the log that can-utils, python-can and SavvyCAN read (`format=candump` on `/can/frames`), and so does a choice in the web UI's CAN export.

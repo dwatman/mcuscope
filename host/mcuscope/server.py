@@ -2010,14 +2010,16 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 names=names, port=port, id_from=lo, id_to=hi
             )
             decs, defs, header = {}, [], names
+            declared: _Declared = {}
             if first_id is not None:
                 decs, defs, header = await _plot_export_defs(
                     store, port=port, names=names, first_id=first_id, id_to=hi
                 )
             plots.append(_PlotMember(
-                f"{stem}{_safe_download_stem(sid)}.csv", port, sid, names, header, decs))
+                f"{stem}{_safe_download_stem(sid)}.csv", port, sid, names, header, declared))
             entries.append((
-                plots[-1].file, _csv_wide(_export_rows(mine, decs, defs), names, header)))
+                plots[-1].file,
+                _csv_wide(_export_rows(mine, decs, defs, declared=declared), names, header)))
         can_ports = []
         for port in store.stored_ports():
             frames, _ = await store.query_can_frames_safe(
@@ -2531,6 +2533,13 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # so the bound still binds as an SQLite integer: nothing follows the last id.
             lower = min(since_id, MAX_LINE_ID - 1) + 1
             win.scope["id_from"] = max(lower, win.scope["id_from"] or lower)
+        if wanted is None and bands:
+            # Of every channel in the capture, only those of this window are exported. An
+            # empty window has none, and is a header whatever the band names.
+            here = {n for sid in await store.export_sids_safe(names=None, port=port, **win.scope)
+                    for n in await store.export_names_safe(port=port, sid=sid, **win.scope)}
+            if here and (stray := [n for n in bands if n not in here]):
+                return _bad_request(f"deadband names no exported channel: {_excerpt(stray[0])}")
         if format == "wide":
             sids = await store.export_sids_safe(names=wanted, port=port, **win.scope)
             if len(sids) > 1:
@@ -2761,6 +2770,10 @@ class _ClosingStream(StreamingResponse):
                     close()
 
 
+# (port, sid, channel name) -> (type, unit), from the last `!pd` that declared it.
+_Declared = dict[tuple[str, Any, str], tuple[str, str | None]]
+
+
 class _PlotMember(NamedTuple):
     """One plot CSV of a bundle, as the manifest describes it."""
 
@@ -2769,19 +2782,15 @@ class _PlotMember(NamedTuple):
     sid: str | None
     names: list[str]
     header: list[str]
-    decs: dict[str, p.PlotDecoder]
+    declared: _Declared   # filled as the member is written
 
     def manifest(self) -> dict[str, Any]:
         """The units are here because a wide CSV has no place for them. A channel redefined
         during the session shows its last type and unit."""
-        dec = self.decs.get(self.port)
-        meta = dec.channel_meta() if dec is not None else {}
         channels = []
         for name, column in zip(self.names, self.header, strict=True):
-            m = meta.get(name, {})
-            m = m if m.get("sid") == self.sid else {}   # another stream declared the name last
-            channels.append(
-                {"name": name, "column": column, "type": m.get("type"), "unit": m.get("unit")})
+            type_, unit = self.declared.get((self.port, self.sid, name), (None, None))
+            channels.append({"name": name, "column": column, "type": type_, "unit": unit})
         return {"file": self.file, "port": self.port, "sid": self.sid, "channels": channels}
 
 
@@ -4577,8 +4586,8 @@ def _renders_as_label(decs: Iterable[p.PlotDecoder], name: str) -> bool:
     return bool(kinds) and all(k in ("enum", "bit") for k in kinds)
 
 
-# column name, sid, enum labels, unit
-_Decoded = tuple[str, Any, dict[int, str] | None, str | None]
+# column name, sid, enum labels
+_Decoded = tuple[str, Any, dict[int, str] | None]
 
 
 def _decode_map(dec: p.PlotDecoder) -> dict[str, _Decoded]:
@@ -4592,24 +4601,25 @@ def _decode_map(dec: p.PlotDecoder) -> dict[str, _Decoded]:
     for name, meta in dec.channel_meta().items():
         if meta["kind"] == "bit":
             # Labels, not values: a lane reads 0/1 in the CSV, never 0.0/1.0.
-            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"}, None)
+            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"})
         elif meta["kind"] == "enum":
-            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]},
-                         None)
+            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]})
         else:
-            out[name] = (name, meta["sid"], None, meta["unit"])
+            out[name] = (name, meta["sid"], None)
     return out
 
 
-def _render(row: dict[str, Any], dmap: dict[str, _Decoded], decode: bool) -> dict[str, Any]:
+def _render(
+    row: dict[str, Any], dmap: dict[str, _Decoded], decode: bool, unit: str | None
+) -> dict[str, Any]:
     """`row` plus `out_name`, `cell` (CSV-ready), `num` (None where the cell is a label) and
     `unit`. Without `decode` the name and the value stay as stored."""
     entry = dmap.get(row["name"])
     if entry is None or entry[1] != row["sid"]:
         # channel_meta keys by name across streams (SPEC 2.5, last declaration wins), so a
         # name another sid declared must not relabel this row.
-        entry = (row["name"], row["sid"], None, None)
-    out_name, _sid, labels, unit = entry
+        entry = (row["name"], row["sid"], None)
+    out_name, _sid, labels = entry
     if not decode:
         out_name, labels = row["name"], None
     if labels is None:
@@ -4633,6 +4643,7 @@ def _export_rows(
     decs: dict[str, p.PlotDecoder] | None = None,
     defs: Iterable[tuple[int, str, str]] = (),
     decode: bool = True,
+    declared: _Declared | None = None,
 ):
     """Export rows rendered through their own port's `!pd` definition in force at each;
     without `decode` it gives them their unit alone.
@@ -4640,9 +4651,18 @@ def _export_rows(
     `decs` holds one decoder per port, since a sid is unique only within one (SPEC 2.5).
     `defs` are the `(id, port, raw)` `!pd` rows inside the window, ascending, learned as the
     stream passes their id, so a stream redefined mid-window renders each half with its own
-    labels.
+    labels. `declared` collects each channel's type and unit on the way. It is only added
+    to, so a channel a redefinition drops keeps what described its samples.
     """
+    declared = {} if declared is None else declared
+
+    def note(port: str, dec: p.PlotDecoder) -> None:
+        declared.update(
+            ((port, sid, name), what) for (sid, name), what in dec.types_and_units().items())
+
     dmaps = {port: _decode_map(dec) for port, dec in (decs or {}).items()}
+    for port, dec in (decs or {}).items():
+        note(port, dec)
     pending = list(defs)
     i = 0
     for row in rows:
@@ -4651,8 +4671,10 @@ def _export_rows(
             dec = decs.setdefault(port, p.PlotDecoder())
             if dec.learn(raw):
                 dmaps[port] = _decode_map(dec)
+                note(port, dec)
             i += 1
-        yield _render(row, dmaps.get(row["port"], {}), decode)
+        _type, unit = declared.get((row["port"], row["sid"], row["name"]), (None, None))
+        yield _render(row, dmaps.get(row["port"], {}), decode, unit)
 
 
 def _changed(

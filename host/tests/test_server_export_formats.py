@@ -228,3 +228,48 @@ def test_a_bundles_text_over_two_days_is_dated(client, monkeypatch) -> None:
     with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
         lines = zf.read("lines.txt").decode().splitlines()
     assert f"{render.fmt_local(T0)}  event| one" in lines, lines
+
+
+def test_two_streams_sharing_a_name_keep_their_own_unit(client) -> None:
+    """Looked up by name alone, a rebroadcast of one stream blanked the other's unit."""
+    add(client, "!pd 0 t:f4:C")
+    add(client, "!pd 1 t:f4:K")
+    for _ in range(2):
+        add_plot(client, 1.0, name="t", sid="0")
+        add_plot(client, 2.0, name="t", sid="1")
+        add(client, "!pd 1 t:f4:K")
+    assert [r["unit"] for r in rows_of(client, "/plot/export")] == ["C", "K", "C", "K"]
+
+
+def test_the_manifest_keeps_the_unit_of_a_channel_a_redefinition_dropped(client) -> None:
+    on_loop(client, client.app.state.store.start_session("run", ""))
+    add(client, "!pd 0 v:f4:V")
+    add_plot(client, 1.0)
+    add(client, "!pd 0 w:f4:A")
+    add_plot(client, 2.0, name="w")
+    sid = on_loop(client, client.app.state.store.stop_session())["id"]
+    with zipfile.ZipFile(io.BytesIO(client.get(f"/sessions/{sid}/bundle").content)) as zf:
+        (plot,) = json.loads(zf.read("manifest.json"))["plots"]
+    assert [(c["name"], c["type"], c["unit"]) for c in plot["channels"]] == [
+        ("v", "f4", "V"), ("w", "f4", "A")]
+
+
+@pytest.mark.parametrize("format", ["long", "wide"])
+def test_a_deadband_on_a_channel_outside_the_window_is_refused_without_names(
+        client, format) -> None:
+    add_plot(client, 1.0)
+    add_plot(client, 2.0, name="z", port="b")
+    params = {"port": "a", "decode": 1, "changes": 1, "format": format}
+    r = client.get("/plot/export", params={**params, "deadband": "z=1"})
+    assert r.status_code == 400 and "deadband names no exported channel: z" in r.json()["error"]
+    assert client.get("/plot/export", params={**params, "deadband": "v=1"}).status_code == 200
+
+
+@pytest.mark.parametrize("ts", [1e18, float("inf")])
+def test_a_stamp_with_no_local_time_leaves_the_cell_empty(ts) -> None:
+    assert render.fmt_local(ts) == ""
+
+
+def test_the_local_time_does_not_round_up_or_back() -> None:
+    assert render.fmt_local(T0 + 0.7499).endswith(".999")
+    assert render.fmt_local(T0 + 0.75).endswith(".000")

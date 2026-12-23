@@ -7,6 +7,7 @@ Pure formatting, no click/typer: `/lines/export?format=text` must render a row e
 from __future__ import annotations
 
 import functools
+import math
 import re
 import time
 from typing import Any
@@ -49,8 +50,13 @@ def fmt_ts(ts: float) -> str:
 
 def fmt_local(ts: float) -> str:
     """Local date and time with milliseconds, in the one form a spreadsheet, pandas and a
-    person all read (`2026-12-23 10:09:23.701`): a CSV's `ts` is seconds since 1970."""
-    return f"{_local_second(int(ts))}.{int(ts * 1000) % 1000:03d}"
+    person all read (`2026-12-23 10:09:23.701`): a CSV's `ts` is seconds since 1970. Empty
+    for a stamp the platform has no local time for, so one bad row does not cut a file."""
+    try:
+        sec, ms = divmod(math.floor(ts * 1000), 1000)
+        return f"{_local_second(sec)}.{ms:03d}"
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 
 @functools.lru_cache(maxsize=16)
