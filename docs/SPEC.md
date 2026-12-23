@@ -466,6 +466,7 @@ This keeps IRQ context out of the monitor entirely.
 1. Open and own one or more serial ports; auto-reconnect with backoff when a device disappears and reappears.
    - Device identity across replug: on Linux a port may be attached by its `/dev/serial/by-id/...` path, which follows the device to whatever port it enumerates on (the UI's "bind to this device" box); a plain `/dev/ttyACM0` opens whatever is on that port.
      - On either OS a port may instead specify `serial_number`, which the daemon resolves to a device via pyserial `list_ports` at each (re)connect attempt.
+   - What a target sends before an open completes is discarded and not counted: pyserial clears its input buffer as the last step of the open, which on `socket://` can take the first lines of a peer that sends from the moment it accepts.
    - A local port is open to the daemon alone, on Linux as on Windows: two readers of one tty each get part of the bytes, and neither can tell.
      - Another program's open then fails with "busy", except as root; `mcu release` lends the port.
      - A port another program already has open is not opened (`open_failed`), and `disconnect_detail` names that program when the daemon may see it (its own user's processes). It is checked before the open, which would raise DTR.
