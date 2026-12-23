@@ -376,6 +376,8 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Also sweep: stored stamps used as boundaries (`\["(ts|started_ts|ended_ts)"\]`), asserts on `elapsed|gap|took|duration|latency` or a clock difference, and a drive under a 15.625 ms clock (`quantclock.py`).
 - A stimulus fired on a timer while a live request starts is the same assumption (2026-11-19): "the request subscribes within N ms". A loaded CI runner committed the row before `CaptureWatch.open` subscribed, and the window judged nothing.
   Gate the stimulus on the event itself: `support.on_subscribe` for a live `/wait` or `/assert`, the code's own counter or lock for anything else (the repeat loop's failure count, a second actor blocked on the lock).
+- A sleep read back as a minimum duration (2026-12-23): `asyncio.sleep(0.02)` took 0.6 ms on a Windows runner, and a floor of 10 ms on the answer's `seconds` failed. Wait on the clock the code under test reads.
+  The opposite bound the same day: a session's end marker came 113 ms after its last row, past the 100 ms tail the test asked for. A row that anchors a window gets its stamp from the test.
   Sweep: `grep -n "Timer(\|time.sleep(\|asyncio.sleep(0\.[0-9]" host/tests`; for each, the sleep is a poll interval under a hang guard, a lower bound that load only widens, or it is gated.
 
 ### 22. A stdlib predicate standing in for a wire grammar

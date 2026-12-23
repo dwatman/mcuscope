@@ -43,7 +43,11 @@ async def _reset(c: TestClient, away: float = 0.02, *, before: bytes = b"", afte
     if before:
         port._on_bytes(time.time(), before)
     port._on_disconnect()
-    await asyncio.sleep(away)
+    # Timed on the clock `seconds` is read from. On Windows the loop's own clock can
+    # step by 16 ms and a timer fires up to a step early: a sleep(0.02) took 0.6 ms there.
+    over = time.perf_counter() + away
+    while time.perf_counter() < over:
+        await asyncio.sleep(0.002)
     if back:
         port._on_connect("sim://x")
     if after:
