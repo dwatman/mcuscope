@@ -135,7 +135,7 @@ async def test_a_reconnect_does_not_undo_a_disconnect_made_during_its_prime(
     entered.clear()
     reconnect = asyncio.create_task(mgr.attach("r", OLD, identify=False, replaces=old))
     await entered.wait()
-    assert await mgr.hold("r")
+    assert await mgr.hold("r") == []
     gate.set()
     with pytest.raises(PortError, match=r"^port r was disconnected during the reconnect$"):
         await reconnect
@@ -147,7 +147,7 @@ async def test_a_reconnect_resumes_a_port_held_before_it_began(mgr, old_prime_ga
     _entered, gate = old_prime_gate
     gate.set()
     old = await mgr.attach("r", OLD, identify=False)
-    assert await mgr.hold("r")
+    assert await mgr.hold("r") == []
     new = await mgr.attach("r", OLD, identify=False, replaces=old)
     assert mgr.get("r") is new and not new.held
 
@@ -673,6 +673,28 @@ async def test_a_released_port_keeps_its_device(mgr, usb) -> None:
     await mgr.hold("a")
     with pytest.raises(PortError, match="already attached as a"):
         await mgr.attach("b", usb, identify=False)
+
+
+async def test_a_release_stops_another_name_of_the_device_from_taking_it(
+        mgr, usb, monkeypatch) -> None:
+    """Two config entries can name one device (attached with resolve=False). The second waits for
+    it to come free, and took it from the flasher that `mcu release` had lent it to."""
+    lent: list[str] = []
+    real = serial_link.SerialPort.hold
+
+    async def hold(port) -> None:
+        lent.append(port.alias)
+        await real(port)
+
+    monkeypatch.setattr(serial_link.SerialPort, "hold", hold)
+    a = await mgr.attach("a", usb, identify=False, resolve=False)
+    b = await mgr.attach("b", serial_number="SN1", identify=False, resolve=False)
+    c = await mgr.attach("c", serial_number="AWAY", identify=False)
+    assert await mgr.hold("a") == ["b"]
+    assert lent == ["b", "a"], "the waiting one first, or it could open the port in between"
+    assert a.held and b.held and not c.held
+    assert await mgr.hold("a") == [], "already released"
+    assert await mgr.hold("nope") is None
 
 
 async def test_two_connections_to_one_url_are_allowed(mgr) -> None:

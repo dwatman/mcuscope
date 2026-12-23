@@ -82,7 +82,16 @@ def _tail_session(tc, running: bool = False) -> None:
         on_loop(tc, store.add_line(ts=ts, port="board", dir="rx", chan="event",
                                     seq=None, raw=f"!p v={value}", plot=[(1, None, "v", value)]))
     if not running:
-        on_loop(tc, store.stop_session())
+        session = on_loop(tc, store.stop_session())
+
+        async def restamp():
+            # The tail counts back from the end marker, stamped when the stop ran: one slow
+            # commit (113 ms on a Windows runner) put "late" outside a 100 ms tail.
+            cur = store._conn.execute("UPDATE lines SET ts = ? WHERE id = ?",
+                                      (ts, session["end_id"]))
+            store._conn.commit()
+            assert cur.rowcount == 1
+        on_loop(tc, restamp())
     time.sleep(0.2)            # a window counted back from now holds none of it
 
 
