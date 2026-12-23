@@ -858,17 +858,21 @@ function paintChanValues(chart) {
     const el = chart.valEls.get(name);
     const arr = u.data[i + 1];
     if (!el || !arr) return;
-    let v = idx === null ? null : arr[idx];
+    let v = idx === null || idx < 0 ? null : arr[idx];
     if (idx === null) for (let j = arr.length - 1; j >= 0 && v == null; j--) v = arr[j];
     const text = fmtPlotVal(drawnValue(chart, i, v), chart.isInt.get(name));
     if (el.textContent !== text) el.textContent = text;
   });
 }
 
-// The data index under a chart's cursor, or null while the cursor is off the chart.
+// The data index under a chart's cursor, null while the cursor is off the chart, or -1 where it is
+// on the chart but before the first sample or past the last: no sample's value or time is under it.
 function cursorIdx(u) {
   const left = u.cursor ? u.cursor.left : -1;
   if (!(left >= 0) || typeof u.posToIdx !== "function") return null;
+  const xs = u.data[0];
+  if (xs.length && (left < u.valToPos(xs[0], "x") - 0.5
+                    || left > u.valToPos(xs[xs.length - 1], "x") + 0.5)) return -1;
   const idx = u.posToIdx(left);
   return Number.isInteger(idx) && idx >= 0 && idx < u.data[0].length ? idx : null;
 }
@@ -883,7 +887,7 @@ function onChartCursor(chart, u, xval = null) {
   if (!cx) return;
   const idx = cursorIdx(u);
   if (idx === null) { cx.removeAttribute("data-t"); return; }
-  cx.setAttribute("data-t", fmtTime(state, u.data[0][idx]));
+  cx.setAttribute("data-t", fmtTime(state, idx < 0 ? u.posToVal(u.cursor.left, "x") : u.data[0][idx]));
   cx.classList.toggle("flip", u.cursor.left > u.width / 2);
 }
 
@@ -1377,20 +1381,25 @@ function applyHoverCursor() {
     return;
   }
   // xval is in the same units the digital X() mapping uses (host seconds for host/rel, tick ms
-  // for tick - the reference digitalRightEdge() returns), so a terminal hover snaps #dCursor too.
+  // for tick - the reference digitalRightEdge() returns), so a terminal hover places #dCursor too.
   setDigitalCursorAt(xval);
   paintDigitalTag(xval);
   for (const chart of charts.values()) {
     const u = chart.uplot;
     if (!u) continue;
     const sx = u.scales.x;
-    const snap = (sx.min == null || xval < sx.min || xval > sx.max) ? null : nearestX(u.data[0], xval);
+    const xs = u.data[0];
+    const off = sx.min == null || xval < sx.min || xval > sx.max || !xs.length;
+    // Before the first sample or past the last, the nearest one is at another time: a terminal line
+    // gets no cursor there, and a pointer over a panel keeps its own place, with no values.
+    const bare = !off && (xval < xs[0] || xval > xs[xs.length - 1]);
+    const at = off || (bare && hoverRow) ? null : bare ? xval : nearestX(xs, xval);
     // setCursor(opts, _fire, _pub): _pub=false so we do not re-publish through the cursor-sync
     // group (we set every chart ourselves). left off-canvas hides the cursor where the time is
     // outside that chart's window.
     // _fire=false skips the setCursor hook, so the readouts and time tag are applied here.
-    if (snap == null) u.setCursor({ left: -10, top: -10 }, false, false);
-    else u.setCursor({ left: u.valToPos(snap, "x"), top: (u.over.clientHeight || 100) / 2 }, false, false);
+    if (at == null) u.setCursor({ left: -10, top: -10 }, false, false);
+    else u.setCursor({ left: u.valToPos(at, "x"), top: (u.over.clientHeight || 100) / 2 }, false, false);
     onChartCursor(chart, u, xval);
   }
   cursorShown = true;

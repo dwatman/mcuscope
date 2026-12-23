@@ -314,6 +314,15 @@ const DISCONNECT_WHY = Object.assign(Object.create(null), {
   read_error: "the link dropped mid-session",
 });
 
+// The same in a word or two, for the chip itself: a hover is not where a failed port is noticed.
+const DISCONNECT_SHORT = Object.assign(Object.create(null), {
+  connecting: "opening",
+  manual: "disconnected",
+  no_device: "no device",
+  open_failed: "open failed",
+  read_error: "link lost",
+});
+
 // `known` is false while the daemon is unreachable: no chips, and no "no ports attached"
 // either, since an unknown port list is not an empty one.
 function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
@@ -381,6 +390,15 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
       meta.className = "meta";
       meta.textContent = userText(port);
       chip.appendChild(meta);
+    }
+
+    if (!pt.connected) {
+      const why = document.createElement("span");
+      // Asked for or still starting is not a fault, so only the rest take the warning colour.
+      const calm = pt.held || pt.disconnect_reason === "connecting";
+      why.className = "meta why" + (calm ? "" : " drop");
+      why.textContent = DISCONNECT_SHORT[pt.disconnect_reason] || pt.disconnect_reason || "disconnected";
+      chip.appendChild(why);
     }
 
     // The board behind the port, from `OK monitor`. The alias follows the cable, not the

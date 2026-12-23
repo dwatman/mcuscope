@@ -43,6 +43,11 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Firmware: the port template did not compile where the guide says to put it, and clashed with your copy in an IDE that builds every `.c` file.
   It is now `port_template/monitor_port.c.txt`, to be copied to `monitor_port.c`, and the guide and the template both call `monitor_port_init()`.
 - **Upgrade:** a single-value option given twice is refused, exit 1. The CLI kept the last and dropped the others: `--chan debug --chan sys` returned no debug lines, and `wait --match a --match b` waited for `b` only.
+- Web UI: a pane that had loaded its limit of 5000 older lines said "no older lines to load"; it now says the view limit was reached and older lines are in the capture.
+- Web UI: a live pane whose filter matches none of the loaded lines read as if the capture held no match; it now says only the loaded lines were checked and offers `search older`.
+- Web UI: the digital lanes' cursor jumped to the nearest transition at any distance, so the readouts could show a state the board was not in at the time pointed at; it now stays at that time.
+- Web UI: hovering a terminal line from before a chart's data put the chart's cursor on the first sample with that sample's time; it now draws none.
+- Web UI: a disconnected port's hover card was hidden behind the toolbar; it shows, and the chip itself carries a short reason (`no device`, `open failed`).
 
 ### Changed
 

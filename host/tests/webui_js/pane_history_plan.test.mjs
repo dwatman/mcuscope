@@ -19,6 +19,7 @@ function spentPage(oldest) {
 test("the budget spent on the first row past the clear point leaves no divider", () => {
   const step = spentPage(1001);
   assert.equal(step.done, true, "the budget is spent, so the walk must still end");
+  assert.equal(step.spent, false, "nothing was left behind, so no limit is worth naming");
   assert.equal(step.rows.length, HISTORY_PAGE, "a divider was prepended to a complete page");
   assert.equal(step.rows[0].id, 1001, "the page must start at the first row past the clear point");
   assert.equal(step.rows.filter((r) => r.chan === "gap").length, 0,
@@ -28,6 +29,7 @@ test("the budget spent on the first row past the clear point leaves no divider",
 test("one row higher, the divider is there and counts the one line left behind", () => {
   const step = spentPage(1002);
   assert.equal(step.done, true);
+  assert.equal(step.spent, true);
   assert.equal(step.rows[0].chan, "gap", "a page stopping above the clear point must say so");
   assert.equal(step.rows[0].raw, "gap: 1 line not loaded");
   assert.equal(step.rows[0].id, 1001, "the divider sorts just below the page it precedes");

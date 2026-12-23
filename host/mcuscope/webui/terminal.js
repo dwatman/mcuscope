@@ -202,13 +202,13 @@ function syncHint(pane) {
   // A live pane asks neither, and reading scrollTop here would force a layout on every flush.
   const scrolls = pane.autoscroll
     || ((pane.rows.length - 1) * LINE_H >= viewH && pane.scrollEl.scrollTop >= LINE_H);
-  const t = paneHint(pane, scrolls);
+  const t = paneHint(pane, scrolls, buffer);
   if (pane.hintEl.textContent !== t) {
     pane.hintEl.textContent = t;
     pane.hintEl.title = t;   // a narrow pane cuts it to an ellipsis, or to nothing beside the button
     if (pane.olderBtn) pane.olderBtn.title = `${t}: read the next pages of the capture for lines this pane's filter matches`;
   }
-  if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls);
+  if (pane.olderBtn) pane.olderBtn.hidden = !offersOlder(pane, scrolls, buffer);
 }
 
 function updateJump(pane) {
@@ -296,7 +296,11 @@ function renderEmpty(pane) {
 // when lines arrive; re-derive its message once a second instead.
 setInterval(() => {
   if (document.hidden) return;
-  for (const p of panes) if (!p.rows.length) renderEmpty(p);
+  for (const p of panes) {
+    if (p.rows.length) continue;
+    renderEmpty(p);
+    updateShown(p);   // its count, and the hint: the first loaded line gives it somewhere to search from
+  }
 }, 1000);
 
 // The autoscroll case: the window slid forward over rows the DOM already holds, so drop the
@@ -558,7 +562,7 @@ function spendRegex(pane, ms) {
 // Every path that replaces a pane's rows (clear, clear-all, rebuild and so resume, the capture
 // reset in api.js) must come through here: the generation bump drops a page still in flight.
 function resetHistory(pane) {
-  pane.historyDone = false; pane.historyLoaded = 0; pane.historyNext = null; pane.historyMiss = 0;
+  pane.historyDone = false; pane.historySpent = false; pane.historyLoaded = 0; pane.historyNext = null; pane.historyMiss = 0;
   pane.historyGen += 1;
   pane.scope = null;   // the readout's in-scope count (scopedCount) re-derives with the rows
 }
@@ -580,6 +584,12 @@ async function loadHistory(pane) {
     pane.historyBusy = false;
     syncHint(pane);
   }
+}
+
+// The footer's button. A live pane pauses first: the pages join a frozen view, as a scroll up does.
+function searchOlder(pane) {
+  setAutoscroll(pane, false);
+  return loadHistory(pane);
 }
 
 // Fetch and prepend one page below `idTo`; true once rows landed or the walk is over.
@@ -615,6 +625,7 @@ async function loadHistoryPage(pane, idTo) {
     const step = planHistoryPage({ lines, truncated: !!(body && body.truncated), served: served.length,
                                    loaded: pane.historyLoaded, oldestServedId, floor: pane.clearId });
     pane.historyDone = step.done;
+    pane.historySpent = step.spent;
     pane.historyNext = step.nextIdTo;
     pane.historyMiss = lines.length ? 0 : pane.historyMiss + served.length;
     // The page reaches from the oldest line down to oldestServedId, so a divider ahead of that
@@ -839,7 +850,7 @@ function createPane(cfg) {
   pane.scrollEl.addEventListener("mousemove", paneMouseMove);
   pane.scrollEl.addEventListener("mouseleave", paneMouseLeave);
 
-  pane.olderBtn.addEventListener("click", () => loadHistory(pane));
+  pane.olderBtn.addEventListener("click", () => searchOlder(pane));
   pane.pill.addEventListener("click", () => setAutoscroll(pane, !pane.autoscroll));
   pane.jumpBtn.addEventListener("click", () => setAutoscroll(pane, true));
   if (typeof ResizeObserver === "function") {
@@ -1007,5 +1018,5 @@ function setPaneRegex(pane, src) {
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
          panes, matches, rebuild, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
-         applyRegex, setAutoscroll, loadHistory, resetHistory, exportPane,
+         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

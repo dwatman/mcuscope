@@ -143,12 +143,13 @@ test("a port chip shows alias, short port name and drops; description, by-id and
   assert.equal(chips[0].dataset.tip, `${iso("STLINK-V3PWR")}\n${iso(BY_ID)}\n@115200`);
   assert.equal(chips[0].className, "chip");
   assert.equal(chips[0].children[0].className, "dot");
-  assert.equal(chips[1].textContent, `mcu1${iso("COM3")}↻×`, "a detached port offers a reconnect");
+  assert.equal(chips[1].textContent, `mcu1${iso("COM3")}no device↻×`,
+    "a lost port says why on the chip and offers a reconnect");
   assert.equal(chips[1].dataset.tip, "@9600\ndevice not present (power, cable, or still enumerating)",
     "a name equal to the device string is not repeated; a down port says why, in plain English");
   assert.equal(chips[1].className, "chip disc");
   assert.equal(chips[1].children[0].className, "dot off");
-  assert.equal(chips[2].textContent, "mcu2↻×", "never connected: no port name to show");
+  assert.equal(chips[2].textContent, "mcu2disconnected↻×", "never connected: no port name to show");
   assert.equal(chips[2].dataset.tip, `waiting for ${iso(BY_ID)}\n@9600`,
     "no reason reported yet: no empty trailing line");
   assert.ok(!chips[0].dataset.tip.includes("device not present"),
@@ -237,14 +238,15 @@ test("the dot is the connect switch: green disconnects (held, red), red reconnec
   assert.deepEqual(posted[0].slice(0, 2), ["/ports/mcu0/disconnect", "POST"]);
 
   status = baseStatus({
-    ports: [{ alias: "mcu0", device: "COM3", baud: 9600, connected: false, held: true }],
+    ports: [{ alias: "mcu0", device: "COM3", baud: 9600, connected: false, held: true,
+              disconnect_reason: "manual" }],
   });
   await refreshStatus();
   const chip = env.byId("ports").children[0];
   dot = chip.children[0];
   assert.equal(dot.className, "dot crit", "held is red, not the grey of a lost device");
   assert.equal(chip.className, "chip disc");
-  assert.equal(chip.textContent, "mcu0×",
+  assert.equal(chip.textContent, "mcu0disconnected×",
     "held: no ↻ button, the dot is the reconnect control");
   assert.match(dot.title, /^Reconnect mcu0/);
   posted = [];
@@ -615,4 +617,20 @@ test("the chip says whether the port is actually saying anything", async () => {
   await tick(5);
   await refreshStatus();
   assert.equal(rateCell().textContent, "", "a counter reset blanks the figure, not a negative");
+});
+
+test("a disconnected chip carries its reason, in the warning colour only when it is a fault", async () => {
+  const shown = async (over) => {
+    status = baseStatus({ ports: [{ alias: "m", device: "COM3", baud: 9600, connected: false, ...over }] });
+    await refreshStatus();
+    const why = env.byId("ports").children[0].children.find((c) => c.className.includes("why"));
+    return why && [why.textContent, why.className.includes("drop")];
+  };
+  assert.deepEqual(await shown({ disconnect_reason: "open_failed" }), ["open failed", true]);
+  assert.deepEqual(await shown({ disconnect_reason: "no_device" }), ["no device", true]);
+  assert.deepEqual(await shown({ disconnect_reason: "read_error" }), ["link lost", true]);
+  assert.deepEqual(await shown({ disconnect_reason: "connecting" }), ["opening", false]);
+  assert.deepEqual(await shown({ disconnect_reason: "manual", held: true }), ["disconnected", false]);
+  assert.deepEqual(await shown({ disconnect_reason: "future_reason" }), ["future_reason", true]);
+  assert.equal(await shown({ connected: true, disconnect_reason: null }), undefined);
 });

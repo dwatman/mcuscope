@@ -41,6 +41,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     seenTop: 0,           // the scroll offset the last scroll event reported
     historyBusy: false,   // a scroll-to-top page fetch is in flight (see terminal.js loadHistory)
     historyDone: false,   // the capture has nothing older for this filter, or the budget is spent
+    historySpent: false,  // the budget ended the walk with older lines left in the capture
     historyLoaded: 0,     // rows pulled from the capture past the live set, against HISTORY_MAX
     historyNext: null,    // upper bound for the next page; null means "below the oldest row"
     historyGen: 0,        // bumped when the rows are replaced; a page fetched before that is dropped
@@ -149,7 +150,8 @@ export function tsColumnWidth(prev, mode, text) {
 
 // What an empty pane says, so a filter that hides everything never looks like a dead page.
 // `total` is the rows past the clear point (and within a freeze), `scoped` those that pass
-// the port and channel filters, `ports` the number of attached ports. Returns {text, title}:
+// the port and channel filters, `ports` the number of attached ports. Both counts are of lines
+// this page has loaded, never of the capture, so the text says "loaded". Returns {text, title}:
 // one short line for the pane and the longer explanation for its tooltip, or null when a pane
 // with these counts would not be empty.
 export function emptyPaneText({ total, scoped, cleared, ports, port, channels, regex }) {
@@ -165,11 +167,17 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
   }
   if (!channels) return say("No channels ticked: tick one above");
   if (!scoped) {
-    return port === "all" ? say(`${total} lines, none on the ticked channels`)
-      : say(`No lines from ${port} on the ticked channels`);
+    return port !== "all" ? say(`No loaded lines from ${port} on these channels`, OLDER_TITLE)
+      : say(total === 1 ? "The 1 loaded line is not on a ticked channel"
+        : `None of the ${total} loaded lines are on a ticked channel`, OLDER_TITLE);
   }
-  return regex ? say(`${scoped} lines in scope, none match the regex`) : null;
+  if (!regex) return null;
+  return say(scoped === 1 ? "The 1 loaded line does not match"
+    : `None of the ${scoped} loaded lines match`, OLDER_TITLE);
 }
+
+const OLDER_TITLE = "The count is of the lines loaded into this page. While the footer offers search older, "
+  + "the capture may hold older ones that match.";
 
 // The footer's hint: how to copy a clipped line while live, and whether scrolling to the top
 // of a paused pane will pull older lines from the capture.
@@ -178,18 +186,26 @@ export function emptyPaneText({ total, scoped, cleared, ports, port, channels, r
 // "search older" button (terminal.js) walks on.
 // `scrolls` is whether the view can still be scrolled up to its top: a pane too short to scroll
 // (an empty one included), or already there, has only the button to ask with.
-export function paneHint(pane, scrolls = true) {
-  if (pane.autoscroll) return "dbl-click a line to copy";
+// `loaded` is the shared buffer, which a live pane showing no line walks from (historyIdTo).
+export function paneHint(pane, scrolls = true, loaded = []) {
+  if (pane.autoscroll) {
+    return offersOlder(pane, scrolls, loaded) ? "older lines not loaded" : "dbl-click a line to copy";
+  }
   if (pane.historyBusy) return "loading older lines...";
+  if (pane.historySpent) return `view limit reached (${HISTORY_MAX} lines); older lines are in the capture`;
   if (historyIdTo(pane) === null) return "no older lines to load";
   if (pane.historyMiss) return `no match in the last ${pane.historyMiss} lines`;
   return scrolls ? "scroll to the top for older lines" : "older lines not loaded";
 }
 
-// Whether the footer offers "search older": where scrolling cannot ask for the next page.
-export function offersOlder(pane, scrolls) {
-  return !pane.autoscroll && (pane.historyMiss > 0 || !scrolls) && historyIdTo(pane) !== null;
+// Whether the footer offers "search older": where scrolling cannot ask for the next page. On a
+// live pane that is one showing no line, which the button pauses first (terminal.js).
+export function offersOlder(pane, scrolls, loaded = []) {
+  const stuck = pane.autoscroll ? !pane.rows.some(isLine) : pane.historyMiss > 0 || !scrolls;
+  return stuck && historyIdTo(pane, loaded) !== null;
 }
+
+const isLine = (r) => r.chan !== "gap";
 
 // A divider row standing in for lines deliberately not loaded. An ordinary row to the panes,
 // id just below the oldest row it precedes so it sorts into place, with its own `chan` to
@@ -251,17 +267,17 @@ export const HISTORY_HOPS = 5;     // pages one top hit may walk when the filter
 // A pane showing no line has only been filtered empty: the capture may match further back, so
 // the walk starts in the newest divider's hole, or else below the oldest line of its snapshot.
 // The snapshot holds the buffer whole, so on a fast stream it can lie past the freeze entirely.
-export function historyIdTo(pane) {
+// A live pane has no snapshot: `loaded`, the buffer a pause would snapshot, stands in for it.
+export function historyIdTo(pane, loaded = []) {
   if (pane.historyBusy || pane.historyDone) return null;
   const floor = (pane.clearId || 0) + 1;
   if (pane.historyNext != null) return pane.historyNext >= floor ? pane.historyNext : null;
-  const line = (r) => r.chan !== "gap";
-  let oldest = pane.rows.find(line);
+  let oldest = pane.rows.find(isLine);
   if (!oldest) {
     if (!pane.channels.size) return null;   // no line of any age can match
     if (pane.rows.length) return pane.rows[pane.rows.length - 1].id;
-    oldest = (pane.frozenRows || []).find(line);
-    if (oldest && oldest.id > pane.frozenId) return pane.frozenId >= floor ? pane.frozenId : null;
+    oldest = (pane.autoscroll ? loaded : pane.frozenRows || []).find(isLine);
+    if (!pane.autoscroll && oldest && oldest.id > pane.frozenId) return pane.frozenId >= floor ? pane.frozenId : null;
   }
   return oldest && oldest.id > floor ? oldest.id - 1 : null;
 }
@@ -270,20 +286,19 @@ export function historyIdTo(pane) {
 // the pane's own filter, `served` its row count before that filter, `truncated` the
 // envelope flag, `loaded` the rows earlier pages pulled, `oldestServedId` the smallest id
 // the server answered with (null for an empty page), `floor` the pane's clear point. Returns the
-// rows to prepend in capture order, whether the walk is finished, and where the next page's upper
-// bound sits: below the served page rather than below the kept rows, or a page the filter emptied
+// rows to prepend in capture order, whether the walk is finished, whether that was the budget with
+// lines left below (`spent`), and where the next page's upper bound sits: below the served page rather than below the kept rows, or a page the filter emptied
 // would be asked for again forever.
 export function planHistoryPage({ lines, truncated, served, loaded, oldestServedId, floor = 0 }) {
   const rows = lines.slice().reverse();
   // Served short of the page and not clamped: the capture holds nothing older.
   const exhausted = !truncated && served < HISTORY_PAGE;
-  const spent = loaded + rows.length >= HISTORY_MAX;
+  const full = loaded + rows.length >= HISTORY_MAX;
   // A divider ahead of the page, as the backfill marks a gap it did not close. The count is
   // exact while the capture's ids are contiguous, as the backfill's own is; a page ending one
   // row past the floor leaves nothing unloaded, so it gets no divider ("gap: 0 lines").
-  if (spent && !exhausted && rows.length && rows[0].id - 1 > floor) {
-    rows.unshift(gapRow(rows[0], rows[0].id - 1 - floor));
-  }
-  return { rows, done: exhausted || spent,
+  const spent = full && !exhausted && rows.length > 0 && rows[0].id - 1 > floor;
+  if (spent) rows.unshift(gapRow(rows[0], rows[0].id - 1 - floor));
+  return { rows, done: exhausted || full, spent,
            nextIdTo: oldestServedId == null ? null : oldestServedId - 1 };
 }

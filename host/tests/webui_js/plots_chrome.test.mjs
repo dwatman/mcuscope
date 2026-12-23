@@ -14,6 +14,7 @@ const { state } = await import(webuiUrl("state.js"));
 const { charts, plotIngest, plotSeed, redrawPlots, renameChart, paintChanValues, clearAllCharts, initPlots } =
   await import(webuiUrl("plots.js"));
 const { digitalLanes, clearAllDigital, redrawDigital } = await import(webuiUrl("digital.js"));
+const { fmtTime } = await import(webuiUrl("timewindow.js"));
 const { TITLES_KEY } = await import(webuiUrl("layout.js"));
 initPlots();
 
@@ -55,6 +56,7 @@ test("a chip reads the value under the cursor, a gap as --, and the newest value
   const u = built(chart);
   u.data = [[1, 2, 3], [10, null, 30], [7, 8, null]];
   u.cursor = { left: 55 };
+  u.valToPos = (x) => (x - 1) * 50;
   u.posToIdx = () => 1;
   paintChanValues(chart);
   assert.equal(val(chart, "a"), "--", "a gap under the cursor is not the previous sample");
@@ -237,4 +239,26 @@ test("the lane ruler labels the shared window's ticks and names the time base", 
     state.timeMode = "host";
     state.anchorTs = null;
   }
+});
+
+// The nearest sample to a pointer left of the first one was the first, whose time and values were
+// then shown as the pointer's.
+test("a cursor before the first sample shows its own time and no values", () => {
+  clearAllCharts();
+  ingest("!pd 0 a:u2");
+  for (let i = 0; i < 3; i++) ingest(`!ps 0 ${i + 1} 000${i + 1}`);
+  const chart = charts.get("p1|s0");
+  const u = built(chart);
+  const line = document.createElement("div");
+  Object.assign(u, { data: [[1010, 1011, 1012], [1, 2, 3]], root: { querySelector: () => line },
+    valToPos: (x) => (x - 1000) * 10, posToVal: (p) => 1000 + p / 10,
+    posToIdx: (p) => Math.min(2, Math.max(0, Math.round(p / 10 - 10))) });
+  const at = (left) => {
+    u.cursor = { left };
+    u.opts.hooks.setCursor.forEach((f) => f(u));
+    return [line.getAttribute("data-t"), val(chart, "a")];
+  };
+  assert.deepEqual(at(50), [fmtTime(state, 1005), "--"]);
+  assert.deepEqual(at(100), [fmtTime(state, 1010), "1"]);
+  assert.deepEqual(at(120), [fmtTime(state, 1012), "3"], "the last sample itself is on the data");
 });
