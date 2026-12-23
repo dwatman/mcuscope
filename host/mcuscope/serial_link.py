@@ -134,8 +134,13 @@ async def learn_stored_plot_defs(store: Store, alias: str, decoder: p.PlotDecode
         port=alias, chans=["event"], match=r"^!pd ", limit=1000,
         since_id=floor, order="desc",
     )
-    for row in rows:  # newest first: the first def seen per sid is the current one
-        decoder.learn(row["raw"], keep_existing=True)
+    # Newest first, so the first def seen per sid is the current one. They are then learned
+    # oldest first: the decoder's order is what gives a name two streams share to the last
+    # one declared (SPEC 2.5), as it would be had the lines arrived live.
+    scratch = p.PlotDecoder()
+    current = [row["raw"] for row in rows if scratch.learn(row["raw"], keep_existing=True)]
+    for raw in reversed(current):
+        decoder.learn(raw, keep_existing=True)
 
 
 
