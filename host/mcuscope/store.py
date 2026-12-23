@@ -486,6 +486,10 @@ class ReadStopped(StoreError):
     waits for its answer any more."""
 
 
+class AmbiguousSession(ValueError):
+    """A session reference that is one session's id and another one's name: a 400."""
+
+
 class ReadBudgetExceeded(StoreError):
     """A read over too wide a window was stopped at its time budget: a 400, as below."""
 
@@ -917,6 +921,18 @@ def _budget_error(rx: Callable[..., bool]) -> MatchBudgetExceeded:
     return MatchBudgetExceeded(
         "match pattern exceeded the matching time budget; simplify the regex"
     )
+
+
+SESSION_ID_PREFIX = "id:"
+
+
+def session_name_refusal(name: str) -> str | None:
+    """Why a session cannot be called `name`: it would read as an id wherever a session is
+    named (resolve_session). None when it can."""
+    digits = name.removeprefix(SESSION_ID_PREFIX)
+    if not (digits.isascii() and digits.isdecimal()):
+        return None
+    return "a session name cannot be a number or id:<number>: it would read as a session id"
 
 
 class Store:
@@ -2256,7 +2272,12 @@ class Store:
         return self._session_dict(row)
 
     def resolve_session(self, ref: str) -> dict[str, Any] | None:
-        """Look up a session by numeric id or by name (the newest match wins)."""
+        """Look up a session by id (`4` or `id:4`) or by name (the newest match wins).
+
+        A number that is one session's id and another's name raises AmbiguousSession, since a
+        purge or a verdict over the wrong one of them goes unnoticed. New sessions cannot take
+        such a name (`session_name_refusal`), older captures hold them.
+        """
         assert self._conn is not None
         # is_decimal_token(), not isdigit() or isdecimal(). isdigit() is true for e.g. "²",
         # which int() rejects with ValueError - so a session named "²" crashed the lookup
@@ -2266,17 +2287,22 @@ class Store:
         # bounds the length not at all, so a 5000-digit ref raised past CPython's conversion
         # limit - a 500 with a traceback on /sessions/{ref}/export and on every endpoint
         # taking session=.
-        if p.is_decimal_token(ref):
-            row = self._conn.execute(
-                f"SELECT {self._SESSION_COLS} FROM sessions WHERE id = ?", (int(ref),)
-            ).fetchone()
-            if row:
-                return self._session_dict(row)
-        row = self._conn.execute(
+        digits = ref.removeprefix(SESSION_ID_PREFIX)
+        by_id = None
+        if p.is_decimal_token(digits) and int(digits) <= _MAX_LINE_ID:   # else no id
+            by_id = self.get_session(int(digits))
+        if digits != ref and p.is_decimal_token(digits):
+            return by_id
+        by_name = self._session_dict(self._conn.execute(
             f"SELECT {self._SESSION_COLS} FROM sessions WHERE name = ? ORDER BY id DESC LIMIT 1",
             (ref,),
-        ).fetchone()
-        return self._session_dict(row)
+        ).fetchone())
+        if by_id is None or by_name is None or by_id["id"] == by_name["id"]:
+            return by_id or by_name
+        raise AmbiguousSession(
+            f"session {ref} is ambiguous: it is the id of session {by_id['id']} "
+            f"({by_id['name'][:80]}) and the name of session {by_name['id']}; give "
+            f"{SESSION_ID_PREFIX}{by_id['id']} or {SESSION_ID_PREFIX}{by_name['id']}")
 
     def session_trimmed(self, session: dict[str, Any]) -> bool:
         """Whether retention, the size cap or a purge took this session's oldest lines.
@@ -2381,7 +2407,8 @@ class Store:
             ts=time.time(), port="", dir="-", chan="marker", seq=None,
             raw=f"session start: {name}" + (f" ({note})" if note else ""),
         )
-        return self.resolve_session(str(session_id)) or {}
+        assert session_id is not None
+        return self.get_session(session_id) or {}
 
     async def stop_session(
         self, reopen_auto: str | None = None, only_id: int | None = None
@@ -2425,7 +2452,7 @@ class Store:
             (time.time(), row["id"], session["id"]),
         )
         self._conn.commit()
-        closed = self.resolve_session(str(session["id"]))
+        closed = self.get_session(session["id"])
         if closed is not None and closed["auto"] and not self._captured_traffic(closed):
             self.delete_session(closed["id"])
         return closed

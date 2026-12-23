@@ -1114,6 +1114,7 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
   `closed` is the named session this start ended, null when it ended none or an automatic one; it is decided with the start, so of several clients starting at once each session's end is reported to exactly one.
   `POST /sessions/stop` takes an optional body `{"id": n}`: a 400 that stops nothing when session `n` is not the running one.
   `POST /sessions` strips the name and refuses one that is then empty (422), as it does a name over 128 characters; names need not be unique.
+  A name that would read as a session reference by id, all ASCII digits or `id:<digits>`, is refused too (422).
   Each listed session carries `lines`, the number still stored, and `trimmed`, true when its first line is gone (retention, the size cap or a purge took its oldest lines); `mcu session list` shows `(trimmed)`.
   `GET /sessions?name=<id|name>` returns just that session (an empty list when there is none), resolved server-side through the sessions name index like every other session reference.
   A client resolving a name must use it: the list is capped at 1000 rows and has no cursor, so paging cannot reach a session older than that.
@@ -1134,6 +1135,8 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
     A daemon started with no board attached is not a run, and a list full of those would bury the ones that are. Its lines stay; only the label goes.
 
   `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `session=<id|name>` (a name resolves to the newest match).
+  Here and wherever a session is named (`/assert`, `/purge`, `/sessions?name=`, the session exports), `id:<n>` is the session with that id and nothing else.
+  A bare number is an id or, where no session has it, a name. An older capture can hold a session named with another one's id; that number is then a 400 naming both sessions and the `id:<n>` that reaches each.
   A reference that resolves to no session is a 400 saying `no such session: X`, as it already is on `/assert`, `/purge` and the session exports.
   It never widens to the whole capture, and it is not an empty 200 either: "this run captured nothing" and "you typed the name wrong" must not be the same answer.
   A session that exists and holds no lines is still a 200 with nothing in it.

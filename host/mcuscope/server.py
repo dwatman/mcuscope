@@ -104,6 +104,7 @@ from .store import (
     MATCH_BUDGET_S,
     MATCH_TIMEOUT_S,
     STOP_FLUSH_S,
+    AmbiguousSession,
     CaptureLocked,
     CaptureMark,
     MatchBudgetExceeded,
@@ -114,6 +115,7 @@ from .store import (
     StoreError,
     compile_user_regex,
     fold_breaks,
+    session_name_refusal,
 )
 from .update_check import UpdateChecker
 
@@ -379,6 +381,12 @@ def _space_stripped(v: str) -> str:
     return v
 
 
+def _not_an_id(name: str) -> str:
+    if refusal := session_name_refusal(name):
+        raise ValueError(refusal)
+    return name
+
+
 class MarkerBody(_Body):
     port: str | None = None
     # Bounded like SessionBody.note. Unbounded, a handful of loopback requests could write
@@ -392,7 +400,8 @@ class MarkerBody(_Body):
 class SessionBody(_Body):
     # min_length judges the name before it is stripped, so "   " passed and was stored as
     # an empty name. Stripped here, with str.strip, the same whitespace the store sees.
-    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped)]
+    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped),
+                    AfterValidator(_not_an_id)]
     note: str = Field(default="", max_length=1024)
 
 
@@ -712,6 +721,10 @@ def create_app(
         if request.app.state.store.capture_error is None:
             raise exc   # a real fault: ServerErrorMiddleware logs it and answers 500
         return JSONResponse(status_code=503, content={"error": str(exc)})
+
+    @app.exception_handler(AmbiguousSession)
+    async def _ambiguous_session(request: Request, exc: AmbiguousSession):
+        return _bad_request(str(exc))
 
     @app.exception_handler(ClientLeft)
     async def _client_left_error(request: Request, exc: ClientLeft):
@@ -1820,8 +1833,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if name is not None:
             # One indexed lookup (idx_sessions_name), so a client resolving a reference does
             # not have to page the list and hope the session is on the page it asked for.
-            # `name` is a session ref, resolved like `session=` everywhere else: a numeric
-            # id first, then the newest session of that name.
+            # `name` is a session ref, resolved like `session=` everywhere else
+            # (Store.resolve_session).
             session = store.resolve_session(name)
             sessions = []
             if session is not None:
