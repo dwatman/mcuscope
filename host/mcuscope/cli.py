@@ -894,6 +894,15 @@ def _fetch_after(s: Settings, params: dict[str, Any], limit: int) -> dict[str, A
     return {"lines": rows[::-1], "truncated": truncated}
 
 
+def _fetch_context(s: Settings, params: dict[str, Any], limit: int) -> dict[str, Any]:
+    """The `limit` newest matches (the next ones above `since_id`) with the rows around them,
+    newest first: one page, since a second would not know the first one's groups."""
+    asc = "since_id" in params
+    body = _get_rows(s, "/lines", {**params, "limit": limit, "order": "asc" if asc else "desc"})
+    rows = _list_field(body, "lines")
+    return {"lines": rows[::-1] if asc else rows, "truncated": bool(body.get("truncated"))}
+
+
 def _highest_id(page: list[dict[str, Any]]) -> int | None:
     """The highest integer `id` on an ascending page, None when no row carries one.
 
@@ -1195,6 +1204,12 @@ JUDGED_CHAN_OPTION = typer.Option(
     None, "--chan",
     help=f"Judge only this channel: {_CHANNELS} (default: whatever the board sent).",
 )
+# wait and assert: where to start looking, instead of at the call.
+SINCE_ID_OPTION = typer.Option(
+    None, "--since-id",
+    help="Start after this line id: judge the lines stored since, then go on live. "
+         "`mcu mark` prints an id to use.",
+)
 MATCH_OPTION = typer.Option(
     None, "--match", help="Only lines matching this regex, applied to the line as captured, "
                           "not to --decode text.",
@@ -1268,6 +1283,28 @@ def _daemon_data(no_data: bool, names: str | None) -> bool:
     return not no_data or names is not None
 
 
+def _check_context(context: int, match: str | None, limit: int, filtered: bool) -> None:
+    """Refuse a `lines -C` the daemon would, or that would hide rows of the context."""
+    if not match:
+        die("error: -C/--context needs --match", 1)
+    if filtered:
+        die("error: -C/--context shows every line around a match; drop --changes and --names", 1)
+    if limit > LINES_PAGE or p.context_refusal(context, limit, has_match=True) is not None:
+        most = min(LINES_PAGE, p.CONTEXT_ROWS_MAX // (2 * context + 1))
+        die(f"error: -C {context} allows a --limit of at most {most} matches", 1)
+
+
+def _print_groups(rows: list[dict[str, Any]], show_port: bool) -> None:
+    """Rows of a `lines -C` answer: `>` marks a match, and `--` parts groups that do not
+    touch, as grep prints them."""
+    group = None
+    for row in rows:
+        if group is not None and row.get("group") != group:
+            print("--")
+        group = row.get("group")
+        print(f"{'>' if row.get('match') else ' '} {fmt_line(row, show_port)}")
+
+
 def order_option(value: str | None) -> str | None:
     if value is not None and value not in ("asc", "desc"):
         raise typer.BadParameter(f"expected asc or desc, got {value!r}", param_hint="--order")
@@ -1296,6 +1333,11 @@ def lines(
     names: list[str] = NAMES_OPTION,
     deadband: list[str] = DEADBAND_OPTION,
     no_data: bool = NO_DATA_OPTION,
+    context: int = typer.Option(
+        0, "-C", "--context", min=0, max=p.CONTEXT_MAX,
+        help="With --match: also show N lines before and after each match. The other filters "
+             "choose those lines too; --limit then counts matches.",
+    ),
     order: str | None = typer.Option(
         None, "--order", callback=order_option, metavar="asc|desc",
         help="Row order: asc is oldest first, desc newest first "
@@ -1306,6 +1348,8 @@ def lines(
     s = settings_of(ctx)
     wanted = joined(names)
     bands = deadbands(deadband, changes)
+    if context:
+        _check_context(context, match, limit, changes or wanted is not None)
     since_ts, until_ts = _clock_bounds(from_, to)
     since_ts, until_ts = _absolute_window(s, since_ts, until_ts, last_ms, session)
     params = _lines_params(
@@ -1313,6 +1357,8 @@ def lines(
         data=_daemon_data(no_data, wanted),
     )
     fetch = _fetch_lines if since_id is None else _fetch_after
+    if context:
+        fetch, params["context"] = _fetch_context, context
     body = fetch(s, params, limit)
     rows = list(_decode_pages(
         s, [body["lines"][::-1]], decode, changes, wanted, session, bool(match or chan or no_data),
@@ -1325,14 +1371,22 @@ def lines(
         out_json({"lines": newest_first, "truncated": body["truncated"]})
         return
     show_port = bool(rows) and _port_column(s, body["lines"])   # no rows, no question
-    for row in rows[::-1] if order == "desc" else rows:
-        print(fmt_line(row, show_port))
+    shown = rows[::-1] if order == "desc" else rows
+    unit = "matches" if context else "rows"
+    if context:
+        _print_groups(shown, show_port)
+        # The matches --limit counted, newest first: one past them is only in view as context.
+        hits = [r for r in body["lines"] if r.get("match")]
+        body = {**body, "lines": hits[:limit] if since_id is None else hits[-limit:]}
+    else:
+        for row in shown:
+            print(fmt_line(row, show_port))
     if since_id is None:
-        note_truncated(body, limit)
+        note_truncated(body, limit, unit=unit)
     else:
         newest = body["lines"][0].get("id") if body["lines"] else since_id
         note_truncated(body, limit, fallback=f"call again with --since-id {newest}",
-                       beyond="newer")
+                       beyond="newer", unit=unit)
 
 
 @app.command()
@@ -1759,6 +1813,7 @@ def wait(
         None, "--repeat-ms",
         help="Resend --send every N ms until the match (implies --raw).",
     ),
+    since_id: int | None = SINCE_ID_OPTION,
 ) -> None:
     """Wait for a line matching a regex, optionally sending first."""
     s = settings_of(ctx)
@@ -1776,7 +1831,10 @@ def wait(
     # An eol the path never reads is bad usage, and the CLI otherwise dropped it silently.
     if eol is not None and send_cmd is None:
         die("error: --eol applies to --send; give --send too", 1)
+    _refuse_since_id_send(since_id, send_cmd)
     body: dict[str, Any] = {"port": s.port, "match": match, "timeout_ms": timeout, "chan": chan}
+    if since_id is not None:
+        body["since_id"] = since_id
     if send_cmd is not None:
         body["send"] = send_cmd
         body["send_mode"] = "raw" if raw else "cmd"
@@ -1784,12 +1842,17 @@ def wait(
     if repeat_ms is not None:
         body["repeat_ms"] = repeat_ms
     client = Client(s)
-    res = client.post("/wait", body, timeout=timeout / 1000 + 5)
+    # The look through the stored lines has the daemon's match budget, on top of the wait.
+    stored = MATCH_BUDGET_S if since_id is not None else 0.0
+    res = client.post("/wait", body, timeout=timeout / 1000 + 5 + stored)
     # A wait whose feed shed rows has not seen the whole window, so a "timeout" from it is
     # not a clean negative. Always to stderr, so --json stdout stays one document (SPEC 4).
     if res.get("dropped"):
         err(f"warning: {res['dropped']} lines were shed while waiting; "
             "the result may be a false negative, so retry rather than trust it")
+    if res.get("trimmed"):
+        err(f"warning: the lines after line {since_id} were lost to retention or a purge; "
+            "an earlier match may be among them")
     if s.json_out:
         out_json(res)
     if repeat_ms is not None and not s.json_out:
@@ -1817,8 +1880,17 @@ def wait(
         took = f" in {round(waited)} ms" if isinstance(waited, (int, float)) else ""
         # --repeat-ms has already printed its counts above.
         count = f" (sent {res['sends']})" if send_cmd is not None and repeat_ms is None else ""
-        err(f"timeout: no line matched {match!r}{where}{took}{count}{_down_state(client, s)}")
+        after = "" if since_id is None else f" after line {since_id}"
+        err(f"timeout: no line{after} matched {match!r}{where}{took}{count}"
+            f"{_down_state(client, s)}")
     raise typer.Exit(2)
+
+
+def _refuse_since_id_send(since_id: int | None, send_cmd: str | None) -> None:
+    """The daemon's rule, in option names: a line older than the send would answer for it."""
+    if since_id is not None and send_cmd is not None:
+        die("error: --since-id does not combine with --send; send first (mcu send --json gives "
+            "its line_id), then use that id", 1)
 
 
 def _down_state(client: Client, s: Settings) -> str:
@@ -1858,6 +1930,7 @@ def assert_(
     last_ms: int | None = typer.Option(
         None, "--last-ms", min=1, max=MAX_WINDOW_MS, help="Judge the last N ms."
     ),
+    since_id: int | None = SINCE_ID_OPTION,
     send_cmd: str | None = typer.Option(None, "--send", help="Send this first (live mode)."),
     chan: str | None = JUDGED_CHAN_OPTION,
     raw: bool = typer.Option(False, "--raw", help="Treat --send as a raw line, not a command."),
@@ -1902,6 +1975,7 @@ def assert_(
     # An eol the path never reads is bad usage, and the CLI otherwise dropped it silently.
     if eol is not None and send_cmd is None:
         die("error: --eol applies to --send; give --send too", 1)
+    _refuse_since_id_send(since_id, send_cmd)
     body: dict[str, Any] = {
         "expect": list(expect), "forbid": list(forbid),
         "timeout_ms": timeout, "min_window_ms": min_window, "chan": chan, "port": s.port,
@@ -1914,14 +1988,18 @@ def assert_(
         body["session"] = session
     if last_ms is not None:
         body["last_ms"] = last_ms
+    if since_id is not None:
+        body["since_id"] = since_id
     if send_cmd is not None:
         body["send"] = send_cmd
         body["send_mode"] = "raw" if raw else "cmd"
         body["eol"] = eol
     client = Client(s)
-    # Retrospective, each pattern is one daemon scan with its own match budget; the answer
+    # Over stored lines, each pattern is one daemon scan with its own match budget; the answer
     # (a verdict, or the budget's refusal) must arrive before this client gives up.
-    budget = timeout / 1000 if timeout else (len(expect) + len(forbid)) * MATCH_BUDGET_S
+    budget = timeout / 1000
+    if not timeout or since_id is not None:
+        budget += (len(expect) + len(forbid)) * MATCH_BUDGET_S
     res = client.post("/assert", body, timeout=budget + READ_TIMEOUT_S)
     # Same as `wait`: a window with holes in it has not been judged over that window, and a
     # forbid that "did not match" over it is the dangerous direction.
@@ -1964,7 +2042,8 @@ def assert_(
             if gaps:
                 lost.append("the capture lost lines of the window (see the warning)")
             # A stored window's gap is there on every retry.
-            retry = "retry, or " if timeout or res.get("dropped") else ""
+            live = timeout and since_id is None
+            retry = "retry, or " if live or res.get("dropped") else ""
             print(f"INCOMPLETE  {' and '.join(lost)}, so a clean "
                   f"result is unproven; {retry}--allow-dropped judges it anyway")
         else:
@@ -3546,9 +3625,9 @@ PITFALLS (read these first)
     empty -p is refused by every command (exit 1).
   - `send` writes a raw line with no seq; the monitor ignores it. Use `cmd` (or
     wait/assert --send) for monitor commands; `send` is for other consoles and bootloaders.
-  - `wait` sees only lines that arrive after it starts: `mcu mark X; mcu wait --chan marker
-    --match X` times out, the marker being older than the wait. To know a port is up, read
-    `mcu ports --json` (ports[].connected) first.
+  - `wait` sees only lines that arrive after it starts, unless --since-id N names an older
+    line to start from: without it a board that booted while the command started is missed.
+    To know a port is up, read `mcu ports --json` (ports[].connected) first.
   - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed")
     may have shed its match: retry the wait rather than trust the timeout.
   - wait/assert judge only lines the board sent: their own --send, earlier tx rows, markers
@@ -3697,6 +3776,12 @@ THE CORE LOOP (send, wait, query)
                                   its subscriber cap ("too many subscribers") is exit 1:
                                   it is running, so retry rather than restart it. A daemon
                                   that accepts the wait but never answers is exit 1, not 2
+  mcu wait --since-id N --match "boot ok" --timeout 10000   look through the lines stored
+                                  after line N first, then wait: `mcu mark "flashing"`
+                                  before a flash or reset prints N (--json "line_id").
+                                  Refused with --send, and when N is above the newest line.
+                                  "trimmed": true (a stderr warning): the lines after N
+                                  are gone, so a timeout proves nothing
   mcu wait --send "can tx 300 AABB" --match "301 AABB"   send then wait for the reply
                                   (an ERR or unanswered send: "send_failed", exit 1)
   --raw                           with wait/assert --send: write the line verbatim instead
@@ -3736,6 +3821,12 @@ READING THE CAPTURE (lines, tail and log export)
     A stderr note says when more rows exist (from tail only with --json).
   Polling: mcu lines --since-id N --limit 500   the next 500 rows ABOVE id N; when the note
     (or --json "truncated") says more exist, call again with the newest id returned
+  Context: mcu lines --match "PANIC" -C 5   each match with 5 lines before and after it
+    (-C/--context, at most 100): ">" starts a match, "--" parts groups. --chan, --no-data
+    and the window choose those lines too, and --limit counts matches. --json rows carry
+    "match" and "group". To page on with --since-id, continue from the --limit-th match
+    (oldest first), not from the newest row, which is context. Refused without --match, and
+    with --changes or --names
   Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
     either); the JSONL of tail, log export and can dump is oldest first
   Filters: --chan debug|event|cmd|resp|sys|marker (repeat it for several channels),
@@ -3782,6 +3873,9 @@ VERDICTS (one pass/fail answer instead of a log to read)
   mcu assert --send "selftest" --expect "SELFTEST OK" --forbid "PANIC" --timeout 5000
                                   live: send, then judge the window that follows
   mcu assert --last-ms 10000 --forbid "PANIC"   judge the last 10 s
+  mcu assert --since-id N --expect "BOOT OK" --forbid "PANIC" --timeout 10000
+                                  everything since line N (a mark made before a flash),
+                                  then live; without --timeout only what is stored
   mcu assert --expect "BOOT OK" --forbid "ERR" --min-window 10000 --timeout 20000
                                   boot within 20 s AND stay clean for at least 10 s
   PITFALL: --expect, --forbid and --match read the line as it came over the wire, not what

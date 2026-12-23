@@ -139,6 +139,24 @@ def repeat_refusal(
     return None
 
 
+# /lines `context` (SPEC 3.4): lines each side of a match, and rows one answer can hold.
+CONTEXT_MAX = 100
+CONTEXT_ROWS_MAX = 21000
+
+
+def context_refusal(context: int, limit: int, *, has_match: bool) -> str | None:
+    """Why this /lines `context` is unacceptable, or None if it is fine (SPEC 3.4).
+
+    Here for the reason repeat_refusal is.
+    """
+    if not has_match:
+        return "context needs match"
+    if limit * (2 * context + 1) > CONTEXT_ROWS_MAX:
+        return (f"context {context} allows a limit of at most "
+                f"{CONTEXT_ROWS_MAX // (2 * context + 1)} matches")
+    return None
+
+
 def classify(raw: str) -> LineClass:
     """Classify a received line by its first character (SPEC 2.2).
 
