@@ -1,8 +1,9 @@
-// test_port_template.c - the shipped port template, built with every shim block enabled
-// (MON_TEMPLATE_ALL) and linked against the monitor, and the same checks over the weak
-// defaults alone (Makefile `port-template`). A template signature that drifts from
-// monitor.h fails to compile, and a shim the header no longer declares fails
-// -Wmissing-prototypes. Every bus command must answer ERR 7 nosup either way.
+// test_port_template.c - the shipped port template, copied beside monitor.h as the guide
+// says, built with every shim block enabled (MON_TEMPLATE_ALL) and linked against the
+// monitor, and the same checks over the weak defaults alone (Makefile `port-template`). A
+// template signature that drifts from monitor.h fails to compile, and a shim the header no
+// longer declares fails -Wmissing-prototypes. Every bus command must answer ERR 7 nosup
+// either way.
 
 #include "../monitor/monitor.h"
 

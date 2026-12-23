@@ -438,6 +438,35 @@ def fmt_age(seconds: float) -> str:
     return f"{int(seconds)}s"
 
 
+def fmt_size(n: int) -> str:
+    """A byte count as the web UI shows it (statusbar.js `fmtBytes`): 512 B, 4.2 MB, 31 MB."""
+    if n < 1024:
+        return f"{n} B"
+    value, units = n / 1024, ("kB", "MB", "GB", "TB")
+    i = 0
+    while value >= 1024 and i < len(units) - 1:
+        value, i = value / 1024, i + 1
+    return f"{value:.1f} {units[i]}" if value < 10 else f"{value:.0f} {units[i]}"
+
+
+_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+
+
+def hex_bytes(parts: Iterable[str]) -> str:
+    """DATA arguments as the one hex token the wire takes, each a whole number of bytes.
+
+    Judged one by one: `1 2` joined would send the single byte 0x12.
+    """
+    parts = list(parts)
+    for part in parts:
+        if not _HEX_BYTES.fullmatch(part):
+            raise typer.BadParameter(
+                f"{part!r} is not whole hex bytes; write two digits a byte, as 01 or 01FF",
+                param_hint="DATA",
+            )
+    return "".join(parts)
+
+
 # [0-9], never \d: re matches every Unicode decimal digit with \d, so Arabic-Indic digits
 # opened a window at 12:30. Every sibling grammar in the tree spells the set out.
 _CLOCK_RE = re.compile(

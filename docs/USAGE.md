@@ -31,11 +31,11 @@ mcu daemon stop
 ```
 
 `mcu daemon start` prints the web UI address, `http://127.0.0.1:8558/ui/` by default.
-Add `--open` to open it in your browser, and `--sim` to attach the simulator.
+Add `--open` to open it in your browser (also when the daemon is already running), and `--sim` to attach the simulator.
 To run the daemon in the foreground instead (for its log output, or under a service manager), run `mcuscoped`: Ctrl+C stops it, and it takes the same `--open` and `--sim`.
 
 Capture continues while no browser or terminal is connected.
-`mcu status` shows the daemon, the running session, and each port with its receive and transmit counts.
+`mcu status` shows the daemon, the capture's size, the web UI address, the running session, and each port with its receive and transmit counts.
 
 ## Ports
 
@@ -113,6 +113,7 @@ mcu tail -f                                   # follow live
 mcu tail -n 50 --chan debug                   # the last 50 debug lines
 mcu lines --last-ms 2000                      # everything in the last two seconds
 mcu lines --chan debug --match 'state:'       # filter by channel and regex
+mcu lines --chan debug --chan sys             # two channels
 mcu lines --from 19:53:00 --to 19:54:30       # a clock-time window today
 ```
 
@@ -122,9 +123,9 @@ A filtered line looks like this:
 23:56:22.911  debug| state: ARMED -> RUN
 ```
 
-- `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`.
+- `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`. It reads the line as captured, not the text `--decode` shows.
 - A time window is `--last-ms N`, or `--from` and `--to` (`HH:MM[:SS[.mmm]]` today, or an ISO date-time), or `--session NAME`.
-- `mcu lines` returns 100 rows unless you raise `--limit`, and says so when it cut the result.
+- `mcu lines` returns 100 rows unless you raise `--limit` (or `-n`), and says so when it cut the result.
 
 ### Decoded samples
 
@@ -181,7 +182,7 @@ mcu adc read vbat                 # -> raw=4106 mv=3309
 ```
 
 Chip-select, pin and channel names are whatever your firmware's port file defines.
-Addresses and data are hexadecimal.
+Addresses and data are hexadecimal. Data bytes can be written together or apart: `00AABB` or `00 AA BB`.
 
 Other things to send:
 
@@ -260,12 +261,13 @@ A session names a span of the capture, so one run can be pulled back out of a lo
 ```bash
 mcu session start boot-test --note 'cold start, 3V3 rail'
 # ... run the test ...
-mcu session stop
+mcu session stop            # or `mcu session stop boot-test`, refused if another run is active
 mcu session list
 mcu lines --session boot-test
 mcu plot export --session boot-test --names tri -o run.csv
 ```
 
+Only one session runs at a time: starting one ends the one before, and says which.
 Starting and stopping a session adds marker lines to the capture, so the boundaries show in the terminal too.
 The session button in the web UI does the same.
 

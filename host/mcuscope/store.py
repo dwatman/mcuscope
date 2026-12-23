@@ -37,6 +37,7 @@ import regex
 
 from . import dirs
 from . import protocol as p
+from .render import without_sgr
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS lines(
@@ -250,6 +251,31 @@ _BUSY_BACKOFF_S = (0.01, 0.5)   # first and longest pause between retries of a l
 DAEMON_START_ROW = "daemon start"
 DAEMON_STOP_ROW = "daemon stop"
 
+# The port's sys rows a verdict reads back (SPEC 3.2): for a stored window they are the only
+# record that received lines were lost, so their opening words are an interface. The writer
+# (serial_link) and rx_loss read these constants; test_store_rx_loss.py pins the text.
+# `{port}` is an alias, whose grammar holds no GLOB metacharacter.
+RX_DROPPED = "port {port}: dropped "                     # + what, and why
+RX_OVERFLOW = "port {port}: rx queue overflow"
+RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
+RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
+# Closes an episode whose later losses the opening row did not count: "dropped N more
+# received lines between A and B".
+RX_MORE = " more received line"
+# Every one of these rows says where the loss is, since the row itself can be written much
+# later: the newest stored line at the first and at the last lost one.
+_RX_SPAN_RE = re.compile(r" \(after lines? ([0-9]{1,19})(?: to ([0-9]{1,19}))?\)")
+
+
+def rx_span(first: int, last: int) -> str:
+    """The span as a loss row's text carries it, which _RX_SPAN_RE reads back."""
+    return f" (after line {first})" if first == last else f" (after lines {first} to {last})"
+
+
+_RX_LOSS_GLOBS = (
+    RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
+)
+
 # How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
 # stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
 # _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
@@ -383,7 +409,8 @@ SESSION_LIST_SQL = (
     "SELECT s.id, s.name, s.note, s.started_ts, s.ended_ts, s.start_id, s.end_id, "
     "  s.auto, "
     "  (SELECT COUNT(*) FROM lines l WHERE l.id >= s.start_id "
-    f"     AND l.id <= COALESCE(s.end_id, {_MAX_LINE_ID})) AS lines "
+    f"     AND l.id <= COALESCE(s.end_id, {_MAX_LINE_ID})) AS lines, "
+    "  NOT EXISTS (SELECT 1 FROM lines f WHERE f.id = s.start_id) AS trimmed "
     "FROM sessions s ORDER BY s.id DESC LIMIT ?"
 )
 
@@ -763,7 +790,15 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
             regexp.timed_out = regexp.window_spent = True
             raise TimeoutError("match budget exceeded")
         try:
-            return pat.search(value, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None
+            if pat.search(value, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None:
+                return True
+            plain = without_sgr(value)
+            if plain is None:
+                return False
+            # Raw or colour-stripped (SPEC 3.4), the second search under its own ceiling.
+            # max: a spent budget would hand `regex` a negative timeout.
+            remaining = max(deadline[0] - time.monotonic(), 1e-6)
+            return pat.search(plain, timeout=min(MATCH_TIMEOUT_S, remaining)) is not None
         except TimeoutError:
             regexp.timed_out = True
             regexp.window_spent = remaining < MATCH_TIMEOUT_S
@@ -791,6 +826,7 @@ class Store:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
         self._queue: asyncio.Queue[_WriteReq | _Drain | None] | None = None
+        self._in_hand = 0   # rows the writer has taken off the queue and not yet committed
         self._writer_task: asyncio.Task | None = None
         self._retention_task: asyncio.Task | None = None
         self._initial_sweep_task: asyncio.Task | None = None
@@ -1413,9 +1449,11 @@ class Store:
         """
         assert self._queue is not None
         while True:
+            self._in_hand = 0
             req = await self._queue.get()
             if req is None:
                 return
+            self._in_hand = 1
             if isinstance(req, _Drain):
                 _resolve_drain(req)   # nothing is in flight: the last batch is committed
                 continue
@@ -1453,6 +1491,7 @@ class Store:
             notice = self._check_stamp_order(batch)
             if notice is not None:
                 batch.append(notice)
+            self._in_hand = len(batch)
             assert self._conn is not None
             try:
                 try:
@@ -2022,6 +2061,8 @@ class Store:
             return None
         out = dict(row)
         out["auto"] = bool(out.get("auto"))   # SQLite has no bool; clients get a real one
+        if "trimmed" in out:
+            out["trimmed"] = bool(out["trimmed"])
         return out
 
     def active_session(self) -> dict[str, Any] | None:
@@ -2079,6 +2120,18 @@ class Store:
             (ref,),
         ).fetchone()
         return self._session_dict(row)
+
+    def session_trimmed(self, session: dict[str, Any]) -> bool:
+        """Whether retention, the size cap or a purge took this session's oldest lines.
+
+        Its first line is its start marker, so a missing one is the test. Not "the capture's
+        lowest id is above it": age expiry deletes around the protected sessions, so an older
+        protected run can outlive the start of a newer one.
+        """
+        assert self._conn is not None
+        return self._conn.execute(
+            "SELECT 1 FROM lines WHERE id = ?", (session["start_id"],)
+        ).fetchone() is None
 
     def list_sessions(
         self, limit: int = 50, conn: sqlite3.Connection | None = None
@@ -2393,6 +2446,11 @@ class Store:
         if conn is None and self.writer_alive:
             return self._next_id - 1
         return self._max_id_sql(conn if conn is not None else self._conn)
+
+    def max_queued_id(self) -> int:
+        """The highest id a row already handed to the writer can be given."""
+        queued = self._queue.qsize() if self._queue is not None else 0
+        return self.max_id() + queued + self._in_hand
 
     @staticmethod
     def _max_id_sql(c: sqlite3.Connection | None) -> int:
@@ -2726,6 +2784,62 @@ class Store:
                    f"WHERE {host})")
             params = params * 2
         return int(c.execute(sql, params).fetchone()[0])
+
+    def rx_loss(
+        self, *, port: str | None, ended: bool = False,
+        conn: sqlite3.Connection | None = None, **window: Any,
+    ) -> tuple[dict[str, tuple[str, int]], int, float]:
+        """What the sys rows say was lost of `port`'s received lines (every port when None)
+        in a stored window: ({port: (its first loss row, how many)}, and the window as the
+        inclusive range of "newest stored line" positions a loss inside it can have).
+
+        A row is placed by the span it names, wherever it was written, and by its own id if it
+        names none (a capture made before 0.6.0). `ended`: `id_to` is the end marker of a
+        closed session, so a loss after it is outside.
+        """
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        id_from, id_to, floor_ts = window["id_from"], window["id_to"], window["floor_ts"]
+        lo, hi = id_from or 0, math.inf if id_to is None else id_to - ended
+        if floor_ts is not None:
+            # The line before the first one inside: a loss can precede every line of the
+            # window, and counting one just before the floor errs towards incomplete.
+            first = c.execute(
+                "SELECT id FROM lines WHERE id >= ? AND ts >= ? ORDER BY id LIMIT 1",
+                (max(lo, self._window_id_floor(floor_ts, conn)), floor_ts),
+            ).fetchone()
+            # The stored line, not the id below: a failed commit leaves its ids unused.
+            before = first and c.execute(
+                "SELECT id FROM lines WHERE id < ? ORDER BY id DESC LIMIT 1", first).fetchone()
+            lo = max(lo, self.max_id(conn) if first is None else before[0] if before else 0)
+        found: dict[str, tuple[str, int]] = {}
+        for name in [port] if port is not None else self.stored_ports(conn=c):
+            globs = [g.format(port=name) for g in _RX_LOSS_GLOBS]
+            # To the end of the capture, not of the window: see rx_span.
+            rows = c.execute(
+                f"SELECT id, ts, raw FROM lines{_lines_index(name, ['sys'])} WHERE port = ? "
+                f"AND chan = 'sys' AND id >= ? AND ({' OR '.join(['raw GLOB ?'] * len(globs))})"
+                " ORDER BY id", [name, lo, *globs],
+            )
+            count, first_raw = 0, ""
+            for line_id, ts, raw in rows:
+                span = _RX_SPAN_RE.search(raw)
+                if span is not None:
+                    inside = int(span[1]) <= hi and int(span[2] or span[1]) >= lo
+                else:
+                    inside = id_to is None or line_id <= id_to
+                if inside and (floor_ts is None or ts >= floor_ts):   # a row follows its loss
+                    count += 1
+                    first_raw = first_raw or raw
+            if count:
+                found[name] = (first_raw, count)
+        return found, lo, hi
+
+    async def rx_loss_safe(
+        self, **kwargs: Any
+    ) -> tuple[dict[str, tuple[str, int]], int, float]:
+        """rx_loss, off the loop (see _offload)."""
+        return await self._offload(self.rx_loss, **kwargs)
 
     def has_port_rows(self, port: str, conn: sqlite3.Connection | None = None) -> bool:
         """Whether any stored line carries `port`. One idx_lines_port_id seek."""

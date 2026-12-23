@@ -357,6 +357,7 @@ def test_an_oversized_terminated_line_is_dropped_and_counted(tmp_path) -> None:
             port._on_bytes(time.time(), b"before\n" + huge + b"\nafter\n")
             assert [line for _ts, line in port._rx_lines] == ["before", "after"]
             assert port.rx_dropped == 1
+            await port._consume_burst()
             await _settle(port)
             assert any("byte cap" in row for row in _sys_rows(store))
         finally:
@@ -1455,6 +1456,6 @@ async def test_a_port_with_no_device_says_so(tmp_path) -> None:
             await asyncio.sleep(0.01)
         await port.stop()
         rows = _sys_rows(store)
-        assert rows == ["port board: no device configured"], rows
+        assert rows == ["port board: no device configured", "port board detached"], rows
     finally:
         await store.stop()

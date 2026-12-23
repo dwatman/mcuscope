@@ -11,6 +11,22 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
+- Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
+- Firmware: `monitor.h` can be included from C++; before, a C++ application or an Arduino sketch did not link.
+- Docs: the integration guide covers use under an RTOS, a bus function the linker ignores, and a table-driven `var` command that changes variables while the firmware runs.
+- `mcu status` shows the web UI address, the capture's size (and what counts against its cap), config warnings, and lines that could not be saved.
+- `mcu daemon start --open` opens the web UI when the daemon is already running, exit 0; exit 1 if `--sim` or `--config` asked for a different daemon.
+- `mcu session stop NAME` refuses when another session is the running one, and `mcu session start` names the session it ended (`closed` under `--json`).
+- `--chan` (on `lines`, `tail`, `log export`), `--names` and `--deadband` can be repeated.
+- `mcu lines` and `mcu log export` take `-n` for `--limit`.
+- `can tx`, `i2c wr` and `spi xfer` take data bytes with spaces: `mcu can tx 123 01 02`.
+- `mcu --help` groups its commands, and a guessed name (`mcu grep`, `mcu connect`, `mcu tail --last-ms`) is answered with the command to use.
+- A `--decode --match` query that finds nothing says that `--match` reads the captured line, not the decoded text.
+- A `!p`, `!pd` or `!ps` line that is not plotted now says why: one `sys` row per episode naming the token (`!p not plotted: bad value "21.5C" for temp`), and a `plot_undecodable` count per port on `/status`.
+  The `!can decode failure` row gives its reason too.
+- `mcu detach` leaves a `sys` row, `port X detached`, so a later reader does not take the silence for a hung board.
+- `mcu session list` marks a session whose oldest lines were trimmed `(trimmed)` (`trimmed` on `/sessions`).
+- A `sys` row when a board's monitor speaks a newer protocol version than this MCUscope knows.
 - `mcu can ids` lists every CAN id seen with its frame count, typical period, last-seen time and newest data, over the whole capture or a window; `GET /can/ids` is the endpoint behind it.
 - Web UI: the CAN table is filled from the last 5 minutes of the capture when the page loads, so an id sent every 40 s is there at once.
 - Web UI: hidden channels and lanes, each chart's time window, the sidebar view and the command bar's port survive a reload.
@@ -20,10 +36,19 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Fixed
 
+- **Upgrade:** `mcu assert` and `/assert` answer `incomplete`, exit 1, where they passed over a window with lines missing from the capture itself: received lines dropped before storage (over-long, unterminated, a full queue, a failing store, cut off by a disconnect), or a `--session` whose oldest lines are gone.
+  - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
+  - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
+- **Upgrade:** a pattern (`mcu lines`, `log export`, `wait`, `assert`) matches a line as captured or with its colour codes removed, so `--forbid '^<err>'` sees an error printed in red. Patterns that name the escape still match.
+- "restart daemon to apply" no longer shows for good on a daemon started with `--port` or `--host`: only a value saved since the start raises it.
 - Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+- Docs: the example plot line lost every negative value that was not whole (`temp=0.-50`); it now prints a scaled integer, `temp=%de-2`.
+- Firmware: the port template did not compile where the guide says to put it, and clashed with your copy in an IDE that builds every `.c` file.
+  It is now `port_template/monitor_port.c.txt`, to be copied to `monitor_port.c`, and the guide and the template both call `monitor_port_init()`.
+- **Upgrade:** a single-value option given twice is refused, exit 1. The CLI kept the last and dropped the others: `--chan debug --chan sys` returned no debug lines, and `wait --match a --match b` waited for `b` only.
 - Web UI: a pane that had loaded its limit of 5000 older lines said "no older lines to load"; it now says the view limit was reached and older lines are in the capture.
 - Web UI: a live pane whose filter matches none of the loaded lines read as if the capture held no match; it now says only the loaded lines were checked and offers `search older`.
 - Web UI: the digital lanes' cursor jumped to the nearest transition at any distance, so the readouts could show a state the board was not in at the time pointed at; it now stays at that time.
@@ -33,6 +58,8 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Changed
 
+- **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
+- `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
 
 ## [0.5.0] - 2026-11-25
