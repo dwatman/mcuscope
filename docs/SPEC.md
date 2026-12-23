@@ -765,7 +765,7 @@ A long soak is watched with repeated calls rather than one held request, so a st
 ```json
 {"version": ..., "pid": n, "ppid": n, "uptime_s": ..., "now": ts, "db_path": ..., "config_path": ..., "config_warnings": ["..."], "db_size_bytes": ...,
  "db_content_bytes": n, "db_max_bytes": n, "lines_trimmed": n, "lines_expired": n, "write_errors": n, "write_error_detail": "..." | null,
- "db_locked_since": ts | null, "capture_error": "..." | null,
+ "db_locked_since": ts | null, "capture_error": "..." | null, "db_read_error": "..." | null,
  "writer_alive": true, "ws_dropped": n, "capture": "hex", "session": {...} | null,
  "update": {"latest": "0.2.0", "available": true, "checked_at": ts, "url": "..."} | null,
  "plotjuggler": {"enabled": bool, "dest": "host:port", "target": "addr:port" | null},
@@ -793,6 +793,7 @@ SQLite keeps freed pages for reuse rather than returning them all at once, so th
 `lines_expired` counts the lines the retention sweep deleted for age (`retention_days`).
 `db_locked_since` is when another process began holding the capture's write lock, null while none does; captured lines wait meanwhile.
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
+`db_read_error` is why SQLite refused the reads this answer needs (an I/O error, say), null when it did not: `db_content_bytes` is then 0 and `session` null, and every other field still holds.
 `rx_bytes` counts every byte a port read, ending in a line or not, and like `lines_rx` it survives a re-attach.
 `last_rx_ts` is when the last one came and `rx_idle_s` how long ago that was (measured without the wall clock), both null until this attachment reads one.
 `rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, the text after the last CR that has any, in its last 80 characters, without terminal codes, null when that is not printable ASCII or was discarded over the byte cap.

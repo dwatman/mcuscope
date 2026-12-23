@@ -1369,6 +1369,20 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         ports = _ports(request)
         cfg: Config = request.app.state.config
+        read_error = None
+
+        def reading(read: Callable[[], Any], failed: Any) -> Any:
+            """`read()`, or `failed` when the capture cannot be read: the health surface has
+            to answer then of all times, with every field that needs no read."""
+            nonlocal read_error
+            try:
+                return read()
+            except sqlite3.Error as exc:
+                read_error = str(exc) or type(exc).__name__
+                return failed
+
+        content_bytes = reading(store.content_bytes, 0)
+        session = reading(store.active_session, None)
         return {
             "version": __version__,
             # The serving process itself. The pid file can name a launcher shim instead
@@ -1394,7 +1408,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # was enforcing correctly read as broken: 24 MB against a 2 MiB cap, while the
             # enforced figure sat at 2.0 MB the whole time. db_content_bytes excludes the
             # freelist, which is what the trim converges on.
-            "db_content_bytes": store.content_bytes(),
+            "db_content_bytes": content_bytes,
             # The cap the store is enforcing, not the one config asked for: they are set
             # together today, but a health surface must report what is applied.
             "db_max_bytes": store.max_db_bytes(),
@@ -1406,6 +1420,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Why the store stopped writing (the capture file replaced or its lock lost),
             # null while it writes.
             "capture_error": store.capture_error,
+            # Why SQLite refused this request's own reads (db_content_bytes and session are
+            # then 0 and null), null when it answered them.
+            "db_read_error": read_error,
             # Lines the capture was handed and could not store. Non-zero means received
             # lines were lost, which no other field on this response reveals.
             "write_errors": store.write_errors,
@@ -1420,7 +1437,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Identity of the capture's id space (SPEC 3.4): a client compares it to decide
             # whether the ids it holds still name the same rows.
             "capture": store.capture_id,
-            "session": store.active_session(),
+            "session": session,
             # Starts a release check if one is owed (SPEC 3.6); it runs detached, so this
             # response carries the previous answer, not this request's. That is why the
             # field is null on a fresh daemon's first status and populated on the next.
