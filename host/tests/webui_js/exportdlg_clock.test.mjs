@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { installDom, webuiUrl, tick } from "./dom_stub.mjs";
 import { installExportDaemon } from "./exportdlg_guards.mjs";
 
+process.env.TZ = "Asia/Tokyo";   // a zone with an offset: under UTC a mix-up of the two passes
+
 const env = installDom();
 installExportDaemon(env, [{ id: 4, name: "run-a", lines: 120, started_ts: 1000, ended_ts: 2000, auto: false }]);
 const { initCan } = await import(webuiUrl("can.js"));

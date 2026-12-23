@@ -1799,7 +1799,7 @@ The simulator doubles as executable documentation of the protocol and lets the o
 
 ## 8. Testing strategy
 
-The `host/tests/` suite, roughly 4 minutes, no hardware and no daemon subprocess by default.
+The `host/tests/` suite, roughly 3 minutes with `-n 4`, no hardware and no daemon subprocess by default.
 `docs/ARCHITECTURE.md` "What the tests attach to" is the authority on which tier attaches to what and why; the tiers themselves are:
 
 - `host/tests/test_protocol.py`: pure unit tests for line classification, command formatting, response parsing, `!can` decoding, seq lifecycle including timeout and late-response handling.

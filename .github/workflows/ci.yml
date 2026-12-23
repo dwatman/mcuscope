@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 # A newer push to the same ref makes the in-flight run's verdict irrelevant, and each run
-# costs ~5 min across several runners. Cancel the superseded one instead of paying for it.
+# costs minutes across a dozen runners. Cancel the superseded one instead of paying for it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

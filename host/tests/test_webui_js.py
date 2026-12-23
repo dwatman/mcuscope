@@ -47,7 +47,7 @@ pytestmark = [
     pytest.mark.skipif(_MAJOR is None, reason="no node on PATH"),
     pytest.mark.skipif(
         _MAJOR is not None and _MAJOR < MIN_NODE_MAJOR,
-        reason=f"node {_MAJOR} predates the built-in test runner (need {MIN_NODE_MAJOR}+)",
+        reason=f"node {_MAJOR} cannot run this suite (need {MIN_NODE_MAJOR}+)",
     ),
 ]
 

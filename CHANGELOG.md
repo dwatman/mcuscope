@@ -116,12 +116,11 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
 - `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
+- Python 3.14 is tested and listed as supported. The lowest `pydantic` accepted is 2.1.
 
 ## [0.5.0] - 2026-11-25
 
 Entries marked **Upgrade:** change behaviour a script may rely on.
-- Python 3.14 is tested and listed as supported.
-- The lowest `pydantic` accepted is 2.0.3: `/openapi.json` failed on 2.0.2.
 
 ### Changed
 
