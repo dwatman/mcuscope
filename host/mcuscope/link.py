@@ -278,12 +278,14 @@ def _win32_break(ser: Any, seconds: float) -> None:
 _CONSOLES = "/sys/class/tty/console/active"     # the ttys the kernel logs to
 
 
-def _is_pty(path: str) -> bool:
-    return path.startswith("/dev/pts/")
+def _kept_open(path: str) -> bool:
+    """Whether whatever serves this tty may keep it open itself: a pty's server (socat,
+    `mcu-sim --pty`), or `rfcomm connect` for a Bluetooth port."""
+    return path.startswith(("/dev/pts/", "/dev/rfcomm"))
 
 
 def _can_lock_tty(device: str) -> bool:
-    """Whether TIOCEXCL on `device` is certain to go away if the daemon is killed.
+    """Whether TIOCEXCL can go on `device` without outliving a killed daemon.
 
     The kernel drops the flag at the tty's last close, so it must not be set on a tty that
     something else keeps open for good: a pty lives as long as its master, and a serial
@@ -294,7 +296,7 @@ def _can_lock_tty(device: str) -> bool:
     if sys.platform != "linux":
         return False
     real = os.path.realpath(device)
-    if _is_pty(real):
+    if _kept_open(real):
         return False
     try:
         with open(_CONSOLES, encoding="ascii") as fh:
@@ -314,7 +316,11 @@ def _program_holding(device: str, ours: bool = False) -> str | None:
         return None
     real = os.path.realpath(device)
     me = str(os.getpid())
-    for pid in os.listdir("/proc"):
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return None         # not mounted: the locks still work
+    for pid in pids:
         if not pid.isdigit() or (pid == me and not ours):
             continue
         try:
@@ -335,8 +341,8 @@ def _program_holding(device: str, ours: bool = False) -> str | None:
 
 
 def _busy(device: str, holder: str | None) -> serial.SerialException:
-    return serial.SerialException(
-        errno.EBUSY, f"{device} is already open in {holder or 'another program'}")
+    holder = holder or "a program of another user or of root"
+    return serial.SerialException(errno.EBUSY, f"{device} is already open in {holder}")
 
 
 def open_link(device: str, baud: int) -> Link:
@@ -352,10 +358,9 @@ def open_link(device: str, baud: int) -> Link:
 
     if os.name != "posix" or is_url_device(device):
         return opened()
-    # Asked before the open, which would raise DTR and so reset some boards. It is also what
-    # keeps lock_tty safe: with the port to ourselves, the kernel clears the flag however we
-    # die. A pty's own server (socat, `mcu-sim --pty`) usually holds the slave open.
-    if not _is_pty(os.path.realpath(device)) and (holder := _program_holding(device)):
+    # Asked before the open, which would raise DTR and so reset some boards.
+    scan = not _kept_open(os.path.realpath(device))
+    if scan and (holder := _program_holding(device)):
         raise _busy(device, holder)
     try:
         link = opened(exclusive=True)
@@ -365,6 +370,11 @@ def open_link(device: str, baud: int) -> Link:
             raise _busy(device, _program_holding(device, ours=True)) from exc
         raise
     link.lock_tty()
+    # Again, for an open that came between: with the lock on, no later one can. Sharing the
+    # port would lose bytes, and the kernel's lock would outlive a killed daemon.
+    if scan and (holder := _program_holding(device)):
+        link.close()
+        raise _busy(device, holder)
     return link
 
 

@@ -46,7 +46,7 @@ def tty_path():
 
 @pytest.fixture
 def as_a_real_tty(monkeypatch) -> None:
-    monkeypatch.setattr(link_mod, "_is_pty", lambda path: False)
+    monkeypatch.setattr(link_mod, "_kept_open", lambda path: False)
 
 
 def _flag(fd: int) -> bool:
@@ -115,6 +115,7 @@ def test_a_serial_console_is_never_given_the_kernel_lock(tmp_path, monkeypatch) 
     monkeypatch.setattr(link_mod, "_CONSOLES", str(active))
     assert not link_mod._can_lock_tty("/dev/ttyS0")
     assert link_mod._can_lock_tty("/dev/ttyS1")
+    assert not link_mod._can_lock_tty("/dev/rfcomm0")
     monkeypatch.setattr(link_mod, "_CONSOLES", str(tmp_path / "missing"))
     assert link_mod._can_lock_tty("/dev/ttyS0")
 
@@ -178,6 +179,28 @@ def test_a_port_another_program_has_is_refused_without_opening_it(
         proc.kill()
         proc.wait()
         open_link(tty_path, 115200).close()
+
+
+def test_a_program_that_opens_the_port_during_our_open_is_noticed(
+        tty_path, as_a_real_tty, monkeypatch) -> None:
+    """Left shared, both lose bytes, and the lock outlives the daemon if that is killed."""
+    looks = iter([None, "cat (pid 7)"])
+    monkeypatch.setattr(link_mod, "_program_holding", lambda device: next(looks))
+    watch = os.open(tty_path, os.O_RDWR | os.O_NOCTTY)
+    try:
+        with pytest.raises(serial.SerialException, match=r"already open in cat \(pid 7\)"):
+            open_link(tty_path, 115200)
+        assert not _flag(watch), "refused, and still locked"
+    finally:
+        os.close(watch)
+
+
+def test_a_host_without_proc_can_still_open_a_port(tty_path, as_a_real_tty, monkeypatch) -> None:
+    def gone(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(link_mod.os, "listdir", gone)
+    open_link(tty_path, 115200).close()
 
 
 def test_a_pty_its_own_server_holds_open_still_attaches(tty_path) -> None:

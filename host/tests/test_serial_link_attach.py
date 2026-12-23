@@ -641,6 +641,7 @@ async def test_a_device_already_attached_is_refused_under_a_second_alias(mgr, us
     await mgr.attach("b", usb, identify=False)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="by-id links are a POSIX shape")
 async def test_a_by_id_link_to_an_attached_device_is_refused(mgr, usb, tmp_path) -> None:
     by_id = tmp_path / "usb-by-id"
     symlink_or_skip(by_id, usb)
@@ -680,14 +681,55 @@ async def test_two_connections_to_one_url_are_allowed(mgr) -> None:
 
 
 def test_com_names_are_compared_as_windows_does(monkeypatch) -> None:
-    class _Port:
-        alias, device, serial_number = "a", "COM12", None
-
     with monkeypatch.context() as m:
         m.setattr(serial_link.os, "name", "nt")
-        same = serial_link._names_same_port(r"\\.\com12", None, _Port())
-        other = serial_link._names_same_port("COM1", None, _Port())
-    assert same and not other
+        keys = serial_link._port_keys(
+            {"a": ("COM12", None), "b": (r"\\.\com12", None), "c": ("COM1", None)})
+    assert keys["a"] == keys["b"] != keys["c"]
+
+
+async def test_aliases_that_came_to_mean_one_device_can_still_reconnect(
+        mgr, usb, monkeypatch) -> None:
+    """SN2's board was away when both were attached, and now sits on a's port name. Refusing
+    each because of the other left a port released for flashing with no way back."""
+    a = await mgr.attach("a", usb, identify=False)
+    b = await mgr.attach("b", serial_number="SN2", identify=False)
+    monkeypatch.setattr(serial_link, "cached_comports", lambda *a: [_Usb(usb, "SN2")])
+    await mgr.hold("a")
+    await mgr.hold("b")
+    a = await mgr.attach("a", usb, identify=False, replaces=a)
+    b = await mgr.attach("b", serial_number="SN2", identify=False, replaces=b)
+    await mgr.attach("a", usb, baud=9600, identify=False)
+    with pytest.raises(PortError, match="already attached as"):
+        await mgr.attach("c", usb, identify=False)
+
+
+async def test_a_configured_port_is_refused_only_for_the_same_name(mgr, usb) -> None:
+    await mgr.attach("a", usb, identify=False, resolve=False)
+    await mgr.attach("b", serial_number="SN1", identify=False, resolve=False)
+    with pytest.raises(PortError, match="already attached as a"):
+        await mgr.attach("c", usb, identify=False, resolve=False)
+
+
+async def test_a_shutdown_during_a_reattach_leaves_no_port_behind(mgr, monkeypatch) -> None:
+    """The old port is out of _ports while it stops, so stop_all() finds nothing to wait for."""
+    await mgr.attach("a", OLD, identify=False)
+    stopping, gate = asyncio.Event(), asyncio.Event()
+    stop = SerialPort.stop
+
+    async def slow_stop(self, cause: str = "detach") -> None:
+        stopping.set()
+        await gate.wait()
+        await stop(self, cause)
+
+    monkeypatch.setattr(SerialPort, "stop", slow_stop)
+    again = asyncio.create_task(mgr.attach("a", OLD, identify=False))
+    await stopping.wait()
+    await mgr.stop_all()
+    gate.set()
+    with pytest.raises(PortError, match="detached"):
+        await again
+    assert mgr.list() == []
 
 
 async def test_a_failing_enumeration_does_not_block_an_attach(mgr, usb, monkeypatch) -> None:
@@ -698,23 +740,3 @@ async def test_a_failing_enumeration_does_not_block_an_attach(mgr, usb, monkeypa
     monkeypatch.setattr(serial_link, "cached_comports", boom)
     await mgr.attach("b", serial_number="SN1", identify=False)
 
-
-async def test_a_shutdown_during_the_device_comparison_leaves_no_port_behind(
-        mgr, monkeypatch) -> None:
-    """With nothing attached stop_all() returns without the lock, so an attach that awaits
-    after its check of _closed would start a port no one stops."""
-    pool = ThreadPoolExecutor(max_workers=1)
-    monkeypatch.setattr(serial_link, "_join_pool", pool)
-    release = threading.Event()
-    pool.submit(release.wait, 10.0)
-    try:
-        attaching = asyncio.create_task(mgr.attach("a", NEW, identify=False))
-        await until(lambda: pool._work_queue.qsize() == 1)      # in the comparison
-        await mgr.stop_all()
-        release.set()
-        with pytest.raises(PortError, match="detached"):
-            await attaching
-        assert mgr.list() == []
-    finally:
-        release.set()
-        pool.shutdown()

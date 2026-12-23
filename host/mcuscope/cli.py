@@ -569,6 +569,8 @@ def _print_opened(verb: str, port: dict[str, Any], shown: str) -> None:
 def _open_hint(detail: str) -> str:
     """What usually causes an open error. Told apart by how pyserial prints it on each OS, not
     by this machine's OS or by the message, which Windows translates."""
+    if "this MCUscope" in detail:
+        return "'mcu ports' shows the other alias; detach one of the two"
     if "PermissionError(13" in detail or "[Errno 16]" in detail:
         return "another program has the port open; close it there"
     if "[Errno 13]" in detail:

@@ -220,6 +220,8 @@ def test_attach_waits_for_the_open_and_says_connected(monkeypatch, capsys) -> No
      "another program has the port open"),
     ("[Errno 16] could not open port /dev/x: [Errno 16] Device or resource busy: '/dev/x'",
      "another program has the port open"),
+    ("[Errno 16] /dev/x is already open in this MCUscope, under another alias",
+     "detach one of the two"),
     ("[Errno 5] could not open port", None),
 ])
 def test_a_failed_open_is_named_with_its_usual_cause(monkeypatch, capsys, detail, hint) -> None:
