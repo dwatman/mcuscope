@@ -442,6 +442,9 @@ class _LossLedger:
         # Newest last. A window that this cut short would still show more than one of them.
         self.downs: deque[LinkDown] = deque(maxlen=LINK_DOWNS_KEPT)
         self.cuts = 0                                # partial lines cut off by a disconnect
+        # Lines the store refused once their port had stopped waiting for them (see
+        # SerialPort._abandon): part of the alias's rx_dropped, in no port's own counter.
+        self.late = 0
 
     def add(self, loss: _Loss) -> None:
         self.lost = loss if self.lost is None else self.lost + loss
@@ -1345,13 +1348,29 @@ class SerialPort:
         # Lines still queued behind this batch are a backlog the store cannot see: a commit
         # held for more rows while they wait capped each port at one batch per hold.
         with self._store.no_hold() if self._rx_lines else contextlib.nullcontext():
-            for prep in prepared:
+            for i, prep in enumerate(prepared):
                 try:
                     await self._settle_rx_line(prep)
                 except asyncio.CancelledError:
+                    self._abandon(prepared[i:])
                     raise
                 except Exception as exc:
                     self._drop_rx_line(exc, prep.after)
+
+    def _abandon(self, preps: list[_RxPrep]) -> None:
+        """stop() gave up waiting for lines the store still has. One it refuses from here on
+        is counted on the alias, whose next attachment writes the row."""
+        ledger = self.ledger
+
+        def refused(fut: asyncio.Future) -> None:
+            if fut.cancelled() or fut.exception() is None:
+                return
+            now, at = time.time(), self._newest_line()
+            ledger.late += 1
+            ledger.add(_Loss(1, now, now, at, at))
+
+        for prep in preps:
+            prep.future.add_done_callback(refused)
 
     def _drop_rx_line(self, exc: Exception, after: int | None = None) -> None:
         """Account for one received line that could not be classified or stored.
@@ -1465,7 +1484,10 @@ class SerialPort:
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""
         try:
-            row = await prep.future
+            # Shielded where it suspends: a cancelled wait must leave the store's future to
+            # say what became of the line (see _abandon).
+            fut = prep.future
+            row = await (fut if fut.done() else asyncio.shield(fut))
         except Exception as exc:
             self.plot_names -= prep.names   # no row behind them
             # Storing the response failed: resolve the pending command with an error
@@ -1962,7 +1984,7 @@ class SerialPort:
             # Non-zero means capture could not keep up and lines were shed (SPEC 3.2).
             # It is counted either way; surfacing it is what makes the loss visible
             # instead of only landing in a sys row nobody reads.
-            "rx_dropped": self.rx_dropped,
+            "rx_dropped": self.rx_dropped + self.ledger.late,
             "rx_replaced": self.rx_replaced,
             "plot_name_refused": self.plot_name_refused,
             "plot_undecodable": self.plot_undecodable,
@@ -2212,6 +2234,9 @@ class PortManager:
         totals = {a: c[2] for a, c in self._carried.items()}
         totals.update((a, pt.rx_dropped) for a, pt in self._stopping.items())
         totals.update((a, pt.rx_dropped) for a, pt in self._ports.items())
+        for a, ledger in self._all_ledgers().items():
+            if a in totals:
+                totals[a] += ledger.late
         return totals if alias is None else {alias: totals.get(alias, 0)}
 
     def resets(self, alias: str | None = None) -> int:

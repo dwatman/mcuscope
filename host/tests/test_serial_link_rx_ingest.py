@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import pathlib
+import sqlite3
 import time
 
 import pytest
@@ -485,3 +486,68 @@ async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
         elapsed = time.monotonic() - t0
         store._conn.set_trace_callback(None)
         assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S + 2, (commits, elapsed)
+
+
+# -- lines still with the store when stop() gave up ----------------------------------------
+
+
+class _FailingCommits:
+    """Connection proxy whose commits raise while `failing` is set."""
+
+    def __init__(self, conn) -> None:
+        self._conn, self.failing = conn, False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def commit(self) -> None:
+        if self.failing:
+            raise sqlite3.OperationalError("disk I/O error")
+        self._conn.commit()
+
+
+async def test_lines_refused_after_stop_gave_up_on_them_are_counted(tmp_path, monkeypatch) -> None:
+    """A store held past STOP_BURST_S (another process's write lock) keeps the batch the
+    consumer handed it. stop() cancels the consumer, and what the store then refuses was in
+    no counter of the port and no loss row: only `write_errors` moved."""
+    from mcuscope.serial_link import PortManager
+    from tests.support import UNOPENABLE
+
+    monkeypatch.setattr(serial_link, "STOP_BURST_S", 0.05)
+    store = Store(str(tmp_path / "late.db"))
+    await store.start()
+    conn = store._conn = _FailingCommits(store._conn)
+    gate, real = asyncio.Event(), store._insert_when_unlocked
+
+    async def held(batch) -> None:      # the write lock: the batch waits in the writer
+        await gate.wait()
+        await real(batch)
+
+    mgr = PortManager(store, asyncio.get_running_loop())
+    try:
+        port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await store.drain_writes()
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(5)))
+        await until(lambda: store._in_hand == 5)
+        await mgr.hold("t")                 # gives the burst STOP_BURST_S, then cancels
+        assert mgr.rx_dropped("t") == {"t": 0}
+        conn.failing = True
+        gate.set()
+        await until(lambda: store.write_errors >= 5)
+        conn.failing = False
+        store._insert_when_unlocked = real
+        await asyncio.sleep(0)              # the futures' callbacks
+        assert mgr.rx_dropped("t") == {"t": 5}
+        assert port.status()["rx_dropped"] == 5
+        assert sum(loss.n for loss in mgr.unrecorded_loss("t")["t"]) == 5
+        # The alias's next attachment carries the count and writes the row.
+        again = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        assert again.status()["rx_dropped"] == 5
+        await _ingest(again, b"next\n")
+        assert [r for r in _rows(store, "sys") if "dropped 5 more received lines" in r]
+        assert mgr.unrecorded_loss("t")["t"] == []
+        await mgr.detach("t")
+        assert mgr.rx_dropped("t") == {"t": 5}
+    finally:
+        await store.stop()

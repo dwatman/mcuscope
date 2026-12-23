@@ -130,7 +130,8 @@ async def test_a_partial_line_at_disconnect_is_counted_and_named(tmp_path) -> No
         await _settle(port)
         rows = [r for r in _sys_rows(store) if "disconnected" in r]
         assert rows == [
-            "port board disconnected (dropped a 10-byte partial line) (after lines 0 to 1)",
+            # To 2: the connect row committed behind "whole" before the loss was placed.
+            "port board disconnected (dropped a 10-byte partial line) (after lines 0 to 2)",
             "port board disconnected",
         ]
     finally:
