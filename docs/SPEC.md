@@ -1501,24 +1501,24 @@ firmware/monitor/README.md          what the module is and how the files fit tog
 
 Core rules: C99, no dynamic allocation, no HAL/LL/CMSIS includes anywhere in `monitor.c`/`monitor_cmds.c`, no floating point, static buffers only, main-loop context only (or, under an RTOS, one recursive mutex around every call).
 `monitor.h` declares everything with C linkage when included from C++.
-Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sections -fdata-sections`, `--gc-sections` and newlib-nano, as the linked total the monitor adds (library members included):
+Footprint, measured for 0.6.0 with arm-none-eabi-gcc 13.2, `-ffunction-sections -fdata-sections`, `--gc-sections` and newlib-nano, as the linked total the monitor adds to an otherwise empty program (library members included):
 
 | Calls used | M0+ -Os | M4F -Os | M0+ -O2 |
 |---|---|---|---|
-| `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
-| plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
+| `monitor_init`, `monitor_poll` | 4.6 KB | 4.6 KB | 6.3 KB |
+| plus `monitor_plot` | 6.5 KB | 6.6 KB | 9.2 KB |
+| plus `monitor_mark` | 7.4 KB | 7.4 KB | 10.9 KB |
 
-- Measured before 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
-  Without `monitor_mark` and `monitor_eventf` the second row is about 0.9 KB smaller.
+- The core uses its own short loops in place of `strcmp`, `strlen`, `strncmp`, `memcmp` and `memcpy`: newlib's Cortex-M4 versions of the first two alone take about 0.9 KB.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
-  `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
+  `monitor_eventf` is the exception: it uses `vsnprintf`, about 3.9 KB more (0.2 KB if the application already links printf).
 - Link with newlib-nano (`--specs=nano.specs`): against standard newlib, `vsnprintf` pulls in float printf, soft-double and malloc, so a build that calls `monitor_eventf` takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano (24 to 31 KB and 2.1 KB more than a build that does not call it).
-- RAM is 968 bytes on Cortex-M, 1132 once `monitor_plot` is called (the plot registry and the over-long-event notice link only into a build that uses them), 12 more per extra CAN bus, plus about 0.4 KB of newlib stdio state once `monitor_eventf` is linked into a build with no other printf. On x86-64 (gcc `-O2`, objects before `--gc-sections`) it is 1243 bytes of `.bss`.
+- RAM is 984 bytes on Cortex-M, 1116 once `monitor_plot` is called, 1136 with `monitor_mark` too (the plot registry and the over-long-event notice link only into a build that uses them), 12 more per extra CAN bus, plus about 0.4 KB of newlib stdio state once `monitor_eventf` is linked into a build with no other printf. On x86-64 (gcc `-O2`, objects before `--gc-sections`) it is 1364 bytes of `.bss`.
   The objects: three ~256-byte buffers (RX line, response payload, outgoing line), a 64-byte RX staging buffer, the 4-stream plot registry and the 8-slot app-command registry.
   The port layer's CAN RX queue is on top of that.
 - Stack: about 0.35 KB below `monitor_poll` (M0+ -Os, static `-fstack-usage`), plus the bus shims and any registered handler; `monitor_eventf` needs about 0.45 KB below its caller. Exception frames are extra.
 - A board without a bus can drop its command family with `-DMON_NO_CAN`, `-DMON_NO_I2C`, `-DMON_NO_SPI`, `-DMON_NO_GPIO` or `-DMON_NO_ADC`: every command of that family then answers `ERR 7 nosup`, as an unimplemented shim does.
-  Savings at M0+ -Os (-O2): CAN 1136 (1736) B flash and 20 B RAM (the RX drain and filter go too), I2C 480 (536), GPIO 152 (140), ADC 148 (176), SPI 108 (120), all five 2324 (3156) B.
+  Savings at M0+ -Os (-O2): CAN 1188 (1664) B flash and 20 B RAM (the RX drain and filter go too), I2C 428 (568), GPIO 144 (160), ADC 144 (176), SPI 104 (120), all five 2276 (3104) B.
 
 ### 5.2 Public API (contract; implement exactly this)
 
@@ -1559,7 +1559,7 @@ typedef struct {
     // buffer. Returns false if it does not fit (monitor drops the line and counts it).
     bool     (*uart_write)(const uint8_t *buf, size_t len);
     // Optional. A port with no clock degrades twice: monitor_mark() emits no @tick, and
-    // the 5 s !pd rebroadcast falls back to a fixed poll count (MON_PLOT_PD_POLLS).
+    // the 5 s !pd rebroadcast falls back to a fixed poll count (10000 monitor_poll calls).
     uint32_t (*tick_ms)(void);
     const char *name;        // short project id for `ping`
 } monitor_port_t;
