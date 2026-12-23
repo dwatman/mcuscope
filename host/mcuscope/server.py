@@ -1738,11 +1738,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return denied
         seen: set[str] = set()
         entries: list[PortConfig] = []
-        # A save that omits `identify` or `eol` (an older client, or a hand-built body) must
-        # not flip a hand-written `identify = false` or `eol` back to the default.
-        saved = await asyncio.to_thread(load_config, _cfg_path(request), warnings=[])
-        saved_identify = {pc.alias: pc.identify for pc in saved.ports}
-        saved_eol = {pc.alias: pc.eol for pc in saved.ports}
         for entry in body.ports:
             if entry.alias in seen:
                 return _bad_request(f"duplicate alias: {entry.alias}")
@@ -1765,19 +1760,20 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     device=device,
                     serial_number=serial_number,
                     baud=entry.baud,
-                    eol=(
-                        entry.eol if entry.eol is not None
-                        else saved_eol.get(entry.alias, PortConfig.eol)
-                    ),
                     autoconnect=entry.autoconnect,
-                    identify=(
-                        entry.identify if entry.identify is not None
-                        else saved_identify.get(entry.alias, True)
-                    ),
                 )
             )
         try:
             async with request.app.state.config_write_lock:
+                # A save that omits `identify` or `eol` (an older client, or a hand-built
+                # body) must not flip a hand-written `identify = false` or `eol` back to the
+                # default. Read under the lock, or it undoes a save that lands in between.
+                saved = await asyncio.to_thread(load_config, _cfg_path(request), warnings=[])
+                kept = {pc.alias: pc for pc in saved.ports}
+                for pc, entry in zip(entries, body.ports, strict=True):
+                    old = kept.get(pc.alias, pc)
+                    pc.eol = old.eol if entry.eol is None else entry.eol
+                    pc.identify = old.identify if entry.identify is None else entry.identify
                 revision = await asyncio.to_thread(
                     save_ports, _cfg_path(request), entries, body.revision
                 )

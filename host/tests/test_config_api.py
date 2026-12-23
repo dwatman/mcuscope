@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -776,3 +777,35 @@ def test_the_daemon_hands_over_the_server_table_it_read(tmp_path: Path, monkeypa
     with contextlib.suppress(_Stop):
         daemon.main(["--config", str(tmp_path / "config.toml"), "--port", str(free_port())])
     assert seen["saved_server"].port == 8700 and seen["running"] != 8700
+
+
+def test_put_ports_keeps_what_a_save_just_ahead_of_it_wrote(tmp_path, monkeypatch) -> None:
+    """The saved `eol` and `identify` an omitted field keeps are read under the write lock."""
+    config = Config(storage=StorageConfig(db_path=str(tmp_path / "cap.db")))
+    app = create_app(config, config_path=tmp_path / "config.toml")
+    entry = {"alias": "b", "device": "/dev/x"}
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
+        c.put("/config/ports", json={"ports": [entry]})
+        lock = app.state.config_write_lock
+        answers = []
+
+        async def acquire():
+            await lock.acquire()
+
+        async def release():
+            save_ports(tmp_path / "config.toml", [
+                PortConfig(alias="b", device="/dev/x", eol="crlf", identify=False)])
+            lock.release()
+
+        on_loop(c, acquire())
+        put = threading.Thread(
+            target=lambda: answers.append(c.put("/config/ports", json={"ports": [entry]})))
+        put.start()
+        deadline = time.monotonic() + 10
+        while not lock._waiters and time.monotonic() < deadline:
+            time.sleep(0.005)
+        on_loop(c, release())
+        put.join(10)
+        assert answers[0].status_code == 200, answers[0].text
+        saved = load_config(tmp_path / "config.toml").ports[0]
+        assert (saved.eol, saved.identify) == ("crlf", False)
