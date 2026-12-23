@@ -75,6 +75,11 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - A session bundle failed when one of its text files passed 2 GB.
 - Web UI: an export from a capture of millions of lines ended in `no reply from daemon` after 2 s. A decoded plot export also starts faster there.
 - The files in a session bundle were dated 1980.
+- Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
+- Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.
+- Firmware: the `!e plot`, `!e can bus` and `cut=<n>` notices are no longer lost when the TX buffer is full, and a command response over 245 bytes answers `ERR 8` at every sequence number instead of only at large ones.
+- Firmware: a build that uses `monitor_plot` but not `monitor_mark` or `monitor_eventf` is about 0.9 KB smaller.
+- Docs: corrected examples in the integration guide: two CAN interrupts sharing a ring, counting lost CAN frames, `i2c scan` on a stuck bus, a safe `uart_write`, and FDCAN on G0 and H7.
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
 - `mcu assert --since-id` with `--timeout` could count one board reset twice.

@@ -135,6 +135,7 @@ Cut events of one type in a row are one **episode**, announced once so a high-ra
 - The first cut is followed at once by `!e event <type> overflow`; later cuts of that type send only what they keep, and are counted.
 - The episode ends at the next event of its type sent whole, at a cut of another type, or after 1 s with no cut (on a port with no clock, 2000 `monitor_poll` calls).
   It then sends `!e event <type> overflow cut=<n>`, `<n>` counting every cut line of the episode, the first included; the notice comes before the whole event that ended it.
+- A closing notice the port refuses leaves the episode open, so the count goes out at a later end; only an episode replaced by a cut of another type loses it, as a dropped line.
 - `monitor_init` drops an open episode without a count.
 
 A line the port's `uart_write` refuses is dropped whole and counted.
@@ -322,6 +323,7 @@ Typed streams (definition plus samples):
 ```
 
 - The firmware re-emits `!pd` for each active stream roughly every 5 s, so a late-joining consumer (or restarted daemon) is blind for at most that long.
+  - The reference monitor retries a `!pd` its port refuses at every poll and sample until it fits, and counts it as dropped (2.3) only when the next one falls due first.
 - Consumers cache the latest `!pd` per sid and decode `!ps` against it; an `!ps` with no known definition (or a token-count/width mismatch) is stored as a generic event row and skipped for decoding.
 - A `!p`, `!pd` or `!ps` line that decodes to nothing is stored as a generic event and counted in `plot_undecodable` on `/status`.
   - One sys row per episode and line type says why, naming the token: `port X: !p not plotted: bad value "21.5C" for temp`.
@@ -1512,8 +1514,8 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
-- Measured before 0.6.0; `mon=` and `txdrop=` in `info` add about 80 bytes of flash and no RAM.
-  The `!e txdrop` notice adds about 260 bytes at -Os (430 at -O2) and 10 bytes of RAM.
+- Measured before 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
+  Without `monitor_mark` and `monitor_eventf` the second row is about 0.9 KB smaller.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
 - Link with newlib-nano (`--specs=nano.specs`): against standard newlib, `vsnprintf` pulls in float printf, soft-double and malloc, so a build that calls `monitor_eventf` takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano (24 to 31 KB and 2.1 KB more than a build that does not call it).
@@ -1631,9 +1633,11 @@ typedef struct {
 // Performance contract: after the first call per stream, the hot path is a
 // length check, nibble-lookup-table hex encoding into a static line buffer, and
 // one uart_write call. No printf/snprintf, no division, no allocation. Order of
-// a few hundred cycles for a typical 4-channel line.
+// a few hundred cycles for a typical 4-channel line. While the port is refusing a due
+// "!pd", each call also formats and offers that line again.
 // Channel and lane names share one namespace per stream. The first rejection of a
-// sid emits "!e plot <sid> badarg def|body|len|full" once (section 2.5).
+// sid emits "!e plot <sid> badarg def|body|len|full" once (section 2.5), tried again at
+// the next rejection if the port refused it (one dropped line, however many tries).
 int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
                  const void *data, size_t len);
 
@@ -1709,7 +1713,8 @@ One command line carries at most 128 payload bytes (`MON_MAX_DATA`) for any `i2c
   A valid seq with no command token is `ERR 1 badcmd`.
 - A bare CR is discarded anywhere in the line, so a CRLF sender needs no configuration.
 - `monitor_poll` issues at most one `uart_read` per call, into a 64-byte staging buffer, and clamps a returned length larger than that buffer.
-  A shim that returns "bytes available" rather than "bytes copied", or an int-returning driver whose -1 becomes SIZE_MAX, must not be able to walk the parser into adjacent SRAM.
+  A shim that returns "bytes available" rather than "bytes copied" must not be able to walk the parser into adjacent SRAM.
+  A length above `SIZE_MAX / 2` is an int-returning driver's negative error and counts as nothing read: the buffer still holds the previous read, and parsing it would run those commands again.
 - Dispatch: two-level lookup, first token then optional second token, over one static table of `{ "can", "tx", handler }`-style rows; registered app commands match on first token only.
 - Responses are formatted into the outgoing line buffer and pushed via `uart_write` in one call.
 
