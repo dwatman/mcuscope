@@ -64,7 +64,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 .action-done { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r); background: var(--accent-soft); color: var(--text); font-family: var(--font-mono); font-size: 11.5px; }
 .action-done #sessionDoneText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .action-done .iconbtn { flex: none; }
-.action-err #actionErrText { flex: 1 1 auto; min-width: 0; max-height: 6em; overflow-y: auto; overflow-wrap: anywhere; }   /* the reason is shown nowhere else */
+.action-err #actionErrText { flex: 1 1 auto; min-width: 0; max-height: 6lh; overflow-y: auto; overflow-wrap: anywhere; }   /* the reason is shown nowhere else */
 .action-err .x, .action-done .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
 .action-err .x:hover, .action-done .x:hover { color: var(--text); }
 /* stream (WebSocket) health: shown while the capture stream is down/reconnecting, so the "live"
@@ -386,6 +386,8 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
 .plot-head .pport { font-family: var(--font-mono); font-size: 10px; white-space: nowrap; }
 .plot-head .plot-id > .pnames { flex: 1 1 0; min-width: 4ch; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plot-head .count { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+.plot-head .plot-id > .count { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.plot-head .plot-id > button:focus-visible { outline-offset: -2px; }   /* .plot-id clips what is outside it */
 .plot-head .iconbtn { padding: 2px 7px; }
 .plot-head .pausebtn { min-width: 58px; }   /* "resume" is wider than "pause" */
 .plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }

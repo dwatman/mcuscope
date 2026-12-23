@@ -798,8 +798,10 @@ function spendRegex(pane, ms) {
 // The budget is read between matches, and one match can run for minutes: the page hangs in it, and
 // with the pattern stored so did every later load. So the armed patterns are noted in storage while
 // rows are matched, and a load that finds the note left behind by a hung page (older than
-// HUNG_MS: another tab may be matching right now) treats those patterns as dropped.
-const REGEX_WATCH_KEY = "mcuscope.regexWatch";
+// HUNG_MS: another tab may be matching right now) treats those patterns as dropped. Each page has a
+// note of its own, or another tab's would replace a hung one's and then remove it.
+const REGEX_WATCH_PREFIX = "mcuscope.regexWatch.";
+const REGEX_WATCH_KEY = REGEX_WATCH_PREFIX + Math.random().toString(36).slice(2);
 const HUNG_MS = 2000;
 let watching = false;
 
@@ -815,12 +817,19 @@ function watchRegex(fn) {
 }
 
 function hungPatterns() {
-  try {
-    const w = JSON.parse(localStorage.getItem(REGEX_WATCH_KEY));
-    if (!w || !Array.isArray(w.srcs) || Date.now() - w.at < HUNG_MS) return [];
-    localStorage.removeItem(REGEX_WATCH_KEY);
-    return w.srcs;
-  } catch { return []; }
+  const srcs = [];
+  let keys = [];
+  try { keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)); } catch { /* private mode */ }
+  for (const key of keys) {
+    if (!key.startsWith(REGEX_WATCH_PREFIX)) continue;
+    try {
+      const w = JSON.parse(localStorage.getItem(key));
+      if (w && Date.now() - w.at < HUNG_MS) continue;
+      localStorage.removeItem(key);
+      if (w && Array.isArray(w.srcs)) srcs.push(...w.srcs);
+    } catch { localStorage.removeItem(key); }
+  }
+  return srcs;
 }
 
 // ---- scroll-to-top history paging (pane.js historyIdTo / planHistoryPage) ------------

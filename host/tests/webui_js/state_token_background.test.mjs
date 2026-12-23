@@ -92,6 +92,8 @@ test("a refused token is not repeated by the background requests, and is tried a
     await poll();
     assert.equal(sent.at(-1), "Bearer old");
     assert.equal(S.backgroundToken(), "old");
+    performance.now = now;   // within the minute of the refusal, which the acceptance has ended
+    assert.equal(S.backgroundToken(), "old", "an accepted token is still held back");
     accept = "sekrit";
     await poll();
     S.setToken("sekrit");

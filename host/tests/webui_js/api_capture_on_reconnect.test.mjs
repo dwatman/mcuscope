@@ -72,3 +72,25 @@ test("the same capture is backfilled from the watermark, as ever", async () => {
   assert.deepEqual(buffer.map((r) => r.id), rows(1, 40, "new").map((r) => r.id));
   assert.ok(asked.some((a) => a.startsWith("/lines?since_id=31&")), asked.join("\n"));
 });
+
+test("a row that comes while the new capture's first page is out waits for it", async () => {
+  capture = "four"; stored = rows(1, 30, "new");
+  let release;
+  const out = new Promise((r) => { release = r; });
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opt) => {
+    if (String(url).startsWith("/lines?order=desc")) await out;
+    return real(url, opt);
+  };
+  try {
+    const sock = open();
+    sock.onmessage({ data: JSON.stringify([{ capture: "three" }]) });
+    await settle();
+    sock.onmessage({ data: JSON.stringify([makeRow(31, { raw: "new 31" })]) });
+    await settle();
+    assert.equal(buffer.length, 0, "drained by the backfill the reset replaced: line 31 is the watermark, 1 to 30 are lost");
+    release();
+    await settle();
+    assert.deepEqual(buffer.map((r) => r.id), rows(1, 31, "new").map((r) => r.id));
+  } finally { globalThis.fetch = real; }
+});

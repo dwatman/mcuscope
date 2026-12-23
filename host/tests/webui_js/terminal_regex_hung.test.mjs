@@ -23,10 +23,13 @@ env.byId("paneTpl").content.appendChild(tplRoot);
 globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null },
                                   json: async () => ({ lines: [], truncated: false }) });
 
-const HANG = "^(\\w+\\s?)+$", WATCH = "mcuscope.regexWatch";
+const HANG = "^(\\w+\\s?)+$", WATCH = "mcuscope.regexWatch.";
+const notes = () => [...env.store].filter(([k]) => k.startsWith(WATCH)).map(([, v]) => JSON.parse(v));
 const cfg = (regex) => ({ port: "all", channels: ALL_CHANS, data: true, regex, can: null });
 env.localStorage.setItem("termState", JSON.stringify({ timeMode: "host", panes: [cfg(HANG), cfg("ok$")] }));
-env.localStorage.setItem(WATCH, JSON.stringify({ at: Date.now() - 60000, srcs: [HANG] }));
+env.localStorage.setItem(WATCH + "dead", JSON.stringify({ at: Date.now() - 60000, srcs: [HANG] }));
+// Another tab, matching at this moment: its note is not this load's to take.
+env.localStorage.setItem(WATCH + "busy", JSON.stringify({ at: Date.now() + 60000, srcs: ["ok$"] }));
 const { state, buffer } = await import(webuiUrl("state.js"));
 const T = await import(webuiUrl("terminal.js"));
 T.initTerminal();
@@ -37,19 +40,22 @@ test("a pattern the last page hung in comes back unarmed, its text kept and the 
   assert.equal(hung.matchInput.value, HANG);
   assert.match(hung.matchInput.title, /UNFILTERED/);
   assert.ok(fine.regex, "the other pane's pattern had no part in it");
-  assert.equal(env.localStorage.getItem(WATCH), null, "the note is spent");
+  assert.equal(env.localStorage.getItem(WATCH + "dead"), null, "the note is spent");
+  assert.ok(env.localStorage.getItem(WATCH + "busy"), "and the working tab's is left alone");
   const saved = JSON.parse(env.localStorage.getItem("termState")).panes;
   assert.deepEqual(saved.map((p) => p.slow), [true, false], "and the load after this one is safe too");
   assert.equal(paneCfgFromStorage(saved[0]).slow, true);
 });
 
-test("the note stands while rows are matched and only then, and names what is armed", () => {
+test("the note stands while rows are matched and only then, beside other tabs' notes", () => {
+  env.localStorage.removeItem(WATCH + "busy");
+  env.localStorage.setItem(WATCH + "other", JSON.stringify({ at: 1, srcs: ["theirs"] }));   // hung
   let during = null;
-  T.watchRegex(() => { during = JSON.parse(env.localStorage.getItem(WATCH)); });
-  assert.deepEqual(during.srcs, ["ok$"]);
-  assert.equal(env.localStorage.getItem(WATCH), null);
+  T.watchRegex(() => { during = notes(); });
+  assert.deepEqual(during.map((n) => n.srcs), [["theirs"], ["ok$"]]);
+  assert.deepEqual(notes().map((n) => n.srcs), [["theirs"]], "a working tab took a hung one's note with its own");
   assert.throws(() => T.watchRegex(() => { throw new Error("x"); }));
-  assert.equal(env.localStorage.getItem(WATCH), null, "a throw is not a hang");
+  assert.equal(notes().length, 1, "a throw is not a hang");
 });
 
 test("a pattern dropped on a live row re-selects the rows it had hidden", async () => {

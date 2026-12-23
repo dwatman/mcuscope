@@ -174,3 +174,12 @@ test("a failed backfill with nothing missing marks nothing", async () => {
   for (let i = 0; i < 8; i++) await tick(0);
   assert.equal(buffer.some((r) => r.chan === "gap"), false);
 });
+
+test("a divider that comes while a pane is paused is not one of its new lines", async () => {
+  await open({ rows: [makeRow(1)] });
+  pane.autoscroll = false;
+  pane.frozenId = 1;
+  send({ gap: 5 }, makeRow(7));
+  assert.equal(buffer.some((r) => r.chan === "gap"), true, "setup");
+  assert.equal(pane.pending, 1);
+});

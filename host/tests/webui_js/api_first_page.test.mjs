@@ -18,7 +18,8 @@ globalThis.fetch = async (url) => {
   let body = {};
   if (u.pathname === "/plot/channels") { await held; body = { channels: [] }; }
   else if (u.pathname === "/lines") {
-    body = { lines: u.searchParams.get("match") || u.searchParams.get("chan") ? [] : [...page].reverse() };
+    const since = +(u.searchParams.get("since_id") || 0);
+    body = { lines: u.searchParams.get("match") || u.searchParams.get("chan") ? [] : page.filter((r) => r.id > since).reverse() };
   }
   return { ok: true, status: 200, json: async () => body };
 };

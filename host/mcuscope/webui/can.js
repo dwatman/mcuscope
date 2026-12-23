@@ -208,7 +208,7 @@ export function canSeed(ids) {
 // The ms between an id's last frame and one at (tick, ts). Host stamps are the arrival of a read,
 // so frames delivered in batches (a USB adapter's 16 ms timer) read 0, 0, 16: the board's own ticks
 // give the gap, across a wrap too. Where the two disagree by more than delivery can explain, the
-// board was reset or its tick is not in ms, and the host's gap is the one to believe.
+// board was reset, and the host's gap is the one to believe. The wire protocol has ticks in ms.
 const CAN_TICK_SLACK_MS = 500;
 function frameGap(e, tick, ts) {
   const host = (ts - e.lastTs) * 1000;
