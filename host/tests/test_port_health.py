@@ -302,6 +302,8 @@ async def test_identify_can_be_switched_off_per_port() -> None:
             await task
 
     class _NoStore:
+        no_hold = staticmethod(contextlib.nullcontext)
+
         async def add_line(self, **kw):
             return {"id": 1}
 

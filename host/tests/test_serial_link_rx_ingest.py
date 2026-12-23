@@ -4,15 +4,20 @@ episode and the ad-hoc name cap (SPEC 2.2, 2.5)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import pathlib
+import sqlite3
 import time
 
 import pytest
 
 from mcuscope import protocol as p
+from mcuscope import serial_link
+from mcuscope import store as store_mod
 from mcuscope.serial_link import RX_SAFETY_CAP, SerialPort
 from mcuscope.store import Store
+from tests.support import until
 
 CASES = json.loads(
     (pathlib.Path(__file__).parent / "plot_grammar_cases.json").read_text(encoding="utf-8")
@@ -31,6 +36,8 @@ async def _ingest(port: SerialPort, data: bytes) -> None:
     batch = list(port._rx_lines)
     port._rx_lines.clear()
     await port._store_rx_batch(batch)
+    port._rx_out += len(batch)
+    port._record_losses()
     await asyncio.gather(*list(port._bg_tasks))
 
 
@@ -64,7 +71,9 @@ def test_the_ingest_section_covers_every_kind() -> None:
     assert {c["kind"] for c in CASES["ingest"]} == {"plot", "def", "can"}
 
 
-async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(tmp_path) -> None:
+async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(
+    tmp_path, monkeypatch
+) -> None:
     store, port = await _port(tmp_path)
     try:
         await _ingest(port, b"t=25\xb0C\nx\xff\n")
@@ -76,10 +85,14 @@ async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(tmp_pat
                           "in rx_replaced; a baud mismatch looks like this"]
         await _ingest(port, b"more\xb0\n")
         assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 1   # same episode
+        # A clean line does not end the episode: `25.3\xb0C` once a second was a row a second.
         await _ingest(port, b"clean\n")
         await _ingest(port, b"again\xb0\n")
+        assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 1
+        monkeypatch.setattr(serial_link, "PLOT_BAD_QUIET_S", 0.0)    # the quiet spell passed
+        await _ingest(port, b"later\xb0\n")
         assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 2   # a new episode
-        assert port.rx_replaced == 4
+        assert port.rx_replaced == 5
     finally:
         await store.stop()
 
@@ -433,3 +446,368 @@ async def test_stranded_lines_are_logged_not_only_recorded(tmp_path, caplog) -> 
         assert "port board: dropped 2 received lines not yet stored at detach" in caplog.text
     finally:
         await store.stop()
+
+
+# -- commit holds (store._commit_hold) ---------------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def _consuming(tmp_path):
+    """A port whose consumer runs, with no reader thread: the test is the reader."""
+    store, port = await _port(tmp_path)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        yield store, port
+    finally:
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+
+
+async def test_no_commit_is_held_while_lines_wait_behind_the_batch(tmp_path, monkeypatch) -> None:
+    # The writer sees its own queue only. Holding a batch for more rows while the port's
+    # next ones waited behind it capped two busy ports at one batch per hold, for good.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 10)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")      # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(25)))
+        await until(lambda: store.count_lines() == 21)
+        await asyncio.sleep(0.05)
+        assert store.count_lines() == 21, "the last 5 have nothing behind them: held"
+
+
+async def test_a_stop_does_not_wait_out_a_hold_or_drop_what_queued_behind_it(
+    tmp_path, monkeypatch
+) -> None:
+    # The burst in hand can be waiting for its commit when the port stops. Finishing only that
+    # one dropped the lines received meanwhile, on every detach of a board that prints.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")      # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"behind\n")
+        await port.stop()
+        assert _rows(store, "debug") == ["first", "held", "behind"]
+        assert port.rx_dropped == 0
+
+
+async def test_link_rows_are_stored_after_the_lines_received_before_them(
+    tmp_path, monkeypatch
+) -> None:
+    # Those lines can wait behind a held batch. A crash message then read as printed after
+    # the disconnect it caused.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"PANIC\n")
+        port._on_error("read error: gone")
+        port._on_disconnect()
+        down = port.ledger.downs[-1]
+        port._on_connect("/dev/x")
+        port._on_bytes(time.time(), b"boot\n")
+        await store.drain_writes()
+        await until(lambda: store.count_lines() == 7)
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == [
+            "port board connected: /dev/x", "held", "PANIC", "port board: read error: gone",
+            "port board disconnected", "port board connected: /dev/x", "boot"]
+        assert down.row_id == rows[4]["id"]
+
+
+async def test_two_drops_behind_held_lines_are_stored_in_order(tmp_path, monkeypatch) -> None:
+    # Each drop cut a line. Such a row, or the error before it, could overtake the others,
+    # and a stored window then read the port as down when it was up.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        for text in (b"one\npart", b"two\npart"):
+            port._on_bytes(time.time(), text)
+            port._on_error("read error: gone")
+            port._on_disconnect()
+            port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 10)
+        rows, _ = store.query_lines(limit=100, order="asc")
+        up, gone = "port board connected: /dev/x", "port board: read error: gone"
+        cut = "port board disconnected (dropped a 4-byte partial line)"
+        assert [r["raw"].split(" (after")[0] for r in rows] == [
+            up, "held", "one", gone, cut, up, "two", gone, cut, up]
+        assert [d.row_id for d in port.ledger.downs] == [rows[4]["id"], rows[8]["id"]]
+
+
+async def test_link_rows_keep_their_place_while_the_port_stops(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_disconnect()
+        port._on_connect("/dev/y")
+        port._on_bytes(time.time(), b"last\n")
+        await port.hold()
+        await port.hold()           # a second release adds no row
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == [
+            "port board connected: /dev/x", "held", "port board disconnected",
+            "port board connected: /dev/y", "last",
+            "port board disconnected on request; reconnect to resume"]
+
+
+async def test_a_cut_line_is_recorded_once_when_a_stop_gives_up_on_its_rows(
+    tmp_path, monkeypatch
+) -> None:
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        gate, real = asyncio.Event(), store._insert_when_unlocked
+
+        async def insert(batch) -> None:
+            await gate.wait()
+            await real(batch)
+
+        monkeypatch.setattr(store, "_insert_when_unlocked", insert)
+        port._on_bytes(time.time(), b"part")
+        port._on_disconnect()
+        await port.stop()           # gives up on the detach row after 2 s, not on the cut's
+        gate.set()
+        await until(lambda: not port.ledger.rows)
+        assert port.ledger.pending() == []
+        assert port.ledger.downs[-1].row_id == 2
+
+
+async def test_a_release_row_follows_the_lines_received_before_it(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"last\n")
+        await port.hold()
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == ["first", "held", "last", (
+            "port board disconnected on request; reconnect to resume")]
+
+
+async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
+    # What a hold collects from a port sits in the port's queue until the batch before it
+    # commits. A hold that found the store's queue empty used to switch the holds off.
+    async with _consuming(tmp_path) as (store, port):
+        commits: list[str] = []
+        store._conn.set_trace_callback(
+            lambda s: commits.append(s) if s.strip().upper() == "COMMIT" else None)
+        t0 = time.monotonic()
+        for i in range(300):
+            port._on_bytes(time.time(), b"line %d\n" % i)
+            await asyncio.sleep(0.002)
+        await until(lambda: store.count_lines() == 300)
+        elapsed = time.monotonic() - t0
+        store._conn.set_trace_callback(None)
+        assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S * 1.5 + 4, (commits, elapsed)
+
+
+async def test_a_pass_hands_over_a_bounded_number_of_plot_points(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RX_BATCH_POINTS", 20)
+    async with _consuming(tmp_path) as (store, port):
+        taken: list[int] = []
+        real = port._store_rx_batch
+
+        async def spy(batch) -> None:
+            await real(batch)
+            taken.append(len(batch))
+
+        port._store_rx_batch = spy
+        port._on_bytes(time.time(), b"".join(
+            b"!p %d a=1 b=2 c=3 d=4\n" % i for i in range(12)))
+        await until(lambda: store.count_lines() == 12 and port._rx_out == 12)
+        assert taken == [5, 5, 2], taken
+        assert port._rx_out == port._rx_in == 12
+        rows, _ = store.query_lines(chans=["event"], limit=100, order="asc")
+        assert [r["raw"].split()[1] for r in rows] == [str(i) for i in range(12)], "in order"
+
+
+
+# -- lines still with the store when stop() gave up ----------------------------------------
+
+
+class _FailingCommits:
+    """Connection proxy whose commits raise while `failing` is set."""
+
+    def __init__(self, conn) -> None:
+        self._conn, self.failing = conn, False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def commit(self) -> None:
+        if self.failing:
+            raise sqlite3.OperationalError("disk I/O error")
+        self._conn.commit()
+
+
+async def test_lines_refused_after_stop_gave_up_on_them_are_counted(tmp_path, monkeypatch) -> None:
+    """A store held past STOP_BURST_S (another process's write lock) keeps the batch the
+    consumer handed it. stop() cancels the consumer, and what the store then refuses was in
+    no counter of the port and no loss row: only `write_errors` moved."""
+    from mcuscope.serial_link import PortManager
+    from tests.support import UNOPENABLE
+
+    monkeypatch.setattr(serial_link, "STOP_BURST_S", 0.05)
+    store = Store(str(tmp_path / "late.db"))
+    await store.start()
+    conn = store._conn = _FailingCommits(store._conn)
+    gate, real = asyncio.Event(), store._insert_when_unlocked
+
+    async def held(batch) -> None:      # the write lock: the batch waits in the writer
+        await gate.wait()
+        await real(batch)
+
+    mgr = PortManager(store, asyncio.get_running_loop())
+    try:
+        port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await until(lambda: _rows(store, "sys"))    # that it did not open, or it is held below
+        await store.drain_writes()
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(5)))
+        await until(lambda: store._in_hand == 5)
+        await mgr.hold("t")                 # gives the burst STOP_BURST_S, then cancels
+        assert mgr.rx_dropped("t") == {"t": 0}
+        conn.failing = True
+        gate.set()
+        await until(lambda: store.write_errors >= 5)
+        conn.failing = False
+        store._insert_when_unlocked = real
+        await asyncio.sleep(0)              # the futures' callbacks
+        assert mgr.rx_dropped("t") == {"t": 5}
+        assert port.status()["rx_dropped"] == 5
+        assert sum(loss.n for loss in mgr.unrecorded_loss("t")["t"]) == 5
+        # The alias's next attachment carries the count and writes the row.
+        again = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        assert again.status()["rx_dropped"] == 5
+        await _ingest(again, b"next\n")
+        assert [r for r in _rows(store, "sys") if "dropped 5 more received lines" in r]
+        assert mgr.unrecorded_loss("t")["t"] == []
+        await mgr.detach("t")
+        assert mgr.rx_dropped("t") == {"t": 5}
+    finally:
+        await store.stop()
+
+
+async def test_a_mark_inside_a_burst_ends_at_the_line_before_it(tmp_path) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        assert port.mark_rx().cut == store.max_id()       # nothing on its way
+        port._on_bytes(time.time(), b"one\ntwo\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"three\n")
+        assert (mark.cut, mark.left) == (None, 2)
+        await port._consume_burst()
+        rows, _ = store.query_lines(chans=["debug"], limit=10, order="asc")
+        assert [r["raw"] for r in rows if r["id"] <= mark.cut] == ["one", "two"]
+        assert mark.left == 0 and mark.dropped == 0
+    finally:
+        await store.stop()
+
+
+async def test_a_mark_counts_the_loss_of_the_lines_before_it_only(tmp_path, monkeypatch) -> None:
+    store, port = await _port(tmp_path)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 2)
+    try:
+        port._on_bytes(time.time(), b"one\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"two\nthree\nfour\n")        # sheds "one" and "two"
+        port._on_bytes(time.time(), b"x" * (RX_SAFETY_CAP + 1) + b"\n")
+        assert (port.rx_dropped, mark.dropped) == (3, 1)
+        await port._consume_burst()
+        assert mark.cut is not None and mark.dropped == 1
+    finally:
+        await store.stop()
+
+
+async def _held_writer(tmp_path, monkeypatch):
+    """A store with room for two queued rows, whose writer waits at `gate` with its batch."""
+    monkeypatch.setattr(store_mod, "_WRITE_QUEUE_MAX", 2)
+    store = Store(str(tmp_path / "full.db"))
+    await store.start()
+    gate, real = asyncio.Event(), store._insert_when_unlocked
+
+    async def held(batch) -> None:
+        await gate.wait()
+        await real(batch)
+
+    return store, gate, held
+
+
+async def test_lines_queued_when_stop_cancels_a_full_queue_are_followed(
+    tmp_path, monkeypatch
+) -> None:
+    """stop() can cancel the consumer while it waits for room in the write queue. The lines
+    it had already queued are still the store's to refuse, and are counted if it does."""
+    from mcuscope.serial_link import PortManager
+    from tests.support import UNOPENABLE
+
+    monkeypatch.setattr(serial_link, "STOP_BURST_S", 0.05)
+    store, gate, held = await _held_writer(tmp_path, monkeypatch)
+    conn = store._conn = _FailingCommits(store._conn)
+    mgr = PortManager(store, asyncio.get_running_loop())
+    try:
+        port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await store.drain_writes()
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(6)))
+        await until(lambda: len(port._burst) == 4 and store._queue.full())
+        await mgr.hold("t")                 # cancelled waiting to queue the fifth
+        assert mgr.rx_dropped("t") == {"t": 2}, "the two it never queued"
+        conn.failing = True
+        gate.set()
+        await until(lambda: store.write_errors >= 4)
+        conn.failing = False
+        await asyncio.sleep(0)              # the futures' callbacks
+        assert mgr.rx_dropped("t") == {"t": 6}
+    finally:
+        gate.set()
+        await store.stop()
+
+
+async def test_no_line_is_put_back_behind_ones_the_queue_shed(tmp_path, monkeypatch) -> None:
+    """The point cap puts the rest of a pass back on the queue. Once the queue has shed
+    lines received after them, that would leave older lines queued behind a count that has
+    passed them: a mark then settled with lines received before it still to be stored."""
+    monkeypatch.setattr(serial_link, "RX_BATCH_POINTS", 28)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 10)
+    store, gate, held = await _held_writer(tmp_path, monkeypatch)
+    port = SerialPort(store, asyncio.get_running_loop(), "board", identify=False)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"!p %d a=1 b=2 c=3 d=4\n" % i for i in range(8)))
+        await until(lambda: len(port._burst) == 4 and store._queue.full())
+        mark = port.mark_rx()               # with the pass waiting for room in the store
+        port._on_bytes(time.time(), b"".join(b"later %d\n" % i for i in range(12)))
+        assert port.rx_dropped == 2, "precondition: the queue shed behind the pass in hand"
+        gate.set()
+        await until(lambda: port._rx_out == port._rx_in and not port._rx_lines)
+        await store.drain_writes()
+        rows, _ = store.query_lines(limit=100, order="asc")
+        early = [r["id"] for r in rows if r["raw"].startswith("!p")]
+        assert len(early) == 8 and mark.cut is not None
+        assert max(early) <= mark.cut < min(r["id"] for r in rows if r["raw"].startswith("later"))
+        assert mark.dropped == 0
+    finally:
+        gate.set()
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+

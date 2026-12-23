@@ -186,7 +186,7 @@ test("the session list labels the open run and preselects it", async () => {
   assert.deepEqual(labels, ["\u2068run-a\u2069 (120 lines)", "\u2068run-b\u2069 (5 lines) (open)"],
     "a session name is bidi-isolated from the count after it");
   await pressExport();
-  assert.equal(query().get("session"), "7", "the open session is the one preselected");
+  assert.equal(query().get("session"), "id:7", "the open session is the one preselected, by id");
   env.localStorage.removeItem(KEY);
 });
 
@@ -337,7 +337,7 @@ test("Export pressed before the session list lands still carries the remembered 
   exportChart(chart);                      // no await: /sessions is still in flight
   env.byId("expGo").emit("click");
   await tick();
-  assert.equal(query().get("session"), "4",
+  assert.equal(query().get("session"), "id:4",
     "an early Export must not export the open run instead of the remembered one");
   env.localStorage.removeItem(KEY);
 });

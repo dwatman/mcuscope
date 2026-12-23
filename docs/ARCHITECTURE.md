@@ -20,9 +20,15 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - A **single async writer task** drains a queue and is the only writer.
     It allocates `lines.id` itself so a whole batch goes in with one `executemany`, and callers await a future to get the inserted row back.
   - The writer stays on the event loop deliberately, which keeps retention chunks and `incremental_vacuum` out of an open writer transaction.
-    The cost is bounded by capping the rows one commit absorbs, and a commit past `_SLOW_COMMIT_S` warns.
+    The cost is bounded by capping the rows and the plot points one commit absorbs (a port hands over a pass under the same two caps), and a commit past `_SLOW_COMMIT_S` warns.
+  - Commits are coalesced (`_commit_hold`): the writer holds a batch until `_COMMIT_INTERVAL_S` after the last commit, at any rate, so a board's own lines cost at most about 10 commits a second.
+    The writer sees only its own queue, so three things reach it from outside: `add_line` and `drain_writes` end a hold (their caller waits), `no_hold()` suspends holds (a port with lines queued behind its batch, a command in flight), and a port sets `rx_waiting` when it receives lines.
+    Without the last, a hold that collected lines in the port's queue read as one that collected nothing, which is the sign of a caller awaiting each row and switches holds off for `_HOLD_BACKOFF_S`.
+    While a live `/wait` or `/assert` is open (`Store.watching`) the hold is `_LIVE_INTERVAL_S`: its caller waits for the row.
   - A failed write increments `write_errors`, which `/status` reports, because a silent write failure was invisible on every surface.
     A failed commit leaves its ids spent (a gap), never rewound: ids above SQL's `MAX(id)` may already be in clients' hands after a purge of the newest rows.
+    A restart seeds the sequence from the stored rows, so spent ids with no row above them are recorded in `meta` (`_mark_ids`) and read back at start.
+    The row-by-row fallback fails every row inserted before a failure that rolled the transaction back (`in_transaction` says so; nothing may run between the failure and that check).
     The row-by-row fallback resyncs `_next_id` from SQL, only ever upwards.
     `max_id()` answers from that sequence while the writer runs, so the resync must read `_max_id_sql`, never `max_id()`.
   - WebSocket subscribers are fed by fan-out with drop-oldest, one walk of the subscribers per committed batch.
@@ -33,23 +39,34 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `/plot/channels` is served from a per-(port, name) summary the writer maintains after each committed batch, not from a GROUP BY over `plot_points`.
     A delete subtracts its points from the summary; a start, a delete that takes a channel's newest sample while older ones remain, or a delete while a rebuild is in flight marks it dirty.
     The next read then rebuilds it from SQL off the loop (`_scan_plot_summary`), merging what the writer landed during the scan.
+    The names-per-port cap is not applied to those lines before the merge, or a name dropped then would lose the points counted so far.
     The plain GROUP BY form lives only in the tests, as their oracle (`test_store_plot_summary.query_plot_channels`).
   - Schema: `lines`, `can_frames` and `sessions` (SPEC 3.5) plus `plot_points` (SPEC 9.2).
     Later columns arrive through `_MIGRATIONS`, since `CREATE TABLE IF NOT EXISTS` cannot alter an existing table.
   - The writer announces rows committing more than `WINDOW_TS_SLACK_S` behind the newest stored `ts` with a `sys` row per episode (at its start, and at its end with a count): past the slack, time windows can miss rows.
   - `stored_ports()` skips along `idx_lines_port_id` (one seek per port, the daemon's port `""` excluded); `/ports` `stored` and the text export's port-column rule read it on the loop, like `has_port_rows`.
+  - The daemon's automatic session is opened through `open_auto_session` or `remove_session`, which look for a running one under `_session_lock`: checked outside it, the open closes a named session being started.
   - Retention is age-based with a `min_sessions` floor, plus an opt-in size cap measured against live content rather than file size.
+    - Every delete runs on the loop in committed chunks, each sized by the time the last one took (`_chunk_rows`, about 30 ms, 500 to 5000 lines): a line with 16 plot points costs about 7 times a plain one.
     - The hourly age sweep starts its walk at the last full sweep's cutoff while the floor has not risen (`_last_age_sweep`): otherwise every protected expired row is read and rejected each hour, on the loop.
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.
   - Thread work runs on private pools, so nothing that must answer promptly queues behind analytics or on the *default* executor.
     Every `asyncio.to_thread` shares the default one; config writes and streamed exports still use it.
-    - `match_executor()` runs the history regexes (`/lines`, retrospective `/assert`), the `/can/frames` join, the row counts and every other `_offload` read: the heaviest reads the API serves.
+    - A call that looks up a name (the release check, the PlotJuggler destination) runs through `update_check.in_daemon_thread`: `getaddrinfo` cannot be cancelled, and the loop's close and the interpreter's exit join every executor thread, so on a dead resolver a Ctrl-C hung with the capture lock held.
+    - `match_executor()` runs the history regexes (`/lines?match=`, retrospective `/assert`), each of which can take its whole 30 s budget.
+      Its scans take turns at their rows (`_ScanTurn`, a 20 ms slice, longest waiting first): every row is a call into Python around a search that releases the GIL, so scans run side by side spent their time handing the GIL over (two took 13 times as long as one). Waiting for a turn is not charged to a scan's budget, and a waiting scan still sees a cut. The live scans (`_live_scan`) are not part of it.
+    - A timed wait that its task can be cancelled in goes through `store.wait_for`, not `asyncio.wait_for`: on Python 3.10 and 3.11 that one drops a cancel arriving in the loop pass the wait finishes, and the writer then ran on while `_fail_capture` waited for it to end. Not for a lock's `acquire`, whose result must not be dropped (`send_command` keeps `asyncio.wait_for` and releases in a `finally`).
+    - `read_executor()` runs every other offloaded read (`_offload`: the `/can/frames` join, the row counts, the plot reads; and `/lines` with a time bound) and the minute's tick checks, so none of them waits for a regex scan.
     - Live `/wait` and `/assert` matching has its own pool in `server.py` (`_live_scan`), so a live match is not reported late behind a history scan.
     - `serial_link.py` joins reader threads on `_join_pool` (detach and shutdown wait on it) and runs device writes (`/send`, `/cmd`, `/break`) on `_write_pool`.
     - Session export and bundle builds run on their own bounded pool in `server.py`: 2 workers, 2 queued, 503 beyond (or a wait, with `wait=1`).
       An abandoned build is stopped by a progress handler on the copy's connection (`_ExportJob.on_open`), not `interrupt()`, which is lost between two statements; `checkpoint()` stops the bundle's later members.
       A bundle claims its slot (`_admit`) before it takes `_sweep_lock`, so retention never queues behind a bundle that is itself queued.
-  - Each `match_executor` worker keeps one read connection per store (`_read_conn`, a `threading.local`), opened `check_same_thread=False` so `stop()` can close it from the loop; the regex budget is still re-armed per query.
+  - Each worker of those two pools keeps one read connection per store (`_ReadConn`, in a `threading.local`); the regex budget is still re-armed per query.
+    - A connection is never closed while its worker runs a statement on it: that is a use after free inside `sqlite3`, not an exception. The loop closes idle ones only; a busy one is marked `retired` and its worker closes it.
+    - A read is stopped by its connection's `cut` flag (looked at by a progress handler and by the REGEXP callback) together with `interrupt()`, which alone is lost between two statements. It then raises `ReadStopped`, a 503.
+    - `stop_subscribers()` and `_fail_capture` cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
+    - Cancelling the awaiting task cuts its read (`_on_worker`). `_for_client` in `server.py` cancels it when the client disconnects, for reads made for one request; not for the plot summary rebuild, which every `/plot/channels` client shares.
   - **User patterns compile with the third-party `regex` module, never stdlib `re`.**
     - `re` holds the GIL for a whole backtrack: a 7-character pattern froze the process and the pool was decoration.
     - `regex` releases the GIL and honours `timeout=`, which `_make_regexp` turns into a per-call ceiling plus a per-query budget.
@@ -79,10 +96,11 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     `/devices` shares it too, from a worker thread, because a setupapi scan is far too slow to run on the event loop.
   - `_EpisodeNotice`: a recurring condition reports once per episode rather than once per occurrence.
     - Lost lines go through `SerialPort._lose`: every one is counted, placed and on record until a committed row holds it. A loss with lines still queued ahead of it waits as a `_Hole`, since its place is known only once they are stored.
+    - A row for a change of the link goes through `_spawn_link_row`, which stores it after the lines received before it, however long a commit is held.
     - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
       `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
     - The same ledger records when the link was down (`LinkDown`). `disconnects.py` joins that with the sys rows (`Store.disconnects`) for `/assert`: the rows survive a restart, the record has what no committed row says yet. Their wording is an interface too (`LINK_*`).
-    - `stop()` lets the burst already handed to the store finish (`STOP_BURST_S`) before it counts and places what is stranded, so a refusal within that time is counted too.
+    - `stop()` lets the burst already handed to the store and the lines queued behind it finish, with no commit held (`STOP_BURST_S`), before it counts and places what is stranded, so a refusal within that time is counted too.
       A loss row it cannot wait for is followed in the alias's `_LossLedger`, which outlives the attachment.
   - A line that fails to store costs that line only: batching them into one comprehension once let a single malformed line discard the rest of the burst.
   - Counters carry across detach and reattach in `_carried`, keyed by alias, because the alias is the port slot.
@@ -91,6 +109,13 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Implements every SPEC 3.4 endpoint plus `/ws`; exceptions become an `{"error": msg}` envelope.
   - `_VersionHeader`, the outermost middleware, stamps `X-Mcuscope-Version` on every response and WebSocket accept; an unhandled error's 500 is sent outside all middleware, so `_unhandled_error` adds that header and the framing denial itself.
   - Every int, float and bool query or path parameter is a `Url*` type, whose grammar runs on the raw text before pydantic's lax parse; a new one takes one too, as `Annotated[UrlUInt, Query(...)]` (FastAPI drops the validator from `x: UrlUInt = Query(...)`), which a route-walk test enforces.
+  - `/wait`, `/assert` and `/cmd` run under `_while_client`, since uvicorn cancels no handler when its client goes; `_judge` closes the watch of the first two however they end.
+    A half-closed connection cannot be told from a closed one: uvicorn closes it at the EOF.
+  - A live window that ends by the clock is fixed at that moment by a loop timer (`CaptureWatch._fix_end`), since the handler can be in a scan then: `SerialPort.mark_rx` marks how many lines each port has received, and the mark's `cut` is the last stored id among them once they have landed.
+    Row ids tell the two sides apart, not timestamps, which a clock step moves; the counters the verdict reads (losses, disconnects) are taken at the same moment.
+    The window's start is fixed the same way when it opens (`CaptureWatch.open`, and again at a queued command's turn), unless it continues a `since_id` search: a row whose port has not settled its start mark yet is kept back (`_early`) and counted in `dropped` if the answer cannot wait for it.
+    Rows no mark covers (the host's, a port attached later) are bounded at both ends by `Store.barrier`, a marker in the write queue that resolves to the newest id once everything queued ahead of it is written. Counting queued rows instead is not exact: the writer adds notice rows to a batch, and a refused row takes no id.
+    The point cap puts no lines back on a port's queue in a pass during which the queue shed (`_shed_in_pass`): `_rx_out`, which places marks and loss rows, counts lines in the order they leave the queue.
   - `/ws` frames are arrays of rows, and an empty one is the idle keepalive (`WS_KEEPALIVE_S`) that makes a vanished client surface as a failing write rather than a queue held until the next row.
 - **`lockfile.py`** - the single-writer guard on a capture (SPEC 3.2): an OS lock (`fcntl.flock` / `msvcrt.locking`) on `<db_path>.lock`, taken by `mcuscoped` before anything opens the database.
   - A lock rather than a pid file, so a crashed daemon leaves nothing stranded.
@@ -115,7 +140,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `_note` (stderr) and `_say` (stdout) are how `mcuscoped` and `mcu-sim` print: a closed stream drops the message and never owns the exit code (class 35).
 - **`config.py`** - TOML config via `tomlkit` + platformdirs. A missing file is fine.
   - A relative `storage.db_path` resolves against the file's directory (`Config.base_dir`, set by `read_config`), so `resolve_db_path` is always absolute and a restart from elsewhere finds the same capture.
-  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save.
+  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save, and keeps the entries the loader skipped (`_load_ports` tells it which).
+  - tomlkit files the lines above a header under the table before it, so a save cuts that tail off (`_take_tail`) before it adds a key or moves a table, or the comment heading the next section is separated from it or lost.
   - The storage bounds are one set of constants the loader and `PUT /config/storage` share: a value the file holds can always be sent back.
 - **`dirs.py`** - the one resolver for the data, config and cache dirs: `MCUSCOPE_*_DIR` if set, else platformdirs. Stdlib-only at import and platformdirs lazy, so `_stdio`'s crash path can use it without risking an exception.
 - **`pjstream.py`** - the PlotJuggler UDP fan-out (SPEC 3.7): one JSON datagram per decoded plot line, sent from `SerialPort`'s ingest path.

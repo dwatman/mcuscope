@@ -78,7 +78,7 @@ def test_size_cap_trims_into_protected_sessions_rather_than_being_ignored(tmp_pa
             assert dropped > 0, "the cap was silently unenforceable inside a protected session"
             # Specifically the forced branch, not an ordinary trim that happened to suffice:
             # deleting protected data is loud on purpose, and this is the evidence of it.
-            assert any("protected session(s) alone exceed" in r.message for r in caplog.records)
+            assert any("protected sessions (min_sessions" in r.message for r in caplog.records)
             assert store.content_bytes() <= cap
             # The newest lines are still the ones kept, protected or not.
             rows, _ = store.query_lines(port="t", dir="rx", limit=1, order="desc")
@@ -125,7 +125,7 @@ def test_size_cap_spends_unprotected_lines_first_and_forces_only_the_remainder(
             # which lines pay for it, so it only asks that the trim moved towards the cap
             # (one pass leaves partly-filled pages behind, which is why it is not `<=`).
             assert store.content_bytes() < used
-            assert any("protected session(s) alone exceed" in r.message for r in caplog.records)
+            assert any("protected sessions (min_sessions" in r.message for r in caplog.records)
             # The shortfall only: over half the protected run survives a cap that asked for
             # roughly a quarter of the capture beyond what the ambient lines covered.
             surviving = store.count_lines(id_from=protected_from)
@@ -136,6 +136,47 @@ def test_size_cap_spends_unprotected_lines_first_and_forces_only_the_remainder(
     asyncio.run(run())
 
 
+async def test_size_cap_spends_protected_sessions_before_anything_newer(tmp_path, caplog) -> None:
+    # Strictly oldest first (SPEC 3.2): sparing the protected runs at the running session's
+    # cost wiped the run being captured now, its newest line included, and with that line the
+    # capture's identity.
+    store = Store(str(tmp_path / "live.db"))
+    await store.start(retention_days=7, min_sessions=5)
+    try:
+        for n in range(3):
+            await store.start_session(f"run{n}")
+            await _fill(store, 1000, "x" * 200, prefix=f"run{n} ")
+        live = await store.start_session("live")   # ends run2
+        await _fill(store, 300, "x" * 200, prefix="live ")
+        newest, capture = store.max_id(), store.capture_id
+        store.set_max_db_bytes(int(store.content_bytes() * 0.9))
+        with caplog.at_level(logging.WARNING, logger="mcuscope.store"):
+            dropped = await store._sweep_size_async()
+        assert dropped > 300, "the trim could have been paid by the live run alone"
+        assert store.min_id() == dropped + 1 and store.count_lines() == newest - dropped
+        assert not store.session_trimmed(live) and store.capture_id == capture
+        assert any(f"trimmed {dropped} of their oldest" in r.message for r in caplog.records)
+    finally:
+        await store.stop()
+
+
+async def test_size_cap_reaches_the_running_session_once_nothing_older_is_left(tmp_path) -> None:
+    store = Store(str(tmp_path / "deep.db"))
+    await store.start(retention_days=7, min_sessions=5)
+    try:
+        await store.start_session("kept")
+        await _fill(store, 200, "x" * 200, prefix="kept ")
+        live = await store.start_session("live")
+        await _fill(store, 2000, "x" * 200, prefix="live ")
+        newest = store.max_id()
+        store.set_max_db_bytes(store.content_bytes() // 2)
+        dropped = await store._sweep_size_async()
+        assert store.min_id() == dropped + 1 > live["start_id"] and store._max_id_sql(
+            store._conn) == newest
+    finally:
+        await store.stop()
+
+
 def test_a_purge_running_beside_the_size_sweep_is_not_paid_for_twice(tmp_path) -> None:
     # `delete_range` deleted in yielding chunks WITHOUT `_sweep_lock`, which is the same
     # hole the lock exists for on the sweeps: both compute how much to remove up front and
@@ -144,7 +185,7 @@ def test_a_purge_running_beside_the_size_sweep_is_not_paid_for_twice(tmp_path) -
     # was asking for. Every purge path is affected (POST /purge and
     # DELETE /sessions/{id}?data=true), and the 60 s tick makes the overlap routine.
     #
-    # The interleave is deterministic, not lucky: both loops chunk at _RETENTION_CHUNK and
+    # The interleave is deterministic, not lucky: both loops delete in chunks and
     # yield between chunks, so the work here is sized to take several chunks each. The purge
     # is first in the gather, so it is the one that holds the lock; the sweep then measures
     # a capture that has stopped moving.

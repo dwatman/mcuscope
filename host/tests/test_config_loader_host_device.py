@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from mcuscope.config import MAX_DEVICE_LEN, MAX_SERIAL_LEN, load_config
+from mcuscope.config import MAX_DEVICE_LEN, MAX_SERIAL_LEN, check_host, load_config
 from mcuscope.server import create_app
 
 
@@ -18,11 +19,18 @@ def _load(tmp_path: Path, text: str):
 
 
 def test_an_empty_host_keeps_loopback_and_says_so(tmp_path: Path) -> None:
-    for raw in ('""', '"   "', '"a b"', '"lo\\u0000"'):
+    for raw in ('""', '"   "', '"a b"', '"lo\\u0000"', '"a..b"',
+                f'"{"x" * 64}"'):   # the last two: getaddrinfo raises, not a gaierror
         config, warnings = _load(tmp_path, f"[server]\nhost = {raw}\n")
         assert config.server.host == "127.0.0.1", raw
         assert any("[server] host must be a host name or address" in w for w in warnings), (
             raw, warnings)
+
+
+@pytest.mark.parametrize("host", ["::1", "fe80::1%eth0", "bench.local.", "b\u00fccher.example",
+                                  "2001:0db8:0000:0000:0000:0000:0000:0001"])
+def test_every_kind_of_real_host_passes_the_check(host: str) -> None:
+    assert check_host(host) == host
 
 
 def test_a_wildcard_host_is_still_a_host(tmp_path: Path) -> None:

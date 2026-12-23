@@ -278,7 +278,9 @@ def test_a_loss_behind_a_backlog_is_placed_where_its_neighbours_are(c, lost) -> 
     assert _status(c, "s") == "incomplete"
 
 
-def test_a_live_window_opened_over_a_backlog_counts_the_loss_inside_it(c, monkeypatch) -> None:
+def test_a_live_window_opened_over_a_backlog_holds_none_of_it(c, monkeypatch) -> None:
+    """Lines received before the call are not in the window, nor is a loss among them,
+    though they are stored after it opened."""
     port = c.app.state.ports.get("b")
     gate = asyncio.Event()
     real = port._store_rx_batch
@@ -294,13 +296,15 @@ def test_a_live_window_opened_over_a_backlog_counts_the_loss_inside_it(c, monkey
         await asyncio.sleep(0.02)
 
     async def release() -> None:
+        port._on_bytes(time.time(), b"inside\n")
         gate.set()
 
     on_loop(c, feed())
     fed = on_subscribe(monkeypatch, release)
-    body = _assert(c, timeout_ms=300, port="b", forbid=["PANIC"])
+    body = _assert(c, timeout_ms=300, port="b", forbid=["before|after"])
     fed.result(5)
-    assert body["checked_lines"] >= 2 and body["status"] == "incomplete", body
+    assert (body["status"], body["checked_lines"], body["gaps"], body["dropped"]) == (
+        "pass", 1, [], 0), body
 
 
 def test_a_loss_row_the_store_refused_is_written_later(c, monkeypatch) -> None:
@@ -523,10 +527,7 @@ def test_a_loss_row_stored_after_its_port_stopped_is_the_only_one(c, monkeypatch
     assert _status(c, "clean") == "pass"
 
 
-@pytest.mark.parametrize("stall", [0.3, 1.5])
-def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
-    c, monkeypatch, stall
-) -> None:
+def test_a_detach_stores_what_queued_behind_the_batch_in_hand(c, monkeypatch) -> None:
     port = c.app.state.ports.get("b")
 
     async def feed() -> None:
@@ -537,7 +538,25 @@ def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
         await c.app.state.ports.detach("b")
 
     with monkeypatch.context() as mp:
-        _hold_commits(c, mp, stall)
+        _hold_commits(c, mp, 0.05)      # well inside STOP_BURST_S
+        on_loop(c, feed())
+    kept = c.get("/lines", params={"port": "b", "match": "^(in hand|PANIC)$", "order": "asc"})
+    assert [r["raw"] for r in kept.json()["lines"]] == ["in hand", "PANIC"]
+    assert c.app.state.ports.rx_dropped("b") == {"b": 0}
+
+
+def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"in hand\n")
+        while port._rx_lines:
+            await asyncio.sleep(0)
+        port._on_bytes(time.time(), b"PANIC\n")
+        await c.app.state.ports.detach("b")
+
+    with monkeypatch.context() as mp:
+        _hold_commits(c, mp, 1.5)      # past STOP_BURST_S
         on_loop(c, feed())
         time.sleep(0.2)
     (kept,) = c.get("/lines", params={"port": "b", "match": "^in hand$"}).json()["lines"]
@@ -578,10 +597,9 @@ def test_a_cut_line_is_announced_before_the_reconnect(c, monkeypatch) -> None:
 
     on_loop(c, feed())
     lines = c.get("/lines", params={"chan": "sys", "port": "b"}).json()["lines"]
-    rows = [r["raw"] for r in sorted(lines, key=lambda r: r["id"])][-3:]
+    rows = [r["raw"] for r in sorted(lines, key=lambda r: r["id"])][-2:]
     assert rows[0].startswith("port b disconnected (dropped a 4-byte partial line)"), rows
     assert rows[1] == "port b connected: /dev/x", rows
-    assert rows[2].startswith("port b: dropped the partial line cut off above (after "), rows
 
 
 def test_a_stalled_overflow_gets_one_closing_row(c, monkeypatch) -> None:

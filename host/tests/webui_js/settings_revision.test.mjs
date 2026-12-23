@@ -66,7 +66,7 @@ globalThis.fetch = async (url, opt = {}) => {
                 ...(d.warnings === undefined ? {} : { config_warnings: d.warnings }) });
   }
   // The `.db` preflight (SPEC 3.4 `check=1`): the refusal the navigation would get, built nothing.
-  if (/^\/sessions\/\d+\/export\?check=1&wait=1$/.test(u)) {
+  if (/^\/sessions\/id:\d+\/export\?check=1&wait=1$/.test(u)) {
     names.push(u);
     const answer = d.sessionExists ? ok({ ok: true }) : fail(400, { error: "no such session: 2" });
     return d.holdName ? new Promise((r) => d.holdName.push(() => r(answer))) : answer;
@@ -258,7 +258,7 @@ test("E-9: a double click on a session row's export checks and downloads once", 
   assert.equal(names.length, 1);
   d.holdName.forEach((r) => r());
   await settle();
-  assert.deepEqual(navigations, ["/sessions/2/export?wait=1"]);
+  assert.deepEqual(navigations, ["/sessions/id:2/export?wait=1"]);
   assert.equal(btn.getAttribute("aria-disabled"), "true", "held after the navigation while the daemon builds the copy");
 });
 

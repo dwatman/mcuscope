@@ -9,6 +9,7 @@ while the device is absent, full backoff while it is present but unopenable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import os
 import threading
@@ -650,6 +651,41 @@ async def test_reader_posts_a_burst_the_drain_died_inside(tmp_path) -> None:
     assert port.lines_rx == 1
 
 
+def _flapping_waits(scripts: list[list]) -> list[float]:
+    """The backoff the reader asks `_retry_wait` for after each connection of `scripts`."""
+    waits: list[float] = []
+    pending = list(scripts)
+
+    def opener(device: str, baud: int) -> SourceLink:
+        return SourceLink(Scripted(pending.pop(0)), device=device)
+
+    port = SerialPort(None, None, "board", device="sim://flap", open_link_fn=opener)
+    port._post = lambda fn, *args: None
+
+    def retry_wait(backoff: float) -> float | None:
+        waits.append(backoff)
+        return min(backoff * 2, serial_link.BACKOFF_MAX) if pending else None
+
+    port._retry_wait = retry_wait
+    port._reader()
+    return waits
+
+
+def test_a_link_that_opens_and_drops_at_once_backs_off() -> None:
+    """A successful open reset the backoff, however short-lived: a bridge that accepts and
+    closes was retried every BACKOFF_MIN for good, three sys rows a time."""
+    dropped = [serial.SerialException("closed by peer")]
+    waits = _flapping_waits([dropped, dropped, dropped, [b"hello\n", *dropped], dropped])
+    # Doubling while nothing arrives; a prompt retry after the connection that carried data.
+    assert waits == [BACKOFF_MIN, 2 * BACKOFF_MIN, 4 * BACKOFF_MIN, BACKOFF_MIN, 2 * BACKOFF_MIN]
+
+
+def test_a_connection_that_stayed_open_restarts_the_backoff(monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "BACKOFF_MAX", 0.0)   # any time open is long enough
+    dropped = [serial.SerialException("closed by peer")]
+    assert _flapping_waits([dropped, dropped, dropped]) == [BACKOFF_MIN] * 3
+
+
 async def test_reader_closes_and_cancels_the_link_it_loses(tmp_path) -> None:
     """The teardown order the write lock exists for: cancel_write, then close.
 
@@ -1187,9 +1223,9 @@ async def test_a_write_to_a_broken_handle_is_a_port_error(tmp_path) -> None:
 # -- the remaining episode notices -----------------------------------------------------
 
 
-async def test_the_can_decode_notice_rearms_on_a_frame_that_decodes(tmp_path) -> None:
-    """One sys row per episode, not per bad frame - and a frame that decodes ends the
-    episode, so the next bout of garbage is news again."""
+async def test_the_can_decode_notice_is_one_row_per_quiet_spell(tmp_path, monkeypatch) -> None:
+    """One sys row per episode, not per bad frame. A frame that decodes does not end it: one
+    bad id among good frames was a row each time. Every one is counted."""
     store = Store(str(tmp_path / "can.db"))
     await store.start()
     try:
@@ -1198,9 +1234,12 @@ async def test_the_can_decode_notice_rearms_on_a_frame_that_decodes(tmp_path) ->
             assert port._decode_can("!can not a frame".split()) is None
         assert port._decode_can("!can 100 - 100 DEADBEEF".split()) is not None
         assert port._decode_can("!can still not a frame".split()) is None
+        monkeypatch.setattr(serial_link, "PLOT_BAD_QUIET_S", 0.0)    # the quiet spell passed
+        assert port._decode_can("!can not a frame again".split()) is None
         await _settle(port)
         rows = [row for row in _sys_rows(store) if "decode failure" in row]
         assert len(rows) == 2, rows
+        assert port.status()["can_undecodable"] == 5
     finally:
         await store.stop()
 
@@ -1229,6 +1268,8 @@ async def test_the_overflow_notice_rearms_once_the_queue_drains(tmp_path, monkey
         await port.stop()
         rows = [row for row in _sys_rows(store) if "queue overflow" in row]
         assert len(rows) == 2, rows
+        # Each says how many it shed, so the rows add up to rx_dropped after a restart too.
+        assert all("rx queue overflow, dropping the oldest 4 lines (" in r for r in rows), rows
     finally:
         await store.stop()
 
@@ -1289,6 +1330,8 @@ class _NoStore:
         if self.fail:
             raise RuntimeError("the row never landed")
         return {"id": 1}
+
+    no_hold = staticmethod(contextlib.nullcontext)
 
 
 class _Unretrieved:

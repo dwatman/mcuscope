@@ -94,3 +94,30 @@ async def test_status_reports_a_dead_writer(stack) -> None:
             return
         await asyncio.sleep(0.05)
     pytest.fail("/status still reported a live writer after the writer task was killed")
+
+
+def test_status_answers_when_the_capture_cannot_be_read(tmp_path, monkeypatch) -> None:
+    import sqlite3
+
+    from fastapi.testclient import TestClient
+
+    from mcuscope.store import Store
+
+    app = mk_app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        well = c.get("/status").json()
+        assert well["db_read_error"] is None and well["session"] is not None
+
+        def broken(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with monkeypatch.context() as m:
+            m.setattr(Store, "content_bytes", broken)
+            m.setattr(Store, "active_session", broken)
+            r = c.get("/status")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["db_read_error"] == "disk I/O error"
+        assert (body["db_content_bytes"], body["session"]) == (0, None)
+        assert body["writer_alive"] is True and body["capture"] == well["capture"]
+        assert body.keys() == well.keys()

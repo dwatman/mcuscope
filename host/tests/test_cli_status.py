@@ -117,12 +117,13 @@ def test_status_says_lines_were_not_saved(monkeypatch, capsys) -> None:
 
 
 @pytest.mark.parametrize("command", ["status", "ports"])
-def test_undecodable_plot_lines_show_per_port(monkeypatch, capsys, command) -> None:
+def test_undecodable_lines_show_per_port(monkeypatch, capsys, command) -> None:
     port = {"alias": "b", "device": "d", "baud": 1, "connected": True, "lines_rx": 1,
-            "lines_tx": 0, "plot_undecodable": 4}
+            "lines_tx": 0, "plot_undecodable": 4, "can_undecodable": 6}
     recorder(monkeypatch, status={**STATUS, "ports": [port]}, ports={"ports": [port]})
     assert cli.main([command, *UNREACHABLE]) == 0
-    assert "plot_undecodable=4" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "plot_undecodable=4" in out and "can_undecodable=6" in out
 
 
 @pytest.mark.parametrize(("n", "text"), [

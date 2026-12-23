@@ -1160,6 +1160,26 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, pausing or zooming a chart wrapped its head and moved the plot 56 px, and the CAN head's tag moved it 29 px more. 0.5.0 did the same.
 - Sweep: every `hidden =`, `textContent =` and class toggle inside a `flex-wrap` row; measure the element below at every sidebar width, before and after.
 
+### 114. A handle closed while another thread is inside a call on it
+- Invariant: a SQLite connection, socket or port is closed only by the thread using it, or once that thread has returned; anyone else interrupts it and leaves the close to the user.
+- Bit: 2026-12-23, `Store.stop()` closed the read connections of workers still stepping a query: a use after free in CPython's `sqlite3`, exit 139 in up to 6 of 8 stops on a large capture.
+- Sweep: `grep -n "\.close()" host/mcuscope/store.py host/mcuscope/server.py host/mcuscope/link.py`; for each object shared between threads, name what proves no call is in progress.
+
+### 115. A verdict over what is stored, asked about what was received
+- Invariant: the ends of a live window are moments of reception. A line received before the call is outside it and one received by its end is inside it, however late either is stored; what cannot be settled in time makes the verdict say so.
+- Bit: 2026-12-23, a live `/assert` passed over a forbidden line received up to 200 ms before its end (20 of 20 on a busy port). Fixing the end alone then showed the start: with commits held at every rate, `/wait` matched a line printed before its own `--send`.
+- Sweep: every `max_id()`, `max_queued_id()` and `barrier()` in `server.py`: which moment it stands for, and what is still in a port's queue, a write batch, or a stopped port's burst then.
+
+### 116. A delay added for throughput, paid by a caller who waits
+- Invariant: a hold, batch window or back-off ends for a row somebody awaits, and is not taken while its own backlog waits elsewhere or while a stop is waiting for it.
+- Bit: 2026-12-23, the 100 ms commit hold: a command answered in 1 ms took 170 ms and timed out at 100 ms; two busy ports with lines queued behind their batches lost lines for good at a third of a core. Extending the hold to low rates then lost a printing port's last lines at every detach, and slowed `/wait` tenfold; the second review found both.
+- Sweep: list every awaiting path (command, send, marker, session change, live window at both ends, drain, stop, detach) against every deliberate delay in `store.py` and `serial_link.py`, and measure each before and after a change to one.
+
+### 117. A handler that outlives its client
+- Invariant: a request that acts on the board, holds a slot or occupies a worker ends when its client disconnects; uvicorn does not cancel it.
+- Bit: 2026-12-23, Ctrl-C on `mcu wait --repeat-ms` left the daemon writing to the board for up to 5 minutes, and a queued command went out after its client had been told it failed.
+- Sweep: every `async def` endpoint that awaits longer than a read: through `_while_client`, `_for_client` or `_client_left`, or ruled short or shared.
+
 ## Fix batches
 
 When fixes are delegated to parallel agents, partition batches by file so no two agents touch one file; each batch's new tests go in its own file; shared documents (SPEC) are assigned by section, with re-read-and-retry on a failed edit anchor; the fix-diff leg runs after every batch has landed, over the round's whole diff.

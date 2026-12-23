@@ -35,7 +35,7 @@ LOSSES = [
     "discarding to its end",
     "port board: dropped 3 received lines not yet stored at detach",
     "port board: dropped 2 more received lines between 10:00:00 and 10:00:01",
-    "port board: rx queue overflow, dropping oldest lines",
+    "port board: rx queue overflow, dropping the oldest 3 lines",
     "port board: 3 rx lines could not be stored between 10:00:00 and 10:00:01: disk is full",
     "port board disconnected (dropped a 10-byte partial line)",
 ]

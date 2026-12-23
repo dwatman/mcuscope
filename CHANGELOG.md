@@ -90,6 +90,35 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - A line break in a session name or note, or in a device's description, could add a false row to `mcu session list`, `status`, `ports`, `devices` and `attach`. It is shown as an escape now, and so are the characters that reverse text direction on a terminal.
 - A daemon answer with text where a number belongs is an `unexpected response from daemon` in `mcu session list`, `status`, `ports`, `can dump`, `can ids` and `plot channels`, not a crash log.
 - **Upgrade:** `--raw` without `--send` is refused on `mcu wait` and `assert`, as `--eol` is; an unknown `-p` is refused by `mcu release` and `reconnect` too.
+- **Upgrade:** received lines are committed at most 10 times a second at any rate, not only above 200 lines/s, which cuts disk writes for a slow board (at 50 lines/s, to about a quarter). A line reaches `mcu tail -f` and the web UI up to about 200 ms after it arrives; commands, markers, `mcu wait` and a live `mcu assert` do not wait for that.
+- **Upgrade:** a command sent while another is in flight on the same port waits at most 4 s and is then refused with `port X is busy with another command; nothing was sent`. It waited without limit, and could go out after its client had given up.
+- **Upgrade:** `storage.max_db_bytes` trims strictly from the oldest line, protected sessions (`min_sessions`) included. It deleted the running session's newest lines while older protected runs stayed.
+- **Upgrade:** a session can no longer be named with a number (`mcu session start 2041`) or `id:<number>`: it reads as a session id, so `--session 2` could judge or purge another run. `--session id:N` always means the id, and a number that is one session's id and another's name is refused with both named.
+- **Upgrade:** a live `mcu assert` and `mcu wait` judge what the board had sent by the end of the window, waiting up to 500 ms for it to be stored; on a busy port the last 100 to 200 ms were not judged. Lines not stored in that time make an assert `incomplete` and are counted in a wait's `dropped`.
+- Two busy ports could go on losing lines for good after one short stall, with the daemon at a third of a core.
+- `mcu cmd` on a board logging more than about 200 lines/s took 150 to 200 ms, reported that as the board's latency, and timed out at `--timeout` 100 or less although the board had answered. `latency_ms` now ends when the response arrives.
+- `mcu wait --send` and `mcu assert --send` queued behind another client's command spent their window waiting, so an assert could pass over a fault. The window now starts when the command is sent.
+- `mcu wait --since-id` could leave a subscription behind; after 256 of them every wait, live assert and web UI connection was refused until a restart.
+- A client that leaves ends its call: Ctrl-C on `mcu wait --repeat-ms` stops the writes to the board, a command still waiting behind another is not sent, and an abandoned search of stored lines stops. Four of those held up every other history read for up to 30 s.
+- `mcu assert` over stored lines judges every pattern and the count over the same lines; lines arriving during the call could give a wrong verdict.
+- Two `--match` searches of stored lines at the same time took over ten times as long as one, and three ran out their 30 s budget.
+- Stopping the daemon while a history read was running could crash it, or take up to 30 s.
+- A command answered just before its link dropped (a `reset` on a native-USB board) is reported `ok`, not `port X disconnected`, and a response received before a command was sent is not taken as its answer.
+- A link that opens and drops at once (a TCP bridge whose serial side is down) backs off to one attempt per 5 s, instead of filling the capture with connect and disconnect rows.
+- A board printing an occasional non-ASCII line or a bad `!can` frame gets one `sys` row per 10 s quiet spell, not one per line. `mcu status` counts the bad frames in the new `can_undecodable`.
+- Every lost line is counted: those the capture refused after a port was detached are in `rx_dropped`, the first row of a queue overflow gives its number, and a database that fills up mid-batch no longer reports rows as saved that were not.
+- Line ids spent by a failed commit are not given to new lines after a restart.
+- After a daemon restart, or on a detached port, a plot channel name declared by two streams took the oldest definition's unit, scale and kind.
+- Wide `!ps` samples (about 90 points a line) no longer stall the daemon for seconds, nor does trimming or purging a capture that holds many of them, and an old plot name that comes back no longer makes every `/plot/channels` poll scan the capture.
+- `last_ms` and `since_ts` reads held up the daemon after the clock was set back.
+- An event line with a NUL byte after `!p` or `!can` was hidden by `--no-data`.
+- Starting a named session while the running one is deleted, or while `auto_session` is switched on, could end the new session at once.
+- `/status` answers when the capture cannot be read, with the reason in `db_read_error`, and `mcu status` shows it; it was a 500. So were a session reference above 2^63-1 and a lone UTF-16 surrogate in a request body.
+- Saving settings keeps a symlinked `config.toml` a symlink, the `[[ports]]` entries the daemon skipped for a mistake, and the comments above each section. `PUT /config/ports` no longer undoes an `eol` or `identify` saved just before it, and a file without a final newline is no longer damaged.
+- A PlotJuggler destination whose name does not resolve no longer holds up the daemon's start, and Ctrl-C no longer waits for a stalled name lookup.
+- A `server.host` that cannot be a host name is refused when saved or given as `--host`, instead of crashing the next start, and `mcuscoped --config ""` is refused instead of running on the default config.
+- A start that fails on its address, on a locked, read-only or damaged capture, on a full disk or on an unreadable config directory says why in one line. "Already in use" is said only when it is.
+- The daemon no longer serves the generated `/docs` and `/redoc` pages, which loaded a script from the internet; `/openapi.json` stays.
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
 - Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.

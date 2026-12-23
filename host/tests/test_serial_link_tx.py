@@ -13,10 +13,12 @@ import httpx
 import pytest
 import serial
 
+from mcuscope import serial_link
 from mcuscope import sim as mcu_sim
+from mcuscope import store as store_mod
 from mcuscope.serial_link import PortError, SerialPort, _Pending
 from mcuscope.store import Store, StoreError
-from tests.support import UNOPENABLE, CommitBoom, Stack, add_sys
+from tests.support import UNOPENABLE, CommitBoom, Stack, add_sys, until
 
 
 class _RowStore:
@@ -31,6 +33,8 @@ class _RowStore:
             raise RuntimeError("the row never landed")
         self.rows.append(kw)
         return {"id": len(self.rows), **kw}
+
+    no_hold = staticmethod(contextlib.nullcontext)
 
 
 class _Wire:
@@ -110,6 +114,150 @@ async def test_a_queued_command_is_stamped_when_its_write_begins() -> None:
     # Measured from the write, so the wait behind the lock is not reported as latency.
     assert result["status"] == "timeout"
     assert result["latency_ms"] <= (done - released[0]) * 1000.0
+
+
+class _Answering(_Wire):
+    """Answers each command OK; the answer is stamped at the write, less `early`, and posted
+    `late` s on."""
+
+    def __init__(self, port: SerialPort, late: float = 0.0, early: float = 0.0) -> None:
+        super().__init__()
+        self.port, self.late, self.early = port, late, early
+
+    def write(self, data: bytes) -> None:
+        super().write(data)
+        seq = data[1:].split()[0].decode()
+        self.port._loop.call_soon_threadsafe(
+            self.port._loop.call_later, self.late, self.port._on_bytes,
+            time.time() - self.early,
+            f"<{seq} OK pong\n".encode())
+
+
+@contextlib.asynccontextmanager
+async def _consuming(tmp_path, late: float = 0.0):
+    """A port on a real store with its consumer running and a board that answers."""
+    store = Store(str(tmp_path / "cmd.db"))
+    await store.start()
+    port = SerialPort(store, asyncio.get_running_loop(), "board", identify=False)
+    port._link = _Answering(port, late)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        yield store, port
+    finally:
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+
+
+async def test_a_command_on_a_streaming_port_waits_for_no_commit_hold(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"log 0\n")     # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"log 1\n")     # held, and the consumer waits for it
+        await asyncio.sleep(0.05)
+        assert store.count_lines() == 1
+        result = await asyncio.wait_for(port.send_command("ping", 5000), 10)
+        assert result["status"] == "ok", result
+        assert store.count_lines() == 4
+
+
+async def test_latency_is_measured_to_the_response_lines_arrival(tmp_path) -> None:
+    # The row commits (here: is posted) later than the line arrived; the board answered at once.
+    async with _consuming(tmp_path, late=0.4) as (_store, port):
+        result = await port.send_command("ping", 5000)
+        assert result["status"] == "ok", result
+        assert result["latency_ms"] < 200, result
+
+
+async def test_a_command_behind_another_is_refused_unsent_after_a_bounded_wait(
+    monkeypatch,
+) -> None:
+    # Unbounded, it went out after its client had given up and been told it failed.
+    monkeypatch.setattr(serial_link, "CMD_LOCK_WAIT_S", 0.05)
+    port, wire = _port(_RowStore())
+    await port._cmd_lock.acquire()      # another command is in flight
+    turns: list[int] = []
+    with pytest.raises(PortError, match="port board is busy with another command; "
+                                        "nothing was sent"):
+        await port.send_command("reboot", 20, locked=lambda: turns.append(1))
+    assert not wire.write_entered and not port._pending and not turns
+    assert port._cmd_lock.locked(), "the refused command released a lock it never held"
+    port._cmd_lock.release()
+    assert (await port.send_command("ping", 20))["status"] == "timeout"
+    assert not port._cmd_lock.locked()
+
+
+async def test_a_command_says_when_its_turn_came() -> None:
+    port, wire = _port(_RowStore())
+    await port._cmd_lock.acquire()
+    events: list[str] = []
+    wire.write = lambda data: events.append("write")
+    task = asyncio.create_task(
+        port.send_command("ping", 20, locked=lambda: events.append("turn")))
+    await asyncio.sleep(0.05)
+    assert events == [], "not before the command ahead of it is done"
+    port._cmd_lock.release()
+    await task
+    assert events == ["turn", "write"]
+
+
+async def test_a_command_answered_just_before_the_link_dropped_is_answered(tmp_path) -> None:
+    # A board that answers `reset` and re-enumerates: the OK is received and stored, and
+    # the disconnect behind it used to fail the command before the consumer reached it.
+    async with _consuming(tmp_path) as (store, port):
+        port.connected = True
+
+        def answer_then_drop() -> None:
+            port._on_bytes(time.time(), b"<1 OK bye\n")
+            port._on_disconnect()
+
+        port._link.write = lambda data: port._loop.call_soon_threadsafe(answer_then_drop)
+        result = await port.send_command("reset", 5000)
+        assert result["status"] == "ok" and result["data"] == "bye", result
+        assert not port._pending and not port._dropped
+
+
+async def test_a_drop_fails_only_the_commands_it_left_unanswered(tmp_path) -> None:
+    async with _consuming(tmp_path) as (store, port):
+        loop = asyncio.get_running_loop()
+        port.connected = True
+        old, new = _Pending(1, loop.create_future(), 0.0), _Pending(2, loop.create_future(), 0.0)
+        port._pending[1] = old
+        port._on_bytes(time.time(), b"a line, not an answer\n")
+        port._on_disconnect()
+        assert not old.future.done(), "the line ahead of the drop is not settled yet"
+        port._pending[2] = new      # the port reconnected, and another command went out
+        with pytest.raises(PortError, match="port board disconnected"):
+            await asyncio.wait_for(old.future, 5)
+        assert port._pending == {2: new} and not new.future.done()
+        new.future.cancel()
+
+
+async def test_a_response_received_before_its_command_was_sent_is_not_its_answer(
+    tmp_path,
+) -> None:
+    # Firmware answering with the wrong seq: `<1` is in the port's queue when `>1` goes out.
+    async with _consuming(tmp_path) as (store, port):
+        port._link = _Wire()        # this board says nothing more
+        port._on_bytes(time.time(), b"<1 OK answer to something else\n")
+        result = await port.send_command("ping", 300)
+        assert result["status"] == "timeout", result
+        rows, _ = store.query_lines(chans=["resp"], limit=10)
+        assert [r["raw"] for r in rows] == ["<1 OK answer to something else"], "still stored"
+        assert not port._pending
+
+
+async def test_an_answer_stamped_before_its_command_is_still_its_answer(tmp_path) -> None:
+    # A line carries the stamp of its burst's first byte. On a busy port the burst that holds
+    # the answer began before the command went out, so "received before" is told by count.
+    async with _consuming(tmp_path) as (_store, port):
+        port._link = _Answering(port, early=1.0)
+        result = await port.send_command("ping", 2000)
+        assert result["status"] == "ok" and result["latency_ms"] == 0.0, result
 
 
 async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
@@ -358,6 +506,7 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
     only for PortError. Seen as a Windows 3.11/3.12 CI failure of the sibling test above,
     where to_thread dispatch is slow enough for the cancel to land inside the write.
     Deterministic here: the write blocks until released, so the cancel always lands in it.
+    identify is off, as above: its ping, blocked here too, kept this command from being sent.
     """
     from mcuscope.serial_link import SerialPort
 
@@ -374,7 +523,7 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
         await store.start()
         port = SerialPort(
             store, asyncio.get_running_loop(), "board",
-            device=f"socket://127.0.0.1:{tcp_port}",
+            device=f"socket://127.0.0.1:{tcp_port}", identify=False,
         )
         port.start()
         release = threading.Event()
@@ -391,9 +540,9 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
             port._write_bytes = blocked_write
             task = asyncio.ensure_future(port.send_command("ping", 10_000))
             deadline = time.monotonic() + 5.0
-            while 2 not in port._pending and time.monotonic() < deadline:
+            while not port._pending and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
-            assert 2 in port._pending, "the command never registered a pending entry"
+            assert port._pending, "the command never registered a pending entry"
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

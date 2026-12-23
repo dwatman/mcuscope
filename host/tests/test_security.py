@@ -105,6 +105,18 @@ def test_host_allowed_logic() -> None:
     assert not _host_allowed(b"evil.example:8558", "127.0.0.1")  # the rebinding case
     assert not _host_allowed(b"evil.example", "127.0.0.1")
     assert not _host_allowed(b"", "127.0.0.1")
+    assert _host_allowed(b"192.168.1.5:8558", "127.0.0.1")       # a port forward's address
+    for unspecified in (b"0.0.0.0:8558", b"[::]:8558"):
+        assert not _host_allowed(unspecified, "127.0.0.1")
+    assert _host_allowed(b"0.0.0.0:8558", "0.0.0.0")
+    assert _host_allowed(b"[::]:8558", "::")
+    assert not _host_allowed(b"localhost:8558@evil.example", "127.0.0.1")
+
+
+def test_no_page_loads_a_script_from_elsewhere(stack: Stack) -> None:
+    for path in ("/docs", "/redoc"):
+        assert httpx.get(f"{stack.base_url}{path}").status_code == 404
+    assert httpx.get(f"{stack.base_url}/openapi.json").status_code == 200
 
 
 def test_rebound_host_refused_even_with_matching_origin(stack: Stack) -> None:
