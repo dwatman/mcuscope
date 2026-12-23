@@ -711,6 +711,8 @@ def create_app(
 
     app = FastAPI(
         title="mcuscoped", version=__version__, lifespan=lifespan,
+        # The documentation pages load a script from a CDN into the daemon's own origin.
+        docs_url=None, redoc_url=None,
         dependencies=[Depends(_refuse_undeclared_query)],
     )
 
@@ -806,6 +808,8 @@ def _hostname_of(host: bytes) -> str | None:
         return None
     if not h:
         return None
+    if "@" in h:                             # user info has no place in a Host header
+        return None
     if h.startswith("["):                    # [::1]:8558 -> ::1
         end = h.find("]")
         return None if end < 0 else h[1:end]
@@ -825,17 +829,21 @@ def _host_allowed(host: bytes, bind_host: str) -> bool:
     address. An IP literal cannot be rebound, so literals are accepted, along with
     `localhost` and whatever name the daemon was configured to bind. Everything else -
     `evil.example` pointed at 127.0.0.1 - is refused before it reaches any route.
+
+    The unspecified address (0.0.0.0, ::) names no host: it is accepted only from a daemon
+    bound to it.
     """
     name = _hostname_of(host)
     if name is None:
         return False
     if name in _ALWAYS_ALLOWED_HOSTS:
         return True
+    bound = bind_host.strip().lower()
     try:
-        ipaddress.ip_address(name)
+        address = ipaddress.ip_address(name)
     except ValueError:
-        return name == bind_host.strip().lower()
-    return True
+        return name == bound
+    return not address.is_unspecified or name == bound.strip("[]")
 
 
 def _is_ui_path(path: str) -> bool:
