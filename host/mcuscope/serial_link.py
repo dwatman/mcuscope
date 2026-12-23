@@ -294,7 +294,7 @@ def _response_seq(line: str) -> int | None:
 class _RxPrep:
     """A received line whose write is queued: what `_settle_rx_line` needs to finish it."""
 
-    __slots__ = ("future", "cls", "seq", "resp", "names", "after")
+    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "ts")
 
     def __init__(
         self,
@@ -304,7 +304,9 @@ class _RxPrep:
         resp: p.Response | None,
         names: frozenset[str] = frozenset(),
         after: int | None = None,
+        ts: float = math.inf,
     ) -> None:
+        self.ts = ts         # when the line arrived
         self.future = future
         self.cls = cls
         self.seq = seq
@@ -1452,7 +1454,7 @@ class SerialPort:
         except asyncio.QueueFull:
             fut = await self._store.submit_line(**kw)    # backpressure: wait for room
         self.plot_names |= fresh   # only once queued, so a refused submit spends no slot
-        return _RxPrep(fut, cls, seq, resp, fresh, after)
+        return _RxPrep(fut, cls, seq, resp, fresh, after, ts)
 
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""
@@ -1462,20 +1464,36 @@ class SerialPort:
             self.plot_names -= prep.names   # no row behind them
             # Storing the response failed: resolve the pending command with an error
             # now, instead of leaving the caller to time out with a misleading status.
-            if prep.cls is p.LineClass.RESPONSE and prep.seq is not None:
-                pend = self._pending.pop(prep.seq, None)
-                if pend is not None and not pend.future.done():
-                    pend.future.set_exception(
-                        PortError(f"response received but storing it failed: {exc}")
-                    )
+            pend = self._answered(prep)
+            if pend is not None:
+                pend.future.set_exception(
+                    PortError(f"response received but storing it failed: {exc}")
+                )
             raise
         if self._unstorable is not None and not self._stop.is_set():
             self._close_unstorable()   # a line stored cleanly: the drop episode is over
-        if prep.cls is p.LineClass.RESPONSE and prep.seq is not None:
-            pend = self._pending.pop(prep.seq, None)
-            if pend is not None and not pend.future.done():
-                pend.future.set_result((prep.resp, row))
+        pend = self._answered(prep)
+        if pend is not None:
+            pend.future.set_result((prep.resp, row))
         return row
+
+    def _answered(self, prep: _RxPrep) -> _Pending | None:
+        """The waiting command a response line answers, taken off the pending table.
+
+        Not one written after the line arrived: seqs repeat, and firmware that numbers its
+        answers wrongly would otherwise answer the next command with the last one's data.
+        """
+        if prep.cls is not p.LineClass.RESPONSE or prep.seq is None:
+            return None
+        pend = self._pending.get(prep.seq)
+        if pend is None:
+            return None
+        if prep.ts < pend.sent_ts:
+            log.warning("port %s: a <%d response arrived before >%d was sent; not taken as "
+                        "its answer", self.alias, prep.seq, prep.seq)
+            return None
+        del self._pending[prep.seq]
+        return None if pend.future.done() else pend
 
     async def _store_rx_line(self, ts: float, line: str) -> dict[str, Any]:
         """Store one received line: the single-line form of the batch path above."""

@@ -235,6 +235,20 @@ async def test_a_drop_fails_only_the_commands_it_left_unanswered(tmp_path) -> No
         new.future.cancel()
 
 
+async def test_a_response_received_before_its_command_was_sent_is_not_its_answer(
+    tmp_path,
+) -> None:
+    # Firmware answering with the wrong seq: `<1` is in the port's queue when `>1` goes out.
+    async with _consuming(tmp_path) as (store, port):
+        port._link = _Wire()        # this board says nothing more
+        port._on_bytes(time.time() - 0.5, b"<1 OK answer to something else\n")
+        result = await port.send_command("ping", 300)
+        assert result["status"] == "timeout", result
+        rows, _ = store.query_lines(chans=["resp"], limit=10)
+        assert [r["raw"] for r in rows] == ["<1 OK answer to something else"], "still stored"
+        assert not port._pending
+
+
 async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
     store = _RowStore()
     port, wire = _port(store)
