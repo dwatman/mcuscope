@@ -609,3 +609,81 @@ async def test_a_mark_counts_the_loss_of_the_lines_before_it_only(tmp_path, monk
         assert mark.cut is not None and mark.dropped == 1
     finally:
         await store.stop()
+
+
+async def _held_writer(tmp_path, monkeypatch):
+    """A store with room for two queued rows, whose writer waits at `gate` with its batch."""
+    monkeypatch.setattr(store_mod, "_WRITE_QUEUE_MAX", 2)
+    store = Store(str(tmp_path / "full.db"))
+    await store.start()
+    gate, real = asyncio.Event(), store._insert_when_unlocked
+
+    async def held(batch) -> None:
+        await gate.wait()
+        await real(batch)
+
+    return store, gate, held
+
+
+async def test_lines_queued_when_stop_cancels_a_full_queue_are_followed(
+    tmp_path, monkeypatch
+) -> None:
+    """stop() can cancel the consumer while it waits for room in the write queue. The lines
+    it had already queued are still the store's to refuse, and are counted if it does."""
+    from mcuscope.serial_link import PortManager
+    from tests.support import UNOPENABLE
+
+    monkeypatch.setattr(serial_link, "STOP_BURST_S", 0.05)
+    store, gate, held = await _held_writer(tmp_path, monkeypatch)
+    conn = store._conn = _FailingCommits(store._conn)
+    mgr = PortManager(store, asyncio.get_running_loop())
+    try:
+        port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await store.drain_writes()
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(6)))
+        await until(lambda: len(port._burst) == 4 and store._queue.full())
+        await mgr.hold("t")                 # cancelled waiting to queue the fifth
+        assert mgr.rx_dropped("t") == {"t": 2}, "the two it never queued"
+        conn.failing = True
+        gate.set()
+        await until(lambda: store.write_errors >= 4)
+        conn.failing = False
+        await asyncio.sleep(0)              # the futures' callbacks
+        assert mgr.rx_dropped("t") == {"t": 6}
+    finally:
+        gate.set()
+        await store.stop()
+
+
+async def test_no_line_is_put_back_behind_ones_the_queue_shed(tmp_path, monkeypatch) -> None:
+    """The point cap puts the rest of a pass back on the queue. Once the queue has shed
+    lines received after them, that would leave older lines queued behind a count that has
+    passed them: a mark then settled with lines received before it still to be stored."""
+    monkeypatch.setattr(serial_link, "RX_BATCH_POINTS", 28)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 10)
+    store, gate, held = await _held_writer(tmp_path, monkeypatch)
+    port = SerialPort(store, asyncio.get_running_loop(), "board", identify=False)
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+    try:
+        store._insert_when_unlocked = held
+        port._on_bytes(time.time(), b"".join(b"!p %d a=1 b=2 c=3 d=4\n" % i for i in range(8)))
+        await until(lambda: len(port._burst) == 4 and store._queue.full())
+        mark = port.mark_rx()               # with the pass waiting for room in the store
+        port._on_bytes(time.time(), b"".join(b"later %d\n" % i for i in range(12)))
+        assert port.rx_dropped == 2, "precondition: the queue shed behind the pass in hand"
+        gate.set()
+        await until(lambda: port._rx_out == port._rx_in and not port._rx_lines)
+        await store.drain_writes()
+        rows, _ = store.query_lines(limit=100, order="asc")
+        early = [r["id"] for r in rows if r["raw"].startswith("!p")]
+        assert len(early) == 8 and mark.cut is not None
+        assert max(early) <= mark.cut < min(r["id"] for r in rows if r["raw"].startswith("later"))
+        assert mark.dropped == 0
+    finally:
+        gate.set()
+        port._consumer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await port._consumer_task
+        await store.stop()
+

@@ -586,6 +586,7 @@ class SerialPort:
         self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
         self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
         self._burst_lost = 0                                 # of them, in rx_dropped so far
+        self._shed_in_pass = False     # the rx queue overflowed since this pass took its batch
         self._queue_overflow = _EpisodeNotice()
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -1317,6 +1318,7 @@ class SerialPort:
             # the loss once per overflow episode (plus a running counter).
             self._shed(excess)
             self._rx_out += excess
+            self._shed_in_pass = True
             # With its count, like every loss row: the closing row has only what came after.
             self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping the oldest "
                                f"{excess} line{'s' if excess != 1 else ''}",
@@ -1335,7 +1337,7 @@ class SerialPort:
 
     def mark_rx(self) -> RxMark:
         """Mark this moment: lines received later get an id above the mark's `cut`."""
-        mark = RxMark(self, self._rx_in, self.rx_dropped - self._burst_lost)
+        mark = RxMark(self, self._rx_in, self.rx_dropped + self.ledger.late - self._burst_lost)
         if self._rx_out == self._rx_in:
             mark.cut = self._newest_line()
         else:
@@ -1376,6 +1378,7 @@ class SerialPort:
         self._batch_first = self._rx_in - len(queue) + 1
         first, before = self._rx_in - len(queue), self._newest_line()
         self._burst, self._burst_lost = [], 0
+        self._shed_in_pass = False
         batch = [queue.popleft() for _ in range(min(len(queue), RX_BATCH_MAX))]
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
@@ -1420,6 +1423,7 @@ class SerialPort:
                 # stop() cancels on store backpressure: what the store never took goes
                 # back to the queue, where stop() counts the lines it strands.
                 self._rx_lines.extendleft(reversed(batch[i:]))
+                self._abandon(prepared)
                 raise
             except Exception as exc:
                 self._burst.append(None)
@@ -1428,10 +1432,12 @@ class SerialPort:
             points += prepared[-1].points
             if first is not None:
                 prepared[-1].index = first + i
-            if points >= RX_BATCH_POINTS and i + 1 < len(batch):
+            if points >= RX_BATCH_POINTS and i + 1 < len(batch) and not self._shed_in_pass:
                 # Wide samples: the rest waits for the next pass, so one commit's stall on
                 # the loop is bounded by points as well as lines. `batch` is the caller's
-                # count of what this pass took.
+                # count of what this pass took. Not once the queue shed behind this pass:
+                # lines put back would be older than ones `_rx_out` already counts, and
+                # everything placed by it (a mark, a loss row) would come too early.
                 self._rx_lines.extendleft(reversed(batch[i + 1:]))
                 del batch[i + 1:]
                 break
