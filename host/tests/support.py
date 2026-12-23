@@ -284,7 +284,8 @@ class Stack:
             self.close()   # the caller never gets a Stack to close
             raise
 
-    def _wait_ready(self, timeout: float = 10.0) -> None:
+    def _wait_ready(self, timeout: float = 30.0) -> None:
+        # A hang guard: creating the capture file alone passed 10 s on a slow Windows runner.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if getattr(self._server, "started", False):
