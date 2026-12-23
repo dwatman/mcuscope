@@ -111,4 +111,4 @@ What remains manual-verify against the simulator is the drawing itself, the uPlo
 - Minimise dependencies; add one only when it clearly earns its place (`regex` did, for its `timeout=`).
 - Every CLI change updates `mcu ai-guide` (`AI_GUIDE` in `cli.py`) and the SPEC section 4 table in the same commit: the guide is what an agent reads. `test_cli_contract.py` walks the click tree and fails on any option the guide does not name.
 - Never drop, cut or alter captured data silently: every shed, truncation or refusal is counted or announced (a counter, a sys row, an `!e` notice).
-- Refreshing `docs/img/webui.png` has real traps (a headless capture comes out empty): follow `docs/SCREENSHOTS.md`.
+- Refreshing `docs/img/webui.png` has real traps (a plain headless capture comes out empty): follow `docs/SCREENSHOTS.md`.

@@ -13,6 +13,7 @@ The obvious approach does not work, and the traps below cost three attempts.
 `firefox --headless --screenshot` fires at the page load event and has no delay option.
 The UI is a WebSocket app, so the shot comes out reading "connecting..." with zero lines and an empty CAN table.
 There is no flag that fixes this; drive a real browser instead.
+A scripted headless browser that waits does work: Playwright's Chromium at 1600x900 and `deviceScaleFactor: 2`, left open for 35 s before `page.screenshot`, replaces steps 3 and 4.
 
 ## Recipe
 
