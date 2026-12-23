@@ -2078,7 +2078,7 @@ static void test_stop_from_handler(void) {
 
 // --- clockless port: markers and the !pd rebroadcast both degrade, neither breaks -------
 
-// Matches MON_PLOT_PD_POLLS in monitor.c; a change there must land here too.
+// Two polls stand for 1 ms (elapsed() in monitor.c), so the 5 s period is this many.
 #define TEST_PD_POLLS 10000
 
 static void test_clockless_port(void) {
