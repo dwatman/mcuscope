@@ -39,6 +39,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - The writer announces rows committing more than `WINDOW_TS_SLACK_S` behind the newest stored `ts` with a `sys` row per episode (at its start, and at its end with a count): past the slack, time windows can miss rows.
   - `stored_ports()` skips along `idx_lines_port_id` (one seek per port, the daemon's port `""` excluded); `/ports` `stored` and the text export's port-column rule read it on the loop, like `has_port_rows`.
   - Retention is age-based with a `min_sessions` floor, plus an opt-in size cap measured against live content rather than file size.
+    - Every delete runs on the loop in committed chunks, each sized by the time the last one took (`_chunk_rows`, about 30 ms, 500 to 5000 lines): a line with 16 plot points costs about 7 times a plain one.
     - The hourly age sweep starts its walk at the last full sweep's cutoff while the floor has not risen (`_last_age_sweep`): otherwise every protected expired row is read and rejected each hour, on the loop.
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.
   - Thread work runs on private pools, so nothing that must answer promptly queues behind analytics or on the *default* executor.

@@ -245,7 +245,11 @@ def _in_schema(conn: sqlite3.Connection, name: str) -> bool:
 
 _EXPORT_CHUNK = 10_000     # rows per page of a streamed plot export
 _EXPORT_PAGE = 1000        # rows per page when a streaming export pages on the id cursor
-_RETENTION_CHUNK = 5_000   # rows deleted per retention DELETE, committed one chunk at a time
+_RETENTION_CHUNK = 5_000   # most rows one DELETE takes, committed one chunk at a time
+# A chunk runs on the loop, and what a row costs depends on the plot points under it (16 of
+# them: about 7 times a plain row), so each chunk is sized by the time the last one took.
+_RETENTION_CHUNK_MIN = 500
+_RETENTION_CHUNK_S = 0.03
 # Pause between delete chunks. sleep(0) only yielded one loop iteration, which the writer
 # used to take a single batch off the queue; 5 ms lets it drain what a chunk delayed.
 _CHUNK_YIELD_S = 0.005
@@ -933,6 +937,7 @@ class Store:
         self._trim_unannounced = 0
         self._trim_caps: list[int] = []   # the caps the pending lines were trimmed under
         self._expire_unannounced = 0
+        self._chunk = 1_000           # rows the next delete chunk takes (see _chunk_rows)
         self._age_sweep_due = False   # an age sweep a held write lock put off to the next tick
         # time.time() when another process's write lock first refused a batch, None while
         # writes go through (see _insert_when_unlocked).
@@ -2563,6 +2568,7 @@ class Store:
         over the chunk's own points, so a delete costs O(chunk) rather than a rebuild.
         """
         assert self._conn is not None
+        t0 = time.perf_counter()
         max_before = self._max_id_sql(self._conn)
         gone = self._plot_points_in(select_ids, params)
         cur = self._conn.execute(f"DELETE FROM lines WHERE id IN ({select_ids})", params)
@@ -2574,7 +2580,14 @@ class Store:
             # The newest rows may have gone (a purge after a clock step back); a stale
             # `_top_ts` would count every in-order row after it as late.
             self._top_ts = self._conn.execute("SELECT MAX(ts) FROM lines").fetchone()[0] or 0.0
+        if cur.rowcount >= _RETENTION_CHUNK_MIN:   # a remnant says little about the cost a row
+            took = max(time.perf_counter() - t0, 1e-6)
+            self._chunk = int(cur.rowcount * _RETENTION_CHUNK_S / took)
         return cur.rowcount
+
+    def _chunk_rows(self) -> int:
+        """How many rows the next delete chunk takes (see _RETENTION_CHUNK_S)."""
+        return min(max(self._chunk, _RETENTION_CHUNK_MIN), _RETENTION_CHUNK)
 
     def _plot_points_in(
         self, select_ids: str, params: tuple[Any, ...]
@@ -4426,7 +4439,7 @@ class Store:
         if id_to < id_from:
             return 0
         return await self._delete_chunks(
-            lambda: self._delete_range_chunk(id_from, id_to, _RETENTION_CHUNK)
+            lambda: self._delete_range_chunk(id_from, id_to, self._chunk_rows())
         )
 
     async def delete_before_ts(self, before_ts: float, *, max_id: int | None = None) -> int:
@@ -4441,7 +4454,7 @@ class Store:
         """
         keep = None if max_id is None else (max_id + 1, _MAX_LINE_ID)
         return await self._delete_chunks(
-            lambda: self._delete_expired_chunk(before_ts, _RETENTION_CHUNK, keep)
+            lambda: self._delete_expired_chunk(before_ts, self._chunk_rows(), keep)
         )
 
     def before_ts_span(
@@ -4710,11 +4723,12 @@ class Store:
                 since = last_cutoff
         total = 0
         while True:
-            n = self._delete_expired_chunk(cutoff, _RETENTION_CHUNK, span, since)
+            limit = self._chunk_rows()
+            n = self._delete_expired_chunk(cutoff, limit, span, since)
             total += n
             self.lines_expired += n   # per committed chunk, as _trim_oldest
             self._expire_unannounced += n
-            if n < _RETENTION_CHUNK:
+            if n < limit:
                 if self._last_age_sweep is start:   # else an old row landed mid-sweep
                     self._last_age_sweep = (cutoff, span)
                 return total

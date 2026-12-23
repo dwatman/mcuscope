@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 
+from mcuscope import store as store_mod
 from mcuscope.store import Store
 
 DAY = 86400.0
@@ -104,5 +105,34 @@ async def test_an_old_row_landing_mid_sweep_leaves_no_bound_behind(tmp_path) -> 
         store._delete_expired_chunk = chunk
         await store._sweep_retention_async()
         assert store._last_age_sweep is None
+    finally:
+        await store.stop()
+
+
+async def test_a_delete_chunk_is_sized_by_the_time_the_last_one_took(tmp_path, monkeypatch) -> None:
+    # A chunk runs on the loop, and a fixed row count took 0.3 s of it at 32 points a line.
+    monkeypatch.setattr(store_mod, "_RETENTION_CHUNK", 40)
+    monkeypatch.setattr(store_mod, "_RETENTION_CHUNK_MIN", 10)
+    store = await _store(tmp_path, "c.db")
+    try:
+        for i in range(200):
+            store.submit_line_nowait(ts=time.time(), port="b", dir="rx", chan="debug", seq=None,
+                                     raw=f"l{i}")
+        await store.drain_writes()
+        limits: list[int] = []
+        real = store._delete_range_chunk
+
+        def chunk(id_from: int, id_to: int, limit: int) -> int:
+            limits.append(limit)
+            return real(id_from, id_to, limit)
+
+        store._delete_range_chunk = chunk
+        monkeypatch.setattr(store_mod, "_RETENTION_CHUNK_S", 1e-12)   # every chunk is too slow
+        assert await store.delete_range(1, 100) == 100
+        assert limits == [40, 10, 10, 10, 10, 10, 10, 10], limits
+        limits.clear()
+        monkeypatch.setattr(store_mod, "_RETENTION_CHUNK_S", 1e6)     # and now none is
+        assert await store.delete_range(101, 200) == 100
+        assert limits == [10, 40, 40, 40, 40], limits
     finally:
         await store.stop()
