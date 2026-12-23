@@ -21,7 +21,7 @@ globalThis.fetch = async (url, opt = {}) => {
   if (u.startsWith("/sessions?")) {
     return answer({ sessions: [{ id: 4, name: "auto-x", lines: 2, ended_ts: null, auto: true }, { ...RUN, lines: 231, ended_ts: 9 }] });
   }
-  if (u.startsWith("/sessions/3/bundle")) return bundle === 200 ? answer({}) : answer({ error: "disk full" }, bundle);
+  if (u.startsWith("/sessions/id:3/bundle")) return bundle === 200 ? answer({}) : answer({ error: "disk full" }, bundle);
   return answer(status);
 };
 
@@ -61,7 +61,7 @@ test("the download saves the run's bundle and takes the offer away; a refusal ke
   bundle = 200;
   env.byId("sessionDoneGet").emit("click", {});
   await settle();
-  assert.equal(asked.filter((u) => u.startsWith("/sessions/3/bundle")).length, 2);
+  assert.equal(asked.filter((u) => u.startsWith("/sessions/id:3/bundle")).length, 2);
   assert.equal(strip.hidden, true);
 });
 

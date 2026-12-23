@@ -16,12 +16,42 @@ from tests.support import UNREACHABLE, Stack, make_sessions, paths, recorder, st
 
 def test_session_export_goes_by_id_whatever_the_name(monkeypatch, capsys, tmp_path) -> None:
     seen = recorder(monkeypatch, sessions={"sessions": [{"id": 7, "name": "run?x=1#3/b"}]},
-                    sessions_7_export="SQLite")
+                    **{"sessions_id:7_export": "SQLite"})
     rc = cli.main(["session", "export", "run?x=1#3/b", "-o", str(tmp_path / "s.db"),
                    *UNREACHABLE])
     assert rc == 0, capsys.readouterr().err
-    assert paths(seen) == ["/sessions", "/sessions/7/export"], paths(seen)
+    # As id:7, since a bare 7 could also be another session's name.
+    assert paths(seen) == ["/sessions", "/sessions/id:7/export"], paths(seen)
     assert seen[0].url.params["name"] == "run?x=1#3/b"
+
+
+@pytest.mark.parametrize("bundle", [[], ["--bundle"]], ids=["db", "bundle"])
+def test_a_session_whose_id_is_another_ones_name_can_be_exported(
+    stack: Stack, tmp_path, bundle
+) -> None:
+    """Captures from 0.5.0 and earlier hold all-digit names. The daemon refuses the bare
+    number as ambiguous, so the id the CLI resolved has to go out as `id:N`."""
+    from tests.support import on_loop
+    from tests.test_cli import run_mcu
+
+    make_sessions(stack, 2)
+    store = stack.app.state.store
+
+    async def rename() -> list[int]:
+        ids = sorted(s["id"] for s in store.list_sessions(limit=10))[-2:]
+        store._conn.execute("UPDATE sessions SET name = ? WHERE id = ?", (str(ids[0]), ids[1]))
+        store._conn.commit()
+        return ids
+
+    ids = on_loop(stack, rename())
+    out = tmp_path / ("s.zip" if bundle else "s.db")
+    r = run_mcu(stack, "session", "export", f"id:{ids[0]}", *bundle, "-o", str(out))
+    assert r.returncode == 0, r.stderr
+    assert out.stat().st_size > 0
+    r = run_mcu(stack, "session", "export", "s0", *bundle, "-o", str(out))   # by its own name
+    assert r.returncode == 0, r.stderr
+    r = run_mcu(stack, "session", "export", str(ids[0]), "-o", str(tmp_path / "no.db"))
+    assert r.returncode == 1 and "ambiguous" in r.stderr and f"id:{ids[0]}" in r.stderr
 
 
 def test_session_export_of_no_such_session_downloads_nothing(monkeypatch, capsys,

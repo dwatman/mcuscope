@@ -57,6 +57,6 @@ test("the bundle button downloads the zip endpoint, not the db export", async ()
   gets.length = 0;
   rowButtons().find((b) => b.textContent === "bundle").emit("click", {});
   await tick(0);
-  assert.ok(gets.some((u) => u.includes("/sessions/7/bundle")), "fetched the bundle path");
-  assert.ok(!gets.some((u) => u.includes("/sessions/7/export")), "and not the db export");
+  assert.ok(gets.some((u) => u.includes("/sessions/id:7/bundle")), "fetched the bundle path");
+  assert.ok(!gets.some((u) => u.includes("/sessions/id:7/export")), "and not the db export");
 });

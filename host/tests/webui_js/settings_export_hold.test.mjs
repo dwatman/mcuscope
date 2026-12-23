@@ -11,7 +11,7 @@ import { installDom, webuiUrl, tick } from "./dom_stub.mjs";
 const env = installDom();
 
 const HOLD = 5000;
-const PATH = "/sessions/2/export";
+const PATH = "/sessions/id:2/export";
 const NAV = PATH + "?wait=1";   // the navigation queues for a build slot (SPEC 3.4)
 const CHECK = PATH + "?check=1&wait=1";   // its preflight
 
@@ -57,7 +57,7 @@ globalThis.fetch = async (url) => {
     return { ok: true, status: 200, headers: { get: () => 'attachment; filename="r.db"' },
              blob: async () => new Blob(["db"]) };
   }
-  if (u === "/sessions/2/bundle") {
+  if (u === "/sessions/id:2/bundle") {
     bundleFetches.push(u);
     return { ok: true, status: 200, headers: { get: () => null }, blob: async () => new Blob(["zip"]) };
   }
@@ -334,7 +334,7 @@ test("a refused navigation export is reported and not held", async () => {
 // row the table re-renders meanwhile cannot start a second fetch. Not a nav hold: no note.
 test("a row re-rendered while its fetch is out does not fetch again, for the .db and the bundle", async () => {
   for (const [label, path, fetches, token] of [["export", PATH, dbFetches, "t0k"],
-                                              ["bundle", "/sessions/2/bundle", bundleFetches, null]]) {
+                                              ["bundle", "/sessions/id:2/bundle", bundleFetches, null]]) {
     await reset();
     setToken(token);
     const answers = [];

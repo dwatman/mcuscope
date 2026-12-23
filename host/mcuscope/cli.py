@@ -2236,7 +2236,7 @@ def session_export(
     client = Client(s)
     # By id: a session name is free text, and `/`, `?` or `#` in it would restructure the path.
     ref = _resolve_session(client, name)["id"]
-    path = f"/sessions/{ref}/{'bundle' if bundle else 'export'}"
+    path = f"/sessions/id:{ref}/{'bundle' if bundle else 'export'}"   # a bare number can be a name
     written = client.download(path, out_file)
     if s.json_out:
         out_json({"file": out_file, "bytes": written})
@@ -4049,6 +4049,8 @@ SESSIONS (name a run, then query just that run)
   named one stops; naming one carves your run out of that, and it survives a restart.
   Names need not be unique: --session NAME (and session export/delete, purge --session)
   takes the newest of that name; an id (--session 2, from session list) reaches any.
+  id:2 is the id and nothing else: use it when a bare 2 is refused as ambiguous (an older
+  capture can hold a session named 2). session start refuses a name that is a number.
   Retention: min_sessions protects the newest N ended sessions; a daemon left running is
   one session, and its lines older than retention_days expire (counted as expired=).
   mcu session start boot-test [--note "..."]     everything captured from now belongs to it;

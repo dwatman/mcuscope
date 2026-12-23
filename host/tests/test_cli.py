@@ -2446,7 +2446,7 @@ def test_session_export_removes_a_partial_file(tmp_path, monkeypatch, capsys) ->
     out = tmp_path / "partial.db"
     rc, _, _ = run_mcu_canned(monkeypatch, capsys, dies_midway,
                               "session", "export", "run", "-o", str(out))
-    assert downloads == ["/sessions/1/export"], "the download was never reached"
+    assert downloads == ["/sessions/id:1/export"], "the download was never reached"
     assert rc == 3
     assert not out.exists(), "a truncated export was left behind"
 

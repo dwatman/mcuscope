@@ -428,7 +428,7 @@ function sessionRow(sess) {
       }
     }
   });
-  const dbPath = `/sessions/${sess.id}/export`;
+  const dbPath = `/sessions/id:${sess.id}/export`;   // id: a bare number can be another's name
   download(exportBtn, dbPath, `${sess.name}.db`, "session export");
   if (isHeld(dbPath)) holdPath(dbPath, holds.get(dbPath).end, [exportBtn, note]);
   joinFetch(dbPath, exportBtn);
@@ -436,7 +436,7 @@ function sessionRow(sess) {
   const bundleBtn = document.createElement("button");
   bundleBtn.type = "button"; bundleBtn.className = "iconbtn"; bundleBtn.textContent = "bundle";
   bundleBtn.title = "download this run as a zip: capture db, lines, plot and CAN CSVs";
-  const bundlePath = `/sessions/${sess.id}/bundle`;
+  const bundlePath = `/sessions/id:${sess.id}/bundle`;
   download(bundleBtn, bundlePath, "bundle.zip", "bundle export");
   joinFetch(bundlePath, bundleBtn);
 

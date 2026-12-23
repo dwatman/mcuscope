@@ -174,7 +174,7 @@ def test_a_refused_export_keeps_the_file_and_the_link(monkeypatch, capsys, tmp_p
                                                       argv) -> None:
     recorder(monkeypatch, lines_export=REFUSAL, lines=REFUSAL, plot_export=REFUSAL,
              can_frames=REFUSAL, sessions={"sessions": [{"id": 1, "name": "run"}]},
-             sessions_1_export=REFUSAL)
+             **{"sessions_id:1_export": REFUSAL})
     target = tmp_path / "target.txt"
     target.write_text("data\n", encoding="utf-8")
     link = tmp_path / "link.txt"
@@ -282,11 +282,11 @@ def test_bundle_beside_a_directory_of_the_same_name_writes_the_zip(monkeypatch, 
                                                                     tmp_path) -> None:
     (tmp_path / "run-3").mkdir()
     seen = recorder(monkeypatch, sessions={"sessions": [{"id": 1, "name": "run-3"}]},
-                    sessions_1_bundle="PK")
+                    **{"sessions_id:1_bundle": "PK"})
     monkeypatch.chdir(tmp_path)
     rc = cli.main(["session", "export", "run-3", "--bundle", "-o", "run-3", *UNREACHABLE])
     assert rc == 0, capsys.readouterr().err
-    assert paths(seen) == ["/sessions", "/sessions/1/bundle"], paths(seen)
+    assert paths(seen) == ["/sessions", "/sessions/id:1/bundle"], paths(seen)
     assert (tmp_path / "run-3.zip").read_bytes() == b"PK"
     assert (tmp_path / "run-3").is_dir() and not list((tmp_path / "run-3").iterdir())
 

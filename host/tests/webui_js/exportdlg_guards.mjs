@@ -138,8 +138,13 @@ export function refuse(url, known = {}) {
     return s !== null && u !== null && pyFloat(u) < pyFloat(s) ? "until_ts is before since_ts" : null;
   };
   const session = () => {
-    const ref = last("session");
-    if (ref === null || sessions === null) return null;
+    const given = last("session");
+    if (given === null || sessions === null) return null;
+    // store.resolve_session: `id:<n>` is the session with that id and nothing else.
+    if (/^id:[0-9]+$/.test(given)) {
+      return sessions.some((s) => BigInt(s.id) === BigInt(given.slice(3))) ? null : `no such session: ${given}`;
+    }
+    const ref = given;
     const byId = /^[0-9]+$/.test(ref) && ref.length <= MAX_DECIMAL_DIGITS
       && sessions.some((s) => BigInt(s.id) === BigInt(ref));
     return byId || sessions.some((s) => s.name === ref) ? null : `no such session: ${ref}`;
