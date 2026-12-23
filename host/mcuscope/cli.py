@@ -1946,10 +1946,16 @@ def assert_(
     ),
     allow_dropped: bool = typer.Option(
         False, "--allow-dropped",
-        help="Judge a window with lines missing: shed, lost before storage, or trimmed from "
-             "the --session (by default that is a failure, "
+        help="Judge a window with lines missing: shed, lost before storage, sent while the "
+             "port was disconnected, or trimmed from the --session (by default that is a failure, "
              "'incomplete' unless a --forbid matched, or there is no --forbid and every "
              "--expect matched: a missing line may have been the forbidden or expected one).",
+    ),
+    expect_reset: bool = typer.Option(
+        False, "--expect-reset",
+        help="Accept one disconnect that begins in the window and is back within 10 s: a board "
+             "whose own USB is the serial port drops it at every reset. What it prints before "
+             "the port reopens is not judged.",
     ),
 ) -> None:
     """Judge a capture window: every --expect seen, no --forbid seen. Exit 0 pass, 1 fail.
@@ -1988,6 +1994,8 @@ def assert_(
         body["allow_empty"] = True
     if allow_dropped:
         body["allow_dropped"] = True
+    if expect_reset:
+        body["expect_reset"] = True
     if session:
         body["session"] = session
     if last_ms is not None:
@@ -2045,7 +2053,7 @@ def assert_(
         elif res["status"] == "incomplete":
             lost = [f"{res['dropped']} lines were shed unjudged"] if res.get("dropped") else []
             if gaps:
-                lost.append("the capture lost lines of the window (see the warning)")
+                lost.append("the capture has a gap in the window (see the warning)")
             # A stored window's gap is there on every retry.
             live = timeout and since_id is None
             retry = "retry, or " if live or res.get("dropped") else ""
@@ -2055,6 +2063,11 @@ def assert_(
             verdict = "PASS" if res["status"] == "pass" else "FAIL"
             print(f"{verdict}  {res['checked_lines']} lines checked in "
                   f"{fmt_num(res['elapsed_ms'])} ms")
+            for d in res.get("disconnects") or []:
+                if d["expected"]:
+                    print(f"note: port {d['port']} was disconnected for {d['seconds']:.1f} s and "
+                          "came back, as expected; what the board printed before it reopened "
+                          "was not seen")
             if res["status"] == "pass" and res.get("resets"):
                 n = res["resets"]
                 print(f"note: the board's tick went back {n} time{'s' if n != 1 else ''} in the "
@@ -3625,7 +3638,8 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
      Exit 0: it booted, however fast; note the "id" in "line" as L. Best match a text only the
      new build prints, such as its version: the old firmware's lines after N count too.
      Exit 2: the line was not seen; go to the last command. (A board whose own USB is the
-     serial port drops it at reset, so its first lines can be lost: try `mcu cmd ping`.)
+     serial port drops it at reset, so its first lines can be lost: try `mcu cmd ping`, and
+     add --expect-reset to an assert from N.)
      After exit 0 watch for 5 s more:
        mcu assert --since-id N --forbid "PANIC|HardFault" --timeout 5000
        mcu assert --since-id L --forbid "app: ready" --allow-empty
@@ -3653,8 +3667,9 @@ RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
        mcu assert --session soak --forbid "PANIC|HardFault"
        mcu assert --session soak --chan sys --forbid "target reset" --allow-empty
        mcu cmd ping
-     The first fails a fault, or a board that said nothing. The second passes any board that
-     sends no ticks: forbid its boot banner in the first instead. Neither sees a board
+     The first fails a fault, a board that said nothing, or one whose port disconnected (its
+     own USB does at every reset). The second passes any board that sends no ticks: forbid
+     its boot banner in the first instead. Neither sees a board
      that hung after its last line; ping does (for firmware without the monitor, see 1).
 
   3. A NOISY BOARD: read it without the plot and CAN lines
@@ -3715,10 +3730,17 @@ PITFALLS (read before writing your own commands)
     "incomplete", exit 1, unless a --forbid matched or there is no --forbid and every
     --expect matched (a missing line may have been the forbidden or the expected one).
     "dropped" > 0: the live feed shed them, so retry. "gaps" (list of texts): the capture
-    itself lost them (dropped before storage, or a --session trimmed by retention; session
-    list marks it "(trimmed)"), so a stored window stays incomplete and only
-    --allow-dropped judges it anyway. A retrospective
+    itself lacks them (dropped before storage, a port disconnected or the daemon stopped
+    part way, or a --session trimmed by retention; session list marks it "(trimmed)"), so a
+    stored window stays incomplete and only --allow-dropped judges it anyway. Without -p
+    every port counts, except one that was down throughout. A retrospective
     assert with no --session or --last-ms judges the whole capture.
+  - A board whose own USB is the serial port disconnects at every reset. For a reset you
+    planned add --expect-reset: one disconnect that begins in the window and is back within
+    10 s is accepted. Without it, or with a second one (a bootloader that opens the port
+    too), the answer is "incomplete". Lines printed before the port reopened (0.15 to 0.4 s
+    after the board reappears) are not judged; firmware that waits for the USB port to be
+    opened before it prints loses none.
   - PowerShell splits an unquoted a,b into two arguments: quote it (--names "state,vbat") or
     repeat the option.
   - An option taking one value is refused when given twice (exit 1). Repeatable: --chan (on
@@ -3960,6 +3982,9 @@ VERDICTS (one pass/fail answer instead of a log to read)
                                   then live; without --timeout only what is stored
   mcu assert --expect "BOOT OK" --forbid "ERR" --min-window 10000 --timeout 20000
                                   boot within 20 s AND stay clean for at least 10 s
+  mcu assert --send reboot --expect-reset --expect "ready" --forbid "ERR" --timeout 15000
+                                  a planned reset of a board on its own USB; begin the
+                                  window before the reset (--send, or --since-id N)
   PITFALL: --expect, --forbid and --match read the line as it came over the wire, not what
   --decode prints. `--forbid "state=FAULT"` always passes on a !ps stream, whose lines are
   "!ps 0 1234 3": match that form, or have the firmware print the state as text. A
@@ -3970,6 +3995,7 @@ VERDICTS (one pass/fail answer instead of a log to read)
   and --forbid patterns in total. A pattern matches a line as captured or without its
   colour codes, so --forbid '^<err>' also sees a red "<err>" line.
   status (--json): pass (exit 0); fail, empty, incomplete (exit 1); "reason" says why.
+  "disconnects": when a port was not open in the window ("expected": --expect-reset took it).
   "resets": times the board's tick went back in the window, so it may have restarted. It
   never changes the verdict (a PASS in text adds a note); to fail on one, also run
   mcu assert --chan sys --forbid "target reset" --allow-empty over the window.

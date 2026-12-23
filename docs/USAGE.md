@@ -364,6 +364,12 @@ PASS  47 lines checked in 573 ms
 - Every `--expect` must match at least once and no `--forbid` may match. Both can be repeated.
 - Exit 0 is a pass and 1 is a fail.
 - A window with no lines at all fails as `EMPTY`, because a `--forbid` over nothing proves nothing. `--allow-empty` accepts it.
+- A window with a gap answers `INCOMPLETE`, exit 1: lines were lost, or the port was disconnected for part of it. `--allow-dropped` judges it anyway.
+- A board whose own USB is the serial port disconnects at every reset. For a reset you planned, add `--expect-reset`:
+  - `mcu assert --send reboot --expect-reset --expect 'boot ok' --forbid 'PANIC' --timeout 15000`
+  - It accepts one disconnect that begins after the assert starts and is over within 10 s. A second one, such as a bootloader that opens a serial port of its own, is still `INCOMPLETE`.
+  - What the board prints before MCUscope has reopened the port is not seen; [FIRMWARE.md](FIRMWARE.md) says how to avoid that.
+  - This has been tested with a simulated port, and not yet with a real board.
 - A `PASS` followed by a `note:` about the tick going back means the board may have reset during the window. The verdict stays a pass. This needs firmware that sends ticks, as the monitor does.
 - Both commands judge only lines the board sent. Your own command text, markers and daemon notices never match.
 

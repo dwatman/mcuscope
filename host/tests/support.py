@@ -403,6 +403,29 @@ STATUS = {"version": __version__, "uptime_s": 1.0, "db_path": "/tmp/x.db", "port
 VERSION_HEADERS = {cli_client.VERSION_HEADER: __version__}
 
 
+class _Quiet:
+    """The far end of an open port that never sends."""
+
+    def feed(self, data: bytes) -> bytes:
+        return b""
+
+    def poll(self) -> bytes:
+        return b""
+
+
+def attach_quiet(client, *aliases: str) -> None:
+    """Attach open ports that send nothing, for tests that feed the lines in themselves. A
+    held port will not do under an /assert: it is a gap in the window."""
+    ports = client.app.state.ports
+    ports._open_link_fn = lambda dev, baud: SourceLink(_Quiet())
+    for alias in aliases:
+        on_loop(client, ports.attach(alias, "sim://x", identify=False))
+    deadline = time.monotonic() + 5
+    while not all(pt.connected and not pt._bg_tasks for pt in ports.list()):
+        assert time.monotonic() < deadline, "the ports never connected"
+        time.sleep(0.01)
+
+
 def versioned(handler):
     """`handler` whose responses carry the daemon's version header unless they set one."""
     def wrapped(request: httpx.Request) -> httpx.Response:

@@ -54,7 +54,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import HTTPConnection
 from starlette.staticfiles import NotModifiedResponse
 
-from . import __version__, pjstream
+from . import __version__, disconnects, pjstream
 from . import protocol as p
 from .config import (
     MAX_BAUD,
@@ -84,10 +84,12 @@ from .config import (
     save_storage,
     save_update,
 )
+from .disconnects import Disconnect
 from .link import Link
 from .render import fmt_line, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
+    PortDropped,
     PortError,
     PortManager,
     SerialPort,
@@ -345,8 +347,10 @@ class AssertBody(_Body):
     since_id: int | None = Field(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID)
     # A window that checked no lines answers `empty`, not a vacuous `pass`; true restores it.
     allow_empty: bool = False
-    # A window the feed shed rows from answers `incomplete`; true judges it anyway.
+    # A window with a hole in it answers `incomplete`; true judges it anyway.
     allow_dropped: bool = False
+    # Accept one disconnect: a board whose own USB is the port drops it at a planned reset.
+    expect_reset: bool = False
 
 
 class PurgeBody(_Body):
@@ -3669,15 +3673,21 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     expect_hits: list[dict[str, Any] | None] = [None] * len(body.expect)
     forbid_hits: list[dict[str, Any] | None] = [None] * len(body.forbid)
 
+    def accepts(down: list[Disconnect]) -> bool:
+        return body.expect_reset and disconnects.planned_reset(down)
+
     def verdict(
         checked: int, elapsed_ms: float, dropped: int = 0,
         cmd_result: dict[str, Any] | None = None, gaps: list[str] | None = None,
-        resets: int = 0,
+        resets: int = 0, down: list[Disconnect] | None = None,
     ) -> dict[str, Any]:
-        gaps = gaps or []
+        down = down or []
+        accepted = accepts(down)
+        gaps = [*([] if accepted else disconnects.gap_texts(down, body.expect_reset)),
+                *(gaps or [])]
         ok = all(h is not None for h in expect_hits) and all(h is None for h in forbid_hits)
         status, reason = ("pass" if ok else "fail"), None
-        if cmd_result is not None and cmd_result["status"] != "ok":
+        if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
             # The stimulus never happened, so a forbid-only window would pass for nothing.
             status, reason = "fail", _send_failure(cmd_result, body.timeout_ms)
         elif checked == 0 and dropped:
@@ -3716,6 +3726,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             "dropped": dropped,
             # Holes in the capture itself, which no retry of a stored window fills.
             "gaps": gaps,
+            # When the port was not open; `expected` is what expect_reset accepted.
+            "disconnects": disconnects.as_json(down, accepted),
             # Reported and not judged: a reset can be what the window is about.
             "resets": resets,
             "cmd_result": cmd_result,
@@ -3765,10 +3777,13 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         }
         started = time.monotonic()
         checked = await judge_stored(scope)
-        gaps = await _stored_gaps(request, body, win, from_board)
+        down = await _stored_disconnects(request, body, win) if from_board else []
+        # A line the accepted reset cut off is part of it.
+        gaps = await _stored_gaps(request, body, win, from_board, skip_cut=accepts(down))
         resets = await store.tick_resets_safe(
             port=body.port, id_from=id_from, id_to=id_to, floor_ts=floor_ts, ceil_ts=ceil_ts)
-        return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets)
+        return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets,
+                       down=down)
 
     # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
     # the two calls is judged rather than missed.
@@ -3785,6 +3800,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
     lost_before = ports.rx_dropped_before(port_filter)
+    cuts_before = ports.cuts(port_filter, before=True)
     resets_before = ports.resets_before(port_filter)
     stored_resets = 0
     opened = time.monotonic()
@@ -3792,6 +3808,20 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     started = loop.time()
     checked = 0
     stored_gaps: list[str] = []
+    stored_uncut: list[str] = []      # the same without what an accepted reset cut off
+    stored_down: list[Disconnect] = []
+    top = store.max_id()
+
+    def down_now() -> list[Disconnect]:
+        """The window's disconnects so far."""
+        if not from_board:
+            return []
+        attached = {pt.alias for pt in watched}
+        found = [d for d in disconnects.in_live_window(
+                     stored_down, ports.downs(port_filter), opened, body.since_id, top)
+                 if d.port in attached or not d.whole_window]
+        away = {d.port for d in found if d.whole_window}
+        return disconnects.of_window(found, port_filter, bool(attached - away))
 
     def reset_count() -> int:
         return stored_resets + ports.resets(port_filter) - resets_before
@@ -3811,13 +3841,19 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
 
             top = await watch.open_after(body.since_id, search)
             # After the search, which a trim can cut.
-            stored_gaps = await _stored_gaps(request, body, _Window(
-                {"id_from": None, "id_to": top, "floor_ts": None, "ceil_ts": None},
-                None, None, None), from_board)
+            win = _Window({"id_from": None, "id_to": top, "floor_ts": None, "ceil_ts": None},
+                          None, None, None)
+            stored_gaps = await _stored_gaps(request, body, win, from_board)
+            if from_board:
+                stored_down, _ = await store.disconnects_safe(
+                    port=port_filter, id_from=body.since_id, id_to=top, floor_ts=None,
+                    ceil_ts=None)
+            stored_uncut = stored_gaps if not body.expect_reset else await _stored_gaps(
+                request, body, win, from_board, skip_cut=True)
             if any(h is not None for h in forbid_hits):
                 watch.close()
                 return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps,
-                               resets=reset_count())
+                               resets=reset_count(), down=down_now())
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
         watch.close()
         raise
@@ -3827,17 +3863,22 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     except BaseException:
         watch.close()
         raise
-    def live_gaps() -> list[str]:
-        """From the counters, not the sys rows: an episode writes no row per lost line."""
+    def live_gaps(down: list[Disconnect]) -> list[str]:
+        """The stored part's, then from the counters, not the sys rows: an episode writes no
+        row per lost line."""
         if not from_board:
-            return []
+            return stored_gaps
         lost = {alias: n - lost_before.get(alias, 0)
                 for alias, n in ports.rx_dropped(port_filter).items()}
+        if accepts(down):
+            for alias, n in ports.cuts(port_filter).items():
+                lost[alias] = lost.get(alias, 0) - n + cuts_before.get(alias, 0)
         for pt in watched:   # a line counted before the window, still arriving inside it
             if pt.discarded_at >= opened:
                 lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
-        return [f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
-                "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0]
+        return [*(stored_uncut if accepts(down) else stored_gaps), *(
+            f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
+            "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
 
     unjudged = 0
     cmd_result = None
@@ -3852,12 +3893,17 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                     cmd_result = await watch.until_stopped(
                         port_obj.send_command(body.send, body.timeout_ms, body.eol)
                     )
+            except PortDropped:
+                # Sent, and the link went before the answer, as at a reset: the window says
+                # what came of it, and the disconnect is in it.
+                cmd_result = {"status": "disconnected"}
             except PortError as exc:
                 return _bad_request(str(exc))
-            if cmd_result is not None and cmd_result["status"] != "ok":
+            if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
+                down = down_now()
                 return verdict(
                     0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result,
-                    live_gaps(), reset_count(),
+                    live_gaps(down), reset_count(), down,
                 )
 
         deadline = started + body.timeout_ms / 1000.0
@@ -3868,13 +3914,20 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # was asked for and has not elapsed - then keep watching, which is the whole
             # point of min_window_ms (the forbids are still being judged).
             expects_met = bool(body.expect) and all(h is not None for h in expect_hits)
-            if expects_met and now >= min_deadline and not undrained:
+            # A planned reset still under way: whether the board comes back decides it.
+            away = [d for d in (down_now() if expects_met and body.expect_reset else [])
+                    if d.end_ts is None]
+            until = min_deadline
+            if away and disconnects.planned_reset(away, or_lasting=True):
+                until = max(until, min(deadline, now + max(
+                    0.0, (away[0].start_ts or 0) + disconnects.RESET_LIMIT_S - time.time())))
+            if expects_met and now >= until and not undrained:
                 break
             undrained = False
             # Wake at the minimum's end rather than the timeout's, so a quiet window that
             # has already satisfied its expectations returns then instead of hanging on
             # for the full timeout waiting for a row that may never come.
-            remaining = (min(deadline, min_deadline) if expects_met else deadline) - now
+            remaining = (min(deadline, until) if expects_met else deadline) - now
             # Judge the batch even once the window is spent: `send` gets the same timeout
             # as the whole window, so a command that consumes it leaves a match already
             # queued. One watch for both loops, because only /wait had this.
@@ -3911,28 +3964,54 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # batch is the minimum elapsing rather than the end, so re-evaluate instead.
             if remaining <= 0:
                 break
+        down = down_now()
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, [*stored_gaps, *live_gaps()], reset_count(),
+            cmd_result, live_gaps(down), reset_count(), down,
         )
     finally:
         watch.close()
 
 
+def _ended_session(store: Store, body: AssertBody, win: _Window) -> bool:
+    """Whether the window ends with a closed session, and not at the newest line."""
+    session = store.resolve_session(body.session) if body.session is not None else None
+    return session is not None and session["end_id"] is not None \
+        and session["end_id"] == win.scope["id_to"]
+
+
+async def _stored_disconnects(
+    request: Request, body: AssertBody, win: _Window
+) -> list[Disconnect]:
+    """When a port was not open inside an /assert's stored window."""
+    store, ports = _store(request), _ports(request)
+    id_from = max(win.scope["id_from"] or 0, body.since_id or 0)
+    bounds = {k: win.scope[k] for k in ("id_to", "floor_ts")}
+    # Before the query, as in _stored_gaps: a row committing in between is seen by one of them.
+    downs = ports.downs(body.port)
+    unwritten = [(alias, rec) for alias, recs in downs.items() for rec in recs
+                 if rec.row_id is None]
+    found, any_up = await store.disconnects_safe(
+        port=body.port, id_from=id_from, ceil_ts=win.scope["ceil_ts"], **bounds)
+    found = disconnects.in_stored_window(
+        found, unwritten, downs, id_from=id_from, ended=_ended_session(store, body, win), **bounds)
+    return disconnects.of_window(found, body.port, any_up)
+
+
 async def _stored_gaps(
-    request: Request, body: AssertBody, win: _Window, from_board: bool
+    request: Request, body: AssertBody, win: _Window, from_board: bool, skip_cut: bool = False,
 ) -> list[str]:
     """What the capture lost inside an /assert's stored window, one text per cause.
 
+    `skip_cut`: without the partial lines cut off by a disconnect.
     Without `from_board` (a channel only the host writes) no received line is missing from
     it, though a trim still takes its rows.
     """
     store, ports = _store(request), _ports(request)
     gaps: list[str] = []
-    ended = False
+    ended = _ended_session(store, body, win)
     if body.session is not None:
         session = store.resolve_session(body.session)
-        ended = session is not None and session["end_id"] == win.scope["id_to"]
         start = session["start_id"] if session is not None else 0
         if session is not None and (body.since_id is None or body.since_id < start) \
                 and store.session_trimmed(session):
@@ -3953,13 +4032,14 @@ async def _stored_gaps(
     # seen by at least one of them.
     pending = ports.unrecorded_loss(body.port)
     floor_ts = win.scope["floor_ts"]
-    found, lo, hi = await store.rx_loss_safe(port=body.port, ended=ended, **window)
+    found, lo, hi = await store.rx_loss_safe(
+        port=body.port, ended=ended, skip_cut=skip_cut, **window)
     gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
     gaps += [f"port {alias} lost received lines not yet in a sys row"
              for alias, losses in pending.items()
              if alias not in found and any(
-                 x.first_id <= hi and x.last_id >= lo
+                 not (skip_cut and x.n == x.cut) and x.first_id <= hi and x.last_id >= lo
                  and (floor_ts is None or x.last_ts >= floor_ts) for x in losses)]
     return gaps
 

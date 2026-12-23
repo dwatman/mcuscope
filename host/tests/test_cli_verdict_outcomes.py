@@ -103,6 +103,19 @@ def test_allow_dropped_is_sent_only_when_given(monkeypatch, capsys) -> None:
     assert rc == 0 and "allow_dropped" not in seen[-1]
 
 
+def test_expect_reset_is_sent_only_when_given_and_named_on_a_pass(monkeypatch, capsys) -> None:
+    seen: list = []
+    down = {"port": "b", "start_ts": 1.0, "end_ts": 2.25, "seconds": 1.25, "expected": True}
+    handler = _answer(_verdict("pass", disconnects=[down]), [UP], seen)
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, handler,
+                                "assert", "--forbid", "PANIC", "--expect-reset")
+    assert rc == 0 and seen[-1]["expect_reset"] is True
+    assert "note: port b was disconnected for 1.2 s and came back, as expected" in out, out
+    handler = _answer(_verdict("pass", disconnects=[{**down, "expected": False}]), [UP], seen)
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, handler, "assert", "--forbid", "PANIC")
+    assert rc == 0 and "expect_reset" not in seen[-1] and "note:" not in out
+
+
 @pytest.mark.parametrize("status", ["pass", "fail", "empty", "incomplete"])
 def test_every_verdict_line_goes_to_stdout(monkeypatch, capsys, status) -> None:
     word = {"pass": "PASS", "fail": "FAIL", "empty": "EMPTY", "incomplete": "INCOMPLETE"}
@@ -134,7 +147,7 @@ def test_a_capture_gap_is_an_incomplete_verdict_naming_it(monkeypatch, capsys) -
                                   _answer(_verdict("incomplete", gaps=[gap]), [UP]),
                                   "assert", "--forbid", "PANIC")
     assert rc == 1
-    assert "INCOMPLETE  the capture lost lines of the window" in out, out
+    assert "INCOMPLETE  the capture has a gap in the window" in out, out
     assert "None lines" not in out and "0 lines" not in out
     assert gap in err
 

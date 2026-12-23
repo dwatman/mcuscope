@@ -11,33 +11,17 @@ from fastapi.testclient import TestClient
 
 from mcuscope import serial_link
 from mcuscope import store as store_mod
-from mcuscope.link import SourceLink
 from mcuscope.serial_link import RX_SAFETY_CAP
 from mcuscope.store import StoreError
-from tests.support import mk_app, on_loop, on_subscribe, started_store
+from tests.support import attach_quiet, mk_app, on_loop, on_subscribe, started_store
 
 LONG = b"x" * (RX_SAFETY_CAP + 1) + b"\n"
-
-
-class _Quiet:
-    def feed(self, data: bytes) -> bytes:
-        return b""
-
-    def poll(self) -> bytes:
-        return b""
 
 
 @pytest.fixture
 def c(tmp_path):
     with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as client:
-        ports = client.app.state.ports
-        ports._open_link_fn = lambda dev, baud: SourceLink(_Quiet())
-        for alias in ("b", "other"):
-            on_loop(client, ports.attach(alias, "sim://x", identify=False))
-        deadline = time.monotonic() + 5
-        while not all(pt.connected and not pt._bg_tasks for pt in ports.list()):
-            assert time.monotonic() < deadline, "the ports never connected"
-            time.sleep(0.01)
+        attach_quiet(client, "b", "other")
         yield client
 
 
@@ -160,19 +144,6 @@ def test_a_session_with_every_line_gone_does_not_pass_as_a_quiet_one(c) -> None:
     assert body["status"] == "incomplete" and body["checked_lines"] == 0, body
 
 
-def test_a_disconnect_alone_does_not_change_the_verdict(c) -> None:
-    port = c.app.state.ports.get("b")
-    on_loop(c, _bytes(c, b"hello\n"))
-
-    async def cut() -> None:
-        port._on_disconnect()
-        while port._bg_tasks:
-            await asyncio.sleep(0.005)
-
-    on_loop(c, cut())
-    assert _assert(c, port="b", forbid=["PANIC"])["status"] == "pass"
-
-
 def _status(c: TestClient, session: str, **body) -> str:
     return _assert(c, session=session, port="b", forbid=["PANIC"], **body)["status"]
 
@@ -283,7 +254,7 @@ def test_a_loss_while_the_port_stops_reaches_a_row(c) -> None:
     assert ports.rx_dropped("b") == {"b": 1}
     body = _assert(c, session="s", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
-    assert "longer than the 4096 byte cap" in body["gaps"][0]
+    assert "longer than the 4096 byte cap" in body["gaps"][1]
 
 
 @pytest.mark.parametrize("lost", ["over-long", "unterminated"])
@@ -641,7 +612,8 @@ def test_a_discarded_line_silent_since_before_the_session_is_outside_it(c) -> No
         await _stored(port)
 
     on_loop(c, cut())
-    assert _status(c, "after", allow_empty=True) == "pass"
+    after = _assert(c, session="after", port="b", forbid=["PANIC"], allow_empty=True)
+    assert len(after["gaps"]) == 1 and after["gaps"][0].startswith("port b disconnected at ")
     assert _status(c, "during", allow_empty=True) == "incomplete"
 
 

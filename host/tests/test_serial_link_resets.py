@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from mcuscope import serial_link
 from mcuscope.serial_link import PortManager, tick_went_back
-from tests.support import mk_app, on_loop, on_subscribe, until
+from tests.support import attach_quiet, mk_app, on_loop, on_subscribe, until
 from tests.test_cli_verdict_outcomes import UP, _answer, run_mcu_canned
 from tests.test_serial_link_rx_ingest import _ingest, _port, _rows
 
@@ -181,7 +181,7 @@ async def test_a_release_and_reconnect_keep_the_clock_and_another_board_does_not
 def c(tmp_path):
     with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as client:
         for alias in ("b", "other"):
-            on_loop(client, client.app.state.ports.attach(alias, "sim://none", held=True))
+            attach_quiet(client, alias)
         yield client
 
 

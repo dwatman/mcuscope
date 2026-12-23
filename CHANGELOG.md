@@ -53,6 +53,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - `GET /plot/history` reads a long window of one port's channels as whole samples, reduced per bucket of time without losing a spike.
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
+- `mcu assert --expect-reset` accepts the one disconnect of a planned reset, for a board whose own USB is the serial port: it must begin in the window and be over within 10 s (`expect_reset` on `/assert`). `disconnects` in the answer lists when a port was not open.
+  It has been tested with a simulated port, and not yet with a real board on its own USB.
+
 ### Fixed
 
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
@@ -66,6 +69,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: the daemon chip's tooltip gives the command that starts the daemon when nothing answers.
 - **Upgrade:** `mcu assert` and `/assert` answer `incomplete`, exit 1, where they passed over a window with lines missing from the capture itself: received lines dropped before storage (over-long, unterminated, a full queue, a failing store, cut off by a disconnect), or a `--session` whose oldest lines are gone.
   - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
+  - A window in which a port was disconnected for a time, or the daemon was not running, is such a gap too, since nothing the board sent then was seen. Planned resets of a board on its own USB need `--expect-reset`.
   - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
 - **Upgrade:** a pattern (`mcu lines`, `log export`, `wait`, `assert`) matches a line as captured or with its colour codes removed, so `--forbid '^<err>'` sees an error printed in red. Patterns that name the escape still match.
 - `mcu daemon restart` dropped every port attached by hand, said nothing and exited 0, so a session that carried on recorded nothing. It now attaches them again and prints one line per port; one that was released stays released, without being opened.
