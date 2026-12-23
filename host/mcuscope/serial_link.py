@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import sys
@@ -33,6 +34,8 @@ from . import pjstream
 from . import protocol as p
 from .link import Link, is_url_device, open_link
 from .store import (
+    RESET_MORE,
+    RESET_ROW,
     RX_CUT,
     RX_DROPPED,
     RX_MORE,
@@ -78,6 +81,9 @@ PRESENCE_SETTLE_S = 0.15  # grace after a device reappears, before the first ope
 # cache never hits: at 0.2 s against a 0.25 s poll, eight polls cost eight real scans.
 COMPORTS_TTL_S = 0.3      # shared cache window over list_ports.comports()
 RX_SAFETY_CAP = 4096    # drop a partial line longer than this (SPEC: 4 KB host cap)
+RX_PENDING_S = 1.0      # an unterminated line this long without a byte is not one in flight
+RX_PENDING_TEXT = 80    # how much of its end /status shows
+_PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, cursor, bell, backspace
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
@@ -282,6 +288,39 @@ def _hms(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
+# A tick this far below the last one of its line type is a reset (as in the web UI, SPEC 9.2);
+# less is lines printed out of order.
+TICK_BACK_MS = 100
+# Unless the counter can have wrapped since: the monitor's is 32 bits, a hand-written one may
+# be 16. The slack is for lines the host stamps late.
+TICK_WRAPS = (2**16, 2**32)
+TICK_WRAP_SLACK_MS = 1000
+TICK_DRIFT = 0.01   # of the elapsed time: an MCU on its internal RC oscillator
+# Past this share of the counter's range that allowance fits any tick, so it proves no wrap
+# (16 bits: a silence of about 26 minutes).
+TICK_WRAP_MAX_SHARE = 0.25
+RESET_ROW_GAP_S = 1.0   # at most one sys row per port in this time
+
+
+def tick_went_back(prev: int, tick: int, elapsed_s: float) -> bool:
+    """Whether `tick`, `elapsed_s` of host time after `prev`, means the target restarted.
+
+    Not when a wrap explains it: the counter had time to reach its end, and stands about where
+    it would after that time. The second half is what tells a board flashed within its first
+    minute from a 16-bit counter that wrapped.
+    """
+    if prev - tick <= TICK_BACK_MS:
+        return False
+    elapsed = max(0.0, elapsed_s) * 1000
+    for wrap in TICK_WRAPS:
+        if prev < wrap <= prev + elapsed + TICK_WRAP_SLACK_MS:
+            off = (tick - prev - elapsed) % wrap
+            allowed = TICK_WRAP_SLACK_MS + elapsed * TICK_DRIFT
+            if min(off, wrap - off) <= allowed <= wrap * TICK_WRAP_MAX_SHARE:
+                return False
+    return True
+
+
 def _discard_pending_future(fut: asyncio.Future) -> None:
     """Consume a registered response future nobody is going to await.
 
@@ -466,21 +505,37 @@ class SerialPort:
 
         self.connected = False
         # Closed on request (POST /ports/{alias}/disconnect) and not retrying; the attachment
-        # stays so reconnect resumes it with the same parameters. Memory only: a restart
-        # attaches every configured port afresh.
+        # stays so reconnect resumes it with the same parameters. Memory only: `mcu daemon
+        # restart` carries it to the next daemon, a stop and start does not.
         self.held = False
         # Why the port is down (SPEC 3.4), null while connected. Loop-side only: the reader
         # thread passes its reason through _post like every other state change it observes.
         # "connecting" until the first open attempt resolves: null is reserved for a
         # connected port, and the attach response is built before that attempt.
         self.disconnect_reason: str | None = "connecting"
+        self.disconnect_detail: str | None = None   # the failure's own text, beside the reason
         self.description: str | None = None   # pyserial's description of the port last landed on
         self.lines_rx = 0
         self.lines_tx = 0
+        self.rx_bytes = 0            # every byte read, a line's end or not
+        self.last_rx_ts: float | None = None   # when this attachment last read one
+        self._last_rx_at = 0.0       # the same, monotonic: its age survives a clock step
+        self._rx_open = 0            # bytes read since the last LF, kept or discarded
+        self.answered = False        # a well-formed monitor response has arrived this daemon run
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
         self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
         self.plot_name_refused = 0   # `!p` lines refused past the ad-hoc name cap (still stored)
+        self.resets = 0              # times a tick went back: the target may have restarted
+        # Line type (and `!ps` stream) -> its last (tick, host time). Apart, because `!can`
+        # ticks are stamped at reception and printed later, a stream can send buffered
+        # samples, and a hand-written `!p` may use another counter.
+        self.ticks: dict[str, tuple[int, float]] = {}
+        self._reset_row_at = -math.inf   # monotonic
+        self._reset_timer: asyncio.TimerHandle | None = None   # writes the row held back
+        self._reset_text = ""            # the latest one's "A -> B"
+        self._resets_unsaid = 0          # counted, and in no row yet
+        self.resets_pending = 0          # those, and the ones whose row is still on its way
         # Write health (SPEC 3.2): a port whose RX still flows while every write times out
         # reads as connected on every other counter. One immutable value, swapped in one
         # store: _write_bytes runs on a worker thread and status() reads on the loop, so
@@ -516,11 +571,21 @@ class SerialPort:
         self._thread.start()
 
     async def hold(self) -> None:
-        self.held = True
-        self.disconnect_reason = "manual"
+        self._mark_held()
         # Filed here: the reader's own disconnect row is withheld once the stop event is set.
         self._spawn_sys(f"port {self.alias} disconnected on request; reconnect to resume")
         await self.stop("disconnect")
+
+    def _mark_held(self) -> None:
+        self.held = True
+        self.disconnect_reason = "manual"
+        self.disconnect_detail = None
+
+    def start_held(self) -> None:
+        """In place of start(): attached but never opened, as hold() leaves a port."""
+        self._mark_held()
+        self._spawn_sys(f"port {self.alias} attached, still disconnected on request; "
+                        "reconnect to resume")
 
     async def stop(self, cause: str = "detach") -> None:
         """Stop the reader and consumer; `cause` names the stop in the dropped-lines row."""
@@ -591,6 +656,7 @@ class SerialPort:
         self._rx_out = self._rx_in      # nothing more will be taken from the queue
         self._record_losses(
             stopping=True, newest=self._store.max_queued_id() if behind else None)
+        self._say_resets(stopping=True)
         if cause == "detach":
             # Without it the board's lines simply stop, which reads later as a hung board.
             self._spawn_sys(f"port {self.alias} detached", stopping=True)
@@ -699,7 +765,7 @@ class SerialPort:
                 # port read exactly like one still retrying, and it never retried again.
                 msg = f"device lookup failed: {exc}"
             if dev is None:
-                self._post(self._on_error, msg, True, "no_device")
+                self._post(self._on_error, msg, True, "no_device", msg)
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -711,7 +777,8 @@ class SerialPort:
                 # board that went away between the resolve and the open, and only this
                 # moment can tell them apart.
                 reason = "open_failed" if self._device_present() else "no_device"
-                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason)
+                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason,
+                           str(exc))
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -750,7 +817,8 @@ class SerialPort:
                         if buf:
                             self._post(self._on_bytes, ts, bytes(buf))
             except Exception as exc:
-                self._post(self._on_error, f"read error: {exc}", False, "read_error")
+                self._post(self._on_error, f"read error: {exc}", False, "read_error",
+                           str(exc))
             finally:
                 # Under the write lock, so a write blocked inside the driver finishes before
                 # the handle goes away (see _write_bytes). cancel_write first, where the
@@ -888,6 +956,7 @@ class SerialPort:
         self._connected_at = time.monotonic()
         self._plot_bad_at.clear()
         self.disconnect_reason = None
+        self.disconnect_detail = None
         self.resolved_device = short or dev
         self.description = description
         # Report the retries as one number on the way back up. The individual attempts were
@@ -933,6 +1002,7 @@ class SerialPort:
         """Drop the unterminated line in progress and return its length; the caller counts it."""
         partial = len(self._rx_bytes)
         self._rx_bytes.clear()
+        self._rx_open = 0
         self._end_discard()   # the line being discarded ended with the link
         return partial
 
@@ -977,7 +1047,8 @@ class SerialPort:
                 pend.future.set_exception(exc)
         self._pending.clear()
 
-    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None) -> None:
+    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None,
+                  detail: str | None = None) -> None:
         """Record a port failure once per distinct reason per disconnected episode.
 
         `attempt` marks a failed (re)connect attempt, which is what repeats: those are
@@ -988,9 +1059,11 @@ class SerialPort:
         latched: the next attempt's reason replaces it, so a link that dropped and is now
         unplugged reads `no_device` within one retry interval. A held port keeps `manual`,
         which a callback still in flight when hold() ran would otherwise overwrite.
+        `detail` is the failure's own text and is replaced with it.
         """
         if reason is not None and not self.held:
             self.disconnect_reason = reason
+            self.disconnect_detail = detail
         if attempt:
             self._open_failures += 1
         if msg in self._err_seen or len(self._err_seen) >= MAX_ERR_NOTICES:
@@ -1003,6 +1076,10 @@ class SerialPort:
         self._spawn_sys(f"port {self.alias}: {msg}")
 
     def _on_bytes(self, ts: float, data: bytes) -> None:
+        self.rx_bytes += len(data)
+        self.last_rx_ts, self._last_rx_at = ts, time.monotonic()
+        end = data.rfind(b"\n")
+        self._rx_open = self._rx_open + len(data) if end < 0 else len(data) - end - 1
         if self._rx_discarding is not None:
             # The rest of a line whose head the cap dropped: counted then, never stored.
             self.discarded_at = time.monotonic()
@@ -1193,6 +1270,7 @@ class SerialPort:
             seq = _response_seq(line)
             with contextlib.suppress(p.ProtocolError):
                 resp = p.parse_response(line)
+                self.answered = True
         elif cls is p.LineClass.EVENT:
             chan = "event"
             # Dispatch on the whole first token, not a prefix: `startswith("!can")` also
@@ -1206,6 +1284,8 @@ class SerialPort:
             tag = parts[0]
             if p.parse_can_family(tag, "!can") is not None:   # `!can`, `!can1`..`!can9`
                 can = self._decode_can(parts)
+                if can is not None:
+                    self._note_tick(tag, can["tick_ms"], ts)
             elif tag in ("!p", "!pd", "!ps"):
                 # A sample with no known def, or a width mismatch, yields None and is
                 # stored as a plain event (SPEC 2.5).
@@ -1214,6 +1294,8 @@ class SerialPort:
                 except p.ProtocolError as exc:
                     self._plot_undecodable(tag, exc)
                 if plot:
+                    sid = plot[0][1]
+                    self._note_tick(tag if sid is None else f"{tag} {sid}", plot[0][0], ts)
                     fresh = frozenset(pt[2] for pt in plot) - self.plot_names
                     if len(self.plot_names) + len(fresh) > p.ADHOC_NAMES_MAX:
                         # The whole line: a part-plotted sample would misalign its channels.
@@ -1229,7 +1311,9 @@ class SerialPort:
                         ))
                 if plot and self._pj is not None:
                     self._pj.send(self.alias, ts, plot)   # fire-and-forget (SPEC 3.7)
-            elif tag == "!m" and p.parse_marker(line) is not None:
+            elif tag == "!m" and (marker := p.parse_marker(line)) is not None:
+                if marker.tick_ms is not None:
+                    self._note_tick(tag, marker.tick_ms, ts)
                 # A firmware marker files under chan "marker", so it lands in the same
                 # filter and the same full-width divider as `mcu mark` and the session
                 # boundaries. An unparseable one stays a generic event, as with !can.
@@ -1273,6 +1357,47 @@ class SerialPort:
     async def _store_rx_line(self, ts: float, line: str) -> dict[str, Any]:
         """Store one received line: the single-line form of the batch path above."""
         return await self._settle_rx_line(await self._submit_rx_line(ts, line))
+
+    def _note_tick(self, kind: str, tick: int, ts: float) -> None:
+        """Count a restart of the target seen in its own clock, and say so in a sys row."""
+        prev = self.ticks.get(kind)
+        self.ticks[kind] = (tick, ts)
+        if prev is None or not tick_went_back(prev[0], tick, ts - prev[1]):
+            return
+        # One restart, one count: every other line type starts again from its next line.
+        self.ticks = {kind: (tick, ts)}
+        self.resets += 1
+        self.resets_pending += 1
+        self._resets_unsaid += 1
+        self._reset_text = f"{prev[0]} -> {tick}"
+        wait = self._reset_row_at + RESET_ROW_GAP_S - time.monotonic()
+        if wait <= 0:
+            self._say_resets()
+        elif self._reset_timer is None:
+            self._reset_timer = self._loop.call_later(wait, self._say_resets)
+
+    def _say_resets(self, stopping: bool = False) -> None:
+        """One sys row for the resets counted since the last one, so the rows add up."""
+        if self._stop.is_set() and not stopping:
+            return      # _spawn_sys would refuse the row: stop() writes it
+        if self._reset_timer is not None:
+            self._reset_timer.cancel()
+            self._reset_timer = None
+        n, self._resets_unsaid = self._resets_unsaid, 0
+        if not n:
+            return
+        self._reset_row_at = time.monotonic()
+        more = RESET_MORE.format(n=n - 1) if n > 1 else ""
+        task = self._spawn_sys(f"{RESET_ROW.format(port=self.alias)}{self._reset_text} "
+                               f"(target reset?){more}", stopping)
+
+        def written(_task: asyncio.Task | None = None) -> None:
+            self.resets_pending -= n
+
+        if task is None:
+            written()
+        else:
+            task.add_done_callback(written)
 
     def _decode_can(self, parts: list[str]) -> dict[str, Any] | None:
         try:
@@ -1520,6 +1645,7 @@ class SerialPort:
             # returns; sent_ts is replaced by when the write actually began.
             pend = _Pending(seq, fut, time.time())
             self._pending[seq] = pend
+            lines_before, bytes_before = self._rx_in, self.rx_bytes
             try:
                 pend.sent_ts = await self._loop.run_in_executor(
                     _write_pool, self._write_bytes, payload
@@ -1555,6 +1681,11 @@ class SerialPort:
                     "seq": seq,
                     "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
                     "line_id": None,
+                    # What the port did instead, which tells dead wiring from a wrong baud
+                    # rate from firmware with no monitor in it.
+                    "rx_lines": self._rx_in - lines_before,
+                    "rx_bytes": self.rx_bytes - bytes_before,
+                    "ever_answered": self.answered,
                 }
             except BaseException:
                 # Same cleanup for the non-timeout exits. CancelledError (client
@@ -1593,8 +1724,21 @@ class SerialPort:
                 "line_id": row["id"],
             }
 
+    def _rx_pending(self, idle: float) -> dict[str, Any] | None:
+        """What arrived since the last line ending, once it is more than a line in flight: no
+        row holds it, so a prompt or a wrong baud rate would look like silence (SPEC 3.4)."""
+        if not self._rx_open or (idle < RX_PENDING_S and self._rx_open <= p.MAX_LINE_BYTES):
+            return None
+        # Its end, where a prompt is, as a terminal would show it. None when it is not text,
+        # which is what a wrong baud rate reads as, and when the cap has dropped it.
+        tail = bytes(self._rx_bytes[-RX_PENDING_TEXT:]).decode("ascii", "replace")
+        text = _PENDING_CTL.sub("", tail).replace("\t", " ").rstrip("\r ").split("\r")[-1].strip()
+        return {"bytes": self._rx_open, "text": text if text and text.isprintable()
+                and "\ufffd" not in text else None}
+
     def status(self) -> dict[str, Any]:
         health = self._write_health   # one load; see __init__
+        idle = time.monotonic() - self._last_rx_at
         return {
             "alias": self.alias,
             # A serial_number attach reports the device it landed on once connected, which
@@ -1607,6 +1751,7 @@ class SerialPort:
             "baud": self.baud,
             # Line ending this port appends when a request does not name one.
             "eol": self.eol,
+            "identify": self.identify,
             "connected": self.connected,
             "held": self.held,
             # Why it is down, null while connected: connecting (no open attempt has
@@ -1614,12 +1759,20 @@ class SerialPort:
             # not on the host), open_failed (present but the open raised), read_error (the
             # link dropped mid-session).
             "disconnect_reason": None if self.connected else self.disconnect_reason,
+            # The OS's or pyserial's own words for it, null when there are none.
+            "disconnect_detail": None if self.connected else self.disconnect_detail,
             # The port it landed on (a by-id path resolved to its /dev/ttyACM*), and pyserial's
             # description of it; both None until the first connect, kept across a disconnect.
             "resolved_device": self.resolved_device,
             "description": self.description,
             "lines_rx": self.lines_rx,
             "lines_tx": self.lines_tx,
+            # Whether a port with no new lines is quiet: bytes read, when the last one came and
+            # how long ago (null until this attachment reads one), and text with no line ending.
+            "rx_bytes": self.rx_bytes,
+            "last_rx_ts": self.last_rx_ts,
+            "rx_idle_s": None if self.last_rx_ts is None else round(idle, 1),
+            "rx_pending": self._rx_pending(idle),
             # Consecutive failed writes, with the last error and when it happened; a port
             # that receives but cannot send shows here and nowhere else.
             "write_failures": health.failures,
@@ -1634,7 +1787,11 @@ class SerialPort:
             "rx_replaced": self.rx_replaced,
             "plot_name_refused": self.plot_name_refused,
             "plot_undecodable": self.plot_undecodable,
+            "resets": self.resets,
         }
+
+
+_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
 
 
 class PortManager:
@@ -1666,9 +1823,11 @@ class PortManager:
         # logged, not delivered). The last write error rides along too (SPEC 3.4 keeps it on
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
-        # rx_replaced, plot_name_refused, plot_names, plot_undecodable).
+        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, rx_bytes, what
+        # answered as a monitor, resets, the last ticks, and the board they came from).
         self._carried: dict[
-            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int]
+            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, int,
+                       _Binding | None, int, dict[str, tuple[int, float]], _Binding]
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
@@ -1689,8 +1848,12 @@ class PortManager:
         identify: bool = True,
         eol: str = p.DEFAULT_EOL,
         replaces: SerialPort | None = None,
+        held: bool = False,
     ) -> SerialPort:
         """Attach `alias`, replacing any port already under it.
+
+        `held` registers it as hold() would leave it, without opening the device even once:
+        a port lent to a flasher must not be touched when a restart brings it back.
 
         `replaces` is for reconnect: the port the caller read under `alias`. A detach, a
         re-attach or a disconnect that lands during the prime raises PortError rather
@@ -1749,10 +1912,20 @@ class PortManager:
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
-                 port.plot_undecodable) = carried
+                 port.plot_undecodable, port.rx_bytes, answered,
+                 port.resets, ticks, ticked) = carried
+                # A flash is a release and a reconnect, so the clock before it is kept; another
+                # board under the alias has a clock of its own.
+                if ticked == (port.device, port.serial_number):
+                    port.ticks = ticks
+                # The alias may name another board now, which has answered nothing yet.
+                port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
             port.ledger = self._ledgers.setdefault(alias, port.ledger)
-            port.start()
+            if held:
+                port.start_held()
+            else:
+                port.start()
             self._ports[alias] = port
             return port
 
@@ -1787,7 +1960,9 @@ class PortManager:
             self._carried[alias] = (
                 port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, port._write_health,
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
-                port.plot_undecodable,
+                port.plot_undecodable, port.rx_bytes,
+                (port.device, port.serial_number) if port.answered else None,
+                port.resets, port.ticks, (port.device, port.serial_number),
             )
             del self._stopping[alias]
             self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile
@@ -1816,6 +1991,21 @@ class PortManager:
         totals.update((a, pt.rx_dropped) for a, pt in self._stopping.items())
         totals.update((a, pt.rx_dropped) for a, pt in self._ports.items())
         return totals if alias is None else {alias: totals.get(alias, 0)}
+
+    def resets(self, alias: str | None = None) -> int:
+        """Times a tick went back so far, on `alias` or on every port, detached ones included."""
+        totals = {a: c[11] for a, c in self._carried.items()}
+        totals.update((a, pt.resets) for a, pt in self._stopping.items())
+        totals.update((a, pt.resets) for a, pt in self._ports.items())
+        return sum(totals.values()) if alias is None else totals.get(alias, 0)
+
+    def resets_before(self, alias: str | None = None) -> int:
+        """resets as a live window opens: without those in no stored row yet, which a stored
+        window ending here does not hold either."""
+        pending = {a: pt.resets_pending for a, pt in (*self._stopping.items(),
+                                                      *self._ports.items())}
+        return self.resets(alias) - (
+            sum(pending.values()) if alias is None else pending.get(alias, 0))
 
     def rx_dropped_before(self, alias: str | None = None) -> dict[str, int]:
         """rx_dropped as a live window opens: without the losses it will still reach, since

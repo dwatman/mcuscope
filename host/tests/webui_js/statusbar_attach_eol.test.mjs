@@ -49,7 +49,7 @@ const posted = (path, method = "POST") =>
 test("the chosen line ending rides on the attach", async () => {
   await attach({ alias: "brd", device: "socket://127.0.0.1:9900", eol: "crlf" });
   assert.deepEqual(posted("/ports"), { alias: "brd", device: "socket://127.0.0.1:9900",
-                                       baud: 115200, eol: "crlf" });
+                                       baud: 115200, eol: "crlf", identify: true });
 });
 
 test("eol is sent even when it is the default, so the field is never a lie", async () => {
@@ -68,6 +68,23 @@ test("a blank serial number is omitted, not sent as an empty string", async () =
   assert.equal(posted("/ports").serial_number, "0031A", "and a real one goes out trimmed");
 });
 
+test("an unticked ping box reaches the attach and the saved entry", async () => {
+  env.byId("attachBtn").emit("click", {});
+  await tick(0);
+  assert.equal(env.byId("attachIdentify").checked, true, "on by default");
+  requests.length = 0;
+  env.byId("devSel").value = "custom";
+  env.byId("devCustom").value = "COM7";
+  env.byId("aliasInput").value = "con";
+  env.byId("attachIdentify").checked = false;
+  env.byId("saveToConfig").checked = true;
+  env.byId("dlgAttach").emit("click", {});
+  await tick(0);
+  await tick(0);
+  assert.equal(posted("/ports").identify, false);
+  assert.equal(posted("/config/ports", "PUT").ports[0].identify, false);
+});
+
 test("save to config writes the values the attach just used", async () => {
   // The 2026-09-04 defect in one line: attaching as crlf and saving lf means the port comes
   // back on the next daemon start with the line ending the user did not pick.
@@ -75,7 +92,7 @@ test("save to config writes the values the attach just used", async () => {
   const saved = posted("/config/ports", "PUT");
   assert.ok(saved, "the save-to-config box must PUT the ports list");
   assert.deepEqual(saved.ports, [{ alias: "brd", device: "COM7", baud: 115200, autoconnect: true,
-                                   eol: "crlf", serial_number: "0031A" }]);
+                                   identify: true, eol: "crlf", serial_number: "0031A" }]);
 });
 
 test("the dialog does not carry the last attach's values into the next one", async () => {

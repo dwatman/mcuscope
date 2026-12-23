@@ -92,6 +92,8 @@ body.stream-down .pill.live { color: var(--warn); border-color: color-mix(in srg
 .ports .none { color: var(--text-faint); font-size: 11.5px; font-style: italic; }
 .chip { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--r); font-family: var(--font-mono); font-size: 11.5px; }
 .chip .alias { font-weight: 600; color: var(--text); }
+.chip button.alias { padding: 0; border: 0; background: none; font-family: inherit; font-size: inherit; cursor: pointer; }
+.chip button.alias:hover { text-decoration: underline; }
 .chip .meta { color: var(--text-dim); }
 /* Loss indicators (dropped rx lines on a port chip, size-cap trims on the db readout):
    only shown when non-zero, so they read as a warning rather than as more dim metadata. */
@@ -113,9 +115,10 @@ body.stream-down .pill.live { color: var(--warn); border-color: color-mix(in srg
    under the toolbar below. */
 .chip.disc .alias { color: var(--text-dim); }
 /* Hover card with the full port identity, one item per line and never wrapped. Suppressed
-   while a button inside the chip is hovered, since those carry their own native titles. */
+   while a button inside the chip is hovered, since those carry their own native titles; the
+   alias has none, and is where a hover usually lands. */
 .chip { position: relative; }
-.chip[data-tip]:hover:not(:has(button:hover))::after { content: attr(data-tip); position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--r); background: var(--panel-2); color: var(--text); font: 11px var(--font-mono); line-height: 1.5; white-space: pre; box-shadow: var(--shadow); pointer-events: none; }
+.chip[data-tip]:hover:not(:has(button:not(.alias):hover))::after { content: attr(data-tip); position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--r); background: var(--panel-2); color: var(--text); font: 11px var(--font-mono); line-height: 1.5; white-space: pre; box-shadow: var(--shadow); pointer-events: none; }
 /* The dot is a button: click disconnects (held, red), click again reconnects. */
 .chip button.dot { border: 0; padding: 0; cursor: pointer; position: relative; }
 /* 8 px to see, about 20 by 24 px to hit: dropping a live capture should not need careful aim */

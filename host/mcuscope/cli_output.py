@@ -842,6 +842,7 @@ def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
 def note_truncated(
     body: dict[str, Any], limit: int, opt: str = "--limit",
     fallback: str = "use 'mcu log export' for every row", beyond: str = "older",
+    unit: str = "rows",
 ) -> None:
     """Warn on stderr when /lines capped the result set.
 
@@ -855,14 +856,15 @@ def note_truncated(
     limit did this" and offered "raise --limit" where raising it changes nothing. That
     remedy is only offered when the user's own limit was the binding cap.
     `opt` and `fallback` come from the caller: the remedy names options its command has.
-    `beyond` is "newer" for a `--since-id` page, which walks upwards.
+    `beyond` is "newer" for a `--since-id` page, which walks upwards; `unit` is what the
+    limit counts.
     """
     if not body.get("truncated"):
         return
     rows = body.get("lines")
     got = len(rows) if isinstance(rows, list) else 0
     remedy = f"raise {opt} or {fallback}" if got == limit else fallback
-    err(f"note: results truncated at {got} rows; {beyond} matches exist ({remedy})")
+    err(f"note: results truncated at {got} {unit}; {beyond} matches exist ({remedy})")
 
 
 # Typer vendors its own copy of click (`typer._click`), so a control-flow exception raised
@@ -915,12 +917,57 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     if status == "timeout":
         if not s.json_out:
             where = f" on port {s.port}" if s.port else ""
-            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms; raise "
-                "--timeout, or check the port with 'mcu status'")
+            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms"
+                f"{silence_text(res)}; raise --timeout, or check the port with 'mcu status'")
         raise typer.Exit(2)
     if not s.json_out:
         err(cmd_err_text(res))
     raise typer.Exit(1)
+
+
+QUIET_AFTER_S = 10
+
+
+def quiet_text(pt: dict[str, Any]) -> str:
+    """What a connected /ports entry says about a port that shows no lines, or "": bytes with no
+    line ending yet, nothing received, or how long it has been silent.
+
+    webui/statusbar.js portQuiet says the same.
+    """
+    if not pt.get("connected") or "rx_idle_s" not in pt:   # an older daemon does not say
+        return ""
+    idle, pending = pt["rx_idle_s"], pt.get("rx_pending")
+    said = []
+    if pending:
+        n = pending["bytes"]
+        said.append(f"{n} byte{'s' if n != 1 else ''} received with no line ending"
+                    + (f": {one_line(pending['text'])}" if pending.get("text")
+                       else " (wrong baud rate?)"))
+    if idle is None:
+        said.append("nothing received")
+    elif idle >= QUIET_AFTER_S:
+        said.append(f"silent {fmt_age(idle)}")
+    return "  " + ", ".join(said) if said else ""
+
+
+def silence_text(res: dict[str, Any]) -> str:
+    """`; ...`: what the port did while the command of a /cmd timeout went unanswered.
+
+    webui/cmdbar.js silenceText says the same.
+    """
+    lines, count = res.get("rx_lines"), res.get("rx_bytes")
+    if not isinstance(lines, int) or not isinstance(count, int):
+        return ""
+    if not count:
+        return "; the port sent nothing meanwhile"
+    if not lines:
+        return (f"; it sent {count} byte{'s' if count != 1 else ''} with no line ending "
+                "(wrong baud rate?)")
+    text = f"; it sent {lines} other line{'s' if lines != 1 else ''}"
+    if res.get("ever_answered") is False:
+        text += (", but has not answered as a monitor since the daemon started; for a "
+                 "plain console use 'mcu send'")
+    return text
 
 
 def cmd_err_text(res: dict[str, Any]) -> str:

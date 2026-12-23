@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -28,6 +29,7 @@ from . import __version__, _stdio, pidfile, pjstream
 from .config import (
     Config,
     ConfigError,
+    HeldPorts,
     PortConfig,
     check_host,
     default_config_path,
@@ -439,6 +441,15 @@ def _start_id() -> str | None:
     return None
 
 
+def _held_ports() -> HeldPorts:
+    """What `mcu daemon restart` found released (env MCUSCOPED_HELD_PORTS, PortRestore.held_env)."""
+    try:
+        body = json.loads(os.environ.get("MCUSCOPED_HELD_PORTS") or "{}")
+        return HeldPorts(*(frozenset(body.get(k, ())) for k in ("aliases", "names", "open")))
+    except (ValueError, TypeError, AttributeError):
+        return HeldPorts()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg_path = args.config or os.environ.get("MCUSCOPED_CONFIG") or None
@@ -523,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
             config, config_path=cfg_path,
             shutdown_cb=lambda: signal.raise_signal(signal.SIGTERM),
             open_link_fn=open_link_fn, config_warnings=config_warnings,
-            start_id=_start_id(), saved_server=saved_server,
+            start_id=_start_id(), saved_server=saved_server, held_ports=_held_ports(),
         )
         app.state.capture_lock = lock   # the lifespan registers lock.verify with the store
         url = _ui_url(config)

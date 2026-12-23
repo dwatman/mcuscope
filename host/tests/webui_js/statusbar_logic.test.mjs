@@ -125,7 +125,9 @@ test("an unreachable daemon says so instead of holding the last good reading", a
     "the db size is as unknown as the rest of /status, not 5.0 MB");
 });
 
-test("a port chip shows alias, short port name and drops; description, by-id and baud are the hover", async () => {
+const HINT = "click the name to change this port's settings";
+
+test("a port chip shows alias, short port name, baud and drops; description and by-id are the hover", async () => {
   status = baseStatus({
     ports: [{ alias: "mcu0", device: BY_ID, resolved_device: "/dev/ttyACM0", description: "STLINK-V3PWR",
               baud: 115200, connected: true, rx_dropped: 3 },
@@ -138,19 +140,19 @@ test("a port chip shows alias, short port name and drops; description, by-id and
   const chips = env.byId("ports").children;
   assert.equal(chips.length, 3);
   const iso = (t) => "\u2068" + t + "\u2069";   // device text is shown isolated (userText)
-  assert.equal(chips[0].textContent, `mcu0${iso("/dev/ttyACM0")}3 dropped×`,
+  assert.equal(chips[0].textContent, `mcu0${iso("/dev/ttyACM0")}@1152003 dropped×`,
     "the by-id path pushed the header buttons onto a second line; the chip shows the port it landed on");
-  assert.equal(chips[0].dataset.tip, `${iso("STLINK-V3PWR")}\n${iso(BY_ID)}\n@115200`);
+  assert.equal(chips[0].dataset.tip, `${iso("STLINK-V3PWR")}\n${iso(BY_ID)}\n${HINT}`);
   assert.equal(chips[0].className, "chip");
   assert.equal(chips[0].children[0].className, "dot");
-  assert.equal(chips[1].textContent, `mcu1${iso("COM3")}no device↻×`,
+  assert.equal(chips[1].textContent, `mcu1${iso("COM3")}@9600no device↻×`,
     "a lost port says why on the chip and offers a reconnect");
-  assert.equal(chips[1].dataset.tip, "@9600\ndevice not present (power, cable, or still enumerating)",
+  assert.equal(chips[1].dataset.tip, `device not present (power, cable, or still enumerating)\n${HINT}`,
     "a name equal to the device string is not repeated; a down port says why, in plain English");
   assert.equal(chips[1].className, "chip disc");
   assert.equal(chips[1].children[0].className, "dot off");
-  assert.equal(chips[2].textContent, "mcu2disconnected↻×", "never connected: no port name to show");
-  assert.equal(chips[2].dataset.tip, `waiting for ${iso(BY_ID)}\n@9600`,
+  assert.equal(chips[2].textContent, "mcu2@9600disconnected↻×", "never connected: no port name to show");
+  assert.equal(chips[2].dataset.tip, `waiting for ${iso(BY_ID)}\n${HINT}`,
     "no reason reported yet: no empty trailing line");
   assert.ok(!chips[0].dataset.tip.includes("device not present"),
     "a connected chip carries no reason");
@@ -160,19 +162,25 @@ test("a port chip shows alias, short port name and drops; description, by-id and
   status.ports[1].disconnect_reason = "open_failed";
   await refreshStatus();
   assert.equal(env.byId("ports").children[1].dataset.tip,
-    "@9600\ndevice present but the open failed (busy, or permissions)");
+    `device present but the open failed (busy, or permissions)\n${HINT}`);
+
+  status.ports[1].disconnect_detail = "[Errno 13] Permission denied";
+  await refreshStatus();
+  assert.equal(env.byId("ports").children[1].dataset.tip,
+    `device present but the open failed (busy, or permissions)\n${iso("[Errno 13] Permission denied")}\n${HINT}`,
+    "the detail alone repaints the chip too");
 
   status.ports[1].disconnect_reason = "connecting";
   await refreshStatus();
   assert.equal(env.byId("ports").children[1].dataset.tip,
-    "@9600\nopening the port for the first time",
+    `opening the port for the first time\n${HINT}`,
     "the reason a port carries before its first open attempt resolves is glossed too");
 
   // An unknown reason must stay visible: a gloss table that only maps today's values
   // would blank the line for the next one.
   status.ports[1].disconnect_reason = "future_reason";
   await refreshStatus();
-  assert.equal(env.byId("ports").children[1].dataset.tip, "@9600\nfuture_reason");
+  assert.equal(env.byId("ports").children[1].dataset.tip, `future_reason\n${HINT}`);
 });
 
 test("the attach dialog attaches the port as picked; the bind box swaps in the by-id path", async () => {
@@ -246,7 +254,7 @@ test("the dot is the connect switch: green disconnects (held, red), red reconnec
   dot = chip.children[0];
   assert.equal(dot.className, "dot crit", "held is red, not the grey of a lost device");
   assert.equal(chip.className, "chip disc");
-  assert.equal(chip.textContent, "mcu0disconnected×",
+  assert.equal(chip.textContent, "mcu0@9600disconnected×",
     "held: no ↻ button, the dot is the reconnect control");
   assert.match(dot.title, /^Reconnect mcu0/);
   posted = [];

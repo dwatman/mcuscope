@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from mcuscope import store as store_mod
@@ -11,15 +13,18 @@ from tests.support import on_loop
 T0 = 1_700_000_000.0        # a fixed epoch, so a bound is never "now" by accident
 
 
-def _frame(client, t: float, can_id: int, *, port: str = "a", bus: int = 1, ext: bool = False,
+async def _add(store, t: float, can_id: int, *, port: str = "a", bus: int = 1, ext: bool = False,
            data: bytes = b"\xaa", rtr: bool = False) -> dict:
     """A frame stored at T0 + t, its board tick the same instant in ms."""
-    store = client.app.state.store
-    return on_loop(client, store.add_line(
+    return await store.add_line(
         ts=T0 + t, port=port, dir="rx", chan="event", seq=None, raw="!can",
         can={"tick_ms": int(t * 1000), "bus": bus, "can_id": can_id, "ext": ext, "rtr": rtr,
              "dlc": len(data), "data": data},
-    ))
+    )
+
+
+def _frame(client, t: float, can_id: int, **kw) -> dict:
+    return on_loop(client, _add(client.app.state.store, t, can_id, **kw))
 
 
 def _ids(client, **params) -> list[dict]:
@@ -117,8 +122,11 @@ def test_the_limit_is_capped_and_says_so(client, monkeypatch) -> None:
 
 
 def test_a_read_past_its_budget_is_stopped_and_says_what_to_narrow(client, monkeypatch) -> None:
-    for i in range(3000):   # enough rows for the progress handler to run
-        _frame(client, i * 0.001, 0x100 + i % 50)
+    async def fill() -> None:   # together, so they share commits: one each is 3000 disk writes
+        store = client.app.state.store
+        await asyncio.gather(*(_add(store, i * 0.001, 0x100 + i % 50) for i in range(3000)))
+
+    on_loop(client, fill(), 60.0)   # enough rows for the progress handler to run
     monkeypatch.setattr(store_mod, "CAN_IDS_BUDGET_S", -1.0)
     r = client.get("/can/ids")
     assert r.status_code == 400 and "shorter window" in r.json()["error"]

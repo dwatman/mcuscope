@@ -274,7 +274,7 @@ def test_repeated_demand_still_makes_one_request(tmp_path) -> None:
         c = checker(tmp_path, transport=mock_transport(calls=calls))
         for _ in range(20):          # a burst, before the first check can finish
             c.maybe_check()
-        await asyncio.sleep(0.05)
+        await c._task
         assert len(calls) == 1
         assert c.latest == "9.9.9"
 
@@ -299,7 +299,7 @@ def test_a_failed_check_is_not_retried_on_the_next_status(tmp_path) -> None:
 
         c = checker(tmp_path, transport=httpx.MockTransport(offline))
         c.maybe_check()
-        await asyncio.sleep(0.05)
+        await c._task
         assert len(calls) == 1
         assert c._due() is False, "a failed check must hold off, not retry immediately"
         for _ in range(20):

@@ -292,6 +292,12 @@ _RX_LOSS_GLOBS = (
     RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
 )
 
+# A tick that went back (SPEC 3.2): + "A -> B (target reset?)", and RESET_MORE's text when
+# the row stands for earlier ones too. Written by serial_link, counted by tick_resets.
+RESET_ROW = "port {port}: tick went back "
+RESET_MORE = "; {n} more since the last such row"
+_RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")
+
 # How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
 # stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
 # _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
@@ -2155,6 +2161,18 @@ class Store:
             "SELECT 1 FROM lines WHERE id = ?", (session["start_id"],)
         ).fetchone() is None
 
+    def trimmed_above(self, since_id: int) -> bool:
+        """Whether lines just above `since_id` are gone (retention, the size cap, a purge).
+
+        The next id is unused only when its line was deleted, or never stored (a refused
+        commit), so a missing next line is the test. 0 or less names no line: it asks for
+        whatever is stored.
+        """
+        assert self._conn is not None
+        return 0 < since_id < self.max_id() and self._conn.execute(
+            "SELECT 1 FROM lines WHERE id = ?", (since_id + 1,)
+        ).fetchone() is None
+
     def list_sessions(
         self, limit: int = 50, conn: sqlite3.Connection | None = None
     ) -> list[dict[str, Any]]:
@@ -2187,7 +2205,13 @@ class Store:
     async def start_session(
         self, name: str, note: str = "", auto: bool = False
     ) -> dict[str, Any]:
-        """Open a session, closing any running one first. Returns the new session.
+        """replace_session, for a caller with no use for the session it closed."""
+        return (await self.replace_session(name, note, auto))[0]
+
+    async def replace_session(
+        self, name: str, note: str = "", auto: bool = False
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Open a session, closing any running one first. Returns (new, closed or None).
 
         Closing one opens the new one at its `end_id + 1`, so the two abut: the lines
         committed while the end marker was written belong to the new run, not to neither.
@@ -2206,9 +2230,10 @@ class Store:
         async with self._session_lock:
             closed = await self._stop_session_locked()
             if closed is not None:
-                return await self._open_session_locked(name, note, auto, closed["end_id"] + 1)
+                return await self._open_session_locked(
+                    name, note, auto, closed["end_id"] + 1), closed
             await self.drain_writes()
-            return await self._open_session_locked(name, note, auto, self._next_id)
+            return await self._open_session_locked(name, note, auto, self._next_id), None
 
     async def _open_session_locked(
         self, name: str, note: str, auto: bool, start_id: int
@@ -2229,8 +2254,13 @@ class Store:
         )
         return self.resolve_session(str(session_id)) or {}
 
-    async def stop_session(self, reopen_auto: str | None = None) -> dict[str, Any] | None:
+    async def stop_session(
+        self, reopen_auto: str | None = None, only_id: int | None = None
+    ) -> dict[str, Any] | None:
         """Close the running session, if any, and return it. Idempotent.
+
+        `only_id` leaves any other session running and returns None. Checked under the lock,
+        so a start that gets in after the caller looked is not stopped in its place.
 
         An automatic session that captured no device traffic is dropped rather than kept:
         a daemon started and stopped without a board attached is not a run, and a list
@@ -2241,6 +2271,10 @@ class Store:
         under the same lock hold, so the two abut as they do in `start_session`.
         """
         async with self._session_lock:
+            if only_id is not None:
+                active = self.active_session()
+                if active is None or active["id"] != only_id:
+                    return None
             closed = await self._stop_session_locked()
             if closed is not None and reopen_auto is not None:
                 await self._open_session_locked(reopen_auto, "", True, closed["end_id"] + 1)
@@ -2566,9 +2600,7 @@ class Store:
         """
         clauses: list[str] = []
         params: list[Any] = []
-        if id_from is not None:
-            clauses.append(f"{id_col} >= ?")
-            params.append(id_from)
+        lows = [] if id_from is None else [id_from]
         if id_to is not None:
             clauses.append(f"{id_col} <= ?")
             params.append(id_to)
@@ -2608,14 +2640,12 @@ class Store:
             params.append(floor_ts)
             clauses.append(f"+{ts_col} <= ?")
             params.append(anchor + WINDOW_TS_SLACK_S)
-            clauses.append(f"{id_col} >= ?")
-            params.append(self._window_id_floor(floor_ts, conn))
+            lows.append(self._window_id_floor(floor_ts, conn))
         if since_ts is not None:
             # Strict, as `since_ts` is on /lines: the same rows for the same value.
             clauses.append(f"{ts_col} > ?")
             params.append(since_ts)
-            clauses.append(f"{id_col} >= ?")
-            params.append(self._window_id_floor(since_ts, conn))
+            lows.append(self._window_id_floor(since_ts, conn))
         if until_ts is not None:
             # Paired id ceiling for the same reason `last_ms` gets an id floor: `ts <= ?`
             # under `ORDER BY id DESC` is not sargable, so a window ending in the past
@@ -2625,6 +2655,10 @@ class Store:
             if id_to is None:
                 clauses.append(f"{id_col} <= ?")
                 params.append(self._window_id_ceiling(until_ts, conn))
+        if lows:
+            # One lower bound: given two, SQLite seeks to the first and walks to the other.
+            clauses.insert(0, f"{id_col} >= ?")
+            params.insert(0, max(lows))
         return clauses, params
 
     def _window_id_ceiling(self, until_ts: float, conn: sqlite3.Connection | None = None) -> int:
@@ -2723,6 +2757,9 @@ class Store:
         # would run the pattern until it had a page of its own, so a channel that never
         # matches was searched to the end of the capture (6 ms against 5 s at 2M rows).
         per_chan = not data and not match
+        if since_id is not None:
+            above = min(since_id, _MAX_LINE_ID - 1) + 1
+            id_from = above if id_from is None else max(id_from, above)
         clauses, params = self._window_terms(
             id_from=id_from, id_to=id_to, chans=None if per_chan else chans, dir=dir,
             last_ms=last_ms, since_ts=since_ts, until_ts=until_ts, floor_ts=floor_ts,
@@ -2733,15 +2770,17 @@ class Store:
                 clauses.append(f"(chan <> 'event' OR ({NOT_DATA_SQL}))")
             clauses.append("raw REGEXP ?")
             params.append(match)
-        if since_id is not None:
-            clauses.append("id > ?")
-            params.append(since_id)
         order_sql = "DESC" if order == "desc" else "ASC"
 
         def select(port_value: str | None, chan: str | None = None) -> tuple[str, list[Any]]:
             terms, args = list(clauses), list(params)
             index = _lines_index(port_value, chans if chan is None else [chan])
-            if chan == "event":   # only `per_chan`; the text that makes the index usable
+            if chan == "event" and port_value == "":
+                # The daemon writes no event rows, and the index below would be walked to the
+                # end of the window to learn it, once per match in query_lines_context.
+                terms[:0] = [NOT_DATA_SQL, "chan = 'event'"]
+                index = _lines_index(port_value, [chan])
+            elif chan == "event":   # only `per_chan`; the text that makes the index usable
                 terms.insert(0, NOT_DATA_SQL)
                 index = " INDEXED BY idx_lines_plain_event"
             elif chan is not None:
@@ -2876,6 +2915,29 @@ class Store:
                 found[name] = (first_raw, count)
         return found, lo, hi
 
+    def tick_resets(
+        self, *, port: str | None, conn: sqlite3.Connection | None = None, **window: Any,
+    ) -> int:
+        """How many times a tick of `port` (every port when None) went back in a stored
+        window, from the sys rows that say so."""
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        clauses, params = self._window_terms(**window, conn=conn)
+        total = 0
+        for name in [port] if port is not None else self.stored_ports(conn=c):
+            where = " AND ".join(["port = ?", "chan = 'sys'", "raw GLOB ?", *clauses])
+            for (raw,) in c.execute(
+                f"SELECT raw FROM lines{_lines_index(name, ['sys'])} WHERE {where}",
+                [name, RESET_ROW.format(port=name) + "*", *params],
+            ):
+                more = _RESET_MORE_RE.search(raw)
+                total += 1 + (int(more[1]) if more else 0)
+        return total
+
+    async def tick_resets_safe(self, **kwargs: Any) -> int:
+        """tick_resets, off the loop (see _offload)."""
+        return await self._offload(self.tick_resets, **kwargs)
+
     async def rx_loss_safe(
         self, **kwargs: Any
     ) -> tuple[dict[str, tuple[str, int]], int, float]:
@@ -2983,6 +3045,55 @@ class Store:
         conn.execute("PRAGMA cache_size=-8000")   # 8 MB of page cache per reader
         return conn
 
+    def query_lines_context(
+        self, rx: Callable[[str, str], bool], context: int, *, match: str, since_id: int | None,
+        id_to: int | None, limit: int, order: str, **kwargs: Any,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """query_lines' matches with up to `context` rows each side of them (SPEC 3.4).
+
+        The other filters choose the context rows too. Each row gains `match` and `group`:
+        matches whose context touches share a group, and groups count up in time. `rx` is the
+        armed REGEXP of the match query, so both draw on one budget.
+        """
+        if id_to is None:
+            # Pinned: a match stored after the first query would come back as plain context.
+            id_to = self.max_id(kwargs.get("conn"))
+        hits, truncated = self.query_lines(
+            match=match, since_id=since_id, id_to=id_to, limit=limit, order=order, **kwargs)
+        rows: list[dict[str, Any]] = []
+        group, last = -1, None   # last: the newest row taken so far
+        for hit in hits if order == "asc" else reversed(hits):
+            before, _ = self.query_lines(
+                since_id=since_id, id_to=hit["id"] - 1, limit=context, order="desc", **kwargs)
+            after, _ = self.query_lines(
+                since_id=hit["id"], id_to=id_to, limit=context, order="asc", **kwargs)
+            fresh = [r for r in [*reversed(before), hit, *after] if last is None or r["id"] > last]
+            if last is None or self._row_between(last, fresh, kwargs):
+                group += 1
+            rows += [{**r, "group": group} for r in fresh]
+            last = rows[-1]["id"]
+        # A row past the last match counted can match too: it is one, not context.
+        taken = {h["id"] for h in hits}
+        for row in rows:
+            row["match"] = row["id"] in taken or (truncated and rx(match, row["raw"]))
+        return (rows if order == "asc" else rows[::-1]), truncated
+
+    def _row_between(
+        self, last: int, fresh: list[dict[str, Any]], kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether a row the filters select lies between `last` and the first of `fresh`."""
+        if not fresh:
+            return False
+        return bool(self.query_lines(
+            since_id=last, id_to=fresh[0]["id"] - 1, limit=1, order="asc", **kwargs)[0])
+
+    def _read_lines(
+        self, rx: Callable[[str, str], bool], context: int = 0, **kwargs: Any
+    ) -> tuple[list[dict[str, Any]], bool]:
+        if context:
+            return self.query_lines_context(rx, context, **kwargs)
+        return self.query_lines(**kwargs)
+
     def _query_lines_threadsafe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
         return self._on_read_conn(lambda conn: self._query_lines_on(conn, **kwargs))
 
@@ -2995,8 +3106,8 @@ class Store:
         rx = _make_regexp()
         conn.create_function("regexp", 2, rx, deterministic=True)
         try:
-            return self.query_lines(conn=conn, **kwargs)
-        except sqlite3.OperationalError:
+            return self._read_lines(rx, conn=conn, **kwargs)
+        except (sqlite3.OperationalError, TimeoutError):
             # SQLite reports the closure's TimeoutError as a generic OperationalError, so
             # the closure's own flag is what distinguishes a budget stop from a real SQL
             # error. Never return partial rows here: the result is all-or-error.
@@ -3004,8 +3115,12 @@ class Store:
                 raise _budget_error(rx) from None
             raise
 
-    async def query_lines_safe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
+    async def query_lines_safe(
+        self, *, context: int = 0, **kwargs: Any
+    ) -> tuple[list[dict[str, Any]], bool]:
         """query_lines, but run a match-bearing query off the event loop.
+
+        `context` (with `match`) adds the rows around each match: query_lines_context.
 
         Match queries execute on the dedicated match_executor against a private read
         connection, so a slow pattern ties up one of its workers while ingestion,
@@ -3018,6 +3133,8 @@ class Store:
         Falls back to inline for an in-memory DB, which cannot be reopened from another
         thread - that path still gets a budget, just on the loop connection.
         """
+        if context:
+            kwargs["context"] = context
         offloadable = (
             bool(kwargs.get("match")) or kwargs.get("until_ts") is not None
         ) and self._db_path not in (":memory:", "")
@@ -3026,8 +3143,8 @@ class Store:
                 rx = _make_regexp()   # re-arm: a per-connection deadline would be stale
                 self._conn.create_function("regexp", 2, rx, deterministic=True)
                 try:
-                    return self.query_lines(**kwargs)
-                except sqlite3.OperationalError:
+                    return self._read_lines(rx, **kwargs)
+                except (sqlite3.OperationalError, TimeoutError):
                     if rx.timed_out:
                         raise _budget_error(rx) from None
                     raise
