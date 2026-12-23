@@ -110,3 +110,16 @@ test("a drag is not a click", () => {
   el.emit("mousedown", { clientX: 10 }); el.emit("click", { clientX: 60 });
   assert.equal(n, 1);
 });
+
+test("a second click overtakes the page the first is still loading", async () => {
+  const pane = paused();
+  T.panes.push(pane);
+  try {
+    const first = T.showMoment(tsOf(500));   // not loaded
+    assert.equal(pane.seek.loading, true);
+    const second = T.showMoment(tsOf(1500));   // among the rows the first is about to replace
+    await Promise.all([first, second]);
+    assert.equal(pane.markId, 1500);
+    assert.ok(pane.rows.some((r) => r.id === 1500));
+  } finally { T.panes.length = 0; }
+});

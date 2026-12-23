@@ -1,5 +1,28 @@
 # Review round log
 
+## 2026-12-23 - The 0.6.0 features together, before the release, Linux
+
+The 17 pull requests of the cycle had each been reviewed alone. Two fresh agents drove them in combination on 935183c, one over the daemon and the CLI, one over the web UI in Chromium, and reported 12 faults; none lost captured data.
+
+Fixed, each with a test that fails without its fix:
+
+- **A stored `/assert` passed over a port that was never open in it**, when a daemon restart had brought the port back released or unplugged before the window opened; the live window said `incomplete`. `disconnects.joined` skipped a port's first time down altogether, where only one that began inside the window is no hole.
+- A port down before a restart was listed twice by a live window with `since_id`, and a disconnect from before a `purge --all` was still a gap of the whole capture after it.
+- `mcu attach --save` (and the attach dialog's tick box) under a new alias left the old alias in the config, and the next start attached the old one and refused the new.
+- `mcu release` said the port was free, and another alias of the same device, waiting for it, opened it 2 s later.
+- With the data lines hidden, the new default, a paused pane's history read `~-` for every line under the tick time base: the pages no longer held a line with a tick. They are looked up now. In Chromium, 38 of 38 rows before, and 0, or 10 at the very start of the capture, where there is no earlier tick.
+- Space pressed twice on a button that hides or is redrawn (`search older`, a chip's dot) paused or resumed everything.
+- Two quick clicks on a chart could end on the first one's time.
+- A saved pane on a port that is gone raised the red error strip at every page load.
+- Apply in a port's dialog could reopen a port released since the last status poll.
+- `go to` after `show around` kept the filters off.
+
+Left: pausing or zooming at the default sidebar width wraps a chart's head and moves the plot 56 px, so a double-click at the same spot misses it. 0.5.0 does the same (30 to 55 px).
+
+Also run: 0.5.0 from PyPI recording, then `mcu daemon restart` from the built 0.6.0 wheel: the port, the running session and its rows were kept, and 0.5.0 still opened the capture afterwards.
+
+Not run: a real board, Windows by hand, Firefox.
+
 ## 2026-12-23 - Faults noticed while the December improvements were built, Linux
 
 Each was reproduced first; every new test fails with its fix reverted.

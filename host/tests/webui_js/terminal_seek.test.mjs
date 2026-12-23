@@ -572,3 +572,28 @@ test("the hover button is offered on a captured line of a pane that leaves lines
   pane.scrollEl.emit("mouseleave");
   assert.equal(pane.aroundBtn.parentNode, null);
 });
+
+test("the go-to box puts back the filters show around took off", async () => {
+  const pane = setup({ regex: "needle", channels: ["debug"] });
+  await T.seekPane(pane, { id: 5000 }, true);
+  assert.equal(pane.matchInput.value, "");
+  const box = env.byId("gotoTime");
+  box.value = "#2500";
+  await T.goTo(box);
+  assert.equal(pane.matchInput.value, "needle", "each pane goes there under its own filters");
+  assert.deepEqual([...pane.channels], ["debug"]);
+  assert.equal(pane.markId, 3000, "the first line after it that they let through");
+  T.seekBack(pane);
+  assert.equal(pane.matchInput.value, "needle");
+});
+
+test("a fill nobody asked for fails in silence, a page the user asked for does not", async () => {
+  const pane = setup({ regex: "needle" });
+  fail = true;
+  await T.fillPane(pane);
+  assert.ok(queries.length, "it did ask");
+  assert.deepEqual(errors, []);
+  T.setAutoscroll(pane, false);
+  await T.loadHistory(pane);
+  assert.equal(errors.length, 1);
+});
