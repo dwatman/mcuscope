@@ -301,7 +301,7 @@ def _response_seq(line: str) -> int | None:
 class _RxPrep:
     """A received line whose write is queued: what `_settle_rx_line` needs to finish it."""
 
-    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "ts", "points")
+    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "points", "index")
 
     def __init__(
         self,
@@ -311,11 +311,11 @@ class _RxPrep:
         resp: p.Response | None,
         names: frozenset[str] = frozenset(),
         after: int | None = None,
-        ts: float = math.inf,
         points: int = 0,
     ) -> None:
-        self.ts = ts         # when the line arrived
         self.points = points   # plot points it decoded to
+        # Which of the port's received lines it is (see `_rx_in`); None when not counted.
+        self.index: int | None = None
         self.future = future
         self.cls = cls
         self.seq = seq
@@ -325,12 +325,14 @@ class _RxPrep:
 
 
 class _Pending:
-    __slots__ = ("seq", "future", "sent_ts")
+    __slots__ = ("seq", "future", "sent_ts", "behind")
 
-    def __init__(self, seq: int, future: asyncio.Future, sent_ts: float) -> None:
+    def __init__(self, seq: int, future: asyncio.Future, sent_ts: float,
+                 behind: int = 0) -> None:
         self.seq = seq
         self.future = future
         self.sent_ts = sent_ts
+        self.behind = behind   # lines the port had received when the command was registered
 
 
 def _hms(ts: float) -> str:
@@ -564,6 +566,7 @@ class SerialPort:
         # the second count reaches what the first one was at the time (see _Hole).
         self._rx_in = 0
         self._rx_out = 0
+        self._batch_first: int | None = None
         self._holes: deque[_Hole] = deque()
         self._queue_overflow = _EpisodeNotice()
         self._bg_tasks: set[asyncio.Task] = set()
@@ -1314,6 +1317,8 @@ class SerialPort:
         """Take the whole burst that is already queued, not one line at a time: the store can
         then commit it as a single batch (see _store_rx_batch)."""
         queue = self._rx_lines
+        # Which received line the batch starts at, counted as `_rx_in` is.
+        self._batch_first = self._rx_in - len(queue) + 1
         batch = [queue.popleft() for _ in range(min(len(queue), RX_BATCH_MAX))]
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
@@ -1347,6 +1352,7 @@ class SerialPort:
         """
         prepared: list[_RxPrep] = []
         points = 0
+        first, self._batch_first = self._batch_first, None   # set by _consume_burst only
         for i, (ts, line) in enumerate(batch):
             try:
                 prepared.append(await self._submit_rx_line(ts, line))
@@ -1359,6 +1365,8 @@ class SerialPort:
                 self._drop_rx_line(exc)
                 continue
             points += prepared[-1].points
+            if first is not None:
+                prepared[-1].index = first + i
             if points >= RX_BATCH_POINTS and i + 1 < len(batch):
                 # Wide samples: the rest waits for the next pass, so one commit's stall on
                 # the loop is bounded by points as well as lines. `batch` is the caller's
@@ -1500,7 +1508,7 @@ class SerialPort:
         except asyncio.QueueFull:
             fut = await self._store.submit_line(**kw)    # backpressure: wait for room
         self.plot_names |= fresh   # only once queued, so a refused submit spends no slot
-        return _RxPrep(fut, cls, seq, resp, fresh, after, ts, len(plot or ()))
+        return _RxPrep(fut, cls, seq, resp, fresh, after, len(plot or ()))
 
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""
@@ -1537,9 +1545,11 @@ class SerialPort:
         pend = self._pending.get(prep.seq)
         if pend is None:
             return None
-        if prep.ts < pend.sent_ts:
-            log.warning("port %s: a <%d response arrived before >%d was sent; not taken as "
-                        "its answer", self.alias, prep.seq, prep.seq)
+        if prep.index is not None and prep.index <= pend.behind:
+            # By count, not by time: a line's stamp is its burst's first byte, which can
+            # precede a command the same burst answers.
+            log.warning("port %s: a <%d response was received before >%d was sent; not taken "
+                        "as its answer", self.alias, prep.seq, prep.seq)
             return None
         del self._pending[prep.seq]
         return None if pend.future.done() else pend
@@ -1868,9 +1878,9 @@ class SerialPort:
         fut: asyncio.Future = self._loop.create_future()
         # Registered before the write, since the response can land before the write
         # returns; sent_ts is replaced by when the write actually began.
-        pend = _Pending(seq, fut, time.time())
-        self._pending[seq] = pend
         lines_before, bytes_before = self._rx_in, self.rx_bytes
+        pend = _Pending(seq, fut, time.time(), lines_before)
+        self._pending[seq] = pend
         try:
             pend.sent_ts = await self._loop.run_in_executor(
                 _write_pool, self._write_bytes, payload
