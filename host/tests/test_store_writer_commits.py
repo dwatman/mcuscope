@@ -23,6 +23,8 @@ def test_the_hold_policy() -> None:
     assert _commit_hold(interval + 0.01, 1) == 0.0, "the first row after a quiet spell"
     assert _commit_hold(0.0, store_mod._MAX_BATCH_ROWS) == 0.0, \
         "a full batch waiting is a backlog, and holding it caps throughput"
+    assert _commit_hold(0.0, 1, live=True) == store_mod._LIVE_INTERVAL_S
+    assert _commit_hold(0.0, store_mod._MAX_BATCH_ROWS, live=True) == 0.0
 
 
 async def _counted(store: Store, run) -> tuple[int, float]:

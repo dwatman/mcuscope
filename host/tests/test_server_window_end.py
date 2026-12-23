@@ -4,16 +4,19 @@ connection's write lock, which is where a line waits longest."""
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
+from mcuscope import serial_link
 from mcuscope import server as server_mod
+from mcuscope import store as store_mod
 from mcuscope.serial_link import RX_SAFETY_CAP
 from mcuscope.store import StoreError
-from tests.support import attach_quiet, mk_app, on_subscribe
+from tests.support import attach_quiet, mk_app, on_loop, on_subscribe
 
 
 @pytest.fixture
@@ -289,3 +292,99 @@ def test_a_window_extended_past_its_end_goes_on(c) -> None:
             watch.close()
 
     assert [r["raw"] for r in on_loop(c, run())] == ["late"]
+
+
+# -- a port re-attached while the store was locked: its lines are still with the store ----
+
+
+def _reattach(c: TestClient):
+    return c.app.state.ports.attach("b", "sim://b", identify=False)
+
+
+@pytest.fixture
+def short_stop(monkeypatch):
+    """A stop that gives up on its burst at once, as one behind a longer lock does."""
+    monkeypatch.setattr(serial_link, "STOP_BURST_S", 0.05)
+
+
+@pytest.mark.parametrize("detach_only", [False, True])
+def test_a_line_left_by_a_stopped_port_is_not_in_a_later_window(
+    c, monkeypatch, lock, short_stop, detach_only
+) -> None:
+    lock.execute("BEGIN IMMEDIATE")
+    on_loop(c, _receive(c, b"ready\n"))
+    on_loop(c, c.app.state.ports.detach("b") if detach_only else _reattach(c))
+    freed = on_subscribe(monkeypatch, lock.rollback)
+    # Every port: a detached alias cannot be named, but its lines can still arrive.
+    r = c.post("/wait", json={"timeout_ms": 400, "match": "ready"}).json()
+    freed.result(5)
+    assert (r["status"], r["dropped"]) == ("timeout", 0), r
+    assert c.get("/lines", params={"match": "^ready$"}).json()["lines"], "stored in the window"
+
+
+def test_a_line_left_in_the_window_by_a_reattach_is_judged(
+    c, monkeypatch, lock, short_stop
+) -> None:
+    async def arrive() -> None:
+        lock.execute("BEGIN IMMEDIATE")
+        await _receive(c, b"ready\n")
+        await _reattach(c)
+
+    fed = on_subscribe(monkeypatch, arrive)
+    _at_the_end(monkeypatch, lock.rollback)
+    out = _post(c, "/wait", match="ready", timeout_ms=1000)
+    fed.result(5)
+    assert (out["status"], out["dropped"]) == ("match", 0), out
+
+
+def test_a_line_a_detached_port_left_unstored_is_reported_by_a_wait(
+    c, monkeypatch, lock, short_stop
+) -> None:
+    monkeypatch.setattr(server_mod, "WINDOW_SETTLE_S", 0.05)
+
+    async def arrive() -> None:
+        lock.execute("BEGIN IMMEDIATE")
+        await _receive(c, b"ready\n")
+        await c.app.state.ports.detach("b")
+
+    fed = on_subscribe(monkeypatch, arrive)
+    r = c.post("/wait", json={"timeout_ms": 600, "match": "ready"}).json()
+    fed.result(5)
+    assert (r["status"], r["dropped"]) == ("timeout", 1), r
+
+
+def test_a_window_opened_over_a_backlog_still_matches_after_a_reattach(
+    c, monkeypatch, lock, short_stop
+) -> None:
+    lock.execute("BEGIN IMMEDIATE")
+    on_loop(c, _receive(c, b"old\n"))
+
+    async def go_on() -> None:
+        await _reattach(c)
+        lock.rollback()
+        await c.app.state.store.drain_writes()
+        c.app.state.ports.get("b")._on_bytes(time.time(), b"ready\n")
+
+    fed = on_subscribe(monkeypatch, go_on)
+    out = _post(c, "/wait", match="ready", timeout_ms=20_000)
+    fed.result(5)
+    assert out["status"] == "match" and out["waited_ms"] < 20_000, out
+
+
+async def _receive(c: TestClient, data: bytes) -> None:
+    """`data` received by port b and handed on to the store."""
+    port = c.app.state.ports.get("b")
+    port._on_bytes(time.time(), data)
+    while port._rx_lines:
+        await asyncio.sleep(0)
+
+
+def test_a_live_window_does_not_wait_out_the_commit_hold(c, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    on_loop(c, c.app.state.store.add_line(
+        ts=time.time(), port="", dir="-", chan="marker", seq=None, raw="now"))
+    fed = on_subscribe(monkeypatch, lambda: _feed(c, b"ready\n"))
+    out = _post(c, "/wait", match="ready", timeout_ms=20_000)
+    fed.result(5)
+    assert out["status"] == "match" and out["waited_ms"] < 15_000, out
+    assert c.app.state.store.watching == 0

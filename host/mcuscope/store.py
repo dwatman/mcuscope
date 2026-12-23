@@ -467,13 +467,14 @@ _SLOW_COMMIT_S = 0.1
 # `_HOLD_BACKOFF_S`.
 _COMMIT_INTERVAL_S = 0.1
 _HOLD_BACKOFF_S = 1.0
+_LIVE_INTERVAL_S = 0.01   # while a live window waits for rows (Store.watching)
 
 
-def _commit_hold(since_commit: float, queued: int) -> float:
+def _commit_hold(since_commit: float, queued: int, live: bool = False) -> float:
     """Seconds the writer waits before its next batch (see _COMMIT_INTERVAL_S)."""
     if queued >= _MAX_BATCH_ROWS:
         return 0.0
-    return max(0.0, _COMMIT_INTERVAL_S - since_commit)
+    return max(0.0, (_LIVE_INTERVAL_S if live else _COMMIT_INTERVAL_S) - since_commit)
 
 # SQLite's largest INTEGER, standing in for the upper bound of a session still running.
 # COALESCE(end_id, this) keeps that bound a constant the planner can seek to; `end_id IS
@@ -1095,6 +1096,7 @@ class Store:
         self._last_commit = 0.0
         self._hold_off_until = 0.0
         self._hurry = asyncio.Event()   # ends a running hold; cleared once its cause is in hand
+        self.watching = 0    # live windows open
         self._no_hold = 0               # no_hold() contexts entered
         # Set by a port that received lines while its last batch was with the writer: a hold
         # that collected nothing here was still not kept for nothing.
@@ -1748,7 +1750,7 @@ class Store:
                 continue
             now = time.monotonic()
             hold = 0.0 if self._no_hold or capped or now < self._hold_off_until else _commit_hold(
-                now - self._last_commit, self._queue.qsize() + 1
+                now - self._last_commit, self._queue.qsize() + 1, self.watching > 0
             )
             if hold and not self._hurry.is_set():
                 self.rx_waiting = False

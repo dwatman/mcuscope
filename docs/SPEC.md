@@ -493,6 +493,7 @@ This keeps IRQ context out of the monitor entirely.
    Also log every TX line (`cmd` or raw `send`) and internal notices (`sys` channel: port opened/lost, `port X detached`, daemon start/stop) and annotations (`marker` channel: session boundaries, `POST /marker` from a client, and `!m` lines from firmware).
    Commits of received lines are held to one per 100 ms at any rate, since each commit rewrites every index's newest page.
    The first line after 100 ms without a commit is committed at once and those behind it together, so a row reaches readers up to about 200 ms after it arrives: a port hands the store one batch at a time, and a line can wait for the batch before it and then for its own.
+   While a live `/wait` or `/assert` is open the interval is 10 ms.
    Nothing is held for a row its caller waits for (a command, a send, a marker, a session boundary), while a command waits for its response, or while a port has more lines queued than the batch it handed over.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).

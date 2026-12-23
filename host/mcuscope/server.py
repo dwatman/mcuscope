@@ -3158,6 +3158,7 @@ class CaptureWatch:
         # enqueue a row and then read a max_id that already covers it, dropping a real match.
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
+        self._store.watching += 1
         if not self._continues:
             self._mark_start()
 
@@ -3228,6 +3229,7 @@ class CaptureWatch:
     def close(self) -> None:
         if self._q is not None:
             self._store.unsubscribe(self._q)
+            self._store.watching -= 1
             self._q = None
         self._withdraw_end()
 

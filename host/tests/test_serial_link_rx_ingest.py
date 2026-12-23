@@ -477,6 +477,23 @@ async def test_no_commit_is_held_while_lines_wait_behind_the_batch(tmp_path, mon
         assert store.count_lines() == 21, "the last 5 have nothing behind them: held"
 
 
+async def test_a_stop_does_not_wait_out_a_hold_or_drop_what_queued_behind_it(
+    tmp_path, monkeypatch
+) -> None:
+    # The burst in hand can be waiting for its commit when the port stops. Finishing only that
+    # one dropped the lines received meanwhile, on every detach of a board that prints.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_bytes(time.time(), b"first\n")      # after a quiet spell: commits at once
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_bytes(time.time(), b"behind\n")
+        await port.stop()
+        assert _rows(store, "debug") == ["first", "held", "behind"]
+        assert port.rx_dropped == 0
+
+
 async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
     # What a hold collects from a port sits in the port's queue until the batch before it
     # commits. A hold that found the store's queue empty used to switch the holds off.

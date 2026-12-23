@@ -24,6 +24,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Commits are coalesced (`_commit_hold`): the writer holds a batch until `_COMMIT_INTERVAL_S` after the last commit, at any rate, so a board's own lines cost at most about 10 commits a second.
     The writer sees only its own queue, so three things reach it from outside: `add_line` and `drain_writes` end a hold (their caller waits), `no_hold()` suspends holds (a port with lines queued behind its batch, a command in flight), and a port sets `rx_waiting` when it receives lines.
     Without the last, a hold that collected lines in the port's queue read as one that collected nothing, which is the sign of a caller awaiting each row and switches holds off for `_HOLD_BACKOFF_S`.
+    While a live `/wait` or `/assert` is open (`Store.watching`) the hold is `_LIVE_INTERVAL_S`: its caller waits for the row.
   - A failed write increments `write_errors`, which `/status` reports, because a silent write failure was invisible on every surface.
     A failed commit leaves its ids spent (a gap), never rewound: ids above SQL's `MAX(id)` may already be in clients' hands after a purge of the newest rows.
     A restart seeds the sequence from the stored rows, so spent ids with no row above them are recorded in `meta` (`_mark_ids`) and read back at start.
@@ -98,7 +99,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
       `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
     - The same ledger records when the link was down (`LinkDown`). `disconnects.py` joins that with the sys rows (`Store.disconnects`) for `/assert`: the rows survive a restart, the record has what no committed row says yet. Their wording is an interface too (`LINK_*`).
-    - `stop()` lets the burst already handed to the store finish (`STOP_BURST_S`) before it counts and places what is stranded, so a refusal within that time is counted too.
+    - `stop()` lets the burst already handed to the store and the lines queued behind it finish, with no commit held (`STOP_BURST_S`), before it counts and places what is stranded, so a refusal within that time is counted too.
       A loss row it cannot wait for is followed in the alias's `_LossLedger`, which outlives the attachment.
   - A line that fails to store costs that line only: batching them into one comprehension once let a single malformed line discard the rest of the burst.
   - Counters carry across detach and reattach in `_carried`, keyed by alias, because the alias is the port slot.

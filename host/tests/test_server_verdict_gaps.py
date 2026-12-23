@@ -527,10 +527,7 @@ def test_a_loss_row_stored_after_its_port_stopped_is_the_only_one(c, monkeypatch
     assert _status(c, "clean") == "pass"
 
 
-@pytest.mark.parametrize("stall", [0.3, 1.5])
-def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
-    c, monkeypatch, stall
-) -> None:
+def test_a_detach_stores_what_queued_behind_the_batch_in_hand(c, monkeypatch) -> None:
     port = c.app.state.ports.get("b")
 
     async def feed() -> None:
@@ -541,7 +538,25 @@ def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(
         await c.app.state.ports.detach("b")
 
     with monkeypatch.context() as mp:
-        _hold_commits(c, mp, stall)
+        _hold_commits(c, mp, 0.3)      # well inside STOP_BURST_S
+        on_loop(c, feed())
+    kept = c.get("/lines", params={"port": "b", "match": "^(in hand|PANIC)$", "order": "asc"})
+    assert [r["raw"] for r in kept.json()["lines"]] == ["in hand", "PANIC"]
+    assert c.app.state.ports.rx_dropped("b") == {"b": 0}
+
+
+def test_lines_stranded_by_a_detach_are_placed_after_those_being_stored(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+
+    async def feed() -> None:
+        port._on_bytes(time.time(), b"in hand\n")
+        while port._rx_lines:
+            await asyncio.sleep(0)
+        port._on_bytes(time.time(), b"PANIC\n")
+        await c.app.state.ports.detach("b")
+
+    with monkeypatch.context() as mp:
+        _hold_commits(c, mp, 1.5)      # past STOP_BURST_S
         on_loop(c, feed())
         time.sleep(0.2)
     (kept,) = c.get("/lines", params={"port": "b", "match": "^in hand$"}).json()["lines"]

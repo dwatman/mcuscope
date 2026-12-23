@@ -457,6 +457,7 @@ class _LossLedger:
         # Lines the store refused once their port had stopped waiting for them (see
         # SerialPort._abandon): part of the alias's rx_dropped, in no port's own counter.
         self.late = 0
+        self.owed: list[asyncio.Future] = []    # those it has not answered for yet
 
     def add(self, loss: _Loss) -> None:
         self.lost = loss if self.lost is None else self.lost + loss
@@ -510,10 +511,30 @@ class RxMark:
     behind: int               # `_rx_in` then: every line up to there was received before it
     dropped: int              # `rx_dropped` then, plus what is lost of those lines since
     cut: int | None = None    # once they are all stored or lost: none of them is past this id
+    owed: int = 0             # of them, with the store still when their port stopped
+
+    def owe(self, futs: list[asyncio.Future], cut: int) -> None:
+        """Settle once the store has answered for `futs`, lines a stopped port left with it."""
+        self.owed = len(futs)
+
+        def done(fut: asyncio.Future) -> None:
+            nonlocal cut
+            if fut.cancelled() or fut.exception() is not None:
+                self.dropped += 1
+            else:
+                cut = max(cut, fut.result()["id"])
+            self.owed -= 1
+            if not self.owed:
+                self.cut = cut
+
+        for fut in futs:
+            fut.add_done_callback(done)
 
     @property
     def left(self) -> int:
         """How many of those lines are not stored yet."""
+        if self.owed:
+            return self.owed
         return 0 if self.cut is not None else max(1, self.behind - self.port._rx_out)
 
 
@@ -737,9 +758,10 @@ class SerialPort:
             # then counted, and the losses below are placed after its lines.
             self._last_burst = True
             self._rx_wake.set()
-            await asyncio.wait(
-                {self._consumer_task},
-                timeout=STOP_BURST_S if cause != "shutdown" else STOP_BURST_S / 5)
+            with self._store.no_hold():
+                await asyncio.wait(
+                    {self._consumer_task},
+                    timeout=STOP_BURST_S if cause != "shutdown" else STOP_BURST_S / 5)
             behind = not self._consumer_task.done()
             self._consumer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -765,10 +787,17 @@ class SerialPort:
             # cancel it: the log line is the record that cannot be lost.
             log.warning(text)
             self._lose(stranded + (1 if partial else 0), text)
+        first = self._rx_out
         self._rx_out = self._rx_in      # nothing more will be taken from the queue
         if not behind:                  # else what became of the last burst is not known
             self._burst, self._burst_lost = [], 0
             self._reach_marks(self._rx_in, self._newest_line())
+        else:
+            for mark in self._marks:
+                ahead = self._burst[:max(0, mark.behind - first)]
+                mark.dropped += ahead.count(None)
+                mark.owe([f for f in ahead if f is not None], self._newest_line())
+            self._marks = []
         self._record_losses(
             stopping=True, newest=self._store.max_queued_id() if behind else None)
         self._say_resets(stopping=True)
@@ -1339,7 +1368,10 @@ class SerialPort:
         """Mark this moment: lines received later get an id above the mark's `cut`."""
         mark = RxMark(self, self._rx_in, self.rx_dropped + self.ledger.late - self._burst_lost)
         if self._rx_out == self._rx_in:
-            mark.cut = self._newest_line()
+            if self.ledger.owed:
+                mark.owe(self.ledger.owed, self._newest_line())
+            else:
+                mark.cut = self._newest_line()
         else:
             self._marks.append(mark)
         return mark
@@ -1363,7 +1395,7 @@ class SerialPort:
         self._marks = [mark for mark in self._marks if mark.cut is None]
 
     async def _consume(self) -> None:
-        while not self._last_burst:
+        while self._rx_lines or not self._last_burst:
             if self._rx_lines:
                 await self._consume_burst()
             else:
@@ -1459,6 +1491,7 @@ class SerialPort:
         ledger = self.ledger
 
         def refused(fut: asyncio.Future) -> None:
+            ledger.owed = [f for f in ledger.owed if f is not fut]
             if fut.cancelled() or fut.exception() is None:
                 return
             now, at = time.time(), self._newest_line()
@@ -1466,6 +1499,7 @@ class SerialPort:
             ledger.add(_Loss(1, now, now, at, at))
 
         for prep in preps:
+            ledger.owed = [*ledger.owed, prep.future]
             prep.future.add_done_callback(refused)
 
     def _drop_rx_line(self, exc: Exception, after: int | None = None) -> None:
