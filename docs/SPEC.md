@@ -527,7 +527,7 @@ This keeps IRQ context out of the monitor entirely.
 6. Own the capture database exclusively: exactly one daemon may write one capture.
    - `lines.id` is allocated by the daemon rather than by SQLite (which is what lets the writer insert a batch with one `executemany`), so two daemons on one file collide on the primary key.
      - The sequence only moves up: an id already handed out, to a client or inside a session's span, is not handed out again after the newest rows are deleted or a commit fails.
-       A failed commit leaves a gap instead.
+       A failed commit leaves a gap instead, across a restart too: the daemon records where the sequence stood (`meta` key `next_id`) with its next commit, at its one-minute check or at its stop, whichever lands first.
    - The listening port is not a sound guard for this: two daemons on different ports can share a `db_path`.
      - And uvicorn runs the app lifespan before it binds, so even the same-port case has already opened the database and written rows by the time the bind fails.
    - `mcuscoped` therefore takes an **OS lock** on `<db_path>.lock` before anything opens the capture, and holds it for the process lifetime.

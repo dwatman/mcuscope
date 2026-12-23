@@ -66,6 +66,56 @@ async def test_a_failed_commit_after_a_tail_purge_does_not_rewind_the_ids(tmp_pa
         await store.stop()
 
 
+async def _spend_ids(store: Store) -> int:
+    """Three stored rows, then one whose commit fails; the newest id `max_id()` hands out."""
+    for i in range(3):
+        await (await _line(store, f"old {i}"))
+    real = store._conn
+    store._conn = _CommitFailsOnce(real)
+    lost = await _line(store, "lost to the disk")
+    with pytest.raises(StoreError, match="commit failed"):
+        await lost
+    store._conn = real
+    assert store.max_id() == 4
+    return 4
+
+
+@pytest.mark.parametrize("ending", ["stop", "tick, then a kill", "a row, then a kill"])
+async def test_ids_spent_by_a_failed_commit_are_not_reused_after_a_restart(
+    tmp_path, ending
+) -> None:
+    # `max_id()` had handed the id out as newest; the restart seeded the sequence from the
+    # stored rows and gave it to a new line, under the same capture identity.
+    path = str(tmp_path / "spent.db")
+    store = Store(path)
+    await store.start()
+    cursor = await _spend_ids(store)
+    capture = store.capture_id
+    if ending == "tick, then a kill":
+        await store.sweep_tick(1)
+    elif ending != "stop":
+        await (await _line(store, "next"))      # id 5: the next commit records the sequence
+    if ending == "stop":
+        await store.stop()
+    else:
+        # What a kill leaves is what is committed now: read it through another connection.
+        other = sqlite3.connect(path)
+        mark = other.execute("SELECT value FROM meta WHERE key = 'next_id'").fetchone()
+        other.close()
+        assert mark is not None and int(mark[0]) > cursor
+        await store.stop()
+    again = Store(path)
+    await again.start()
+    try:
+        assert again.capture_id == capture
+        row = await (await _line(again, "after the restart"))
+        assert row["id"] > cursor, f"id {row['id']} was already handed out"
+        rows, _ = again.query_lines(since_id=cursor, limit=10)
+        assert "after the restart" in [r["raw"] for r in rows]
+    finally:
+        await again.stop()
+
+
 async def test_the_row_by_row_fallback_keeps_ids_out_of_a_session_span(tmp_path) -> None:
     store = Store(str(tmp_path / "fallback.db"))
     await store.start()

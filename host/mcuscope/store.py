@@ -143,9 +143,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_name ON sessions(name, id);
 -- Partial, so it holds at most one row and costs nothing to maintain.
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(id) WHERE ended_ts IS NULL;
 
--- Small key/value side table. Its only key so far is `capture`: an opaque token
--- identifying this id space, handed to every client so none of them has to guess from id
--- arithmetic whether the rows it holds still belong to the stream it is reading (SPEC 3.4).
+-- Small key/value side table. `capture` is an opaque token identifying this id space,
+-- handed to every client so none of them has to guess from id arithmetic whether the rows
+-- it holds still belong to the stream it is reading (SPEC 3.4). `next_id` is where the id
+-- sequence stood when ids had been spent on rows that were not stored (Store._mark_ids).
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -926,6 +927,9 @@ class Store:
         # Next `lines.id` to hand out. The daemon owns this sequence (see _insert_batch);
         # it is seeded from the file at start() and only ever moves up (_resync_next_id).
         self._next_id = 1
+        # Ids were spent on rows that are not stored (a failed commit), so SQL's MAX(id) no
+        # longer tells a restart where the sequence stands: see _mark_ids.
+        self._ids_unmarked = False
         # Commit coalescing state (see _commit_hold).
         self._last_commit = 0.0
         self._hold_off_until = 0.0
@@ -1158,6 +1162,10 @@ class Store:
         # Sessions are never deleted by retention or `purge --all`, so an emptied `lines`
         # table would otherwise restart the sequence inside an old session's range.
         self._next_id = max(self._max_id_sql(conn), self._max_session_ref_id()) + 1
+        # And past ids a failed commit spent (see _mark_ids): they were handed out as newest.
+        mark = conn.execute("SELECT value FROM meta WHERE key = 'next_id'").fetchone()
+        if mark is not None and str(mark["value"]).isdecimal():
+            self._next_id = max(self._next_id, int(mark["value"]))
         # A clock stepped back across a restart leaves stored rows ahead of the new ones.
         self._top_ts = conn.execute("SELECT MAX(ts) FROM lines").fetchone()[0] or 0.0
         # The capture identity outlives the daemon process: a restart against the same file
@@ -1393,6 +1401,7 @@ class Store:
                           self._db_path, why, lost, "" if lost == 1 else "s")
         self.stop_subscribers()
         if self._conn is not None:
+            self._mark_ids()
             self._conn.close()
             self._conn = None
         self._close_read_conns()
@@ -1604,6 +1613,8 @@ class Store:
                     self._conn.commit()  # single durability point for the whole batch
                     elapsed = time.perf_counter() - t0
                     self._last_commit = time.monotonic()
+                    if self._ids_unmarked:
+                        self._mark_ids()
                     if elapsed >= _SLOW_COMMIT_S:
                         log.warning(
                             "slow capture commit: %.0f ms for %d rows",
@@ -1615,8 +1626,9 @@ class Store:
                     log.error("batch commit failed: %s", exc)
                     with contextlib.suppress(Exception):
                         self._conn.rollback()
-                    # The rolled-back ids stay spent (a harmless gap). The plot summary is
-                    # untouched: it is fed only after a commit (below).
+                    # The rolled-back ids stay spent (a gap). The plot summary is untouched:
+                    # it is fed only after a commit (below).
+                    self._ids_unmarked = True
                     for item, _row, item_exc in results:
                         self._fail_write(
                             item,
@@ -1859,10 +1871,31 @@ class Store:
                 if not self._conn.in_transaction:
                     # SQLite rolled the transaction back by itself (database full, I/O
                     # error), and the rows inserted before this one went with it.
+                    self._ids_unmarked = True
                     results = [(it, None, exc if err is None else err)
                                for it, _row, err in results]
                 results.append((item, None, exc))
         return results
+
+    def _mark_ids(self) -> None:
+        """Record where the id sequence stands, once ids were spent on rows that are not
+        stored. `max_id()` has handed them out as newest, and a restart seeds the sequence
+        from the rows it finds: without the record it gave them to new lines, under the same
+        capture identity, and a `since_id` cursor taken before the restart missed those.
+
+        Tried after the next commit, on the maintenance tick and at stop, until it lands."""
+        if not self._ids_unmarked or self._conn is None:
+            return
+        try:
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('next_id', ?)",
+                               (str(self._next_id),))
+            self._conn.commit()
+        except sqlite3.Error as exc:
+            log.debug("id sequence not recorded yet: %s", exc)
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.rollback()
+            return
+        self._ids_unmarked = False
 
     def _resync_next_id(self) -> None:
         """Move the id sequence past any row another writer put in the file. Never down.
@@ -4695,6 +4728,7 @@ class Store:
         age_due = self._age_sweep_due or tick % _RETENTION_TICKS == 0
         self._age_sweep_due = False
         try:
+            self._mark_ids()
             self._close_lock_episode()
             trimmed = await self._sweep_size_reported()
             if age_due:

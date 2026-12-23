@@ -26,6 +26,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     Without the last, a hold that collected lines in the port's queue read as one that collected nothing, which is the sign of a caller awaiting each row and switches holds off for `_HOLD_BACKOFF_S`.
   - A failed write increments `write_errors`, which `/status` reports, because a silent write failure was invisible on every surface.
     A failed commit leaves its ids spent (a gap), never rewound: ids above SQL's `MAX(id)` may already be in clients' hands after a purge of the newest rows.
+    A restart seeds the sequence from the stored rows, so spent ids with no row above them are recorded in `meta` (`_mark_ids`) and read back at start.
+    The row-by-row fallback fails every row inserted before a failure that rolled the transaction back (`in_transaction` says so; nothing may run between the failure and that check).
     The row-by-row fallback resyncs `_next_id` from SQL, only ever upwards.
     `max_id()` answers from that sequence while the writer runs, so the resync must read `_max_id_sql`, never `max_id()`.
   - WebSocket subscribers are fed by fan-out with drop-oldest, one walk of the subscribers per committed batch.
