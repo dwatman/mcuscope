@@ -99,7 +99,7 @@ from .cli_output import (
     reset_output_state,
     set_json_mode,
 )
-from .render import one_line
+from .render import is_data_row, one_line, without_sgr
 
 # `asyncio`, `websockets`, `platformdirs` and `httpx` are imported where they are used
 # (the follow loop, the pid-file helper, the client), not here. They cost about 100 ms of
@@ -678,9 +678,11 @@ DEF_LOOKBACK = 20000   # rows before a window's end searched for its !pd definit
 def _lines_params(
     s: Settings, chan: str | list[str] | None, match: str | None, limit: int, since_id: int | None,
     session: str | None = None, since_ts: float | None = None, id_to: int | None = None,
-    until_ts: float | None = None,
+    until_ts: float | None = None, data: bool = True,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"limit": limit}
+    if not data:
+        params["data"] = "0"
     if s.port:
         params["port"] = s.port
     # A list goes out as one chan= per entry; an empty one (an unset shell variable) is none.
@@ -899,6 +901,7 @@ def _clock_bounds(
 
 def _make_decoder(
     s: Settings, decode: bool, changes: bool, names: str | None, id_to: int | None = None,
+    bands: dict[str, float] | None = None,
 ) -> LineDecoder | None:
     """A primed LineDecoder for --decode, or None when decoding is off.
 
@@ -912,7 +915,7 @@ def _make_decoder(
     if not (decode or changes or names):
         return None
     wanted = [n for n in names.split(",") if n] if names else None
-    dec = LineDecoder(names=wanted, changes=changes)
+    dec = LineDecoder(names=wanted, changes=changes, bands=bands)
     if id_to is None:   # live (tail): as of the newest row
         newest = _list_field(Client(s).get("/lines", params={"limit": 1}), "lines")
         id_to = newest[0]["id"] if newest else None
@@ -932,6 +935,7 @@ def _decode_pages(
     s: Settings, pages: Iterable[list[dict[str, Any]]], decode: bool, changes: bool,
     names: str | None, session: str | None, filtered: bool = False,
     baseline: LineDecoder | None = None, warn_names: bool = True,
+    bands: dict[str, float] | None = None, data: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Rows from chronological `pages`, decoded (or as they are when decoding is off).
 
@@ -941,7 +945,9 @@ def _decode_pages(
     `--match`/`--chan` kept those `!pd` rows out of the pages, so each page's id range
     is asked for them separately. `baseline` shares its --changes state with this decoder.
     Once the pages are exhausted, a --names entry no sample carried is warned about on
-    stderr (`warn_names`; not before a live follow, whose rows are still to come).
+    stderr (`warn_names`; not before a live follow, whose rows are still to come), and so
+    is a --deadband name no numeric field answered to. `data` False drops the plot and CAN
+    lines no decoded text stands for (--no-data).
     """
     dec: LineDecoder | None = None
     primed = False
@@ -949,12 +955,12 @@ def _decode_pages(
         rows = [r for r in page if isinstance(r, dict)]
         ids = [r["id"] for r in rows if isinstance(r.get("id"), int)]
         if not primed and ids:
-            dec = _make_decoder(s, decode, changes, names, id_to=ids[0])
+            dec = _make_decoder(s, decode, changes, names, id_to=ids[0], bands=bands)
             if dec is not None and baseline is not None:
                 dec.share_changes(baseline)
             primed = True
         if dec is None:
-            yield from rows
+            yield from (r for r in rows if data or not is_data_row(r))
             continue
         defs: list[dict[str, Any]] = []
         if filtered and ids:
@@ -968,12 +974,16 @@ def _decode_pages(
             while di < len(defs) and isinstance(rid, int) and defs[di]["id"] < rid:
                 dec.decode(defs[di]["raw"], defs[di].get("port"))   # learn only, not a row
                 di += 1
-            out = _decoded_row(dec, row)
+            out = _decoded_row(dec, row, data)
             if out is not None:
                 yield out
     if not warn_names:
-        missing = []
-    elif dec is not None:
+        return
+    unused = dec.unused_bands() if dec is not None else list(bands or ())
+    if unused:
+        err(f"warning: --deadband {','.join(unused)}: no numeric field of "
+            f"{'that name' if len(unused) == 1 else 'those names'} was rendered in the window")
+    if dec is not None:
         missing = dec.unmatched_names()
     else:   # an empty window built no decoder, and no sample carried any name
         missing = list(dict.fromkeys(n for n in (names or "").split(",") if n))
@@ -982,12 +992,19 @@ def _decode_pages(
             f"{'that field' if len(missing) == 1 else 'those fields'}")
 
 
-def _decoded_row(dec: LineDecoder | None, row: dict[str, Any]) -> dict[str, Any] | None:
-    """`row` with its raw text decoded (in `raw`, and `decoded` for --json); None to drop."""
+def _decoded_row(
+    dec: LineDecoder | None, row: dict[str, Any], data: bool = True
+) -> dict[str, Any] | None:
+    """`row` with its raw text decoded (in `raw`, and `decoded` for --json); None to drop.
+
+    `data` False (--no-data) drops a plot or CAN line, unless --names picked fields from it.
+    """
     if dec is None:
-        return row
+        return row if data or not is_data_row(row) else None
     text = dec.decode(row["raw"], row.get("port"))
     if text is None:
+        return None
+    if not data and is_data_row(row) and (dec.names is None or text == row["raw"]):
         return None
     return {**row, "raw": text, "decoded": text}
 
@@ -1056,10 +1073,49 @@ NAMES_OPTION = typer.Option(
     [], "--names",
     help="With --decode: comma-separated field or lane names to render. Repeatable.",
 )
+DEADBAND_OPTION = typer.Option(
+    [], "--deadband", metavar="NAME=V,...",
+    help="With --changes: treat a numeric move of V or less as unchanged. Repeatable.",
+)
+NO_DATA_OPTION = typer.Option(
+    False, "--no-data",
+    help="Leave out plot and CAN data lines (!p, !pd, !ps, !can). With --names, samples "
+         "carrying a named field stay.",
+)
+
+
+def deadbands(specs: list[str], changes: bool) -> dict[str, float]:
+    """--deadband as {field: band}, refused in the words /plot/export uses."""
+    bands: dict[str, float] = {}
+    for item in (joined(specs) or "").split(","):
+        if not item:
+            continue
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            die(f"error: deadband needs name=value: {item}", 1)
+        if name in bands:
+            die(f"error: deadband names {name} twice", 1)
+        band = p.parse_plot_value(value)   # the wire's value grammar, as the daemon reads it
+        if band is None:
+            die(f"error: deadband value is not a number: {item}", 1)
+        if band < 0:
+            die(f"error: deadband for {name} must be >= 0", 1)
+        bands[name] = band
+    if bands and not changes:
+        die("error: deadband requires changes", 1)
+    return bands
+
+
 FROM_OPTION = typer.Option(
     None, "--from", help="Wall-clock lower bound, HH:MM[:SS[.mmm]] today or ISO date-time.",
 )
 TO_OPTION = typer.Option(None, "--to", help="Wall-clock upper bound, same forms as --from.")
+
+
+def _daemon_data(no_data: bool, names: str | None) -> bool:
+    """Whether to ask the daemon for data rows: not under --no-data, unless --names needs
+    the samples to pick its fields from. The rest are then dropped here."""
+    return not no_data or names is not None
 
 
 def order_option(value: str | None) -> str | None:
@@ -1088,6 +1144,8 @@ def lines(
     decode: bool = DECODE_OPTION,
     changes: bool = CHANGES_OPTION,
     names: list[str] = NAMES_OPTION,
+    deadband: list[str] = DEADBAND_OPTION,
+    no_data: bool = NO_DATA_OPTION,
     order: str | None = typer.Option(
         None, "--order", callback=order_option, metavar="asc|desc",
         help="Row order: asc is oldest first, desc newest first "
@@ -1097,15 +1155,18 @@ def lines(
     """Query the capture. Text is oldest first; --json newest first."""
     s = settings_of(ctx)
     wanted = joined(names)
+    bands = deadbands(deadband, changes)
     since_ts, until_ts = _clock_bounds(from_, to)
     since_ts, until_ts = _absolute_window(s, since_ts, until_ts, last_ms, session)
     params = _lines_params(
-        s, chan, match, limit, since_id, session, since_ts, until_ts=until_ts
+        s, chan, match, limit, since_id, session, since_ts, until_ts=until_ts,
+        data=_daemon_data(no_data, wanted),
     )
     fetch = _fetch_lines if since_id is None else _fetch_after
     body = fetch(s, params, limit)
     rows = list(_decode_pages(
-        s, [body["lines"][::-1]], decode, changes, wanted, session, bool(match or chan)
+        s, [body["lines"][::-1]], decode, changes, wanted, session, bool(match or chan or no_data),
+        bands=bands, data=not no_data,
     ))   # oldest first
     if limit and not body["lines"]:      # 0 asks for no rows
         note_no_match(match, bool(decode or changes or wanted))
@@ -1134,13 +1195,16 @@ def tail(
     decode: bool = DECODE_OPTION,
     changes: bool = CHANGES_OPTION,
     names: list[str] = NAMES_OPTION,
+    deadband: list[str] = DEADBAND_OPTION,
+    no_data: bool = NO_DATA_OPTION,
 ) -> None:
     """Show recent lines, optionally following live."""
     s = settings_of(ctx)
     chan = [c for c in chan if c]   # as _lines_params: the follow and its notes read it too
-    dec = _make_decoder(s, decode, changes, joined(names))
+    wanted = joined(names)
+    dec = _make_decoder(s, decode, changes, wanted, bands=deadbands(deadband, changes))
     if not follow:
-        _tail_snapshot(s, chan, match, n, dec, final=True)
+        _tail_snapshot(s, chan, match, n, dec, final=True, no_data=no_data, wanted=wanted)
         return
     # A stream: judged on the ports attached or stored, and again on each row's port, since a
     # board attached during the follow makes its rows ambiguous from then on.
@@ -1151,14 +1215,18 @@ def tail(
     # are staged in memory while the snapshot prints, then replayed after it and deduped
     # by row id - the order the web UI's backfill uses, for the same reason.
     _follow_ws(
-        s, chan, match, dec=dec, boards=boards,
-        backfill=lambda: _tail_snapshot(s, chan, match, n, dec, bool(boards and len(boards) > 1)),
+        s, chan, match, dec=dec, boards=boards, data=not no_data,
+        backfill=lambda: _tail_snapshot(
+            s, chan, match, n, dec, bool(boards and len(boards) > 1),
+            no_data=no_data, wanted=wanted,
+        ),
     )
 
 
 def _tail_snapshot(
     s: Settings, chan: list[str], match: str | None, n: int, dec: LineDecoder | None = None,
-    show_port: bool | None = None, final: bool = False,
+    show_port: bool | None = None, final: bool = False, no_data: bool = False,
+    wanted: str | None = None,
 ) -> int:
     """Print the recent-lines snapshot, oldest first. Returns the newest id printed.
 
@@ -1166,7 +1234,7 @@ def _tail_snapshot(
     no ids), which lets the follow replay everything it staged. `show_port` None judges
     the port column here. `final`: no follow comes after, so --names can be judged.
     """
-    params = _lines_params(s, chan, match, n, None)
+    params = _lines_params(s, chan, match, n, None, data=_daemon_data(no_data, wanted))
     body = _fetch_lines(s, params, n)
     if show_port is None:
         show_port = bool(body["lines"]) and _port_column(s, body["lines"])
@@ -1180,8 +1248,9 @@ def _tail_snapshot(
         # `dec` says decoding is on and how; the snapshot primes as of its own window,
         # and the follow keeps `dec` itself live from the watermark on.
         rows = _decode_pages(
-            s, [list(rows)], True, dec.changes, dec.names, None, bool(chan or match),
-            baseline=dec, warn_names=final,
+            s, [list(rows)], True, dec.changes, dec.names, None,
+            bool(chan or match or no_data),
+            baseline=dec, warn_names=final, bands=dec.bands, data=not no_data,
         )
     for row in rows:
         # emit_stream, not out_json: that swallows a closed pipe, and `--json tail -f | head -1`
@@ -1213,7 +1282,11 @@ def _follow_match(pat, raw: str) -> bool:
     is running.
     """
     try:
-        return pat.search(raw, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None
+        if pat.search(raw, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None:
+            return True
+        plain = without_sgr(raw)   # raw or colour-stripped, the daemon's rule (SPEC 3.4)
+        return plain is not None and pat.search(
+            plain, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None
     except TimeoutError:
         die(f"--match pattern too slow (over {FOLLOW_MATCH_TIMEOUT_S}s on one line)", 1,
             "bad_regex")
@@ -1331,10 +1404,10 @@ def _accepts_tcp(url: str) -> bool:
 def _follow_ws(
     s: Settings, chan: list[str], match: str | None,
     backfill: Callable[[], int] | None = None, dec: LineDecoder | None = None,
-    boards: set[str] | None = None,
+    boards: set[str] | None = None, data: bool = True,
 ) -> None:
     """Follow /ws. `boards` is the set a `[port]` column is judged on, grown by each row's
-    port; None prints no column (`-p`, `--json`)."""
+    port; None prints no column (`-p`, `--json`). `data` as for _decoded_row."""
     import asyncio
 
     import regex
@@ -1419,7 +1492,7 @@ def _follow_ws(
                         continue
                     if pat and not _follow_match(pat, row["raw"]):
                         continue
-                    row = _decoded_row(dec, row)
+                    row = _decoded_row(dec, row, data)
                     if row is None:
                         continue
                     port = row.get("port")
@@ -2150,6 +2223,8 @@ def log_export(
     decode: bool = DECODE_OPTION,
     changes: bool = CHANGES_OPTION,
     names: list[str] = NAMES_OPTION,
+    deadband: list[str] = DEADBAND_OPTION,
+    no_data: bool = NO_DATA_OPTION,
 ) -> None:
     """Dump matching lines as text, JSONL (--json) or CSV (--csv).
 
@@ -2160,6 +2235,7 @@ def log_export(
     # while --limit and --decode/--changes/--names need rows the client walks itself.
     s = settings_of(ctx)
     wanted = joined(names)
+    bands = deadbands(deadband, changes)
     _refuse_stdout_token(out_file)
     if csv and s.json_out:
         die("--csv and --json are two output formats; pick one", 1)
@@ -2174,7 +2250,7 @@ def log_export(
     if not paged:   # the daemon renders it, `[port]` column included
         fmt = "csv" if csv else ("jsonl" if s.json_out else "text")
         params = _lines_params(
-            s, chan, match, 0, None, session, since_ts, until_ts=until_ts
+            s, chan, match, 0, None, session, since_ts, until_ts=until_ts, data=not no_data,
         )
         params.pop("limit")            # /lines/export takes every matching row
         params["format"] = fmt
@@ -2187,7 +2263,8 @@ def log_export(
             print(f"wrote {count} lines to {out_file}")
         return
     params = _lines_params(
-        s, chan, match, limit, None, session, since_ts, until_ts=until_ts
+        s, chan, match, limit, None, session, since_ts, until_ts=until_ts,
+        data=_daemon_data(no_data, wanted),
     )
     truncated = False
     show_port = _port_column(s)   # a stream: judged on the ports attached or stored
@@ -2207,7 +2284,9 @@ def log_export(
             fetched += len(page)
             yield page
 
-    rows = _decode_pages(s, counted(), decode, changes, wanted, session, bool(match or chan))
+    rows = _decode_pages(s, counted(), decode, changes, wanted, session,
+                         bool(match or chan or no_data),
+                         bands=bands, data=not no_data)
 
     def render(row: dict[str, Any]) -> str:
         return json.dumps(row) if s.json_out else fmt_line(row, show_port)
@@ -3473,7 +3552,9 @@ READING THE CAPTURE (lines, tail and log export)
   Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
     either); the JSONL of tail, log export and can dump is oldest first
   Filters: --chan debug|event|cmd|resp|sys|marker (repeat it for several channels),
-    --match REGEX (matches the raw line, never the --decode text)
+    --match REGEX (matches the raw line, never the --decode text), --no-data (leaves out
+    the plot and CAN data lines !p, !pd, !ps and !can, which bury a busy board's text; with
+    --names a sample carrying a named field stays)
   mcu log export --csv -o run.csv   the window as CSV (id,ts,port,dir,chan,seq,raw);
     --csv refuses --json, --limit and --decode. -o FILE writes the file and prints a count
   Decoding plot samples (the readable timeline for a test run):
@@ -3483,7 +3564,13 @@ READING THE CAPTURE (lines, tail and log export)
     --changes       print a stream's sample only when a rendered field changed (implies --decode)
     --names a,b     render only these fields or lanes (implies --decode); a name no
                     sample in the window carries is warned about on stderr
+    --deadband vbus=1,imot=2   with --changes: a numeric move of V or less, counted from
+                    the last value printed, is no change; a name that banded no rendered
+                    number is warned about on stderr
   mcu log export --session run-3 --decode --changes      the whole run as state transitions
+  mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
+                                  the quiet view: firmware text plus state changes
+                                  (--limit counts the samples read, so raise it)
   mcu lines --from 19:53:35 --to 19:54:00 --decode --names state,vbat
   mcu tail -f --decode --changes                         live, only when something changes
   mcu lines --match "^!e"         firmware error notices: "!e plot 3 badarg def" means the

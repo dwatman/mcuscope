@@ -179,11 +179,10 @@ input.match.invalid { border-color: var(--crit); color: var(--crit); }
 .pane .term-toolbar { padding-right: 32px; }
 .pane .closepane { position: absolute; top: 6px; right: 8px; z-index: 3; }
 .term-toolbar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-/* Line breaking uses the 60 px basis, so the row fits one line down to a pane of about 535 px (two
+/* Line breaking uses the 60 px basis, so the row fits one line down to a pane of about 575 px (two
    panes beside the default sidebar at 1600 px are 585). The huge grow factor out-bids the spacer,
-   so the box rests at 90 px where there is room and widens into free space only on focus. */
-.match-group { position: relative; display: inline-flex; align-items: center; flex: 1000000 0 60px; min-width: 0; max-width: 90px; transition: max-width .12s; }
-.match-group:focus-within { max-width: 260px; }
+   so the box takes the row's free space and two panes' patterns can be told apart. */
+.match-group { position: relative; display: inline-flex; align-items: center; flex: 1000000 0 60px; min-width: 0; max-width: 480px; }
 .match-group .match { flex: 1 1 0; min-width: 0; padding-right: 18px; }
 .match-clear { position: absolute; right: 2px; border: none; background: none; color: var(--text-faint); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px; }
 .match-clear:hover { color: var(--text); }
@@ -195,6 +194,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .chk[data-ch="cmd"]    { color: var(--ch-cmd); }
 .chk[data-ch="resp"]   { color: var(--ch-ok); }
 .chk[data-ch="event"]  { color: var(--ch-event); }
+.chk[data-ch="data"]   { color: var(--ch-event); }
 .chk[data-ch="marker"] { color: var(--ch-marker); }
 .chk[data-ch="sys"]    { color: var(--ch-sys); }
 /* ON: tinted fill + colored border in the channel's colour. OFF: greyed, plain border. */
@@ -221,6 +221,14 @@ input.mini::placeholder { color: var(--text-faint); }
    text in a title tooltip, since the fixed 18px row height rules out wrapping. */
 .ln .msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ln.debug .tag { color: var(--ch-debug); } .ln.debug .msg { color: var(--text-dim); }
+/* A level word in the firmware's own text (pane.js lineLevel). */
+.ln.lvl-err .msg { color: var(--ch-err); } .ln.lvl-warn .msg { color: var(--warn); }
+/* The firmware's own colours (pane.js sgrRuns), 0-7 then bright 8-15, in the theme's palette so
+   each stays readable on both backgrounds. Black and white are the faint and the full text. */
+.sgr0, .sgr8 { color: var(--text-faint); } .sgr7, .sgr15 { color: var(--text); }
+.sgr1, .sgr9 { color: var(--ch-err); }     .sgr2, .sgr10 { color: var(--ch-ok); }
+.sgr3, .sgr11 { color: var(--warn); }      .sgr4, .sgr12 { color: var(--ch-cmd); }
+.sgr5, .sgr13 { color: var(--ch-event); }  .sgr6, .sgr14 { color: var(--accent); }
 .ln.cmd   .tag { color: var(--ch-cmd); }   .ln.cmd .msg { color: var(--ch-cmd); }
 .ln.resp  .tag { color: var(--ch-ok); }    .ln.resp .msg { color: var(--text); }
 .ln.resp.err .tag { color: var(--ch-err); } .ln.resp.err .msg { color: var(--ch-err); }
@@ -237,6 +245,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .term-footer > * { flex: none; white-space: nowrap; }
 .term-footer .spacer { flex: 1 1 0; }
 .term-footer .shown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.term-footer .hidden-data { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; cursor: help; }
 .term-footer .hint { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* gives way first */
 .term-footer .older { padding-block: 0; }
 .pill { font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border-radius: 100px; border: 1px solid var(--border); cursor: pointer; user-select: none; background: transparent; }

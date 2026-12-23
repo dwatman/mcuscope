@@ -39,3 +39,13 @@ test("a pattern the pane refused is not claimed, and another panel's dialog drop
   await tick(0);
   assert.equal(env.byId("expNote").hidden, true);
 });
+
+test("hidden data lines are named, and left out of the file; with EVT off there are none to name", async () => {
+  const pane = makePane({ data: false });
+  await open(pane);
+  assert.equal(note(),
+    "This pane's filter applies: no plot or CAN data lines (tick data on the pane to include them)");
+  pane.channels = new Set(["debug"]);
+  await open(pane);
+  assert.equal(note(), "This pane's filter applies: channels dbg");
+});

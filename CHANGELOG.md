@@ -9,6 +9,10 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Added
 
+- Web UI: a pane shows the firmware's own colours, and tints a line that names an error or a warning (a fixed list of words and logger prefixes).
+- Web UI: each channel chip says in its tooltip what its channel holds.
+- `--no-data` on `mcu lines`, `tail` and `log export` leaves out plot and CAN data lines, and `data=0` on `/lines` and `/lines/export`.
+- `--deadband name=V` on `mcu lines`, `tail` and `log export`: `--changes` ignores a move of V or less. With `--no-data --names` it gives the firmware's text and its state changes in one command.
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
 - Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
@@ -36,6 +40,10 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Fixed
 
+- Web UI: a pane's regex, and `mcu tail -f --match`, match a coloured line without its colour codes too, as the daemon does.
+- Web UI: colour codes no longer show as stray characters, nor are they copied.
+- Web UI: the port tag stays while a pane holds lines of more than one board, when only one is attached now.
+- Web UI: the daemon chip's tooltip gives the command that starts the daemon when nothing answers.
 - **Upgrade:** `mcu assert` and `/assert` answer `incomplete`, exit 1, where they passed over a window with lines missing from the capture itself: received lines dropped before storage (over-long, unterminated, a full queue, a failing store, cut off by a disconnect), or a `--session` whose oldest lines are gone.
   - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
   - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
@@ -58,6 +66,13 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Changed
 
+- **Upgrade:** Web UI: terminal panes hide plot and CAN data lines (`!p`, `!pd`, `!ps`, `!can`), in layouts you already have too. The footer counts them, and the new DATA chip on a pane shows them again.
+  - A pane with a filter loads up to 200 matching lines of its own when it opens, so it no longer starts nearly empty beside a busy board.
+  - A pane's export leaves them out while they are hidden, and the export dialog says so.
+- **Upgrade:** opening a capture from an older version builds one more index, once.
+- Web UI: copying lines from a pane gives one line per row, as `mcu lines` prints it.
+- Web UI: charts grow to use the free height of the plots column, up to 420 px each.
+- Web UI: a pane's regex box takes the free space of its row.
 - **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
 - `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.

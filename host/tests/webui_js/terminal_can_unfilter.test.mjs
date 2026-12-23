@@ -105,3 +105,18 @@ test("unfilter leaves a port picked since the click, and everything once the pat
   unfilter.emit("click");
   assert.deepEqual([p.port, p.regexSrc], ["motor", "edited"]);
 });
+
+test("an id click shows the frames in a pane that hides data lines, and unfilter hides them again", () => {
+  const p = onePane("");
+  p.data = false;
+  clickId("231");
+  assert.equal(p.data, true);
+  assert.ok(p.rows.some((r) => r.raw.includes(" 231 ")), "the clicked frame is on screen");
+  clickId("232");   // a second click keeps what the first one replaced
+  unfilter.emit("click");
+  assert.equal(p.data, false);
+  p.data = true;
+  clickId("231");
+  unfilter.emit("click");
+  assert.equal(p.data, true, "a pane that showed them keeps them");
+});

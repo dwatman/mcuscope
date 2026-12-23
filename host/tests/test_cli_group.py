@@ -30,6 +30,7 @@ def _commands():
 REPEATABLE = {
     ("lines", "--chan"), ("tail", "--chan"), ("log export", "--chan"),
     ("lines", "--names"), ("tail", "--names"), ("log export", "--names"),
+    ("lines", "--deadband"), ("tail", "--deadband"), ("log export", "--deadband"),
     ("plot export", "--names"), ("plot export", "--deadband"),
     ("assert", "--expect"), ("assert", "--forbid"), ("can dump", "--id"),
 }

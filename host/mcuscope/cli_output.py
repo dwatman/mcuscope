@@ -532,13 +532,19 @@ class LineDecoder:
     Definitions and the --changes baseline are per port: a sid is unique only within one.
     """
 
-    def __init__(self, names: Iterable[str] | None = None, changes: bool = False) -> None:
+    def __init__(
+        self, names: Iterable[str] | None = None, changes: bool = False,
+        bands: dict[str, float] | None = None,
+    ) -> None:
         self._pds: dict[str | None, p.PlotDecoder] = {}
         self.names = ",".join(names) if names is not None else None   # as --names took it
         self._names = set(names) if names is not None else None
         self.changes = changes
         self._changes = changes
-        self._last: dict[tuple[str | None, str], tuple[str, ...]] = {}
+        self.bands = bands or {}   # --deadband: field -> the largest move that is no change
+        self._banded: set[str] = set()   # --deadband names some numeric field answered to
+        # Per stream, each field's (name, text, number or None) as last printed.
+        self._last: dict[tuple[str | None, str], list[tuple[str, str, float | None]]] = {}
         self._seen: set[str] = set()   # --names entries some sample carried
 
     def unmatched_names(self) -> list[str]:
@@ -546,6 +552,25 @@ class LineDecoder:
         if self.names is None:
             return []
         return [n for n in dict.fromkeys(self.names.split(",")) if n and n not in self._seen]
+
+    def unused_bands(self) -> list[str]:
+        """The --deadband names no rendered numeric field carried: they banded nothing."""
+        return [n for n in self.bands if n not in self._banded]
+
+    def _moved(self, key: tuple[str | None, str], fields: list[Any]) -> bool:
+        """Whether any field changed since this stream's last printed sample. A move within
+        a field's band is none, measured from what was printed, so a slow drift still shows."""
+        last = self._last.get(key)
+        if last is None or [f[0] for f in last] != [f[0] for f in fields]:
+            return True
+        for (_n, was, was_num), (name, text, _names, num) in zip(last, fields, strict=True):
+            band = self.bands.get(name)
+            if band is not None and num is not None and was_num is not None:
+                if abs(num - was_num) > band:
+                    return True
+            elif text != was:
+                return True
+        return False
 
     def share_changes(self, other: LineDecoder) -> None:
         """Continue `other`'s --changes baseline, so a sample it printed is not new here."""
@@ -580,20 +605,21 @@ class LineDecoder:
             if not fields:
                 return None
         key = f"s{sample.sid}" if sample.sid is not None else "p:" + ",".join(f[0] for f in fields)
-        rendered = tuple(f"{name}={text}" for name, text, _ in fields)
-        if self._changes and self._last.get((port, key)) == rendered:
+        self._banded |= {f[0] for f in fields if f[3] is not None and f[0] in self.bands}
+        if self._changes and not self._moved((port, key), fields):
             return None
-        self._last[(port, key)] = rendered
-        return f"{key} " + " ".join(rendered)
+        self._last[(port, key)] = [(name, text, num) for name, text, _, num in fields]
+        return f"{key} " + " ".join(f"{name}={text}" for name, text, *_ in fields)
 
     def _fields(
         self, sample: p.PlotSample, pd: p.PlotDecoder
-    ) -> list[tuple[str, str, set[str]]]:
-        """(name, rendered value, names it answers to) per channel, in definition order."""
+    ) -> list[tuple[str, str, set[str], float | None]]:
+        """(name, rendered value, names it answers to, number) per channel, in definition
+        order. The number is None where the value renders as a label (an enum, bit lanes)."""
         definition = pd.definition(sample.sid) if sample.sid is not None else None
         if definition is None:
-            return [(n, _fmt_value(v), {n}) for n, v in sample.points]
-        out: list[tuple[str, str, set[str]]] = []
+            return [(n, _fmt_value(v), {n}, v) for n, v in sample.points]
+        out: list[tuple[str, str, set[str], float | None]] = []
         # By name: SPEC 2.5 drops a non-finite point, so the points are not one per channel.
         # Names are unique within a definition, lanes included. A missing point renders `-`.
         points = dict(sample.points)
@@ -601,7 +627,7 @@ class LineDecoder:
             if ch.kind == "bits":
                 lanes = [lane for lane in (ch.lanes or ()) if lane is not None]
                 on = [lane for lane in lanes if points.get(lane)]
-                out.append((ch.name, "|".join(on) or "-", {ch.name, *lanes}))
+                out.append((ch.name, "|".join(on) or "-", {ch.name, *lanes}, None))
                 continue
             value = points.get(ch.name)
             if value is None:
@@ -611,7 +637,7 @@ class LineDecoder:
                 text = label if label is not None else str(int(value))
             else:
                 text = _fmt_value(value) + (ch.unit or "")
-            out.append((ch.name, text, {ch.name}))
+            out.append((ch.name, text, {ch.name}, None if ch.kind == "enum" else value))
         return out
 
 

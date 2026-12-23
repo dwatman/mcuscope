@@ -2,7 +2,8 @@
 // scope (port and channel) the pattern chooses from. Every render ran it, 30 times a second per
 // live pane, and it rescanned the whole shared buffer each time. The count is now carried
 // forward over the rows appended since; it must still come out equal to a full recount across a
-// buffer trim, a clear, a filter change and a pause.
+// clear, a filter change and a pause. A trim of the buffer takes nothing off it: the pane still
+// shows matches from the rows trimmed away, so N could otherwise exceed M.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -68,11 +69,13 @@ test("appended rows extend the count without reading the rows already counted", 
   assert.equal(shown(pane).of, fullCount(pane));
 });
 
-test("a buffer trim, a clear and a filter change each count afresh", async () => {
+test("a buffer trim keeps the count; a clear and a filter change each count afresh", async () => {
   const pane = fresh();
-  await stream(pane, BUFFER_MAX + BUFFER_SLACK);   // past the trim
+  const before = shown(pane).of;
+  // Past the trim, over several renders: a row trimmed before any render was never counted.
+  for (let left = BUFFER_MAX + BUFFER_SLACK; left > 0; left -= 1000) await stream(pane, Math.min(left, 1000));
   assert.ok(buffer[0].id > 1, "the buffer did not trim; the case proves nothing");
-  assert.equal(shown(pane).of, fullCount(pane), "rows trimmed out of the buffer are still counted");
+  assert.equal(shown(pane).of, before + BUFFER_MAX + BUFFER_SLACK, "every row the pattern chose from");
 
   pane.clearId = state.maxId - 7;   // what a pane clear leaves, before its rebuild
   rebuild(pane);

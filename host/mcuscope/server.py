@@ -2141,6 +2141,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         id_to: UrlUInt | None = Query(default=None, ge=0, le=MAX_LINE_ID),  # noqa: B008
         limit: Annotated[UrlUInt, Query(ge=0)] = 100,  # noqa: B008 - 0 is the no-backfill probe
         order: Literal["desc", "asc"] = "desc",
+        data: UrlBool = True,
     ) -> dict[str, Any]:
         bad = (
             await _check_match(match) or _check_window(since_ts, until_ts)
@@ -2153,7 +2154,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         try:
             rows, truncated = await store.query_lines_safe(
                 port=port, chans=chan, match=match, since_id=since_id, limit=limit,
-                order=order, **win.scope,
+                order=order, data=data, **win.scope,
             )
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
@@ -2172,6 +2173,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         session: str | None = None,
         id_to: UrlUInt | None = Query(default=None, ge=0, le=MAX_LINE_ID),  # noqa: B008
         format: str = "text",
+        data: UrlBool = True,
     ):
         """Every matching line, ascending by id, streamed. No limit and no row cap: a
         truncated stream cannot be signalled once the headers are away, and both clients
@@ -2191,7 +2193,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         win = await _named_by_ids(store, win, since_id)
         try:
             rows = await store.open_lines_export(
-                port=port, chans=chan, match=match, since_id=since_id, **win.scope,
+                port=port, chans=chan, match=match, since_id=since_id, data=data,
+                **win.scope,
             )
             pulled = await _pull_first(rows)
         except MatchBudgetExceeded as exc:

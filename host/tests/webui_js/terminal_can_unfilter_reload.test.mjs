@@ -1,5 +1,5 @@
 // A pane a CAN id click filtered comes back from a reload with "unfilter" still able to restore
-// its pattern, port and event channel. The store is filled before the modules load.
+// its pattern, port, event channel and DATA chip. The store is filled before the modules load.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -18,7 +18,7 @@ for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
 env.byId("paneTpl").content.appendChild(tplRoot);
 
 env.store.set("termState", JSON.stringify({ timeMode: "abs", panes: [{
-  port: "p1", channels: ["debug", "event"], regex: "^!can 100",
+  port: "p1", channels: ["debug", "event"], data: true, regex: "^!can 100",
   can: { pattern: "^!can 100", port: "p1", prev: { regex: "mine", port: "all", event: false } },
 }] }));
 
@@ -32,9 +32,10 @@ T.initTerminal();
 test("unfilter works after a reload, and the reload does not drop the stored stash", () => {
   const pane = T.panes[0], unfilter = env.byId("canFilterClear");
   assert.equal(pane.regexSrc, "^!can 100");
+  assert.equal(pane.data, true);
   assert.equal(unfilter.hidden, false);
   assert.equal(JSON.parse(env.store.get("termState")).panes[0].can.prev.regex, "mine");
   unfilter.emit("click");
-  assert.deepEqual([pane.regexSrc, pane.port, [...pane.channels]], ["mine", "all", ["debug"]]);
+  assert.deepEqual([pane.regexSrc, pane.port, [...pane.channels], pane.data], ["mine", "all", ["debug"], false]);
   assert.equal(JSON.parse(env.store.get("termState")).panes[0].can, null);
 });
