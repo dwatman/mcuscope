@@ -1429,7 +1429,9 @@ function copyRows(e) {
   const at = inside.closest ? inside : inside.parentElement;
   const ln = at && at.closest(".ln");
   if (ln && ln !== at) return;
-  const picked = panes.map((p) => [p, [...p.heldEls, ...(p.domEls || [])].filter((el) => selects(range, el))])
+  // A held row counts though the drag only touched it: the lines between two such are off the page.
+  const picked = panes.map((p) => [p, [...p.heldEls.filter((el) => range.intersectsNode(el)),
+                                       ...(p.domEls || []).filter((el) => selects(range, el))]])
     .filter(([, els]) => els.length);
   if (picked.length !== 1) return;
   const [pane, els] = picked[0];
@@ -1437,6 +1439,7 @@ function copyRows(e) {
   if (!pane.el.contains(range.startContainer) && !pane.el.contains(range.endContainer)) return;
   const text = pickedRows(pane, range, els)
     .map((r) => (r ? copyLine(r, pane.tagged) : "(any other lines selected here are no longer in the pane)") + "\n");
+  if (!text.length) return;
   e.clipboardData.setData("text/plain", text.join(""));
   e.preventDefault();
 }

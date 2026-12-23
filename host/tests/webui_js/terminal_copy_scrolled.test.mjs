@@ -34,7 +34,7 @@ env.document.getSelection = () => selection;
 env.document.createRange = () => {
   let el = null;
   return { selectNodeContents(e) { el = e; }, setStart() {}, setEnd() {},
-           toString: () => (el === selection.edge ? "" : el.textContent) };
+           toString: () => ([selection.edge].flat().includes(el) ? "" : el.textContent) };
 };
 function select(from, to, edge = null) {
   const cell = (ln) => ln.children[0];
@@ -172,4 +172,14 @@ test("a trimmed end the drag only touched still has the lines missing after it a
     }
     pane.rows = all;
   }
+});
+
+test("a drag that only touched both its end lines copies the lines between, scrolled away or not", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105), end = drawn(110);
+  select(start, end, [start, end]);
+  assert.deepEqual(ids(copied()), span(106, 109));
+  scrollTo(300);
+  assert.deepEqual(ids(copied()), span(106, 109));
 });
