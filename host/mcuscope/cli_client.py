@@ -323,7 +323,8 @@ class Client:
         self, method: str, path: str, timeout: float = 2.0, body: Any = None,
     ) -> tuple[int, Any, Mapping[str, str]]:
         """`probe` with the HTTP status and headers beside the body: (0, None, {}) when
-        nothing answered, (HUNG, None, {}) when something accepted and never answered."""
+        nothing answered (its headers when the answer was not JSON), (HUNG, None, {}) when
+        something accepted and never answered."""
         import httpx
 
         try:
@@ -335,7 +336,10 @@ class Client:
                     method, self.s.url + path, timeout=timeout, headers=self.s.headers(),
                     json=body,
                 )
-                return r.status_code, r.json(), r.headers
+                try:
+                    return r.status_code, r.json(), r.headers
+                except ValueError:      # not a daemon's answer; its headers say whose
+                    return 0, None, r.headers
         except httpx.ConnectTimeout:
             return 0, None, {}
         except httpx.TimeoutException:

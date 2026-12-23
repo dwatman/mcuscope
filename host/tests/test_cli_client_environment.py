@@ -123,7 +123,7 @@ def test_an_http_url_loads_no_certificates(no_proxy_vars, monkeypatch) -> None:
 
 @pytest.mark.parametrize(("url", "name", "value"), [
     ("http://bench.invalid:8558", "ALL_PROXY", "nonsense://127.0.0.1:1"),
-    ("https://bench.invalid:8558", "SSL_CERT_FILE", "/nonexistent/gone.pem"),
+    ("https://bench.invalid:8558", "SSL_CERT_FILE", __file__),   # exists, holds no certificate
 ])
 def test_a_client_the_environment_breaks_is_an_exit_code_not_a_traceback(
     no_proxy_vars, monkeypatch, capsys, url, name, value,

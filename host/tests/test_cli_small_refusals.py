@@ -193,7 +193,7 @@ def test_purge_dry_run_keeps_the_id_range_when_there_is_one(monkeypatch, capsys)
     ["purge", "--session", "", "--dry-run"],
     ["assert", "--expect", ""], ["assert", "--forbid", "x", "--forbid", ""],
     ["wait", "--match", ""], ["can", "dump", "--id", ""], ["attach", "/dev/x", "--alias", ""],
-    ["lines", "--from", ""], ["lines", "--to", ""],
+    ["lines", "--from", ""], ["lines", "--to", ""], ["daemon", "start", "--config", ""],
 ])
 def test_an_empty_value_is_refused_not_dropped(monkeypatch, capsys, argv) -> None:
     """`--session "$RUN"` with RUN unset judged the whole capture and passed."""

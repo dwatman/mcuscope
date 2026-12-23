@@ -628,3 +628,23 @@ def test_the_follow_url_is_built_from_the_parsed_scheme(monkeypatch, url, ws_url
     with pytest.raises(typer.Exit):
         cli._follow_ws(Settings(url=url, json_out=False, port=None), [], None)
     assert asked == [ws_url]
+
+
+def test_a_follow_on_a_server_that_is_not_mcuscoped_says_so(monkeypatch, capsys) -> None:
+    """`tail -f` read it as unreachable, exit 3, where `status` names it."""
+    def refuse(url, **kw):
+        raise websockets.exceptions.InvalidMessage("did not receive a valid HTTP response")
+
+    monkeypatch.setattr(websockets, "connect", refuse)
+    transport = httpx.MockTransport(lambda request: httpx.Response(404, text="<html>"))
+    real = Client.open
+
+    def open_(self):
+        self._transport = transport
+        return real(self)
+
+    monkeypatch.setattr(Client, "open", open_)
+    with pytest.raises(typer.Exit) as ei:
+        cli._follow_ws(Settings(url="http://127.0.0.1:1", json_out=False, port=None), [], None)
+    assert ei.value.exit_code == 1
+    assert "is not an mcuscope daemon" in capsys.readouterr().err

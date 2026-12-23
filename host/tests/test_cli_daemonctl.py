@@ -623,3 +623,12 @@ def test_start_warns_about_an_exposed_bind(spawn, monkeypatch, capsys, host, tok
     assert cli.main(["--url", f"http://{host}:1", "daemon", "start"]) == 0
     err = capsys.readouterr().err
     assert (said in err) if said else ("WARNING" not in err), err
+
+
+def test_stop_without_a_record_names_a_hung_daemon(monkeypatch, capsys) -> None:
+    def hang(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    canned(monkeypatch, hang)
+    assert cli.main(["daemon", "stop", *UNREACHABLE]) == 1
+    assert "stopped answering" in capsys.readouterr().err

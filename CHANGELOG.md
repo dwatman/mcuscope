@@ -61,7 +61,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 ### Fixed
 
 - `mcu can dump -f` did not show the frames that arrived between its first rows and the follow, and said nothing.
-- **Upgrade:** an empty value for `--session`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id` or `attach --alias` is refused, exit 1. `mcu assert --session "$RUN"` with `RUN` unset judged the whole capture, and `--expect ""` always passed.
+- **Upgrade:** an empty value for `--session`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id`, `attach --alias` or `daemon start --config` is refused, exit 1. `mcu assert --session "$RUN"` with `RUN` unset judged the whole capture, and `--expect ""` always passed.
 - With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, `mcu` sent its requests to the daemon on this machine through the proxy, and reported the daemon as not running. A daemon on `127.0.0.1` or `localhost` is now reached directly.
 - A stale `SSL_CERT_FILE` crashed every `mcu` command, though the daemon's address is plain `http://`.
 - A hung daemon was "not running" to `mcu daemon status`, `start` and `restart`; they now say that it stopped answering and name its pid, exit 1. `mcu tail -f` on one is exit 1 too, not 3.

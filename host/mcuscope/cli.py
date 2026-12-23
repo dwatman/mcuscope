@@ -1152,16 +1152,18 @@ def _make_decoder(
     return dec
 
 
-def _prime(s: Settings, dec: LineDecoder, id_to: int | None) -> None:
-    """Teach `dec` the newest definition per port and sid as of `id_to` (None: the newest row)."""
-    if id_to is None:
-        newest = _list_field(Client(s).get("/lines", params={"limit": 1}), "lines")
-        id_to = newest[0]["id"] if newest else None
+def _newest_line_id(s: Settings) -> int:
+    newest = _list_field(Client(s).get("/lines", params={"limit": 1}), "lines")
+    return _newest_id(newest, "id")
+
+
+def _prime(s: Settings, dec: LineDecoder, id_to: int) -> None:
+    """Teach `dec` the newest definition per port and sid as of `id_to`."""
     # Bounded the way the daemon bounds its own priming (serial_link.PLOT_DEF_LOOKBACK):
     # an unbounded `match` walks every event row back to id 1 on a capture with no plot
     # streams, against the store's regex budget. Every !pd in that lookback, not a newest-N:
     # with many boards one board's rebroadcasts crowded another's definition out of the cap.
-    since_id = max(0, id_to - DEF_LOOKBACK) if id_to is not None else None
+    since_id = max(0, id_to - DEF_LOOKBACK)
     params = _lines_params(s, "event", "^!pd ", LINES_PAGE, since_id, id_to=id_to)
     rows = [r for page in _iter_pages_asc(s, params) for r in page if isinstance(r, dict)]
     for r in reversed(rows):   # newest first: prime keeps the first seen per port and sid
@@ -1502,14 +1504,16 @@ def tail(
     # are staged in memory while the snapshot prints, then replayed after it and deduped
     # by row id - the order the web UI's backfill uses, for the same reason.
     def backfill() -> int:
+        # The newest row, not the newest one shown: a filter hides the definitions after it.
+        top = _newest_line_id(s) if dec is not None else 0
         watermark = _tail_snapshot(
             s, chan, match, n, dec, bool(boards and len(boards) > 1),
             no_data=no_data, wanted=wanted,
         )
         if dec is not None:
-            # As of the snapshot's end, where the follow takes over: primed before the
-            # snapshot, a definition stored in between was known to neither.
-            _prime(s, dec, watermark or None)
+            # As of where the follow takes over: primed before the socket opened, a
+            # definition stored in between was known to neither.
+            _prime(s, dec, max(top, watermark))
         return watermark
 
     _follow_ws(s, chan, match, dec=dec, boards=boards, data=not no_data, backfill=backfill)
@@ -3341,7 +3345,8 @@ app.add_typer(daemon_app, name="daemon")
 
 
 CONFIG_OPTION = typer.Option(
-    None, "--config", "-c", help="Config file for the daemon (forwarded as mcuscoped -c)."
+    None, "--config", "-c", help="Config file for the daemon (forwarded as mcuscoped -c).",
+    callback=refuse_empty,
 )
 SIM_OPTION = typer.Option(
     False, "--sim", help="Start with the bundled simulator attached (zero-hardware demo)."
@@ -3693,7 +3698,7 @@ def _stop_daemon(s: Settings, restarting: bool = False) -> None:
         # No record - a daemon started some other way, or one whose data dir was
         # unwritable when it tried to claim one. It still answers POST /shutdown,
         # so ask /status who is serving instead of refusing to stop a live daemon.
-        body = _status_body(s)
+        body = _status_body(s, refuse_hung=True)
         if body is None:
             die_daemon(f"no daemon is running at {s.url}; nothing to stop")
         _stop_running_daemon(s, body, restarting=restarting)

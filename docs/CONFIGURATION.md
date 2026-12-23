@@ -115,6 +115,7 @@ Every `mcu` command, `mcu daemon start` included, uses the first of these that i
 
 A daemon on your own machine (`127.0.0.1`, `localhost`, `::1`) is reached directly, whatever `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` say.
 For a daemon on another machine `mcu` follows those variables, so list its address in `NO_PROXY` unless the proxy can reach it.
+`mcu tail -f` picks its proxy by other rules (`HTTPS_PROXY` first, `ALL_PROXY` never), which `NO_PROXY` avoids too.
 
 ## More than one daemon
 
