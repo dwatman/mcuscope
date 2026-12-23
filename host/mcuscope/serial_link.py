@@ -92,6 +92,7 @@ _PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, curs
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
+RX_BATCH_POINTS = 10_000   # and plot points, as the store's own batch (_MAX_BATCH_POINTS)
 STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already has
 # How long a command waits for the one in flight on its port before it is refused. Below the
 # 5 s a client allows a call over its own timeout_ms (cli.py), so the refusal reaches it.
@@ -300,7 +301,7 @@ def _response_seq(line: str) -> int | None:
 class _RxPrep:
     """A received line whose write is queued: what `_settle_rx_line` needs to finish it."""
 
-    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "ts")
+    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "ts", "points")
 
     def __init__(
         self,
@@ -311,8 +312,10 @@ class _RxPrep:
         names: frozenset[str] = frozenset(),
         after: int | None = None,
         ts: float = math.inf,
+        points: int = 0,
     ) -> None:
         self.ts = ts         # when the line arrived
+        self.points = points   # plot points it decoded to
         self.future = future
         self.cls = cls
         self.seq = seq
@@ -1328,7 +1331,8 @@ class SerialPort:
     # -- line storage + response matching ---------------------------------------------
 
     async def _store_rx_batch(self, batch: list[tuple[float, str]]) -> None:
-        """Classify, decode and store one burst of received lines.
+        """Classify, decode and store one burst of received lines. Lines past RX_BATCH_POINTS
+        plot points are put back on the queue and removed from `batch`.
 
         Every line is queued with the store before the first await, so the writer drains
         the burst as one batch and spends a single commit on it. Awaiting each line's row
@@ -1342,6 +1346,7 @@ class SerialPort:
         not only in the parsers.
         """
         prepared: list[_RxPrep] = []
+        points = 0
         for i, (ts, line) in enumerate(batch):
             try:
                 prepared.append(await self._submit_rx_line(ts, line))
@@ -1352,6 +1357,15 @@ class SerialPort:
                 raise
             except Exception as exc:
                 self._drop_rx_line(exc)
+                continue
+            points += prepared[-1].points
+            if points >= RX_BATCH_POINTS and i + 1 < len(batch):
+                # Wide samples: the rest waits for the next pass, so one commit's stall on
+                # the loop is bounded by points as well as lines. `batch` is the caller's
+                # count of what this pass took.
+                self._rx_lines.extendleft(reversed(batch[i + 1:]))
+                del batch[i + 1:]
+                break
         # Lines still queued behind this batch are a backlog the store cannot see: a commit
         # held for more rows while they wait capped each port at one batch per hold.
         with self._store.no_hold() if self._rx_lines else contextlib.nullcontext():
@@ -1486,7 +1500,7 @@ class SerialPort:
         except asyncio.QueueFull:
             fut = await self._store.submit_line(**kw)    # backpressure: wait for room
         self.plot_names |= fresh   # only once queued, so a refused submit spends no slot
-        return _RxPrep(fut, cls, seq, resp, fresh, after, ts)
+        return _RxPrep(fut, cls, seq, resp, fresh, after, ts, len(plot or ()))
 
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""

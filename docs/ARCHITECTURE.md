@@ -20,7 +20,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - A **single async writer task** drains a queue and is the only writer.
     It allocates `lines.id` itself so a whole batch goes in with one `executemany`, and callers await a future to get the inserted row back.
   - The writer stays on the event loop deliberately, which keeps retention chunks and `incremental_vacuum` out of an open writer transaction.
-    The cost is bounded by capping the rows one commit absorbs, and a commit past `_SLOW_COMMIT_S` warns.
+    The cost is bounded by capping the rows and the plot points one commit absorbs (a port hands over a pass under the same two caps), and a commit past `_SLOW_COMMIT_S` warns.
   - Commits are coalesced (`_commit_hold`): the writer holds a batch until `_COMMIT_INTERVAL_S` after the last commit, at any rate, so a board's own lines cost at most about 10 commits a second.
     The writer sees only its own queue, so three things reach it from outside: `add_line` and `drain_writes` end a hold (their caller waits), `no_hold()` suspends holds (a port with lines queued behind its batch, a command in flight), and a port sets `rx_waiting` when it receives lines.
     Without the last, a hold that collected lines in the port's queue read as one that collected nothing, which is the sign of a caller awaiting each row and switches holds off for `_HOLD_BACKOFF_S`.

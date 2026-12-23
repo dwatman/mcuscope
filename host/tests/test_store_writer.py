@@ -14,6 +14,7 @@ import time
 
 import pytest
 
+from mcuscope import store as store_mod
 from mcuscope.store import _MAX_BATCH_ROWS, _SLOW_COMMIT_S, Store, StoreError, _WriteReq
 from tests.support import T0_FIXED, CommitBoom, add_row, add_sys, started_store
 
@@ -235,6 +236,29 @@ def test_writer_splits_a_backlog_across_capped_commits(tmp_path) -> None:
             await store.stop()
 
     asyncio.run(run())
+
+
+async def test_a_batch_is_capped_by_plot_points_too(tmp_path, monkeypatch) -> None:
+    # A plot point is a row of its own: a legal `!ps` line carries about 90, so a batch
+    # capped by lines alone was 94,000 inserts in one stall of the loop.
+    monkeypatch.setattr(store_mod, "_MAX_BATCH_POINTS", 50)
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    store = Store(str(tmp_path / "points.db"))
+    await store.start()
+    try:
+        sizes: list[int] = []
+        real_insert = store._insert_batch
+        store._insert_batch = lambda batch: sizes.append(len(batch)) or real_insert(batch)
+        futs = [store.submit_line_nowait(
+            ts=time.time(), port="t", dir="rx", chan="event", seq=None, raw=f"!p {i}",
+            plot=[(i, None, f"n{k}", 1.0) for k in range(10)]) for i in range(18)]
+        futs.append(store.submit_line_nowait(
+            ts=time.time(), port="t", dir="rx", chan="debug", seq=None, raw="last"))
+        # The cut-off rows are a backlog: the 30 s hold is not spent on them.
+        await asyncio.wait_for(asyncio.gather(*futs), 5)
+        assert sizes == [5, 5, 5, 4], sizes
+    finally:
+        await store.stop()
 
 
 class _SlowCommit:

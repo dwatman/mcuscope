@@ -494,6 +494,27 @@ async def test_a_line_at_a_time_stream_is_still_coalesced(tmp_path) -> None:
         assert len(commits) <= elapsed / store_mod._COMMIT_INTERVAL_S + 2, (commits, elapsed)
 
 
+async def test_a_pass_hands_over_a_bounded_number_of_plot_points(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RX_BATCH_POINTS", 20)
+    async with _consuming(tmp_path) as (store, port):
+        taken: list[int] = []
+        real = port._store_rx_batch
+
+        async def spy(batch) -> None:
+            await real(batch)
+            taken.append(len(batch))
+
+        port._store_rx_batch = spy
+        port._on_bytes(time.time(), b"".join(
+            b"!p %d a=1 b=2 c=3 d=4\n" % i for i in range(12)))
+        await until(lambda: store.count_lines() == 12)
+        assert taken == [5, 5, 2], taken
+        assert port._rx_out == port._rx_in == 12
+        rows, _ = store.query_lines(chans=["event"], limit=100, order="asc")
+        assert [r["raw"].split()[1] for r in rows] == [str(i) for i in range(12)], "in order"
+
+
+
 # -- lines still with the store when stop() gave up ----------------------------------------
 
 

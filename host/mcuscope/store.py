@@ -408,6 +408,9 @@ SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
 # queue happens to be, up to _WRITE_QUEUE_MAX; with it the insert half is bounded by
 # construction. A backlog is not delayed, only split across successive iterations.
 _MAX_BATCH_ROWS = 1_000
+# And plot points, each a row of its own in `plot_points`: a legal `!ps` line of packed
+# fields carries about 90 of them, so 1000 such lines were 94,000 inserts in one stall.
+_MAX_BATCH_POINTS = 10_000
 
 # Warn when one commit exceeds this. The cap above bounds the insert half only: a commit
 # can still spike when SQLite checkpoints the WAL (wal_autocheckpoint, default 1000 pages,
@@ -1515,6 +1518,7 @@ class Store:
         backlog is not held back, it is committed over successive iterations of this loop.
         """
         assert self._queue is not None
+        capped = False
         while True:
             self._in_hand = 0
             req = await self._queue.get()
@@ -1525,7 +1529,7 @@ class Store:
                 _resolve_drain(req)   # nothing is in flight: the last batch is committed
                 continue
             now = time.monotonic()
-            hold = 0.0 if self._no_hold or now < self._hold_off_until else _commit_hold(
+            hold = 0.0 if self._no_hold or capped or now < self._hold_off_until else _commit_hold(
                 now - self._last_commit, self._queue.qsize() + 1
             )
             if hold and not self._hurry.is_set():
@@ -1542,7 +1546,9 @@ class Store:
             batch = [req]
             stop = False
             drain: _Drain | None = None
-            while len(batch) < _MAX_BATCH_ROWS:  # absorb what is queued, up to the cap
+            points = len(req.plot or ())
+            # absorb what is queued, up to the caps
+            while len(batch) < _MAX_BATCH_ROWS and points < _MAX_BATCH_POINTS:
                 try:
                     nxt = self._queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -1557,6 +1563,9 @@ class Store:
                     drain = nxt
                     break
                 batch.append(nxt)
+                points += len(nxt.plot or ())
+            # Cut at the point cap with rows left: a backlog, which the next pass does not hold.
+            capped = points >= _MAX_BATCH_POINTS and not self._queue.empty()
             if self._queue.empty():
                 self._hurry.clear()   # whatever asked for it is in this batch
             notice = self._check_stamp_order(batch)
