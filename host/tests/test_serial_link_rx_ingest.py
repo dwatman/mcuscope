@@ -578,3 +578,34 @@ async def test_lines_refused_after_stop_gave_up_on_them_are_counted(tmp_path, mo
         assert mgr.rx_dropped("t") == {"t": 5}
     finally:
         await store.stop()
+
+
+async def test_a_mark_inside_a_burst_ends_at_the_line_before_it(tmp_path) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        assert port.mark_rx().cut == store.max_id()       # nothing on its way
+        port._on_bytes(time.time(), b"one\ntwo\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"three\n")
+        assert (mark.cut, mark.left) == (None, 2)
+        await port._consume_burst()
+        rows, _ = store.query_lines(chans=["debug"], limit=10, order="asc")
+        assert [r["raw"] for r in rows if r["id"] <= mark.cut] == ["one", "two"]
+        assert mark.left == 0 and mark.dropped == 0
+    finally:
+        await store.stop()
+
+
+async def test_a_mark_counts_the_loss_of_the_lines_before_it_only(tmp_path, monkeypatch) -> None:
+    store, port = await _port(tmp_path)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 2)
+    try:
+        port._on_bytes(time.time(), b"one\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"two\nthree\nfour\n")        # sheds "one" and "two"
+        port._on_bytes(time.time(), b"x" * (RX_SAFETY_CAP + 1) + b"\n")
+        assert (port.rx_dropped, mark.dropped) == (3, 1)
+        await port._consume_burst()
+        assert mark.cut is not None and mark.dropped == 1
+    finally:
+        await store.stop()

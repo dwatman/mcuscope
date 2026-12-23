@@ -716,7 +716,7 @@ Never includes a token value.
 `PUT /config/server {host, port}` / `PUT /config/storage {db_path, retention_days, max_db_bytes, min_sessions, auto_session}` / `PUT /config/update {check}` / `PUT /config/plotjuggler {enabled, dest}` : Update one section; each body also takes the optional `revision` above.
 Returns `{"ok": true, "restart_required": bool, "revision": "..."}`.
 A non-zero `max_db_bytes` below 1 MiB is refused, so a mistyped cap cannot trim a capture to nothing the moment it is saved; the loader holds a hand-edited file to the same floor, warning and keeping the default.
-Turning `auto_session` on mid-run opens a session immediately; turning it off leaves the running one to close normally, since ending it early would fragment the run for no benefit.
+Turning `auto_session` on mid-run opens a session immediately, unless one is running; turning it off leaves the running one to close normally, since ending it early would fragment the run for no benefit.
 `update.check` applies live in both directions (`restart_required` is always false): switching it off stops the next request being made, switching it on resumes on the cached schedule.
 `PUT /config/plotjuggler` writes the file only and never touches the running stream; runtime state is `PUT /plotjuggler`'s job (3.7), so "save as default" and "apply now" stay two deliberate acts (`restart_required` is always false).
 With `enabled: true` the dest must pass the check `PUT /plotjuggler` applies when it enables (it resolves, to a unicast address), or it is a 400: saved, it would come back from a restart as a stream that is off.
@@ -733,7 +733,7 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 
 - **400**: a request the handler rejects.
 - **413**: a request body over 64 KiB, refused on its `Content-Length` before any of it is read, or once the bytes received pass the cap, however the body is framed.
-- **422**: a field outside its declared type or bound (the message names the field and the value, quoted up to 80 characters), a body field the endpoint does not declare, or a query parameter the route does not declare (`chans: unknown query parameter`).
+- **422**: a field outside its declared type or bound (the message names the field and the value, quoted up to 80 characters), a body field the endpoint does not declare, or a query parameter the route does not declare (`chans: unknown query parameter`). A string holding a lone UTF-16 surrogate (`"\ud800"`) is one too, in any field.
   The message lists at most five errors, then `; and N more`.
 - **401** / **429**: the token guard.
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
@@ -983,6 +983,9 @@ A daemon that stops while the call is parked answers `503 {"error": "daemon is s
 A call arriving after shutdown began answers `503 {"error": "daemon is shutting down; no new watch can start"}`; a match committed before shutdown began is still answered `match`.
 Not a 200 timeout: the window was never run to its end, and "the board stayed silent" is a different verdict from "nobody was listening".
 
+A client that disconnects ends the call, here and on `/assert` and `/cmd`: `repeat_ms` stops writing, a command still waiting for another one's answer is not sent, and a command already sent is seen through to its answer or timeout.
+Closing only the sending half of the connection counts as disconnecting.
+
   `repeat_ms` resends `send` every N ms until the match arrives or the window expires, for intercepting a bootloader's short autoboot window.
   It requires `send` and `send_mode: "raw"` (400 otherwise: a monitor command carries a seq and is not something to spray), and 10 <= `repeat_ms` <= `timeout_ms` (400 naming the bound).
   The match watch is armed before the first write, as it is without it.
@@ -1003,6 +1006,7 @@ Not a 200 timeout: the window was never run to its end, and "the board stayed si
   Both `/wait` and `/assert` also report `dropped`: rows the live feed shed for that request while a match was running.
   The scan happens off the loop, so the capture keeps broadcasting during it, and a burst past the subscriber queue drops the oldest, which can be the very line being waited for.
   A non-zero `dropped` means the window has holes: a `timeout`, or a `forbid` that did not match, has not been judged over what it claims to cover, and the caller should retry rather than treat it as a negative result.
+  `/wait` judges what had been received by its timeout, as a live `/assert` does (see its `gaps`), and counts the lines not stored within 500 ms of it in `dropped`.
   A scan still running 1 s past the window's end is abandoned and its rows are counted in `dropped` too, so a call answers near its own deadline however busy the matcher is.
 
 `POST /assert {port, expect=[], forbid=[], timeout_ms=0, min_window_ms=0, send=null, send_mode="cmd", chan=null, session=null, last_ms=null, since_id=null, allow_empty=false, allow_dropped=false, expect_reset=false}` : One pass/fail verdict over a capture window.
@@ -1036,7 +1040,9 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
     Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
     A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
-    The verdict covers what had been stored or lost when it was given: a line still queued then is in neither.
+    A stored verdict covers what had been stored or lost when the call was made: a line still queued then is in neither.
+    A live one that ends by the clock covers what had been received by then: it waits up to 500 ms for the lines still on their way to the capture, and a line received later is not judged. Lines not stored in that time (`port X: N lines received in the window not stored in time to be judged (<why>)`) are in `gaps`.
+    One that ends at its last `expect` covers what was stored then.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines. With `since_id` inside the session, the lines straight after that id are what is checked instead, and only where the window's other bounds take them in.
   - A disconnect: a port that was not open for part of the window, since what the board sent then was never seen. A release, a re-attach or a detach inside the window counts like an unplugged board, and so does a daemon that was not running.

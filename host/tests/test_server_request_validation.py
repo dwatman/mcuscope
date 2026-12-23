@@ -4,6 +4,7 @@ parameters, lax types, and integers or strings outside the bounds the handlers r
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import httpx
@@ -430,3 +431,20 @@ def test_every_numeric_and_bool_url_param_carries_its_grammar(c) -> None:
                     bare.append(f"{route.path} {f.name}")
     assert seen >= 36, seen   # positive control: the walk reaches the parameters
     assert bare == []
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/send", {"port": "@", "line": "x"}), ("/cmd", {"port": "@", "cmd": "x"}),
+    ("/break", {"port": "@"}), ("/wait", {"match": "@", "timeout_ms": 50}),
+    ("/wait", {"match": "@", "timeout_ms": 50, "since_id": 0}),
+    ("/assert", {"expect": ["ok", "@"]}), ("/assert", {"forbid": ["@"], "timeout_ms": 50}),
+    ("/assert", {"expect": ["x"], "session": "@"}), ("/purge", {"session": "@"}),
+])
+def test_a_lone_surrogate_is_the_callers_422(c, path, body) -> None:
+    raw = json.dumps(body).replace("@", "\\ud800")
+    r = c.post(path, content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 422 and "lone surrogate" in _error(r), r.text
+    # Positive control: a pair is an ordinary character.
+    r = c.post("/assert", content='{"expect": ["\\ud83d\\ude00"]}',
+               headers={"content-type": "application/json"})
+    assert r.status_code == 200, r.text

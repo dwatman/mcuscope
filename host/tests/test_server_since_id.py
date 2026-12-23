@@ -291,3 +291,19 @@ def test_a_trim_is_a_gap_on_a_host_channel_too(c, live) -> None:
     out = _post(c, "/assert", port="b", chan="sys", forbid=["disconnected"], since_id=mark,
                 timeout_ms=live)
     assert out["status"] == "incomplete" and len(out["gaps"]) == 1, out
+
+
+@pytest.mark.parametrize("path", ["/wait", "/assert"])
+def test_a_match_that_lands_during_the_stored_search_leaves_no_watch(c, monkeypatch, path) -> None:
+    mark = _mark(c)
+    _add(c, "booting")
+
+    async def land() -> None:
+        await c.app.state.store.add_line(
+            ts=time.time(), port="b", dir="rx", chan="debug", seq=None, raw="ready")
+
+    _during_the_search(c, monkeypatch, land)
+    pattern = {"match": "ready"} if path == "/wait" else {"forbid": ["ready"]}
+    out = _post(c, path, port="b", since_id=mark, **pattern)
+    assert out["status"] in ("match", "fail"), out
+    assert not c.app.state.store._subscribers
