@@ -7,7 +7,6 @@ import asyncio
 import contextlib
 import os
 import sys
-import threading
 import time
 
 import pytest
@@ -58,9 +57,18 @@ def _assert(c: TestClient, **body) -> dict:
     return r.json()
 
 
-def _live(c: TestClient, monkeypatch, coro_fn, timeout_ms: int = 300, **body) -> dict:
-    fed = on_subscribe(monkeypatch, coro_fn)
-    out = _assert(c, timeout_ms=timeout_ms, **body)
+def _live(c: TestClient, monkeypatch, coro_fn, timeout_ms: int | None = None, **body) -> dict:
+    """An /assert with `coro_fn` run inside it. Without `timeout_ms` it ends when that is done,
+    at a last line it expects, however slow the machine is."""
+    async def feed() -> None:
+        await coro_fn()
+        if timeout_ms is None:
+            await _feed(c, b"END\n")
+
+    if timeout_ms is None:
+        body["expect"] = [*body.get("expect", []), "END"]
+    fed = on_subscribe(monkeypatch, feed)
+    out = _assert(c, timeout_ms=timeout_ms or 20_000, **body)
     fed.result(5)
     return out
 
@@ -70,7 +78,7 @@ HINT = "--expect-reset on the CLI"
 
 def test_a_live_disconnect_is_incomplete_and_names_the_option(c, monkeypatch) -> None:
     out = _live(c, monkeypatch, lambda: _reset(c, before=b"hello\n", after=b"ready\n"))
-    assert out["status"] == "incomplete" and out["checked_lines"] == 2, out
+    assert out["status"] == "incomplete" and out["checked_lines"] == 3, out
     (gap,) = out["gaps"]
     assert gap.startswith("port b was disconnected for 0.0 s from ") and HINT in gap
     assert out["reason"] == gap
@@ -161,7 +169,7 @@ def test_the_window_stays_open_until_the_planned_reset_is_over(c, monkeypatch) -
 def test_a_reset_past_the_limit_is_incomplete(c, monkeypatch) -> None:
     monkeypatch.setattr(disconnects, "RESET_LIMIT_S", 0.05)
     out = _live(c, monkeypatch, lambda: _reset(c, 0.2, before=b"bye\n", after=b"ready\n"),
-                expect_reset=True, timeout_ms=600)
+                expect_reset=True)
     assert out["status"] == "incomplete" and "within 0.05 s" in out["reason"], out
     out = _assert(c, expect_reset=True)
     assert out["status"] == "incomplete", out
@@ -201,11 +209,12 @@ def test_what_a_disconnect_does_not_change(c, monkeypatch) -> None:
     assert out["status"] == "pass", "found, and nothing is forbidden"
     out = _live(c, monkeypatch, lambda: _reset(c, before=b"hello\n"), allow_dropped=True)
     assert out["status"] == "pass" and len(out["gaps"]) == 1, out
-    out = _live(c, monkeypatch, lambda: _reset(c), chan="sys", forbid=["target reset"])
+    out = _live(c, monkeypatch, lambda: _reset(c), chan="sys", forbid=["target reset"],
+                timeout_ms=1000)
     assert out["status"] == "pass" and out["disconnects"] == [], "only the daemon writes those"
     out = _live(c, monkeypatch, lambda: _reset(c, alias="other", after=b"x\n"), allow_empty=True)
     assert out["status"] == "pass", "another port"
-    out = _live(c, monkeypatch, lambda: _reset(c), expect_reset=True)
+    out = _live(c, monkeypatch, lambda: _reset(c), expect_reset=True, timeout_ms=1000)
     assert out["status"] == "empty", "a planned reset does not stand in for a line"
 
 
@@ -254,11 +263,11 @@ def test_a_reset_across_the_start_of_a_live_window_counts_once(c, monkeypatch, h
 
     monkeypatch.setattr(store, "_insert_when_unlocked", held)
     on_loop(c, down())
-    out = _live(c, monkeypatch, back, since_id=mark, expect_reset=True, timeout_ms=1500)
+    out = _live(c, monkeypatch, back, since_id=mark, expect_reset=True)
     assert out["status"] == "pass" and len(out["disconnects"]) == 1, out
     # Without the cursor the reset began before the window.
     on_loop(c, down())
-    out = _live(c, monkeypatch, back, expect_reset=True, timeout_ms=1500)
+    out = _live(c, monkeypatch, back, expect_reset=True)
     assert out["status"] == "incomplete", out
 
 
@@ -286,6 +295,26 @@ def test_a_whole_reset_in_no_row_yet_is_not_missed(c, monkeypatch) -> None:
         assert _assert(c, **scope)["status"] == "pass", scope
 
 
+def test_a_reset_with_only_its_return_in_a_row_is_one(c, monkeypatch) -> None:
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    mark = _mark(c)
+
+    async def refuse(**kw):
+        raise StoreError("disk I/O error")
+
+    async def back() -> None:
+        port._on_connect("sim://x")
+        await _settled(port)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "submit_line", refuse)
+        on_loop(c, _reset(c, back=False))
+    on_loop(c, back())
+    on_loop(c, _feed(c, b"ready\n"))
+    out = _assert(c, since_id=mark, expect_reset=True)
+    assert out["status"] == "pass" and len(out["disconnects"]) == 1, out
+
+
 @pytest.mark.parametrize("how", ["release", "reconnect", "detach"])
 def test_a_port_closed_on_request_is_a_gap_too(c, monkeypatch, how) -> None:
     mark = c.post("/marker", json={"text": "x"}).json()["line_id"]
@@ -308,6 +337,104 @@ def test_a_port_closed_on_request_is_a_gap_too(c, monkeypatch, how) -> None:
     # And the capture from here on has no hole: a detached port is not one that is down.
     mark = c.post("/marker", json={"text": "x"}).json()["line_id"]
     assert _assert(c, since_id=mark, allow_empty=True)["status"] == "pass"
+
+
+def _mark(c: TestClient) -> int:
+    return c.post("/marker", json={"text": "x"}).json()["line_id"]
+
+
+def test_a_dropped_send_is_refused_where_only_the_host_writes(c) -> None:
+    port = c.app.state.ports.get("b")
+
+    async def drop() -> None:
+        while not port._pending:
+            await asyncio.sleep(0.002)
+        port._on_disconnect()
+
+    fut = asyncio.run_coroutine_threadsafe(drop(), port._loop)
+    r = c.post("/assert", json={"port": "b", "chan": "sys", "forbid": ["target reset"],
+                                "send": "x", "timeout_ms": 2000})
+    fut.result(5)
+    assert r.status_code == 400 and "disconnected" in r.json()["error"], r.text
+
+
+@pytest.mark.parametrize("lost", ["down", "up"])
+def test_a_link_row_that_was_deleted(c, lost) -> None:
+    """The port's own record stands in for it."""
+    port = c.app.state.ports.get("b")
+
+    async def back() -> None:
+        port._on_connect("sim://x")
+        await _settled(port)
+
+    on_loop(c, _feed(c, b"hello\n"))
+    on_loop(c, _reset(c, back=False))
+    since = _mark(c)
+    on_loop(c, back())
+    after = _mark(c)
+    on_loop(c, _feed(c, b"hello\n"))
+    pattern = "disconnected" if lost == "down" else "connected: "
+    (row,) = c.get("/lines", params={"chan": "sys", "port": "b", "match": f"^port b {pattern}",
+                                     "limit": 1}).json()["lines"]
+    c.post("/purge", json={"id_from": row["id"], "id_to": row["id"]})
+    for live in ({}, {"timeout_ms": 50}):
+        out = _assert(c, since_id=since, **live)
+        assert out["status"] == "incomplete", (live, out)
+        assert "already disconnected when the window opened, until" in out["reason"], out
+        out = _assert(c, since_id=after, **live)
+        assert out["status"] == "pass", (live, out)
+
+
+def test_a_drop_whose_row_commits_during_the_search(c, monkeypatch) -> None:
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    on_loop(c, _feed(c, b"hello\n"))
+    insert, query = store._insert_when_unlocked, store.query_lines_safe
+
+    async def held(batch) -> None:
+        await asyncio.sleep(0.2)
+        await insert(batch)
+
+    async def slow(**kw):
+        out = await query(**kw)
+        await asyncio.sleep(0.5)
+        return out
+
+    monkeypatch.setattr(store, "_insert_when_unlocked", held)
+    monkeypatch.setattr(store, "query_lines_safe", slow)
+
+    async def down() -> None:
+        port._on_disconnect()
+
+    on_loop(c, down())
+    assert _assert(c, last_ms=60_000)["status"] == "incomplete"
+
+
+def test_a_reader_that_outlived_its_port_does_not_put_the_next_one_down(c) -> None:
+    ports, old = c.app.state.ports, c.app.state.ports.get("b")
+    on_loop(c, ports.attach("b", "sim://x", identify=False))
+    deadline = time.monotonic() + 5
+    while not ports.get("b").connected:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    async def late() -> None:
+        old.connected = True        # its read was stuck, so nothing had said otherwise
+        old._on_disconnect()
+
+    on_loop(c, late())
+    assert _assert(c, timeout_ms=50, allow_empty=True)["status"] == "pass"
+
+
+def test_another_port_attached_again_part_way_is_no_gap(c, monkeypatch) -> None:
+    ports = c.app.state.ports
+    on_loop(c, ports.detach("other"))
+
+    async def attach() -> None:
+        await ports.attach("other", "sim://x", identify=False)
+        await _feed(c, b"hello\n")
+
+    out = _live(c, monkeypatch, attach, port=None)
+    assert out["status"] == "pass", out
 
 
 async def _rows(store, *rows: tuple[float, str, str]) -> None:
@@ -333,6 +460,20 @@ def test_a_daemon_restart_inside_the_window_is_a_gap(c, stopped) -> None:
     (start,) = c.get("/lines", params={"match": f"^{DAEMON_START_ROW}$", "chan": "sys",
                                        "limit": 1}).json()["lines"][:1]
     assert _assert(c, since_id=start["id"], port="old")["status"] == "pass"
+    # A window that opened while it was stopped.
+    late = _assert(c, last_ms=93_000, port="old")
+    assert late["status"] == "incomplete" and "the daemon was not running" in late["reason"], late
+
+
+def test_a_restart_and_a_port_not_open_yet_are_one_gap(c) -> None:
+    store, ports, now = c.app.state.store, c.app.state.ports, time.time() - 100
+    mark = _mark(c)
+    on_loop(c, _rows(store, (now, "new", "port new connected: /dev/x"), (now + 1, "new", "hello"),
+                     (now + 5, "", DAEMON_STOP_ROW), (now + 9, "", DAEMON_START_ROW)))
+    on_loop(c, ports.attach("new", "sim://x", identify=False, held=True))
+    for live in ({}, {"timeout_ms": 50}):
+        out = _assert(c, since_id=mark, port="new", **live)
+        assert out["status"] == "incomplete" and len(out["disconnects"]) == 1, (live, out)
 
 
 def test_a_window_floor_between_the_drop_and_the_return(c) -> None:
@@ -367,7 +508,7 @@ def test_a_command_cut_off_by_the_reset_it_asked_for(c) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a pty stands in for the device node")
-def test_a_device_node_that_vanishes_and_returns(tmp_path) -> None:
+def test_a_device_node_that_vanishes_and_returns(tmp_path, monkeypatch) -> None:
     """The real reader on a real tty whose node goes away, as native USB does at a reset."""
     import pty
     import tty
@@ -415,10 +556,9 @@ def test_a_device_node_that_vanishes_and_returns(tmp_path) -> None:
 
         def run(resets: int, back: bool = True, **body) -> dict:
             wait(True)
-            t = threading.Timer(0.1, board, (resets, back))
-            t.start()
+            fed = on_subscribe(monkeypatch, lambda: board(resets, back), thread=True)
             out = _assert(c, timeout_ms=4000, expect=[f"ready {resets}"], **body)
-            t.join()
+            fed.result(15)
             return out
 
         try:

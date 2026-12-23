@@ -2984,7 +2984,8 @@ class Store:
                        else "gone" if r[2] == detached else "down") for r in rows]
             first = events[0][0] if events else 0
             events = sorted(events + [(i, ts, kind or "stop") for i, ts, kind in runs if i > first])
-            state: str | None = None   # None (no row yet), "" (not attached), "up" or "down"
+            # None (no row yet), "" (not attached), "up", "down", or "off" (the daemon stopped)
+            state: str | None = None
             down_row = None            # what put it down before the window
             now: Disconnect | None = None
             was_up = False
@@ -2992,8 +2993,10 @@ class Store:
                 if line_id > hi or (ceil_ts is not None and ts > ceil_ts):
                     continue
                 inside = line_id > lo and (floor_ts is None or ts >= floor_ts)
-                if inside and state == "down" and now is None:
-                    now = Disconnect(name, None, before=True, row_id=down_row)
+                if inside and state in ("down", "off") and now is None:
+                    now = Disconnect(name, None, before=True, daemon=state == "off",
+                                     row_id=None if state == "off" else down_row)
+                    state = "down"
                 if kind == "up":
                     if inside:
                         if now is None and state == "up":
@@ -3007,7 +3010,9 @@ class Store:
                     continue
                 if not inside:
                     # What a detach or a stopped daemon leaves is no hole of a later window.
-                    if kind != "down":
+                    if kind == "stop":
+                        state = "off" if state in ("up", "down") else state
+                    elif kind != "down":
                         state = ""
                     elif state != "down":
                         state, down_row = "down", line_id

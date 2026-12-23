@@ -3738,8 +3738,8 @@ PITFALLS (read before writing your own commands)
   - A board whose own USB is the serial port disconnects at every reset. For a reset you
     planned add --expect-reset: one disconnect that begins in the window and is back within
     10 s is accepted. Without it, or with a second one (a bootloader that opens the port
-    too), the answer is "incomplete". Lines printed before the port reopened (0.15 to 0.4 s
-    after the board reappears) are not judged; firmware that waits for the USB port to be
+    too), the answer is "incomplete". Lines printed before the port reopened (up to about
+    a second after the board reappears) are not judged; firmware that waits for the USB port to be
     opened before it prints loses none.
   - PowerShell splits an unquoted a,b into two arguments: quote it (--names "state,vbat") or
     repeat the option.

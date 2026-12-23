@@ -27,6 +27,8 @@ class LinkDown:
     start_ts: float
     after: int                 # the newest stored line then
     first: bool = False        # attached, and not open yet for the first time
+    gone: bool = False         # the port was detached meanwhile
+    until: int = 0             # the newest stored line when it ended
     end: float | None = None   # monotonic; None while it lasts
     end_ts: float | None = None
     write: list[asyncio.Future] = field(default_factory=list)   # its sys row's, once queued
@@ -64,63 +66,83 @@ def _from_link(alias: str, rec: LinkDown, before: bool) -> Disconnect:
 
 
 def in_live_window(
-    stored: list[Disconnect], downs: dict[str, list[LinkDown]], opened: float,
-    since_id: int | None, top: int,
+    downs: dict[str, list[LinkDown]], opened: float, attached: set[str],
+    since: tuple[int, list[Disconnect]] | None,
 ) -> list[Disconnect]:
-    """The disconnects of a live window that opened at `opened` (monotonic).
+    """The disconnects of a live window that opened at `opened` (monotonic), over the ports
+    `attached` then.
 
-    With `since_id` it began at that line: `stored` is what the rows after it say, up to line
-    `top`, and a disconnect whose row is not among those is taken from the ports.
+    With `since`, (N, what Store.disconnects read after line N as the call began), it began at
+    that line and not at the call.
     """
-    by_row = {(d.port, d.row_id): d for d in stored if d.row_id is not None}
-    out = {id(d): d for d in stored}
+    found = [] if since is None else joined(since[1], downs, id_from=since[0])
     for alias, recs in downs.items():
         for rec in recs:
-            live = _from_link(alias, rec, rec.start < opened)
-            known = by_row.get((alias, live.row_id))
-            if known is not None:
-                out[id(known)] = replace(live, before=known.before)
-            elif rec.end is not None and rec.end < opened:
-                # Over before the call: it counts if it is past the cursor and in no row read.
-                if since_id is not None and not rec.first and rec.after >= since_id and (
-                        live.row_id is None or live.row_id > top):
-                    out[id(rec)] = replace(live, before=False)
-            elif not (rec.first and rec.start >= opened):   # a port attached since is no hole
-                if live.before and since_id is not None and not rec.first:
-                    live = replace(live, before=rec.after < since_id)
-                out[id(rec)] = live
-    return _in_order(out.values())
+            if rec.end is not None and rec.end < opened:
+                continue
+            if rec.first and (rec.start >= opened or any(
+                    d.port == alias and d.daemon for d in found)):
+                continue    # attached since, or told by the daemon's own time away
+            if since is None or rec.first:
+                found.append(_from_link(alias, rec, rec.start < opened))
+    # A port attached since the start is no part of the window until it opens.
+    return _in_order(d for d in found if d.port in attached or not d.before)
 
 
-def in_stored_window(
-    stored: list[Disconnect], unwritten: list[tuple[str, LinkDown]],
-    downs: dict[str, list[LinkDown]], *, id_from: int, id_to: int | None,
-    floor_ts: float | None, ended: bool,
+def joined(
+    stored: list[Disconnect], downs: dict[str, list[LinkDown]], *, id_from: int,
+    id_to: int | None = None, floor_ts: float | None = None,
 ) -> list[Disconnect]:
-    """`stored` (Store.disconnects) with what the ports know and no row in the window says.
+    """`stored` (Store.disconnects) with what the ports know: a row can be not committed yet,
+    refused by the store, or trimmed since.
 
-    `unwritten` are the records that had no committed row before the rows were read. `ended`:
-    the window's end is in the past (a closed session), so a later return is outside it.
+    `downs` are read as the window's end is fixed, or `id_to` is the end of a closed session,
+    and a disconnect or a return past it is outside.
     """
-    recs = {(alias, rec.row_id): rec for alias, rs in downs.items() for rec in rs}
+    recs = {(alias, rec.row_id): rec for alias, rs in downs.items() for rec in rs
+            if rec.row_id is not None}
     out = []
     for d in stored:
-        rec = recs.get((d.port, d.row_id)) if d.row_id is not None else None
-        if d.end_ts is None and rec is not None and rec.end is not None and not ended:
-            d = replace(d, end_ts=rec.end_ts, seconds=rec.end - rec.start)
+        rec = recs.pop((d.port, d.row_id), None)
+        if rec is None and d.end_ts is None and d.daemon:
+            # The daemon is back: the port's first time down in this run is the rest of it.
+            rec = next((r for r in downs.get(d.port, []) if r.first), None)
+        if rec is not None:
+            if d.before and _over(rec, id_from, floor_ts):
+                continue    # the row that says it came back is gone
+            if d.end_ts is None and rec.end_ts is not None and (
+                    id_to is None or rec.until < id_to):
+                since = d.start_ts
+                d = replace(d, end_ts=rec.end_ts, seconds=(
+                    rec.end_ts - since if d.daemon and since is not None
+                    else None if d.daemon or rec.end is None else rec.end - rec.start))
         out.append(d)
     have = {(d.port, d.row_id) for d in stored if d.row_id is not None}
-    for alias, rec in unwritten:
-        if rec.first or (rec.row_id is not None and (alias, rec.row_id) in have):
-            continue
-        if id_to is not None and ended and rec.after >= id_to:
-            continue
-        before = rec.after < id_from or (floor_ts is not None and rec.start_ts < floor_ts)
-        if before and rec.end is not None and (
-                floor_ts is None or rec.after < id_from or (rec.end_ts or 0) < floor_ts):
-            continue
-        out.append(_from_link(alias, rec, before))
+    for alias, rs in downs.items():
+        for rec in rs:
+            if rec.first or (rec.row_id is not None and (alias, rec.row_id) in have):
+                continue
+            if _over(rec, id_from, floor_ts) or (id_to is not None and rec.after >= id_to):
+                continue
+            before = rec.after < id_from or (floor_ts is not None and rec.start_ts < floor_ts)
+            if before and rec.gone:
+                continue
+            d = _from_link(alias, rec, before)
+            if id_to is not None and rec.until >= id_to:
+                d = replace(d, end_ts=None, seconds=None)
+            # Its return can have a row where its start has none.
+            out = [o for o in out if not (
+                o.port == alias and o.start_ts is None and not o.before and not o.daemon
+                and o.end_ts is not None and d.end_ts is not None
+                and abs(o.end_ts - d.end_ts) < 1.0)]
+            out.append(d)
     return _in_order(out)
+
+
+def _over(rec: LinkDown, id_from: int, floor_ts: float | None) -> bool:
+    """Whether it had ended when a window after line `id_from`, or from `floor_ts`, began."""
+    return rec.end_ts is not None and (
+        rec.until < id_from or (floor_ts is not None and rec.end_ts < floor_ts))
 
 
 def _in_order(found: Iterable[Disconnect]) -> list[Disconnect]:
@@ -168,12 +190,12 @@ def _text(port: str, ds: list[Disconnect]) -> str:
         back = "" if ds[-1].end_ts is not None else ", and was not back when it ended"
         return f"port {port} was disconnected {len(ds)} times in the window{total}{back}"
     (d,) = ds
+    why = " because the daemon was not running" if d.daemon else ""
     if d.whole_window:
         return f"port {port} was disconnected for the whole window"
     if d.before:
-        return (f"port {port} was already disconnected when the window opened, "
+        return (f"port {port} was already disconnected when the window opened{why}, "
                 f"until {hms(d.end_ts)}")
-    why = " because the daemon was not running" if d.daemon else ""
     if d.end_ts is None:
         return (f"port {port} disconnected at {hms(d.start_ts)}{why} and was not back when the "
                 "window ended")

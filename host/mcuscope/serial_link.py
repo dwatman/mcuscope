@@ -427,16 +427,21 @@ class _LossLedger:
         self.rows[task] = loss
         task.add_done_callback(done)
 
+    @property
+    def is_down(self) -> bool:
+        return bool(self.downs) and self.downs[-1].end is None
+
     def down(self, after: int, first: bool = False) -> LinkDown:
         """The link is down from now, unless it already was; the record of it. `after` is the
         newest stored line, `first` a port that has yet to open for the first time."""
-        if not self.downs or self.downs[-1].end is not None:
+        if not self.is_down:
             self.downs.append(LinkDown(time.monotonic(), time.time(), after, first))
         return self.downs[-1]
 
-    def up(self) -> None:
-        if self.downs and self.downs[-1].end is None:
-            self.downs[-1].end, self.downs[-1].end_ts = time.monotonic(), time.time()
+    def up(self, newest: int) -> None:
+        if self.is_down:
+            down = self.downs[-1]
+            down.end, down.end_ts, down.until = time.monotonic(), time.time(), newest
 
     def pending(self) -> list[_Loss]:
         return [*([self.lost] if self.lost is not None else []), *self.rows.values()]
@@ -692,6 +697,7 @@ class SerialPort:
         self._say_resets(stopping=True)
         if cause == "detach":
             # Without it the board's lines simply stop, which reads later as a hung board.
+            down.gone = True
             self._spawn_sys(LINK_DETACHED.format(port=self.alias), True, down.write)
         elif cause == "re-attach" and was_connected:
             self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} to re-attach", True, down.write)
@@ -1003,8 +1009,8 @@ class SerialPort:
     def _on_connect(self, dev: str, short: str | None = None,
                     description: str | None = None) -> None:
         self._announce_cut_now()
-        if not self._stop.is_set():
-            self.ledger.up()
+        if self.ledger.is_down and not self._stop.is_set():
+            self.ledger.up(self._newest_line())
         self.connected = True
         self._connected_at = time.monotonic()
         self._plot_bad_at.clear()
@@ -1084,8 +1090,10 @@ class SerialPort:
         # or a `!can` frame, it was misclassified rather than merely ugly. Once stopping,
         # this row is withheld, so stop() takes the partial for its own row instead.
         partial = 0 if self._stop.is_set() else self._take_partial()
-        # Down already unless it was connected: since start(), hold() or the last time.
-        write = self.ledger.down(self._newest_line()).write if self.connected else None
+        # Down already unless it was connected: since start(), hold() or the last time. Once
+        # stopping it is stop() that says so: the alias can have another port by now.
+        write = self.ledger.down(self._newest_line()).write \
+            if self.connected and not self._stop.is_set() else None
         if partial:
             self._lose(1, f"{RX_CUT.format(port=self.alias)}a {partial}-byte partial line)",
                        cut=1)

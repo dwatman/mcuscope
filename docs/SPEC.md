@@ -988,7 +988,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   A matching `forbid` ends the window immediately: the verdict is already decided.
 
   A `send` in `cmd` mode that is answered `err` or times out fails the assertion at once: the stimulus never happened, and a forbid-only window would otherwise pass for nothing.
-  One whose link drops before the answer does not: it was sent, `cmd_result` is `{"status": "disconnected"}`, and the window is judged with that disconnect in it.
+  One whose link drops before the answer does not, unless `chan` is `cmd` or `sys` (a 400): it was sent, `cmd_result` is `{"status": "disconnected"}`, and the window is judged with that disconnect in it.
 
   A window that checked no lines (a silent board, a scope that selects nothing) is `empty`, not a `pass` every `forbid` holds vacuously over; `allow_empty: true` judges it as `pass`/`fail` like any other.
   `checked_lines` counts only the rows `/wait`'s rule makes candidates, so a marker or a sys notice in a silent board's window leaves it `empty`.
@@ -1010,7 +1010,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   `expect_reset: true` accepts a planned reset: a board whose own USB is the serial port disconnects at every one.
   - It accepts one disconnect in the whole window, over all the ports judged, which begins inside the window and ends within 10 s. Any other leaves every one a gap: a second, one already under way at the start, a daemon that was not running, a port that is not back.
   - A partial line that the accepted disconnect cut off is part of it and no gap. Every other loss counts as before.
-  - What the board sends between coming back and the port reopening (3.2: 0.15 s after it reappears, noticed within 0.25 s) is not seen. The answer lists the disconnect either way; firmware that waits for the port to be opened (DTR) before it prints loses nothing.
+  - What the board sends between coming back and the port reopening (3.2: 0.15 s after its return is noticed, which takes up to 0.25 s, or about 0.5 s on Windows and for a port attached by serial number) is not seen. The answer lists the disconnect either way; firmware that waits for the port to be opened (DTR) before it prints loses nothing.
   - A live window whose expectations are met while such a disconnect lasts stays open until the port is back, the 10 s are over or the timeout.
   - It is a permission: a window with no disconnect is judged as without it.
   Two outcomes are decided anyway: a `forbid` that matched (`fail`), and no `forbid` with every `expect` matched (`pass`).

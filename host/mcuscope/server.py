@@ -84,7 +84,7 @@ from .config import (
     save_storage,
     save_update,
 )
-from .disconnects import Disconnect
+from .disconnects import Disconnect, LinkDown
 from .link import Link
 from .render import fmt_line, without_sgr
 from .serial_link import (
@@ -3776,8 +3776,10 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             "ceil_ts": ceil_ts,
         }
         started = time.monotonic()
+        # As the window's end is fixed: one whose row commits during the search is past it.
+        downs = _ports(request).downs(body.port)
         checked = await judge_stored(scope)
-        down = await _stored_disconnects(request, body, win) if from_board else []
+        down = await _stored_disconnects(store, body, win, downs) if from_board else []
         # A line the accepted reset cut off is part of it.
         gaps = await _stored_gaps(request, body, win, from_board, skip_cut=accepts(down))
         resets = await store.tick_resets_safe(
@@ -3810,16 +3812,15 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     stored_gaps: list[str] = []
     stored_uncut: list[str] = []      # the same without what an accepted reset cut off
     stored_down: list[Disconnect] = []
-    top = store.max_id()
 
     def down_now() -> list[Disconnect]:
         """The window's disconnects so far."""
         if not from_board:
             return []
         attached = {pt.alias for pt in watched}
-        found = [d for d in disconnects.in_live_window(
-                     stored_down, ports.downs(port_filter), opened, body.since_id, top)
-                 if d.port in attached or not d.whole_window]
+        found = disconnects.in_live_window(
+            ports.downs(port_filter), opened, attached,
+            None if body.since_id is None else (body.since_id, stored_down))
         away = {d.port for d in found if d.whole_window}
         return disconnects.of_window(found, port_filter, bool(attached - away))
 
@@ -3893,7 +3894,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                     cmd_result = await watch.until_stopped(
                         port_obj.send_command(body.send, body.timeout_ms, body.eol)
                     )
-            except PortDropped:
+            except PortDropped as exc:
+                if not from_board:    # rows of the host's own say nothing of what came of it
+                    return _bad_request(str(exc))
                 # Sent, and the link went before the answer, as at a reset: the window says
                 # what came of it, and the disconnect is in it.
                 cmd_result = {"status": "disconnected"}
@@ -3981,20 +3984,16 @@ def _ended_session(store: Store, body: AssertBody, win: _Window) -> bool:
 
 
 async def _stored_disconnects(
-    request: Request, body: AssertBody, win: _Window
+    store: Store, body: AssertBody, win: _Window, downs: dict[str, list[LinkDown]]
 ) -> list[Disconnect]:
     """When a port was not open inside an /assert's stored window."""
-    store, ports = _store(request), _ports(request)
     id_from = max(win.scope["id_from"] or 0, body.since_id or 0)
-    bounds = {k: win.scope[k] for k in ("id_to", "floor_ts")}
-    # Before the query, as in _stored_gaps: a row committing in between is seen by one of them.
-    downs = ports.downs(body.port)
-    unwritten = [(alias, rec) for alias, recs in downs.items() for rec in recs
-                 if rec.row_id is None]
     found, any_up = await store.disconnects_safe(
-        port=body.port, id_from=id_from, ceil_ts=win.scope["ceil_ts"], **bounds)
-    found = disconnects.in_stored_window(
-        found, unwritten, downs, id_from=id_from, ended=_ended_session(store, body, win), **bounds)
+        port=body.port, id_from=id_from,
+        **{k: win.scope[k] for k in ("id_to", "floor_ts", "ceil_ts")})
+    found = disconnects.joined(
+        found, downs, id_from=id_from, floor_ts=win.scope["floor_ts"],
+        id_to=win.scope["id_to"] if _ended_session(store, body, win) else None)
     return disconnects.of_window(found, body.port, any_up)
 
 
