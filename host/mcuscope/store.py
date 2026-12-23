@@ -2974,11 +2974,12 @@ class Store:
         oldest = c.execute("SELECT MIN(id) FROM lines").fetchone()[0]
         trimmed = oldest is not None and oldest > 1
 
-        def heard(name: str, above: float, upto: float) -> bool:
+        def heard(name: str, above: float, upto: float, since: float = 0.0) -> bool:
             """Whether a line the board sent is stored there: the port was open then."""
             return any(c.execute(
                 f"SELECT 1 FROM lines{_lines_index(name, [chan])} WHERE port = ? AND chan = ? "
-                "AND id > ? AND id <= ? LIMIT 1", (name, chan, above, min(upto, _MAX_LINE_ID)),
+                "AND id > ? AND id <= ? AND ts >= ? LIMIT 1",
+                (name, chan, above, min(upto, _MAX_LINE_ID), since),
             ).fetchone() for chan in ("debug", "resp", "event"))
 
         found: list[Disconnect] = []
@@ -3043,7 +3044,7 @@ class Store:
                 now = Disconnect(name, None, before=True, row_id=down_row)
             if now is not None:
                 found.append(now)
-            any_up = any_up or was_up or state == "up" or heard(name, lo, hi)
+            any_up = any_up or was_up or state == "up" or heard(name, lo, hi, floor_ts or 0.0)
         return found, any_up
 
     async def disconnects_safe(self, **kwargs: Any) -> tuple[list[Disconnect], bool]:

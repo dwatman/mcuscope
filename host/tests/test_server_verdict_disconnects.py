@@ -437,6 +437,16 @@ def test_another_port_attached_again_part_way_is_no_gap(c, monkeypatch) -> None:
     assert out["status"] == "pass", out
 
 
+def test_a_line_from_before_the_window_does_not_make_the_port_up_in_it(c) -> None:
+    on_loop(c, c.app.state.ports.detach("other"))
+    on_loop(c, _feed(c, b"hello\n"))
+    on_loop(c, _reset(c, back=False))
+    time.sleep(0.3)
+    for port in ("b", None):
+        out = _assert(c, port=port, last_ms=200, allow_empty=True)
+        assert out["status"] == "incomplete", (port, out)
+
+
 async def _rows(store, *rows: tuple[float, str, str]) -> None:
     for ts, port, raw in rows:
         await store.add_line(ts=ts, port=port, dir="rx" if port and raw[0] != "p" else "-",
