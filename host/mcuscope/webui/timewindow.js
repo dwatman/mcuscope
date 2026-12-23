@@ -467,3 +467,15 @@ export function estimateTickX(anchors, clocks, row, hostClock = null) {
   const host = hostClock ? hostX(hostClock, f.a.id, f.a.ts) : f.a.ts;
   return f.a.tick + tickOffsetAt(clocks, row.port || "-", host) + f.gap;
 }
+
+// The height of each open chart, in px: CHART_MIN_H, plus an equal share of what the plots column
+// leaves empty below its content, up to CHART_MAX_H. `view` is the column's visible height and
+// `content` what fills it now, with `n` charts drawn at `cur`. A column that is hidden (0) or
+// already full keeps the minimum, and the content then scrolls.
+export const CHART_MIN_H = 150;
+export const CHART_MAX_H = 420;
+export function chartHeight(view, content, n, cur) {
+  if (!(view > 0) || !n) return CHART_MIN_H;
+  const free = view - (content - n * (cur - CHART_MIN_H));
+  return Math.min(CHART_MAX_H, CHART_MIN_H + Math.max(0, Math.floor(free / n)));
+}

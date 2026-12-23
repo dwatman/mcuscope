@@ -111,6 +111,7 @@ export class FakeEl {
     this.download = "";
     this.clientWidth = 0;
     this.clientHeight = 300;
+    this.offsetHeight = 0;
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this._text = "";
@@ -387,7 +388,7 @@ export function makePane(over = {}) {
     shownEl: new FakeEl("span"),
     hintEl: new FakeEl("span"),
   };
-  return { ...newPaneModel({}, els), ...over };
+  return { ...newPaneModel({ data: true }, els), ...over };   // every row shows, unless a test hides some
 }
 
 // What elementFromPoint hits over a rendered terminal line: a cell inside the line's `.ln` div,

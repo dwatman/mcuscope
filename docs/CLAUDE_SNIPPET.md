@@ -15,7 +15,7 @@ Use it to talk to the attached MCU.
 - Typical loop:
   - `mcu cmd "<command>"` to send and get the response;
   - `mcu wait --match <regex>` to block until an async line arrives (`--send "<command>"` sends first);
-  - `mcu lines`/`mcu tail` to query the capture.
+  - `mcu lines`/`mcu tail` to query the capture (`--no-data` leaves out plot and CAN data lines, which bury the text of a busy board).
 - Wrap a test run in `mcu session start <name>` / `mcu session stop`, then query just that run with `mcu lines --session <name>` instead of guessing at time windows.
 - Decide pass/fail on an exit code rather than by reading the log:
   - `mcu assert --session <name> --expect "CALIB DONE" --forbid "ERR|retry"` judges a stored run (exit 0 pass, 1 fail);

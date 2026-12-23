@@ -87,6 +87,7 @@ function validate(p, spec) {
 const LINES_SPEC = [
   ["chan", "chan"], ["since_id", "int", { ge: MIN_LINE_ID, le: MAX_LINE_ID }], ["since_ts", "float"],
   ["until_ts", "float"], ["last_ms", "uint", { le: MAX_MS }], ["id_to", "uint", { le: MAX_LINE_ID }],
+  ["data", "bool"],
 ];
 const CAN_SPEC = [
   ["bus", "uint", { ge: 1n, le: 9n }], ["last_ms", "uint", { le: MAX_MS }], ["since_ts", "float"],
@@ -103,7 +104,7 @@ const PLOT_SPEC = [
 // Every query parameter each route declares; any other is a 422 before any other check.
 const DECLARED = {
   "/lines/export": ["port", "chan", "match", "since_id", "since_ts", "until_ts", "last_ms",
-                    "session", "id_to", "format"],
+                    "session", "id_to", "format", "data"],
   "/can/frames": ["port", "bus", "id", "last_ms", "since_ts", "until_ts", "since_id", "session",
                   "id_to", "limit", "format"],
   "/plot/export": ["names", "last_ms", "since_id", "since_ts", "until_ts", "session", "id_to",

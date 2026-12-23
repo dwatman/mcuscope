@@ -31,7 +31,8 @@ function setDaemonOnline(online, why = "daemon unreachable") {
   if (!online) {
     $("daemonVer").textContent = why;
     $("daemonHost").textContent = location.host;
-    $("daemon").title = DAEMON_TITLE;
+    $("daemon").title = why === "daemon unreachable"
+      ? "Nothing answers at this address. Start the daemon with: mcu daemon start" : DAEMON_TITLE;
   }
 }
 
