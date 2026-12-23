@@ -883,7 +883,9 @@ export function initSettings() {
 async function yieldTwins(ports, entry) {
   let devices = [];
   try { devices = (await api("GET", "/devices")).devices || []; } catch { /* compared as written */ }
-  const keyOf = ({ device, serial_number: sn }) => {
+  const keyOf = ({ device: named, serial_number: sn }) => {
+    const com = /^(?:\\\\\.\\)?(com\d+)$/i.exec(named || "");   // as the daemon compares them
+    const device = com ? com[1].toUpperCase() : named;
     const d = devices.find((x) => (sn ? x.serial_number === sn : device && (x.device === device || x.by_id === device)));
     return d ? d.device : sn ? "serial " + sn : device;
   };

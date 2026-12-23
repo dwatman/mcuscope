@@ -127,6 +127,12 @@ test("saving a renamed port turns off the reconnect of its other names", async (
   const put = body("PUT /config/ports").ports;
   assert.deepEqual(put.map((p) => [p.alias, p.autoconnect]),
     [["old", false], ["link", false], ["z", true], ["brd", true]]);
+  // COM names as the daemon compares them.
+  await openFor({ device: "COM12", resolved_device: "COM12" },
+                [{ ...ENTRY, alias: "old", device: "\\\\.\\com12" }]);
+  el("saveToConfig").checked = true;
+  await apply();
+  assert.equal(body("PUT /config/ports").ports[0].autoconnect, false);
   // Unticking it is no claim on the device.
   await openFor({}, [ENTRY, { ...ENTRY, alias: "old" }]);
   el("saveToConfig").checked = false;

@@ -28,6 +28,7 @@ class LinkDown:
     after: int                 # the newest stored line then
     first: bool = False        # attached, and not open yet for the first time
     gone: bool = False         # the port was detached meanwhile
+    back: tuple[int, float] | None = None   # and attached again: the newest stored line, the time
     until: int = 0             # the newest stored line when it ended
     end: float | None = None   # as `start`; None while it lasts
     end_ts: float | None = None
@@ -128,8 +129,9 @@ def joined(
             if _over(rec, id_from, floor_ts) or (id_to is not None and rec.after >= id_to):
                 continue
             before = rec.after < id_from or (floor_ts is not None and rec.start_ts < floor_ts)
-            if before and rec.gone:
-                continue
+            if before and rec.gone and not (rec.back is not None and (
+                    rec.back[0] < id_from or (floor_ts is not None and rec.back[1] < floor_ts))):
+                continue    # not attached when the window began
             # Attached and not open yet: no hole in a window it was attached in (SPEC 3.4).
             if rec.first and (not before or alias in told):
                 continue

@@ -613,6 +613,8 @@ def _unsaved_note(client: Client, body: dict[str, Any]) -> str:
 def _device_key(entry: dict[str, Any], devices: list[Any]) -> str | None:
     """The device a saved `entry` names, by-id link and serial number looked up in /devices."""
     sn, dev = entry.get("serial_number"), entry.get("device")
+    if dev and re.fullmatch(r"(\\\\\.\\)?com\d+", dev, re.IGNORECASE):
+        dev = dev.upper().removeprefix("\\\\.\\")    # as the daemon compares them
     for d in devices:
         if isinstance(d, dict) and d.get("device") and (
                 d.get("serial_number") == sn if sn
@@ -3891,7 +3893,9 @@ HEALTH
   mcu release board               close the port so a flasher on the same UART can use it
                                   (any other program gets "busy" while it is attached);
                                   then `mcu reconnect board` opens it again and says whether
-                                  it did, as attach does (it also skips a retry wait)
+                                  it did, as attach does (it also skips a retry wait).
+                                  Another alias waiting for the same device is released too
+                                  ("also_released"), and stays so until its own reconnect
 
 THE CORE LOOP (send, wait, query)
   mcu cmd "i2c rd 48 2"           send a monitor command, print its data ("ok" when it has

@@ -856,39 +856,44 @@ function notePageAnchors(pane, served) {
 // A filtered page, above all one without the data lines, often holds no tick at all: on most boards
 // only those carry one, and its estimates would all read "~-". Look one up in the capture just before
 // each stretch of lines that has none within PROBE_GAP_S (or just after, for the lines that follow it,
-// where the board had sent none yet), at most PROBES_MAX stretches a call.
+// where the board had sent none yet). A sys row starts a new stretch: it can tell of a reset.
 const PROBE_GAP_S = 5;
-const PROBES_MAX = 40;
+const PROBES_AT_ONCE = 20;
 const PROBE_LINES = 500;   // how far back each looks: a tick further off is a poor estimate
 async function fillAnchors(pane) {
   const f = pane.frozenAnchors;
   if (state.timeMode !== "tick" || pane.autoscroll || !filters(pane) || !f || f.gen !== state.captureGen) return;
   const asked = f.asked || (f.asked = new Set());
   const from = new Map();   // port -> host time its lines have a near enough tick from
-  let want = [];
+  const want = [];
   for (const r of pane.rows) {
     if (!r.port || r.chan === "gap") continue;
+    if (r.chan === "sys") { from.set(r.port, null); continue; }
     if (lineTick(r) !== null || asked.has(r.id)) { from.set(r.port, r.ts); continue; }
-    const last = from.get(r.port);
-    if (last !== undefined && Math.abs(r.ts - last) < PROBE_GAP_S) continue;
+    const last = from.get(r.port);   // null just after a sys row
+    if (last != null && Math.abs(r.ts - last) < PROBE_GAP_S) continue;
     from.set(r.port, r.ts);
-    if (!tickNear(f.map, r, PROBE_GAP_S)) want.push(r);
+    if (last === null || !tickNear(f.map, r, PROBE_GAP_S)) want.push(r);
   }
-  const step = Math.ceil(want.length / PROBES_MAX);
   for (const r of want) asked.add(r.id);
-  want = want.filter((_, i) => i % step === 0);
-  const found = await Promise.all(want.map(async (r) => {
-    const look = async (order, since, to) => {
-      const q = new URLSearchParams({ port: r.port, chan: "event", match: "^!((p|ps|can) |m @)", limit: "1",
-                                      order, since_id: String(Math.max(0, since)), id_to: String(to) });
-      return (await api("GET", "/lines?" + q.toString(), undefined, undefined, { background: true })).lines[0];
-    };
-    try { return await look("desc", r.id - PROBE_LINES, r.id) || await look("asc", r.id, r.id + PROBE_LINES); }
-    catch { return null; }   // it goes on reading "~-"
-  }));
-  if (pane.frozenAnchors !== f || !found.some(Boolean)) return;
-  notePageAnchors(pane, found.filter(Boolean));
-  render(pane);
+  for (let i = 0; i < want.length; i += PROBES_AT_ONCE) {
+    const found = (await Promise.all(want.slice(i, i + PROBES_AT_ONCE).map(tickLineNear))).filter(Boolean);
+    if (pane.frozenAnchors !== f) return;
+    if (!found.length) continue;
+    notePageAnchors(pane, found);
+    render(pane);
+  }
+}
+
+// The line with a tick nearest before `r` on its port, else the first after it, or null.
+async function tickLineNear(r) {
+  const look = async (order, since, to) => {
+    const q = new URLSearchParams({ port: r.port, chan: "event", match: "^!((p|ps|can) |m @)", limit: "1",
+                                    order, since_id: String(Math.max(0, since)), id_to: String(to) });
+    return (await api("GET", "/lines?" + q.toString(), undefined, undefined, { background: true })).lines[0];
+  };
+  try { return await look("desc", r.id - PROBE_LINES, r.id) || await look("asc", r.id, r.id + PROBE_LINES); }
+  catch { return null; }   // it goes on reading "~-"
 }
 
 // Fetch and prepend one page below `idTo`; true once rows landed or the walk is over.

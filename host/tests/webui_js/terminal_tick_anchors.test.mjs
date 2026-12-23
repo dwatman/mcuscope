@@ -6,11 +6,13 @@ import assert from "node:assert/strict";
 import { installDom, webuiUrl, makePane, makeRow, tick } from "./dom_stub.mjs";
 
 installDom();
-// Every 10th line is text and the rest plot samples, one line a second; the board resets at 600.
+// Every 10th line is text and the rest plot samples, one line a second; the board resets at 585.
 let gap = 1;   // s a line
-const tickOf = (id) => (id >= 600 ? (id - 600) * 1000 + 5 : id * 1000);
-const captured = (id) => makeRow(id, { ts: 1000 + id * gap, port: "p1", ...(id % 10
-  ? { chan: "event", raw: `!p ${tickOf(id)} a=1` } : { chan: "debug", raw: "text " + id }) });
+const tickOf = (id) => (id >= 585 ? (id - 585) * 1000 + 5 : id * 1000);
+let sysAt = 0;
+const captured = (id) => (id === sysAt ? makeRow(id, { ts: 1000 + id * gap, port: "p1", chan: "sys", raw: "port p1: tick went back" })
+  : makeRow(id, { ts: 1000 + id * gap, port: "p1", ...(id % 10
+  ? { chan: "event", raw: `!p ${tickOf(id)} a=1` } : { chan: "debug", raw: "text " + id }) }));
 let probes = [], data = true, firstTick = 0;
 globalThis.fetch = async (url) => {
   const q = new URL(url, "http://x").searchParams;
@@ -46,12 +48,11 @@ const estimates = (pane) => pane.vlist.children.map((ln) => [ln.__row.id, ln.chi
 test("a page without its data lines still estimates the ticks, across a reset too", async () => {
   const pane = await page("tick");
   assert.equal(pane.rows.length, 100);
-  assert.ok(probes.length > 0 && probes.length <= 40, `${probes.length} lookups`);
+  assert.ok(probes.length > 0 && probes.length <= 100, `${probes.length} lookups`);
   const f = pane.frozenAnchors;
   const off = pane.rows.filter((r) => estimateTick(f.map, r) === null);
   assert.deepEqual(off.map((r) => r.id), [], "no line reads ~-");
-  assert.equal(estimateTick(f.map, captured(990)), tickOf(990));
-  assert.equal(estimateTick(f.map, captured(10)), tickOf(10));
+  for (const r of pane.rows.slice(0, -1)) assert.equal(estimate(pane, r), tickOf(r.id), `line ${r.id}`);
   const drawn = estimates(pane);
   assert.ok(drawn.length && drawn.every(([id, t]) => t === "~" + tickOf(id)), JSON.stringify(drawn.slice(0, 4)));
   const n = probes.length;
@@ -88,6 +89,14 @@ test("lines from before the board's first tick do not hide it from the ones afte
     assert.equal(drawn.get(10), null, "nothing earlier to estimate from");
     assert.notEqual(drawn.get(20), null, "1 s on, well inside one lookup's stretch");
   } finally { firstTick = 0; gap = 1; }
+});
+
+test("the lines after a sys row are not estimated from before the reset it tells of", async () => {
+  gap = 0.1; sysAt = 590;
+  try {
+    const pane = await page("tick");
+    assert.equal(estimate(pane, captured(600)), tickOf(599) + 100, "from the sample just before it");
+  } finally { gap = 1; sysAt = 0; }
 });
 
 test("a board that sends no ticks keeps reading ~-", async () => {

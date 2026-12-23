@@ -672,6 +672,26 @@ def test_a_port_attached_inside_the_window_is_no_gap(c) -> None:
     assert _assert(c, port="new", since_id=since, allow_empty=True)["status"] == "pass"
 
 
+def test_a_port_detached_and_attached_again_before_the_window_is_a_gap(c) -> None:
+    """The re-attach goes on with the detach's record, which said "not attached" for good."""
+    ports = c.app.state.ports
+
+    def attach():
+        return on_loop(c, ports.attach("new", "sim://x", identify=False, held=True))
+
+    attach()
+    on_loop(c, ports.detach("new"))
+    away = _mark(c)
+    on_loop(c, _settled(attach()))
+    back = _mark(c)
+    for since, want in ((away, "pass"), (back, "incomplete")):   # attached in it: not a hole
+        assert _assert(c, port="new", since_id=since, allow_empty=True)["status"] == want
+    live = _assert(c, port="new", since_id=back, allow_empty=True, timeout_ms=50)
+    assert live["status"] == "incomplete" and len(live["disconnects"]) == 1, live
+    on_loop(c, ports.detach("new"))
+    assert _assert(c, port="new", since_id=_mark(c), allow_empty=True)["status"] == "pass"
+
+
 def test_a_port_down_before_a_restart_is_one_disconnect_live_and_stored(c) -> None:
     store, ports, now = c.app.state.store, c.app.state.ports, time.time() - 100
     on_loop(c, _rows(store, (now, "new", "port new connected: /dev/x"), (now + 1, "new", "hello"),
@@ -694,6 +714,7 @@ def test_a_disconnect_from_before_a_purge_is_no_gap_of_the_whole_capture(c) -> N
     since = _mark(c)
     assert _assert(c)["status"] == "incomplete"
     c.post("/purge", json={"all": True})
+    assert _assert(c, allow_empty=True)["status"] == "pass", "an empty capture too"
     on_loop(c, _feed(c, b"hello\n"))
     assert _assert(c)["status"] == "pass"
     on_loop(c, _reset(c, after=b"ready\n"))

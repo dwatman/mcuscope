@@ -378,6 +378,12 @@ def test_save_under_a_new_alias_stops_the_old_one_attaching(monkeypatch, capsys)
     assert "same device" not in err
 
 
+def test_com_names_are_the_same_device_however_they_are_spelled() -> None:
+    keys = {cli._device_key({"device": d}, []) for d in ("COM12", "com12", "\\\\.\\COM12")}
+    assert keys == {"COM12"}
+    assert cli._device_key({"device": "/dev/com1"}, []) == "/dev/com1"
+
+
 def test_release_names_the_other_alias_it_released(monkeypatch, capsys) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"port": {"alias": "a", "device": "/dev/x"},

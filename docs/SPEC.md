@@ -1967,7 +1967,7 @@ Panels:
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
       - The estimate is the tick of the nearest earlier line from the same port that carries one, plus the host-time gap in ms.
       - With no such line loaded it shows `~-`.
-      - A paused pane whose filters leave lines out looks ticks up in the capture for the lines it holds, within 500 lines of each stretch of 5 s, so a pane without its data lines has estimates too.
+      - A paused pane whose filters leave lines out looks ticks up in the capture for the lines it holds, within 500 lines of each stretch of 5 s and of the line after a `sys` row, so a pane without its data lines has estimates too.
       - A paused pane's estimates read the anchors as they stood at the pause, plus those its history pages bring, so a long pause does not turn them into `~-`; a hover on such a line puts the chart cursor at the same estimate.
       - A line drawn before the first ticked line after clear-all set the tick zero is redrawn against it.
     - A marker from the host (`mcu mark`, the web UI's Marker, dir `-`) shows its text as typed and carries no tick, even when the text reads `!m @N`: only the target's lines are parsed as `!m` (2.5).

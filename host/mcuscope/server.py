@@ -3995,7 +3995,8 @@ async def _stored_disconnects(
     lo = id_from
     if not lo and win.scope["floor_ts"] is None:
         # The whole capture begins at its oldest line: a purge took what was before it.
-        lo = max((store.min_id() or 0) - 1, 0)
+        oldest = store.min_id()
+        lo = store.max_id() if oldest is None else max(oldest - 1, 0)
     found = disconnects.joined(
         found, downs, id_from=lo, floor_ts=win.scope["floor_ts"],
         id_to=win.scope["id_to"] if _ended_session(store, body, win) else None)
