@@ -603,7 +603,9 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-08-10, two faces in one finding.
   `err()`'s unguarded stderr print raised BrokenPipeError out of `die()` before its `typer.Exit`, landing in the dispatcher's broken-pipe-means-done arm (whose reasoning is about stdout), so with stderr a closed pipe every error exit (1/2/3) became 0: `mcu ... 2>&1 | head -1` read "daemon unreachable" as success.
   And suppressing the write alone was not enough: the bytes the failed write left in stderr's buffer made CPython's shutdown flush raise, exiting 120 over the mapped code - the fix must also repoint the stream at devnull (`_to_devnull`), the same shutdown hazard `_silence_stdout` already answered for stdout.
+  2026-12-23, the stdout mirror: a print into a closed pipe ended `mcu assert` before it raised its exit code, so a FAIL read 0 under `PYTHONUNBUFFERED=1` (usual in containers, where agents run) or past 8 KB of text. Three tests had failed on it for a day and were filed as the container's fault.
 - Sweep: enumerate every write on an error path (stderr prints, log-and-die helpers, JSON error emitters).
+  - A command that prints before it exits non-zero records the code first (`cli_output.decided`); list them by AST, every stdout write lexically ahead of a non-zero `typer.Exit`.
   - Each is guarded at the boundary that knows the stream, and the guard both suppresses the write's failure and neutralises the buffered bytes against the shutdown flush.
   A test closes the stream's read end and asserts the exit code differentially against the stream attached.
 
@@ -1102,6 +1104,8 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 ### 103. Another process on the capture, unannounced
 - Invariant: a wait or growth another process can cause in the capture (a held write lock, WAL growth past `journal_size_limit`) is bounded on the loop and announced once per episode.
 - Bit: 2026-10-05, RES-1: an external write lock froze the daemon for 90 s and shed 38,700 lines; RES-9: an open outside reader grew the WAL past the size cap unannounced.
+  2026-12-23: a stop awaited its own `daemon stop` row without a bound, so the daemon ran on for as long as the lock was held.
+- Also sweep: every await on a store write in the lifespan finaliser and in `SerialPort.stop`; each has a time limit.
 - Sweep: every SQLite busy timeout, retry and checkpoint in `store.py`, and every place the WAL size or the lock is read.
 
 ### 104. One time window resolved in two places from two anchors
@@ -1118,6 +1122,11 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Invariant: a canvas redrawn on a timer or per message only marks itself due there; the draw runs in a `requestAnimationFrame` callback, one frame queued at a time.
 - Bit: 2026-11-21, laptop-heat round: the 5 Hz plot timer drew straight into the canvases, and headed Chromium on Linux (ANGLE on GL) froze the page for ~3.5 s of every 4, even with no flood; /ws arrived in bursts and the terminal's high-rate shed flapped.
 - Sweep: every `setInterval`, `setTimeout` and `onmessage` in `host/mcuscope/webui/*.js` that reaches `getContext`, `setData` or a `draw*` function; each gets there only through a frame callback.
+
+### 107. A browser selection held in rows the virtualizer replaces
+- Invariant: an element the page's selection starts or ends in is neither removed nor replaced while the selection stands; the browser drops the selection with it, silently.
+- Bit: 2026-12-23, a drag that scrolled a terminal pane copied only the rows on screen when it ended, or nothing after a further scroll.
+- Sweep: every `replaceChildren`, `remove()` and `innerHTML`/`textContent` rebuild of rows a user can select, `grep -n "replaceChildren\|\.remove()" host/mcuscope/webui/*.js`; the terminal's rows are the only ones redrawn on scroll.
 
 ## Fix batches
 

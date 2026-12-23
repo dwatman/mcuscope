@@ -536,7 +536,7 @@ def _unhandled_after_a_sys_row_on_a_stopped_store(tmp_path, reraise: bool) -> li
         port = SerialPort(store, loop, "board", device="/dev/fake")
         await store.stop()   # the writer is gone; every add_line now fails immediately
         if reraise:
-            async def store_sys(text: str) -> None:
+            async def store_sys(text: str, *_) -> None:
                 await store.add_line(
                     ts=time.time(), port="board", dir="-", chan="sys", seq=None, raw=text
                 )

@@ -1,0 +1,128 @@
+// terminal.js: a selection over lines that have scrolled out of the page. Only a screenful of rows
+// is in the DOM and a browser selection dies with the elements it ends in, so a drag that scrolled
+// the list copied only what was on screen at the end of it, or nothing.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { installDom, webuiUrl, makeRow, FakeEl } from "./dom_stub.mjs";
+
+const env = installDom();
+const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
+  .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
+const tplRoot = new FakeEl("div");
+for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
+  const el = new FakeEl(m[1]);
+  el.className = m[2];
+  tplRoot.appendChild(el);
+}
+env.byId("paneTpl").content.appendChild(tplRoot);
+
+const { state, pushBuffer } = await import(webuiUrl("state.js"));
+const T = await import(webuiUrl("terminal.js"));
+for (let id = 1; id <= 400; id++) pushBuffer(makeRow(id, { raw: `line ${id}` }));
+state.maxId = 400;
+T.initTerminal();
+const pane = T.panes[0];
+const H = 18;
+
+// The page's selection, from the line element `from` to `to`. `edge` is an end the drag only
+// reached the start of, so the range holds none of its text.
+globalThis.Range = { START_TO_START: 0, END_TO_END: 2 };
+let selection = null;
+env.document.getSelection = () => selection;
+env.document.createRange = () => {
+  let el = null;
+  return { selectNodeContents(e) { el = e; }, setStart() {}, setEnd() {},
+           toString: () => (el === selection.edge ? "" : el.textContent) };
+};
+function select(from, to, edge = null) {
+  const cell = (ln) => ln.children[0];
+  const inside = (el) => {
+    const kids = pane.vlist.children, at = kids.indexOf(el);
+    return at >= kids.indexOf(from) && at <= kids.indexOf(to);
+  };
+  selection = { isCollapsed: false, rangeCount: 1, edge, anchorNode: cell(from), focusNode: cell(to),
+    getRangeAt: () => ({ commonAncestorContainer: pane.vlist, startContainer: cell(from), endContainer: cell(to),
+                         intersectsNode: inside, compareBoundaryPoints: () => 0 }) };
+}
+function copied() {
+  let text = null;
+  env.document.emit("copy", { target: pane.scrollEl, preventDefault() {},
+                              clipboardData: { setData: (_t, v) => { text = v; } } });
+  return text;
+}
+const ids = (text) => [...text.matchAll(/line (\d+)$/gm)].map((m) => Number(m[1]));
+const span = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+const drawn = (id) => pane.vlist.children.find((el) => el.__row.id === id);
+const inOrder = () => pane.vlist.children.every((el, i, a) => !i || a[i - 1].__row.id < el.__row.id);
+
+function scrollTo(line) {
+  pane.scrollEl.scrollTop = (line - 1) * H;
+  T.panes.forEach((p) => p === pane && T.render(p));
+}
+
+function paused() {
+  selection = null;
+  T.setAutoscroll(pane, false);
+}
+
+test("a drag that scrolls the list keeps the line it started on, and copies every line between", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105);
+  select(start, drawn(110));
+  scrollTo(300);
+  assert.equal(drawn(105), start, "the same element, or the browser's selection is gone");
+  assert.ok(start.classList.contains("offview") && inOrder());
+  select(start, drawn(305));
+  assert.deepEqual(ids(copied()), span(105, 305));
+});
+
+test("both ends survive scrolling away before the copy, and return to their places", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105), end = drawn(108);
+  select(start, end);
+  scrollTo(10);
+  assert.ok(drawn(105) === start && drawn(108) === end && inOrder());
+  assert.deepEqual(ids(copied()), span(105, 108));
+  scrollTo(100);
+  assert.ok(drawn(105) === start && drawn(108) === end && inOrder());
+  assert.equal(pane.vlist.children.filter((el) => el.classList.contains("offview")).length, 0);
+  assert.equal(new Set(pane.vlist.children.map((el) => el.__row.id)).size, pane.vlist.children.length);
+});
+
+test("an end the drag only touched is not copied, wherever the list is scrolled to", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105), end = drawn(108);
+  select(start, end, end);
+  scrollTo(300);
+  assert.deepEqual(ids(copied()), span(105, 107));
+});
+
+test("a row kept for a selection goes with the next draw after the selection does", () => {
+  paused();
+  scrollTo(100);
+  select(drawn(105), drawn(108));
+  scrollTo(300);
+  selection = null;
+  scrollTo(200);
+  assert.equal(drawn(105), undefined);
+});
+
+test("lines trimmed from the pane since they were selected are said to be missing", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105);
+  select(start, drawn(110));
+  const all = pane.rows;
+  pane.rows = all.slice(200);      // what a VIEW_MAX trim leaves: lines 201 on
+  scrollTo(20);
+  select(start, drawn(225));
+  const text = copied();
+  assert.match(text, /^\(the lines selected before these are no longer in the pane\)\n/);
+  assert.deepEqual(ids(text), span(201, 225));
+  pane.rows = all;
+});

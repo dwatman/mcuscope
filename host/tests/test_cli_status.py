@@ -109,6 +109,11 @@ def test_status_shows_config_warnings(monkeypatch, capsys) -> None:
 def test_status_says_lines_were_not_saved(monkeypatch, capsys) -> None:
     assert "LINES NOT SAVED: write_errors=7" in _status(monkeypatch, capsys, write_errors=7)
     assert "NOT SAVED" not in _status(monkeypatch, capsys, write_errors=0)
+    # The daemon's own reason, once it gives one; an older daemon does not.
+    assert "check for a full disk" in _status(monkeypatch, capsys, write_errors=7)
+    out = _status(monkeypatch, capsys, write_errors=7,
+                  write_error_detail="commit failed: disk I/O error")
+    assert "the last: commit failed: disk I/O error" in out and "full disk" not in out
 
 
 @pytest.mark.parametrize("command", ["status", "ports"])

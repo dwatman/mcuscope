@@ -90,6 +90,22 @@ async def test_a_boot_loop_gets_a_row_a_second_and_a_full_count(port, monkeypatc
     assert port._reset_timer is None and port.resets_pending == 0
 
 
+async def test_a_reset_leaves_pending_as_its_row_commits(port, monkeypatch) -> None:
+    """The task awaiting the row runs after the commit: a window opening in between had the
+    row in its stored half and the same reset in its live one."""
+    seen = []
+    broadcast = port._store._broadcast_batch     # called straight after the commit
+
+    def at_commit(rows) -> None:
+        if any("tick went back" in r["raw"] for r in rows):
+            seen.append((port._store.tick_resets(port="board"), port.resets_pending))
+        broadcast(rows)
+
+    monkeypatch.setattr(port._store, "_broadcast_batch", at_commit)
+    await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n")
+    assert seen == [(1, 0)] and port._reset_rows == []
+
+
 async def test_the_held_back_row_is_written_by_itself(port, monkeypatch) -> None:
     monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 0.05)
     await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n!p 900 v=1\n!p 1 v=1\n")

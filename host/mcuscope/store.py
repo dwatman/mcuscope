@@ -263,6 +263,9 @@ _WAL_STUCK_TICKS = 2
 # SQLITE_BUSY that _insert_when_unlocked retries with the batch kept, not a 5 s wait on the loop.
 _BUSY_TIMEOUT_MS = 5
 _BUSY_BACKOFF_S = (0.01, 0.5)   # first and longest pause between retries of a locked batch
+# What a stop waits for the writer to land what is queued, before it gives the rows up. A write
+# lock another process keeps would otherwise hold the daemon open for as long as it lasts.
+STOP_FLUSH_S = 5.0
 # The daemon's own lifecycle rows (written by the server); _unclean_stop_notice reads them.
 DAEMON_START_ROW = "daemon start"
 DAEMON_STOP_ROW = "daemon stop"
@@ -890,6 +893,7 @@ class Store:
         # is a line counted and lost; without this counter the only trace was a log line
         # while every health surface stayed green.
         self.write_errors = 0
+        self.write_error_detail: str | None = None   # why the last of them failed
         # queue -> (port filter, whether it also takes port '' rows; see _port_rows)
         self._subscribers: dict[asyncio.Queue, tuple[str | None, bool]] = {}
         # Set by stop_subscribers: no fan-out and no new subscriber after the sentinel.
@@ -1331,7 +1335,7 @@ class Store:
             else:
                 log.error("startup retention sweep failed: %s", exc)
 
-    async def stop(self) -> None:
+    async def stop(self, timeout: float = STOP_FLUSH_S) -> None:
         for task_attr in ("_initial_sweep_task", "_retention_task"):
             task = getattr(self, task_attr, None)
             if task:
@@ -1349,13 +1353,19 @@ class Store:
             except asyncio.QueueFull:
                 log.error("store writer queue full at shutdown; cancelling writer")
                 self._writer_task.cancel()
-            done, _pending = await asyncio.wait({self._writer_task}, timeout=5.0)
+            done, _pending = await asyncio.wait({self._writer_task}, timeout=timeout)
+            in_hand = 0
             if not done:
-                log.error("store writer did not exit within 5 s; cancelling")
+                in_hand = self._in_hand
                 self._writer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._writer_task
-            self._fail_queued("store stopped")
+            lost = in_hand + self._fail_queued("store stopped")
+            if not done:
+                why = ("is still locked by another process" if self.db_locked_since is not None
+                       else "did not take its last writes in time")
+                log.error("capture %s %s; stopping without them: %d row%s not saved",
+                          self._db_path, why, lost, "" if lost == 1 else "s")
         self.stop_subscribers()
         if self._conn is not None:
             self._conn.close()
@@ -1410,8 +1420,9 @@ class Store:
         log.error("store writer died: %s", exc)
         self._fail_queued("store writer exited")
 
-    def _fail_queued(self, reason: str) -> None:
-        """Resolve the futures of anything the writer never got to.
+    def _fail_queued(self, reason: str) -> int:
+        """Resolve the futures of anything the writer never got to; returns how many rows
+        that was, those nobody awaits any more included.
 
         A cancelled writer (queue full at shutdown, or the 5 s deadline) leaves requests in
         the queue whose futures nobody completes, and `SerialPort._store_rx_batch` awaits
@@ -1419,8 +1430,8 @@ class Store:
         them turns that into an ordinary StoreError the caller already handles.
         """
         if self._queue is None:
-            return
-        pending = 0
+            return 0
+        pending = rows = 0
         while True:
             try:
                 req = self._queue.get_nowait()
@@ -1434,11 +1445,13 @@ class Store:
                 # of me is done" is true once the queue has been abandoned.
                 _resolve_drain(req)
                 continue
+            rows += 1
             if not req.future.done():
                 self._fail_write(req, StoreError(reason))
                 pending += 1
         if pending:
             log.warning("store: failed %d queued write(s): %s", pending, reason)
+        return rows
 
     def _fail_write(self, item: _WriteReq | None, exc: Exception) -> None:
         """Resolve one queued write as failed, counting it on the way.
@@ -1450,8 +1463,12 @@ class Store:
         resolve and the caller raises instead.
         """
         self.write_errors += 1
+        self.write_error_detail = str(exc)
         if item is not None and not item.future.done():
             item.future.set_exception(exc)
+            # Counted and logged here, so a row whose submitter was cancelled meanwhile (a
+            # stopping port's burst) is not also asyncio's "exception was never retrieved".
+            item.future.exception()
 
     # -- write path -------------------------------------------------------------------
 

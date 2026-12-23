@@ -23,12 +23,15 @@ def test_status_reports_write_errors(tmp_path) -> None:
     # as a response rather than re-raised into the test.
     with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as c:
         body = c.get("/status").json()
-        assert body["write_errors"] == 0
+        assert body["write_errors"] == 0 and body["write_error_detail"] is None
         assert isinstance(body["write_errors"], int)
         app.state.store._conn = CommitBoom(app.state.store._conn)
         r = c.post("/marker", json={"text": "boom"})
         assert r.status_code >= 400
-        assert c.get("/status").json()["write_errors"] == 1
+        body = c.get("/status").json()
+        assert body["write_errors"] == 1
+        # Why, so that "not saved" is not a guess at a full disk.
+        assert body["write_error_detail"].startswith("commit failed: "), body
 
 
 def test_status_reports_the_applied_size_cap(tmp_path) -> None:
