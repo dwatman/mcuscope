@@ -39,7 +39,7 @@ import regex
 from . import dirs
 from . import protocol as p
 from .disconnects import Disconnect
-from .render import DATA_TOKENS, without_sgr
+from .render import DATA_TOKENS, one_line, without_sgr
 
 
 async def _wait_for(aw: Any, timeout: float) -> Any:
@@ -2488,7 +2488,7 @@ class Store:
             return by_id or by_name
         raise AmbiguousSession(
             f"session {ref} is ambiguous: it is the id of session {by_id['id']} "
-            f"({by_id['name'][:80]}) and the name of session {by_name['id']}; give "
+            f"({one_line(by_id['name'][:80])}) and the name of session {by_name['id']}; give "
             f"{SESSION_ID_PREFIX}{by_id['id']} or {SESSION_ID_PREFIX}{by_name['id']}")
 
     def session_trimmed(self, session: dict[str, Any]) -> bool:

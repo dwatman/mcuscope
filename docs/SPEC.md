@@ -1420,7 +1420,7 @@ A read with `-p X` also returns the daemon's own rows (3.5); `wait` and `assert`
 A detached board's history stays readable with `-p`.
 An unknown `-p` is refused (`no such port: X`, exit `1`) on reads and writes alike: by the daemon where the command sends it, and by the CLI against `GET /ports` (attached or stored) on the commands that send none (`status`, `ports`, `devices`, `plotjuggler`, `attach`, `detach`, `release`, `reconnect`, `session`); `ai-guide`, `config` and `daemon` ignore it, and `purge` refuses any `-p` (exit `1`, `purge removes every port's rows; -p does not scope it`).
 An empty `-p` is a usage error on every command (`-p/--port is empty`, exit `1`), refused before any request: the daemon's `port=` reads `""` as its own rows (3.5).
-An empty `--session`, `daemon start --config`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id` or `attach --alias` is a usage error too (exit `1`): it is an unset shell variable, and dropped, it widened a verdict to the whole capture. An empty `--chan`, `--names` or `--match` on a read counts as not given.
+An empty `--session`, `daemon start --config`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id` or `attach --alias` is a usage error too (exit `1`): it is an unset shell variable, and dropped, it widened a verdict to the whole capture. An empty `--chan`, `--names` or `--match` on a read counts as not given, but `plot export` refuses an empty `--names`: left out, it means every channel.
 A loopback daemon address is reached directly, whatever proxy the environment names; any other address follows `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, except that the WebSocket of `tail -f` prefers `HTTPS_PROXY` and does not read `ALL_PROXY`. A proxy or certificate setting the client cannot use is exit `1`.
 A token with a control character or outer white space is a usage error (exit `1`).
 `mcu daemon start` with a `--url` or `MCUSCOPE_URL` that is not `http://HOST:PORT` is a bad url (exit `3`): the daemon could not serve it.
@@ -2160,7 +2160,7 @@ Panels:
   - Closing the dialog ends an Export still waiting on the session list or its download.
   - After a capture reset (3.4) the open dialog's Export is refused inline (`the capture was reset while this dialog was open; close it and export again`): its watermark, window and session list name the old capture.
   - With no access token an export is first fetched until its headers arrive.
-    A refusal is shown in the dialog, which stays open, and so is no headers within 35 s (`no reply from daemon`): the daemon searches the range before it answers, for seconds on a capture of millions of lines and at most 30 s for a regex. The button reads `Preparing...` meanwhile.
+    A refusal is shown in the dialog, which stays open, and so is no headers within 150 s (`no reply from daemon`): the daemon searches the range before it answers, for seconds on a capture of millions of lines and at most 30 s of its own scanning for a regex, which takes turns with up to three other searches. The button reads `Preparing...` meanwhile.
     An ok answer's body is aborted and the download goes out as a navigation, so the browser streams it to disk.
   - Per panel:
     - Terminal pane: `/lines/export`, carrying that pane's own port, channel, DATA and regex filters as `port`, `chan`, `data` and `match`, in text, jsonl or csv.

@@ -3995,7 +3995,8 @@ PITFALLS (read before writing your own commands)
     any count is shown: pass -y, or see the count first with `purge --dry-run`.
   - An empty value (`--session "$RUN"` with RUN unset) is refused for --session, --from,
     --to, --expect, --forbid, `wait --match`, `can dump --id` and `attach --alias` (exit 1);
-    an empty --chan, --names or `lines --match` counts as not given.
+    an empty --chan, --names or `lines --match` counts as not given, but `plot export`
+    refuses an empty --names (left out, it means every channel).
   - Numbers are ASCII decimal: other scripts' digits, `_` and `+` are refused (exit 1).
   - Text output shows line boundaries inside a line or a name (\\x0b, \\u2028) escaped
     everywhere, so one row stays one line; on a terminal other control bytes too (\\x1b,
