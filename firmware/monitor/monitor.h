@@ -6,7 +6,8 @@
 //
 // NOT REENTRANT, NO LOCKING. Every emit path formats through one shared static
 // line buffer, so call every monitor entry point (monitor_poll, monitor_eventf,
-// monitor_mark, monitor_plot) from the same context, and never from an ISR.
+// monitor_mark, monitor_plot) from the same context, and never from an ISR. Under an
+// RTOS, hold one recursive mutex around each call (INTEGRATION.md section 8).
 // A command handler may call monitor_poll() while it waits: that nested call skips
 // RX, so the next command is read only after the handler returns.
 //
@@ -24,8 +25,16 @@
 #include <stdbool.h>
 #include <stdarg.h>
 
+// C linkage for C++ callers. A bus shim defined in a .cpp file gets it from its
+// declaration below, so it still overrides the weak default.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define MONITOR_LINE_MAX 255
 #define MONITOR_PROTO_VERSION 1
+// The MCUscope release these files were copied from; `info` reports it as mon=<version>.
+#define MONITOR_VERSION "0.6.0"
 
 // Largest OK payload a command handler can return and still fit on the wire as
 // "<SEQ OK <payload>\n" (the prefix is up to 10 bytes at seq 65535). A variable-length
@@ -91,6 +100,7 @@ void monitor_init(const monitor_port_t *port);
 // drains the CAN RX queue into events, rebroadcasts plot definitions. Cheap when idle.
 void monitor_poll(void);
 // Number of TX lines dropped because uart_write rejected them. Reset by monitor_init.
+// `info` reports it as txdrop=<n> once it is non-zero.
 uint32_t monitor_tx_dropped(void);
 
 // --- extending the command set (application code) ---
@@ -226,5 +236,9 @@ void mon_put_str(mon_buf_t *b, const char *s);
 void mon_put_strn(mon_buf_t *b, const char *s, size_t n);   // stops early at a NUL
 void mon_put_u32(mon_buf_t *b, uint32_t v);                  // decimal
 void mon_put_s32(mon_buf_t *b, int32_t v);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // MONITOR_H

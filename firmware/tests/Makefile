@@ -11,6 +11,7 @@
 # The ARM flags below mirror a Cortex-M4F build (adjust -mcpu/-mfpu for your part).
 
 CC      ?= gcc
+CXX     ?= g++
 CSTD    := -std=c99
 WARN    := -Wall -Wextra -Werror
 BUSES   := -DMON_CAN_BUSES=2   # two buses, so can<n> is testable
@@ -36,7 +37,7 @@ FAMILIES   := CAN I2C SPI GPIO ADC ALL
 FAM_ALL    := -DMON_NO_CAN -DMON_NO_I2C -DMON_NO_SPI -DMON_NO_GPIO -DMON_NO_ADC
 FAM_SRC    := $(MONITOR_SRC) fake_shims.c test_families.c
 
-.PHONY: all run asan arm-check clean families families-asan port-template
+.PHONY: all run asan arm-check clean families families-asan port-template cpp
 
 all: $(BIN)
 
@@ -71,25 +72,44 @@ families-asan: $(FAM_SRC) ../monitor/monitor.h
 		echo "== MON_NO_$$f"; ./test_families_asan_$$f; \
 	done
 
-# The port template with every shim block enabled, linked against the monitor, then the
-# same checks over the weak defaults alone. -Wmissing-prototypes catches a shim the
-# template still defines after monitor.h dropped it.
-TPL_SRC   := ../monitor/port_template/monitor_port_template.c
-TPL_FLAGS := $(CSTD) $(WARN) -Wmissing-prototypes -O2 -I..
+# The port template with every shim block enabled, copied beside monitor.h as monitor_port.c
+# the way INTEGRATION.md says and built from there, then the same checks over the weak
+# defaults alone. -Wmissing-prototypes catches a shim the template still
+# defines after monitor.h dropped it.
+TPL_SRC   := ../monitor/port_template/monitor_port.c.txt
+TPL_DIR   := port_build
+TPL_FLAGS := $(CSTD) $(WARN) -Wmissing-prototypes -O2
 
 port-template: $(MONITOR_SRC) $(TPL_SRC) test_port_template.c ../monitor/monitor.h
-	$(CC) $(TPL_FLAGS) -DMON_TEMPLATE_ALL -o test_port_template $(MONITOR_SRC) $(TPL_SRC) \
-		test_port_template.c
+	rm -rf $(TPL_DIR)
+	mkdir $(TPL_DIR)
+	cp ../monitor/monitor.h $(MONITOR_SRC) $(TPL_DIR)/
+	cp $(TPL_SRC) $(TPL_DIR)/monitor_port.c
+	$(CC) $(TPL_FLAGS) -DMON_TEMPLATE_ALL -o test_port_template $(TPL_DIR)/monitor.c \
+		$(TPL_DIR)/monitor_cmds.c $(TPL_DIR)/monitor_port.c test_port_template.c
 	./test_port_template
 	$(CC) $(TPL_FLAGS) -o test_port_weak $(MONITOR_SRC) test_port_template.c
 	./test_port_weak
 
+# A C++ application against the C module: it calls the API, registers a handler and
+# overrides a weak shim. The port template is built as C++ too, as an Arduino port must be.
+CXXFLAGS := -std=c++11 $(WARN) -O2 -I../monitor
+
+cpp: $(MONITOR_SRC) $(TPL_SRC) test_cpp.cpp ../monitor/monitor.h
+	$(CC) $(CSTD) $(WARN) -O2 -c ../monitor/monitor.c -o cpp_monitor.o
+	$(CC) $(CSTD) $(WARN) -O2 -c ../monitor/monitor_cmds.c -o cpp_monitor_cmds.o
+	$(CXX) $(CXXFLAGS) -x c++ -c $(TPL_SRC) -o cpp_monitor_port.o
+	$(CXX) $(CXXFLAGS) -c test_cpp.cpp -o cpp_test.o
+	$(CXX) -o test_cpp cpp_test.o cpp_monitor.o cpp_monitor_cmds.o cpp_monitor_port.o
+	./test_cpp
+
 # Compile-only check that the portable core builds for the target (no linking, no libc).
 arm-check:
 	$(ARM_CC) $(ARM_FLAGS) -c $(MONITOR_SRC)
-	$(ARM_CC) $(ARM_FLAGS) -DMON_TEMPLATE_ALL -c $(TPL_SRC)
-	@rm -f monitor.o monitor_cmds.o monitor_port_template.o
+	$(ARM_CC) $(ARM_FLAGS) -I../monitor -DMON_TEMPLATE_ALL -x c -c $(TPL_SRC) -o monitor_port.o
+	@rm -f monitor.o monitor_cmds.o monitor_port.o
 	@echo "arm-none-eabi compile check passed"
 
 clean:
-	rm -f $(BIN) $(SAN_BIN) test_families_* test_port_template test_port_weak *.o
+	rm -f $(BIN) $(SAN_BIN) test_families_* test_port_template test_port_weak test_cpp *.o
+	rm -rf $(TPL_DIR)

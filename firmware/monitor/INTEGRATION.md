@@ -1,6 +1,7 @@
 # Integrating the monitor into a bare-metal STM32 project
 
 This guide wires the portable monitor into an existing LL (or register-level) superloop project: no RTOS, no HAL dependency in the monitor itself, one UART for the debug link.
+For FreeRTOS, ESP-IDF, Zephyr or Arduino, read [Under an RTOS](#8-under-an-rtos) as well.
 It assumes you already have a working `main()` with a `while (1)` loop and a millisecond tick (SysTick).
 
 The monitor is deliberately dumb about hardware.
@@ -21,6 +22,7 @@ Contents:
 5. [Optional: custom commands and plot streams](#5-optional-custom-commands-and-plot-streams)
 6. [Manual smoke checklist](#6-manual-smoke-checklist-against-real-hardware)
 7. [Footprint](#7-footprint)
+8. [Under an RTOS](#8-under-an-rtos)
 
 ## 1. Files to add
 
@@ -31,11 +33,19 @@ Copy into your project (or add the directory to your include and source paths):
 | `monitor.h` | The contract. Include it where you integrate. |
 | `monitor.c` | The core. Compile it. Do not edit. |
 | `monitor_cmds.c` | Built-in commands and weak default shims. Compile it. Do not edit. |
-| `monitor_port.c` | **Yours.** Start from `port_template/monitor_port_template.c`. |
+| `monitor_port.c` | **Yours.** Copy `port_template/monitor_port.c.txt` to this name, beside `monitor.h` or among your own sources. |
+
+The template ends in `.txt` so that an IDE which compiles every `.c` file under a directory skips it.
+If `monitor_port.c` is not beside `monitor.h`, the monitor's directory must be on the include path.
 
 Add `monitor.c` and `monitor_cmds.c` to your build with the same C99 flags as the rest of your firmware.
 They pull in only `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<stdarg.h>`, `<stdio.h>` (for `vsnprintf` in `monitor_eventf`) and `<string.h>`.
 No HAL, no LL, no CMSIS.
+
+`monitor.h` can be included from C++: compile the two monitor files as C, and write your port file in either language.
+
+`MONITOR_VERSION` in `monitor.h` is the MCUscope release your copy came from.
+`mcu cmd info` reports it as `mon=<version>`, so you can tell which monitor a board is running.
 
 ### Build flags
 
@@ -101,7 +111,9 @@ static size_t port_uart_read(uint8_t *buf, size_t max) {
 ### `bool uart_write(const uint8_t *buf, size_t len)`
 
 Enqueue `len` bytes (one complete line, including the trailing `\n`) into your TX ring **atomically**: either the whole line goes in or none of it does.
-Return `false` if it does not fit right now; the monitor drops that line and increments a counter you can read with `monitor_tx_dropped()`.
+Return `false` if it does not fit right now; the monitor drops that line and counts it.
+`mcu cmd info` reports the count as `txdrop=<n>` once it is non-zero, and `monitor_tx_dropped()` returns it in the firmware.
+A TX ring smaller than the longest line (256 bytes with the `\n`) can never take that line, however idle the link is.
 Kick off TX (DMA or TXE IRQ) if idle.
 
 ```c
@@ -150,21 +162,37 @@ The same applies to your RX ring's head/tail indices behind `uart_read`: mark th
 
 ## 3. Init and poll
 
+In `monitor_port.c`, the template already has the port structure and an init function around it.
+Set `.name` and keep the rest:
+
 ```c
 #include "monitor.h"
 
-static const monitor_port_t port = {
+static const monitor_port_t g_port = {
     .uart_read  = port_uart_read,
     .uart_write = port_uart_write,
     .tick_ms    = port_tick_ms,
     .name       = "myboard",   // shown by `ping`
 };
 
+void monitor_port_init(void);
+void monitor_port_init(void) {
+    monitor_init(&g_port);
+}
+```
+
+In your main file, call it once, then poll:
+
+```c
+#include "monitor.h"
+
+void monitor_port_init(void);  // in monitor_port.c
+
 int main(void) {
     clocks_init();
     uart_init();
     // ... your init ...
-    monitor_init(&port);
+    monitor_port_init();
 
     while (1) {
         monitor_poll();        // cheap when idle; dispatches at most one command/pass
@@ -172,6 +200,8 @@ int main(void) {
     }
 }
 ```
+
+If `main` is C++ and `monitor_port.c` is C, declare it as `extern "C" void monitor_port_init(void);`.
 
 `monitor_poll()` does three things per call:
 
@@ -230,6 +260,16 @@ If you are on such a toolchain, use the `#ifdef`-selected stub alternative that 
 
 Do this only for toolchains that cannot express weak symbols at all.
 Leave a comment at the edit site, so a future update of the shared file does not silently clobber it.
+
+### A shim that is ignored
+
+If a bus you implemented still answers `ERR 7 nosup`, the linker kept the weak default.
+This happens without a warning when the shim is alone in a source file that goes into a static library (an ESP-IDF component, a CMake `STATIC` library, an Arduino library with `dot_a_linkage=true`).
+The linker takes a file out of a library only to resolve a missing symbol, and the weak default means none is missing.
+
+- Keep the shims in the same file as `monitor_port_init()`: your application calls that, so the file is always linked.
+- Or compile the shim file straight into the executable instead of into a library.
+- To check, run `nm` on the linked image: `T mon_spi_xfer` is your function, `W mon_spi_xfer` is the weak default.
 
 ### I2C (`mon_i2c_xfer`)
 
@@ -475,6 +515,56 @@ monitor_register("calibrate", cmd_calibrate);   // up to 8 extra commands
 - matches built-in commands first, so a custom command cannot shadow `ping` or `can tx`;
 - stores the name string by pointer, not by copy: pass a string literal or other permanent storage.
 
+### Change variables while running
+
+To tune a gain or a limit while you watch the plot, one table and one command serve every variable, and take one of the 8 slots:
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { const char *name; volatile int32_t *val; int32_t min, max; } var_t;
+static const var_t vars[] = {
+    {"kp",  &kp_milli,  0, 10000},   // your own int32_t variables
+    {"lim", &limit_ma, -500, 5000},
+};
+
+// `var` lists all, `var <name>` reads one, `var <name> <value>` sets it.
+static int cmd_var(int argc, char **argv, char *resp, size_t resp_max) {
+    size_t n = 0;
+    if (argc > 3) return MONITOR_ERR_BADARG;
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) {
+        const var_t *v = &vars[i];
+        if (argc > 1 && strcmp(argv[1], v->name) != 0) continue;
+        if (argc == 3) {
+            char *end;
+            long x = strtol(argv[2], &end, 10);
+            if (*end != '\0' || x < v->min || x > v->max) return MONITOR_ERR_BADARG;
+            *v->val = (int32_t)x;
+        }
+        n += (size_t)snprintf(resp + n, resp_max - n, "%s%s=%ld", n ? " " : "", v->name, (long)*v->val);
+        if (n > MON_OK_PAYLOAD_MAX) return MONITOR_ERR_OVERFLOW;   // too many to list on one line
+    }
+    return n ? 0 : MONITOR_ERR_BADARG;   // no such name
+}
+```
+
+Register it with `monitor_register("var", cmd_var)`, then:
+
+```bash
+mcu cmd var                   # kp=1250 lim=1200
+mcu cmd 'var kp 3000'         # kp=3000
+mcu cmd 'var kp 99999'        # ERR 2 badarg: outside the range in the table
+```
+
+- The capture records each change beside the plot, so you can see which value gave which response.
+- Keep the values as scaled integers (`kp_milli` is the gain in thousandths).
+  - A `float` table needs `strtof` and `%f`, which add float `printf` and software floating point to the flash on most parts.
+- An aligned 32-bit store is a single write on a 32-bit core, so an ISR reading the variable never sees half of it.
+  - Two variables that must change together need a critical section.
+- With `max` at `INT32_MAX`, a larger number is set to `INT32_MAX` instead of being refused, so give a real limit.
+
 ### Typed plot streams
 
 Stream signals without float printf using typed plot streams.
@@ -578,7 +668,8 @@ monitor_mark("calibration start");      // -> "!m @<tick> calibration start"
    - Or run `mcu daemon start`, then `mcu attach <device> --baud 115200 --alias board`.
 3. `mcu status` -> the port shows `connected`, `rx` climbing if you print anything.
 4. `mcu cmd ping` -> `monitor 1 myboard`.
-5. `mcu cmd info` -> `up=<ms> ...`.
+5. `mcu cmd info` -> `up=<ms> can=<n> mon=<version> ...`.
+   - A `txdrop=<n>` here means that many lines did not fit your TX ring: send less, raise the baud rate, or enlarge the ring.
 6. `mcu cmd 'i2c scan'` -> the addresses that actually ACK on your bus.
 7. Exercise one command per implemented bus (`i2c rd`, `spi xfer`, `gpio set/get`, `adc read`, `can tx`).
 8. If CAN is wired: send a frame from another node -> `mcu can dump` shows the decoded `!can` event with the right id and payload; check `mcu cmd 'can stat'`.
@@ -598,6 +689,8 @@ Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-s
 |---|---|---|---|
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
+
+The flash figures predate release 0.6.0, whose `info` additions (`mon=`, `txdrop=`) cost about 80 bytes more.
 
 RAM:
 
@@ -631,3 +724,64 @@ Each `-DMON_NO_<FAMILY>` switch saves this much on a one-bus build with `monitor
 | `MON_NO_ADC` | 148 B | 176 B |
 | `MON_NO_SPI` | 108 B | 120 B |
 | all five | 2324 B, 20 B | 3156 B, 20 B |
+
+## 8. Under an RTOS
+
+The monitor has no lock of its own, and every line is built in one shared buffer.
+Two tasks that call it at the same time mix their lines, and the host has no way to repair them.
+
+- Create one **recursive** mutex and hold it around every monitor call: `monitor_poll`, `monitor_plot`, `monitor_mark`, `monitor_eventf` and `monitor_init`.
+  - Recursive, because `monitor_poll` runs your command handlers with the mutex held, and a handler may emit a plot line or a marker itself.
+- Give `monitor_poll` its own task. Other tasks call the emit functions directly, through wrappers like the one below.
+- Never call the monitor from an ISR, with or without the mutex. Hand the event to a task, as the CAN ring in section 4 does.
+- Register commands before the tasks start.
+- Text your application prints on the same UART does not go through the mutex, so it must still enter the TX ring as whole lines (section 2).
+
+With FreeRTOS (`configUSE_RECURSIVE_MUTEXES` set to 1):
+
+```c
+static SemaphoreHandle_t mon_mutex;
+
+static void monitor_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        xSemaphoreTakeRecursive(mon_mutex, portMAX_DELAY);
+        monitor_poll();
+        xSemaphoreGiveRecursive(mon_mutex);
+        vTaskDelay(1);         // one tick, never pdMS_TO_TICKS(1): that is 0 at a 100 Hz tick
+    }
+}
+
+// Other tasks plot through this, and through similar wrappers for marks and events.
+int app_plot(const mon_plot_def_t *def, const void *data, size_t len) {
+    xSemaphoreTakeRecursive(mon_mutex, portMAX_DELAY);
+    int rc = monitor_plot(def, app_tick_ms(), data, len);
+    xSemaphoreGiveRecursive(mon_mutex);
+    return rc;
+}
+
+void app_start(void) {
+    mon_mutex = xSemaphoreCreateRecursiveMutex();
+    monitor_port_init();
+    xTaskCreate(monitor_task, "monitor", MONITOR_TASK_STACK, NULL, tskIDLE_PRIORITY + 1, NULL);
+}
+```
+
+- Size `MONITOR_TASK_STACK` from the stack figures in [Footprint](#7-footprint), plus your deepest shim or handler. FreeRTOS counts it in words, ESP-IDF in bytes.
+- Make the RX ring at least 256 bytes, so that it holds a whole command line.
+  - A poll reads at most 64 bytes. At a 100 Hz tick and 115200 baud about 115 bytes arrive between two polls, so a long command waits in the ring while it is read.
+- A command handler holds the mutex until it returns, so a slow one also delays every task that emits. It must not wait for a task that is itself waiting to emit.
+
+What to expect in each environment:
+
+| Environment | State | What to do |
+|---|---|---|
+| STM32 superloop, LL or registers | the target of this guide | sections 1 to 6 |
+| STM32 superloop, HAL | same | write the RX and TX rings yourself: HAL has none |
+| FreeRTOS | not tested on hardware | the mutex and the task above |
+| ESP-IDF | not tested | as FreeRTOS; keep the shims [in the port file](#a-shim-that-is-ignored); `uart_write_bytes` waits for space, so return `false` first if `uart_get_tx_buffer_free_size` reports too little |
+| Zephyr | not tested | the same structure with a `k_mutex`, which is recursive |
+| Arduino | not tested | name the port file `monitor_port.cpp`; `uart_write` returns `false` unless `Serial.availableForWrite() >= len` |
+
+On Arduino the core's TX buffer is often 64 bytes, which refuses every longer line.
+Enlarge it if your core allows, or put a ring of your own in front of it.
