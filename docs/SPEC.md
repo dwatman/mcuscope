@@ -829,7 +829,7 @@ Attaching with an existing alias replaces that attachment (this is how a baud ch
 A device already attached under another alias, a released one included, is a 400 naming that alias, and changes nothing.
 By-id links, serial numbers and the case of a COM name are resolved first; URLs are not compared.
 An attach or reconnect that keeps the alias's own device is never refused for this: two aliases can come to mean one device after a replug, and then the second to open reports `open_failed` and retries.
-The config's ports at startup are compared as written for the same reason.
+The config's ports at startup are compared as written for the same reason; `mcu daemon restart` attaches the others through this endpoint, so of two such aliases it reports the second as failed.
 The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts.
 `identify: false` skips the connect-time `ping` (3.2), as in the config.
 `held: true` attaches without opening the device even once, the state `POST /ports/{alias}/disconnect` leaves; `mcu daemon restart` uses it for a released port, which a flasher may be using.

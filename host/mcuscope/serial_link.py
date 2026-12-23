@@ -1935,10 +1935,11 @@ class PortManager:
         # nothing starts until start() below.
         await port.prime_plot_defs()  # recover typed-stream defs (SPEC 9.2)
         # Off the loop and before the lock, as the prime is: it can enumerate the ports. An
-        # alias attached meanwhile is compared by name only, and the open refuses the rest.
+        # alias attached or moved meanwhile is compared by name only, and the open refuses the
+        # rest. Not for a reconnect, which keeps its binding and so is not compared.
         keys: dict[str, str] = {}
-        if resolve:
-            bound = {a: pt.binding for a, pt in self._ports.items()}
+        bound = {a: pt.binding for a, pt in self._ports.items()}
+        if resolve and replaces is None:
             keys = await asyncio.to_thread(_port_keys, {**bound, alias: port.binding})
         async with self._lock:
             # Re-checked here, not before the prime: stop_all() can drain every port while
@@ -1961,7 +1962,9 @@ class PortManager:
             old = self._ports.get(alias)
             if old is None or old.binding != port.binding:
                 # Before the detach below, so a refusal leaves the old attachment running.
-                self._refuse_twin(alias, port.binding, keys)
+                self._refuse_twin(alias, port.binding, {
+                    a: key for a, key in keys.items()
+                    if a == alias or (a in self._ports and self._ports[a].binding == bound[a])})
             if replacing:
                 # Replacing an alias is how a baud change is done.
                 await self._detach_locked(alias, "re-attach")

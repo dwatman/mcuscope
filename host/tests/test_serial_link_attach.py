@@ -740,3 +740,19 @@ async def test_a_failing_enumeration_does_not_block_an_attach(mgr, usb, monkeypa
     monkeypatch.setattr(serial_link, "cached_comports", boom)
     await mgr.attach("b", serial_number="SN1", identify=False)
 
+
+async def test_a_device_moved_off_while_an_attach_compares_is_free(
+        mgr, usb, monkeypatch) -> None:
+    await mgr.attach("a", usb, identify=False)
+    real, moved = asyncio.to_thread, []
+
+    async def then_move(fn, *args):
+        out = await real(fn, *args)
+        if fn is serial_link._port_keys and not moved:
+            moved.append(1)
+            await mgr.attach("a", NEW, identify=False)
+        return out
+
+    monkeypatch.setattr(serial_link.asyncio, "to_thread", then_move)
+    await mgr.attach("b", usb, identify=False)
+    assert moved

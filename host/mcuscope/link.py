@@ -341,7 +341,7 @@ def _program_holding(device: str, ours: bool = False) -> str | None:
 
 
 def _busy(device: str, holder: str | None) -> serial.SerialException:
-    holder = holder or "a program of another user or of root"
+    holder = holder or "another program (not visible to MCUscope)"
     return serial.SerialException(errno.EBUSY, f"{device} is already open in {holder}")
 
 
