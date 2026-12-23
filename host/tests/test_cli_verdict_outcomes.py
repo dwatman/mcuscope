@@ -126,3 +126,21 @@ def test_a_refused_send_ends_the_wait_at_once(stack: Stack) -> None:
     r = run_mcu(stack, "wait", "--send", "bogus", "--match", ".")
     assert r.returncode == 1 and r.stdout == ""   # no "match" line printed as success
     assert "--send 'bogus' failed: ERR 1 badcmd" in r.stderr
+
+
+def test_a_capture_gap_is_an_incomplete_verdict_naming_it(monkeypatch, capsys) -> None:
+    gap = "port b: dropped 1 received line longer than the 4096 byte cap"
+    rc, out, err = run_mcu_canned(monkeypatch, capsys,
+                                  _answer(_verdict("incomplete", gaps=[gap]), [UP]),
+                                  "assert", "--forbid", "PANIC")
+    assert rc == 1
+    assert "INCOMPLETE  the capture lost lines of the window" in out, out
+    assert "None lines" not in out and "0 lines" not in out
+    assert gap in err
+
+
+def test_a_capture_gap_is_named_beside_a_verdict_it_did_not_change(monkeypatch, capsys) -> None:
+    rc, out, err = run_mcu_canned(monkeypatch, capsys,
+                                  _answer(_verdict("pass", gaps=["session x lost lines"]), [UP]),
+                                  "assert", "--forbid", "PANIC", "--allow-dropped")
+    assert rc == 0 and "PASS" in out and "session x lost lines" in err

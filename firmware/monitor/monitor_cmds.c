@@ -129,6 +129,12 @@ static int cmd_info(int argc, char **argv, char *resp, size_t resp_max) {
 	mon_put_u32(&b, up);
 	mon_put_str(&b, " can=");
 	mon_put_u32(&b, MON_CAN_BUSES);
+	mon_put_str(&b, " mon=" MONITOR_VERSION);
+	uint32_t dropped = monitor_tx_dropped();
+	if (dropped != 0) {
+		mon_put_str(&b, " txdrop=");
+		mon_put_u32(&b, dropped);
+	}
 	char extra[64];
 	extra[0] = '\0';
 	// Hand the shim one byte less than the buffer and terminate the last byte

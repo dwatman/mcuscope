@@ -263,7 +263,8 @@ async def test_an_unstorable_episode_names_its_first_and_last_drop(
         await asyncio.gather(*list(port._bg_tasks))
         (notice,) = [r for r in _rows(store, "sys") if "could not be stored" in r]
         assert notice == (f"port board: 3 rx lines could not be stored between "
-                          f"{stamp(1_000_000.0)} and {stamp(1_000_200.0)}: Silent")
+                          f"{stamp(1_000_000.0)} and {stamp(1_000_200.0)} "
+                          "(after line 0): Silent")
     finally:
         store.submit_line_nowait = real
         await store.stop()
@@ -298,7 +299,8 @@ async def test_an_episode_open_at_stop_with_the_store_still_failing_is_logged_wh
         with caplog.at_level("WARNING"):
             await port.stop("detach")
         assert (f"port board: 2 rx lines could not be stored between {stamp(1_000_000.0)} "
-                f"and {stamp(1_000_100.0)}: disk is full") in caplog.text
+                f"and {stamp(1_000_100.0)} "
+                "(after line 0): disk is full") in caplog.text
         store.submit_line_nowait, store.add_line = real_submit, real_add
         assert not [r for r in _rows(store, "sys") if "could not be stored" in r]
     finally:
@@ -378,7 +380,7 @@ async def test_an_open_unstorable_episode_is_recorded_at_stop(tmp_path, caplog) 
         (notice,) = [r for r in _rows(store, "sys") if "could not be stored" in r]
         assert notice.startswith("port board: 2 rx lines could not be stored between ")
         assert "port board: 2 rx lines could not be stored between " in caplog.text
-        assert port._unstorable_n == 0
+        assert port._unstorable is None
     finally:
         store.submit_line_nowait = real
         await store.stop()

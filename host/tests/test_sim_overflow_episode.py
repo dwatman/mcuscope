@@ -72,8 +72,10 @@ def test_the_quiet_second_is_measured_from_the_last_cut():
     # Not yet a second after the second cut (the first was 50 ms earlier).
     assert ep.expire(before + quiet - 0.001) == []
     assert ep.expire(after + quiet) == ["!e event p overflow cut=2"]
-    # The boundary itself ends it.
+    # The boundary itself ends it. A fixed stamp: `(last + quiet) - last` can round below
+    # `quiet` when the real clock is just under a power of two.
     _enc([LONG_P], ep)
+    ep.last = 100.0
     assert ep.expire(ep.last + quiet - 0.001) == []
     assert ep.expire(ep.last + quiet) == ["!e event p overflow cut=1"]
 

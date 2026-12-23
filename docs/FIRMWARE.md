@@ -29,20 +29,23 @@ Those first characters mark protocol lines (`<` a response, `!` an event).
 
 ### Plot lines
 
-A line in this format becomes a point on a live chart:
+A line in this format becomes a point on a live chart.
+Here `temp_x100` is an `int` holding the temperature in hundredths of a degree, so -0.50 is sent as `-50e-2`:
 
 ```c
-printf("!p %lu temp=%d.%02d rpm=%d\n", tick_ms, whole, frac, rpm);
+printf("!p %lu temp=%de-2 rpm=%d\n", (unsigned long)tick_ms, temp_x100, rpm);
 ```
 
 The format is `!p <tick> <name>=<value> ...`.
 
-- `<tick>` is any millisecond counter.
+- `<tick>` is any millisecond counter, in decimal.
+  - Only the typed `!ps` lines of the monitor module carry their tick in hex: use `%lX` there if you print one by hand.
 - Each `<name>` becomes a plot channel.
   - A name is up to 16 characters: letters, digits, `_` and `.`, not starting with a digit.
-- Each `<value>` is an integer (`1200`), a fixed-point number (`-12.34`) or scientific notation (`1.2e-05`).
+- Each `<value>` is an integer (`1200`), a fixed-point number (`-12.34`) or scientific notation (`-50e-2`, `1.2e-05`).
 
-Printing the fraction as a second integer, as above, avoids float `printf`.
+To plot a fraction without float `printf`, keep the value as a scaled integer and print the scale as an exponent: `%de-2` for hundredths, `%de-3` for thousandths (`%ld` for a `long`).
+Do not split it into two integers with `%d.%02d`: below zero, -0.50 prints as `0.-50`, which is not a number, so the whole line is not plotted.
 If your firmware does have float `printf`, `%g` output is accepted as it is.
 
 ### Markers
@@ -76,6 +79,7 @@ What it costs:
 
 - Three portable C99 files (`monitor.h`, `monitor.c`, `monitor_cmds.c`), with no dynamic allocation and no HAL dependency.
 - A port file you write, with three callbacks: UART read, UART write and a millisecond tick.
+- No RTOS is needed. Under one, the calls need a mutex: see [Under an RTOS](../firmware/monitor/INTEGRATION.md#8-under-an-rtos).
 - About 4.4 KB of flash and 1 KB of RAM on a Cortex-M0+ at `-Os`. The [footprint table](../firmware/monitor/INTEGRATION.md#7-footprint) has the details.
 
 Your existing `printf` output keeps working alongside it on the same UART.
