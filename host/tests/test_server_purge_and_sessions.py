@@ -162,3 +162,87 @@ def test_purge_before_ts_of_nothing_spares_a_row_committed_after_its_count(c, mo
     left = c.get("/lines", params={"match": "^late$", "limit": 10}).json()
     raws = [r["raw"] for r in (left["lines"] if isinstance(left, dict) else left)]
     assert raws == ["late"], raws
+
+
+def _active(c: TestClient) -> dict | None:
+    return c.get("/sessions").json()["active"]
+
+
+@pytest.mark.parametrize("other", ["delete", "auto_session on"])
+def test_an_automatic_session_does_not_close_a_named_one_being_started(
+    tmp_path, monkeypatch, other
+) -> None:
+    """The start is held between closing the running session and opening its own."""
+    with _client(tmp_path) as c:
+        store = c.app.state.store
+        if other != "delete":
+            c.put("/config/storage", json={"retention_days": 7, "auto_session": False})
+            c.delete(f"/sessions/{_active(c)['id']}")
+        running = _active(c)
+        real, inside = store._open_session_locked, asyncio.Event()
+
+        async def slow(*a, **kw):
+            inside.set()
+            await asyncio.sleep(0.05)
+            return await real(*a, **kw)
+
+        async def race():
+            started = asyncio.ensure_future(store.replace_session("run"))
+            await inside.wait()
+            if running is not None:
+                await store.remove_session(running["id"], "auto-late")
+            else:
+                await store.open_auto_session("auto-late")
+            return (await started)[0]
+
+        monkeypatch.setattr(store, "_open_session_locked", slow)
+        run = on_loop(c, race())
+        active = _active(c)
+        assert (active["id"], active["name"]) == (run["id"], "run")
+
+
+def test_deleting_the_running_session_waits_for_a_start_that_is_closing_it(
+    tmp_path, monkeypatch
+) -> None:
+    with _client(tmp_path) as c:
+        store = c.app.state.store
+        running = _active(c)["id"]
+        real, inside, requests = store.add_line, asyncio.Event(), []
+
+        async def slow(**kw):
+            if kw["raw"].startswith("session end"):
+                inside.set()
+                await asyncio.sleep(0.05)
+            return await real(**kw)
+
+        async def start():
+            task = asyncio.ensure_future(store.replace_session("run"))
+            requests.append(task)
+            await inside.wait()
+
+        async def done():
+            return (await requests[0])[0]
+
+        monkeypatch.setattr(store, "add_line", slow)
+        on_loop(c, start())
+        assert c.delete(f"/sessions/{running}").json()["ok"] is True
+        assert _active(c)["id"] == on_loop(c, done())["id"]
+
+
+def test_a_closed_session_is_read_back_by_its_id_alone(tmp_path) -> None:
+    """A deleted id must not resolve to a session named with that number."""
+    with _client(tmp_path) as c:
+        store = c.app.state.store
+        running = _active(c)["id"] + 2
+        on_loop(c, store.replace_session(str(running)))
+        on_loop(c, store.replace_session("run"))
+        assert _active(c)["id"] == running
+        real = store.add_line
+
+        async def deleted_meanwhile(**kw):
+            row = await real(**kw)
+            store.delete_session(running)
+            return row
+
+        store.add_line = deleted_meanwhile
+        assert on_loop(c, store.stop_session()) is None

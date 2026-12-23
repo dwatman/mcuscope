@@ -711,7 +711,7 @@ Never includes a token value.
 `PUT /config/server {host, port}` / `PUT /config/storage {db_path, retention_days, max_db_bytes, min_sessions, auto_session}` / `PUT /config/update {check}` / `PUT /config/plotjuggler {enabled, dest}` : Update one section; each body also takes the optional `revision` above.
 Returns `{"ok": true, "restart_required": bool, "revision": "..."}`.
 A non-zero `max_db_bytes` below 1 MiB is refused, so a mistyped cap cannot trim a capture to nothing the moment it is saved; the loader holds a hand-edited file to the same floor, warning and keeping the default.
-Turning `auto_session` on mid-run opens a session immediately; turning it off leaves the running one to close normally, since ending it early would fragment the run for no benefit.
+Turning `auto_session` on mid-run opens a session immediately, unless one is running; turning it off leaves the running one to close normally, since ending it early would fragment the run for no benefit.
 `update.check` applies live in both directions (`restart_required` is always false): switching it off stops the next request being made, switching it on resumes on the cached schedule.
 `PUT /config/plotjuggler` writes the file only and never touches the running stream; runtime state is `PUT /plotjuggler`'s job (3.7), so "save as default" and "apply now" stay two deliberate acts (`restart_required` is always false).
 With `enabled: true` the dest must pass the check `PUT /plotjuggler` applies when it enables (it resolves, to a unicast address), or it is a 400: saved, it would come back from a restart as a stream that is off.

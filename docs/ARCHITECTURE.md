@@ -38,6 +38,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     Later columns arrive through `_MIGRATIONS`, since `CREATE TABLE IF NOT EXISTS` cannot alter an existing table.
   - The writer announces rows committing more than `WINDOW_TS_SLACK_S` behind the newest stored `ts` with a `sys` row per episode (at its start, and at its end with a count): past the slack, time windows can miss rows.
   - `stored_ports()` skips along `idx_lines_port_id` (one seek per port, the daemon's port `""` excluded); `/ports` `stored` and the text export's port-column rule read it on the loop, like `has_port_rows`.
+  - The daemon's automatic session is opened through `open_auto_session` or `remove_session`, which look for a running one under `_session_lock`: checked outside it, the open closes a named session being started.
   - Retention is age-based with a `min_sessions` floor, plus an opt-in size cap measured against live content rather than file size.
     - The hourly age sweep starts its walk at the last full sweep's cutoff while the floor has not risen (`_last_age_sweep`): otherwise every protected expired row is read and rejected each hour, on the loop.
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.

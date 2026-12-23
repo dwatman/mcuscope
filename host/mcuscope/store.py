@@ -2268,6 +2268,25 @@ class Store:
             await self.drain_writes()
             return await self._open_session_locked(name, note, auto, self._next_id), None
 
+    async def open_auto_session(self, name: str) -> None:
+        """Open an automatic session, unless one runs once every session change ahead of this
+        call is through: a named one being started must not be closed by it."""
+        async with self._session_lock:
+            await self._open_auto_locked(name)
+
+    async def remove_session(self, session_id: int, reopen_auto: str | None = None) -> None:
+        """delete_session, not while another session change is in the middle of closing it, and
+        with none left running an automatic one named `reopen_auto`."""
+        async with self._session_lock:
+            self.delete_session(session_id)
+            if reopen_auto is not None:
+                await self._open_auto_locked(reopen_auto)
+
+    async def _open_auto_locked(self, name: str) -> None:
+        if self.active_session() is None:
+            await self.drain_writes()
+            await self._open_session_locked(name, "", True, self._next_id)
+
     async def _open_session_locked(
         self, name: str, note: str, auto: bool, start_id: int
     ) -> dict[str, Any]:
@@ -2285,7 +2304,7 @@ class Store:
             ts=time.time(), port="", dir="-", chan="marker", seq=None,
             raw=f"session start: {name}" + (f" ({note})" if note else ""),
         )
-        return self.resolve_session(str(session_id)) or {}
+        return self.get_session(session_id) or {}
 
     async def stop_session(
         self, reopen_auto: str | None = None, only_id: int | None = None
@@ -2329,7 +2348,7 @@ class Store:
             (time.time(), row["id"], session["id"]),
         )
         self._conn.commit()
-        closed = self.resolve_session(str(session["id"]))
+        closed = self.get_session(session["id"])
         if closed is not None and closed["auto"] and not self._captured_traffic(closed):
             self.delete_session(closed["id"])
         return closed

@@ -1655,8 +1655,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # Turning it on mid-run starts covering the capture now rather than at the next
         # restart; turning it off leaves the current automatic session to close normally,
         # since ending it early would fragment the run for no benefit.
-        if body.auto_session and store.active_session() is None:
-            await store.start_session(auto_session_name(), auto=True)
+        if body.auto_session:
+            await store.open_auto_session(auto_session_name())
         saved_view = Config(
             storage=StorageConfig(db_path=db_path), base_dir=config_dir(_cfg_path(request))
         )
@@ -1874,11 +1874,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if data:
             end_id = session["end_id"] if session["end_id"] is not None else store.max_id()
             deleted = await store.delete_range(session["start_id"], end_id)
-        store.delete_session(session_id)
-        if store.active_session() is None and request.app.state.config.storage.auto_session:
-            # The deleted session was the running one. Reopen as POST /sessions/stop does, or
-            # the run carries on with no active session and no retention floor protecting it.
-            await store.start_session(auto_session_name(), auto=True)
+        # If the deleted session was the running one, reopen as POST /sessions/stop does, or
+        # the run carries on with no active session and no retention floor protecting it.
+        auto = request.app.state.config.storage.auto_session
+        await store.remove_session(session_id, auto_session_name() if auto else None)
         return {"ok": True, "lines_deleted": deleted}
 
     @app.get("/sessions/{ref}/export")
