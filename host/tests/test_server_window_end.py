@@ -314,12 +314,19 @@ def test_a_line_left_by_a_stopped_port_is_not_in_a_later_window(
     lock.execute("BEGIN IMMEDIATE")
     on_loop(c, _receive(c, b"ready\n"))
     on_loop(c, c.app.state.ports.detach("b") if detach_only else _reattach(c))
-    freed = on_subscribe(monkeypatch, lock.rollback)
+
+    async def go_on() -> None:      # stored in the window, however long the writer's pause is
+        lock.rollback()
+        await c.app.state.store.drain_writes()
+        _feed(c, b"END\n", "other")
+
+    freed = on_subscribe(monkeypatch, go_on)
     # Every port: a detached alias cannot be named, but its lines can still arrive.
-    r = c.post("/wait", json={"timeout_ms": 400, "match": "ready"}).json()
+    r = c.post("/wait", json={"timeout_ms": 20_000, "match": "^(ready|END)$"}).json()
     freed.result(5)
-    assert (r["status"], r["dropped"]) == ("timeout", 0), r
-    assert c.get("/lines", params={"match": "^ready$"}).json()["lines"], "stored in the window"
+    assert (r["status"], r["dropped"], r["line"]["raw"]) == ("match", 0, "END"), r
+    lines = c.get("/lines", params={"match": "^ready$"}).json()["lines"]
+    assert lines and lines[0]["id"] < r["line"]["id"], "stored in the window"
 
 
 def test_a_line_left_in_the_window_by_a_reattach_is_judged(
