@@ -36,8 +36,9 @@ Day-to-day work is committed on `develop`; `main` moves only at a release (below
 That is why `host/README.md` links and images point at `/main/` and never need pinning.
 
 - [ ] Bump `host/mcuscope/__init__.py` (`__version__`) to the next release as the first commit on `develop` after tagging.
-  This is the only place a version is written; the wheel name, `mcu --version` and the PyPI metadata all derive from it.
+  The wheel name, `mcu --version` and the PyPI metadata all derive from it.
   Bumping first lets the CLI's version gate (`DAEMON_MIN_VERSION` in `cli_client.py`) tell a daemon with a parameter added this cycle from the last release.
+- [ ] Set `MONITOR_VERSION` in `firmware/monitor/monitor.h` to the same version in that commit; a test fails while the two differ.
 
 ## Per-release checklist
 

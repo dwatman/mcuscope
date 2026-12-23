@@ -143,9 +143,11 @@ Handlers are allowed to block briefly (a few ms bus timeout) inside the superloo
 `ping` : Response: `OK monitor 1 <name>` where 1 is the protocol version and `<name>` is a short project identifier from the port layer.
 A version above the one the host implements writes one sys row per connect naming both; the port works as before.
 
-`info` : Response: `OK up=<ms> can=<n> <extra...>` where extra tokens come from an optional port hook (e.g. reset cause, firmware version).
+`info` : Response: `OK up=<ms> can=<n> mon=<version> [txdrop=<n>] <extra...>` where extra tokens come from an optional port hook (e.g. reset cause, firmware version).
 `can=<n>` is the number of CAN buses the monitor addresses (1 to 9, see the bus selector below); a response without it means 1.
 It says nothing about whether the CAN shims are implemented: a target with no CAN still answers `can=1` and `ERR 7 nosup` on use.
+`mon=<version>` is the MCUscope release the monitor sources came from (`MONITOR_VERSION`, 5.2); a monitor older than 0.6.0, or another implementation (the simulator), sends none.
+`txdrop=<n>` is the number of lines the port's `uart_write` refused since `monitor_init` (`monitor_tx_dropped`), sent only when it is not zero.
 Unknown tokens must be tolerated by the daemon.
 
 CAN (classic):
@@ -1385,12 +1387,14 @@ firmware/monitor/monitor.h          public API + shim declarations (the contract
                                     forbids a private header)
 firmware/monitor/monitor.c          core: line assembly, parse, dispatch, response/event formatting
 firmware/monitor/monitor_cmds.c     built-in v1 command handlers (can/i2c/spi/gpio/adc/ping/info)
-firmware/monitor/port_template/monitor_port_template.c   every shim stubbed with TODOs
+firmware/monitor/port_template/monitor_port.c.txt   every shim stubbed with TODOs; copied to
+                                    monitor_port.c (.txt, so a build of every .c skips it)
 firmware/monitor/INTEGRATION.md     step-by-step integration into an existing STM32 LL project
 firmware/monitor/README.md          what the module is and how the files fit together
 ```
 
-Core rules: C99, no dynamic allocation, no HAL/LL/CMSIS includes anywhere in `monitor.c`/`monitor_cmds.c`, no floating point, static buffers only, main-loop context only.
+Core rules: C99, no dynamic allocation, no HAL/LL/CMSIS includes anywhere in `monitor.c`/`monitor_cmds.c`, no floating point, static buffers only, main-loop context only (or, under an RTOS, one recursive mutex around every call).
+`monitor.h` declares everything with C linkage when included from C++.
 Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sections -fdata-sections`, `--gc-sections` and newlib-nano, as the linked total the monitor adds (library members included):
 
 | Calls used | M0+ -Os | M4F -Os | M0+ -O2 |
@@ -1398,6 +1402,7 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
+- Measured before 0.6.0; `mon=` and `txdrop=` in `info` add about 80 bytes of flash and no RAM.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
 - Link with newlib-nano (`--specs=nano.specs`): against standard newlib, `vsnprintf` pulls in float printf, soft-double and malloc, so a build that calls `monitor_eventf` takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano (24 to 31 KB and 2.1 KB more than a build that does not call it).
@@ -1419,6 +1424,7 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 
 #define MONITOR_LINE_MAX 255
 #define MONITOR_PROTO_VERSION 1
+#define MONITOR_VERSION "<release>"   // equals the host package's __version__; `info` mon=
 // Largest OK payload a handler can return and still be sendable: "<SEQ OK " is up to
 // 10 bytes at seq 65535, plus the trailing LF.
 #define MON_OK_PAYLOAD_MAX (MONITOR_LINE_MAX - 10)
@@ -1487,7 +1493,7 @@ void monitor_eventf(const char *fmt, ...) MON_PRINTF(1, 2);
 int monitor_mark(const char *text);
 
 // Lines the port layer refused to send (SPEC 5.2). Monotonic during a run; only
-// monitor_init() clears it.
+// monitor_init() clears it. `info` reports it as txdrop=<n> (2.4).
 uint32_t monitor_tx_dropped(void);
 
 // --- typed plot streams (protocol 2.5) ---
@@ -1706,7 +1712,7 @@ The `host/tests/` suite, roughly 4 minutes, no hardware and no daemon subprocess
   No npm packages, no browser driver; skips cleanly without node 18+.
   Logic reachable only through a laid-out canvas is out of the stub's range and belongs in a DOM-free module instead, as `timewindow.js` does for the time-to-pixel projection.
 - Firmware: `monitor.c`/`monitor_cmds.c` must compile with a host compiler.
-  `firmware/tests/` holds a host-side harness (fake shims, feed lines in, assert responses) of 31 cases, wired into pytest by `test_firmware_monitor.py` through a makefile and skipping cleanly with no compiler.
+  `firmware/tests/` holds a host-side harness (fake shims, feed lines in, assert responses), wired into pytest by `test_firmware_monitor.py` through a makefile and skipping cleanly with no compiler.
   It is built and run twice, plain and under ASan/UBSan, which is what makes the reject-rather-than-truncate paths in 5.4 worth asserting.
 - Real-hardware smoke checklist in `INTEGRATION.md` (manual, not CI).
 
