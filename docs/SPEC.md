@@ -566,6 +566,8 @@ This keeps IRQ context out of the monitor entirely.
 
    At start:
    - A capture SQLite cannot read fails the start with `capture <path> is unreadable (<sqlite error>): move it aside or set storage.db_path`; nothing past the file header is written.
+   - One it cannot open for writing (write-locked by another process for the 5 s it waits, read-only, a directory) fails the start with `cannot open capture <path>: <sqlite error>`, and a disk too full for the first row with `cannot write capture <path>: <reason>`.
+     Each is one line and exit 3: a daemon that cannot record does not start, where one already running waits a write lock out.
    - When the capture's newest lifecycle row is `daemon start` (the previous run never wrote `daemon stop`: a kill, a crash, power loss), a `sys` row records `previous run ended without a clean stop after line <id> (<local time>); lines in flight were lost`.
    - On POSIX a new capture is created 0600, which its `-wal` and `-shm` take on, and missing parent directories 0700; existing files and directories keep their modes.
    - `config.toml` and the update-check cache are created the same way (0600, directories 0700) and are replaced with the mode of the file they replace.
@@ -588,6 +590,7 @@ Config lives at `platformdirs.user_config_dir("mcuscope")/config.toml` (`~/.conf
 On the client side, `mcu daemon start` waits up to 20 s for the daemon to answer; `MCUSCOPE_START_TIMEOUT` (seconds, floored at 0.5) overrides that for a cold or network filesystem.
 
 A named file (`--config` or `MCUSCOPED_CONFIG`) that does not exist is refused, so a mistyped name cannot run silently on the defaults and the user's real capture: `mcuscoped` prints `mcuscoped: no such config file: <path>` on stderr and exits 1, and `mcu daemon start` refuses the same way before spawning anything.
+`mcuscoped --config ""` is refused for the same reason; an empty `MCUSCOPED_CONFIG` counts as unset.
 At startup the daemon prints the config file it read, or that the default file was not found and defaults apply, and the capture database path.
 
 All keys optional; a missing default file is valid (defaults, no ports), so a first run needs no setup beyond starting the daemon and opening the UI:
@@ -632,9 +635,10 @@ Every loader warning for the file the daemon started with is logged once at star
 Value rules the loader enforces:
 
 - Bounds:
-  - `server.host` non-empty after stripping, with no whitespace or control character inside; anything else warns and binds `127.0.0.1`, since an empty host binds every interface.
+  - `server.host` non-empty after stripping, with no whitespace or control character inside and encodable by IDNA (no empty label, none over 63 characters); anything else warns and binds `127.0.0.1`, since an empty host binds every interface.
     `--host` and `PUT /config/server` share the check and refuse.
   - `server.port` 1..65535.
+  - `storage.db_path` without a character below 0x20; one refuses the start, since the default would be another capture.
   - `storage.retention_days` >= 1.
   - `storage.max_db_bytes` 0 (no cap) or >= 1048576.
   - `storage.min_sessions` >= 0.
@@ -669,8 +673,13 @@ The daemon can edit its own config file so the whole setup is drivable from the 
 
 - Saving is **read-modify-write**: the current file is re-parsed with `tomlkit` at save time and only the affected keys are changed.
   - The result is written atomically (temp file + `os.replace`) with the parent directory created if needed.
+    A config path that is a symlink stays one: the file it names is replaced. A failed write removes its temp file.
   - Comments, ordering, and unknown keys elsewhere in the file survive, including hand edits made while the daemon is running.
+    A key the section lacks is added after its last one, so a comment standing above the next header stays there.
   - `PUT /config/ports` updates each `[[ports]]` table in place, matched by alias, so its unknown keys and comments survive; the list takes the body's order, a new alias appends a table and an omitted one drops its table.
+    Comments above a `[[ports]]` header move with that table, and those above a dropped one stay, over what follows it.
+    An entry the loader skipped (3.3) stays in the file unchanged, after the listed ones: `GET /config` never showed it, so its absence from the body asks for nothing. Listing its alias updates that entry instead.
+    Of a repeated alias only the entry the loader read is kept.
     An inline `ports = [{...}]` array is rewritten as `[[ports]]` tables: its keys survive, its comments do not.
 - The endpoints validate at least as strictly as the loader (alias grammar, device or serial_number required, bounds on port, baud, retention, cap and session floor).
   - The UI can therefore never write an entry the loader would skip.
@@ -1320,6 +1329,7 @@ Each check runs detached, with no bearing on anything else the daemon does:
   - The result (`{latest, checked_at}`) is cached under `platformdirs.user_cache_dir("mcuscope")/update.json`, so the interval survives restarts.
     - A daemon started twenty times in an afternoon still makes one request.
   - A failed request is logged at debug level, changes nothing, and is held off for an hour before another is attempted. The request times out after 5 s.
+    A stop does not wait for one in flight, a stalled name lookup included.
   - The cache is advisory: missing, corrupt, non-finite or future timestamps only mean the next check happens sooner.
 - **Triggered by demand, not by a timer**: the daemon considers a check once at startup and again on every `GET /status` - which is what both `mcu status` and the web UI's poll issue.
   - There is no polling task: the cache is what enforces the daily rate, and a timer would only have been asking it the same question on a schedule.
@@ -1359,6 +1369,7 @@ Wire format: one UDP datagram per decoded plot line (`!p` / `!ps`), JSON, no fra
 
 Delivery is fire-and-forget: `sendto` on one shared non-blocking UDP socket, errors ignored, nothing retried or buffered.
 The stream is a viewer path with no delivery guarantee; the capture in SQLite remains the record, and a send failure must never touch it.
+A configured stream is enabled at startup without holding the daemon up: a name that takes over a second to resolve is finished in the background, `enabled` reads false until then, a failure is added to `config_warnings`, and a `PUT /plotjuggler` meanwhile takes precedence.
 The destination is resolved when the stream is enabled or retargeted, not per datagram; a dest set while the stream is off is grammar-checked only, and pays its lookup on the next enable.
 A name with several addresses resolves to the system's first `getaddrinfo` result (on a dual-stack host that can prefer IPv6); every surface reporting the stream (`/status`, `GET`/`PUT /plotjuggler`) carries that address as `target` beside the `dest` asked for, and the daemon logs it on every (re)enable.
 A destination that resolves to a multicast, unspecified, or limited-broadcast (255.255.255.255) address is refused: it would widen the audience beyond the named recipient, which is what the write bar below exists to prevent.

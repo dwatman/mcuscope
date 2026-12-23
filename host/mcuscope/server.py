@@ -108,6 +108,7 @@ from .store import (
     AmbiguousSession,
     CaptureLocked,
     CaptureMark,
+    CaptureUnreadable,
     MatchBudgetExceeded,
     PatternTooLarge,
     ReadBudgetExceeded,
@@ -118,7 +119,7 @@ from .store import (
     fold_breaks,
     session_name_refusal,
 )
-from .update_check import UpdateChecker
+from .update_check import UpdateChecker, in_daemon_thread
 
 log = logging.getLogger("mcuscope.server")
 
@@ -504,6 +505,22 @@ def auto_session_name() -> str:
 
 # -- app assembly ---------------------------------------------------------------------
 
+PJ_START_WAIT_S = 1.0   # how long startup waits for the configured PlotJuggler name
+
+
+async def _start_plotjuggler(app: FastAPI) -> None:
+    """Enable the configured stream, or record in `config_warnings` why it is off."""
+    pj: pjstream.PlotJugglerStreamer = app.state.pj
+    try:
+        # Resolved once ahead of the lock: a dead resolver must not hold up config saves.
+        await in_daemon_thread(pjstream._resolve, pj.dest)
+        async with app.state.config_write_lock:
+            await in_daemon_thread(pj.configure, True)
+    except (ValueError, OSError) as exc:
+        msg = f"plotjuggler: cannot enable for {pj.dest!r}: {exc}"
+        log.warning("%s", msg)
+        app.state.config_warnings.append(msg)
+
 
 def create_app(
     config: Config,
@@ -558,23 +575,23 @@ def create_app(
         ports: PortManager | None = None
         checker: UpdateChecker | None = None
         pj: pjstream.PlotJugglerStreamer | None = None
+        pj_start: asyncio.Task | None = None
         try:
             # The loader's warnings for `config`, logged once by the caller (GET /status),
             # plus what startup itself could not apply.
             app.state.config_warnings = list(config_warnings or [])
+            # Serializes read-modify-write config saves (SPEC 3.3.1).
+            app.state.config_write_lock = asyncio.Lock()
             # PlotJuggler stream (SPEC 3.7), created before the manager so every port
-            # it builds carries it. Enabling resolves the dest, so it runs off-loop
-            # (a dead resolver must not stall startup) and a bad configured dest only
-            # warns: the capture does not depend on the viewer.
+            # it builds carries it. A bad configured dest only warns, and a resolver slower
+            # than PJ_START_WAIT_S finishes in the background: the capture does not depend
+            # on the viewer.
             pj = pjstream.PlotJugglerStreamer(dest=config.plotjuggler.dest)
             app.state.pj = pj
             if config.plotjuggler.enabled:
-                try:
-                    await asyncio.to_thread(pj.configure, True)
-                except (ValueError, OSError) as exc:
-                    msg = f"plotjuggler: cannot enable for {config.plotjuggler.dest!r}: {exc}"
-                    log.warning("%s", msg)
-                    app.state.config_warnings.append(msg)
+                pj_start = asyncio.create_task(_start_plotjuggler(app))
+                await asyncio.wait({pj_start}, timeout=PJ_START_WAIT_S)
+            app.state.pj_start = pj_start
             ports = PortManager(store, loop, open_link_fn=open_link_fn, pj=pj)
             app.state.store = store
             app.state.ports = ports
@@ -583,8 +600,6 @@ def create_app(
             app.state.config_path = (
                 Path(config_path) if config_path else default_config_path()
             )
-            # Serializes read-modify-write config saves (SPEC 3.3.1).
-            app.state.config_write_lock = asyncio.Lock()
             # Serializes stop + automatic reopen: the store's lock covers neither the
             # "is it mine to stop?" check nor the session opened after the stop.
             app.state.session_stop_lock = asyncio.Lock()
@@ -608,9 +623,14 @@ def create_app(
             checker = UpdateChecker(enabled=config.update.check)
             app.state.update_checker = checker
             checker.maybe_check()
-            await store.add_line(
-                ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
-            )
+            try:
+                await store.add_line(
+                    ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
+                )
+            except StoreError as exc:
+                # A full disk opens fine and fails here, on the first commit.
+                raise CaptureUnreadable(
+                    f"cannot write capture {resolve_db_path(config)}: {exc}") from None
             open_session = store.active_session()
             if open_session is not None and not open_session["auto"]:
                 # A named run outlives the daemon process: a restart mid-bench (config
@@ -648,6 +668,10 @@ def create_app(
             if checker is not None:
                 with suppress(Exception):
                     await checker.aclose()
+            if pj_start is not None:
+                pj_start.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await pj_start
             if pj is not None:
                 with suppress(Exception):
                     pj.close()
@@ -1742,7 +1766,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             if body.enabled:
                 # The runtime's own check (unicast, resolvable), or a saved `enabled = true`
                 # comes back from a restart as a stream that is off.
-                await asyncio.to_thread(pjstream._resolve, body.dest)
+                await in_daemon_thread(pjstream._resolve, body.dest)
         except (ValueError, OSError) as exc:
             return _bad_request(str(exc))
         try:
@@ -1775,7 +1799,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # with the other's resolved address, and every surface then reports a
             # destination the datagrams do not go to.
             async with request.app.state.config_write_lock:
-                await asyncio.to_thread(pj.configure, body.enabled, body.dest)
+                await in_daemon_thread(pj.configure, body.enabled, body.dest)
+                if request.app.state.pj_start is not None:
+                    # This request outranks a start still resolving the configured dest.
+                    request.app.state.pj_start.cancel()
         except (ValueError, OSError) as exc:
             # ValueError is a malformed dest; OSError a dest whose host will not resolve.
             # Both are this request's fault and leave the previous state in force.

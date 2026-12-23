@@ -34,8 +34,11 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 # httpx's package __init__ does `from ._main import main`, which pulls in click and 55
 # `rich` modules nothing here calls: 37 ms of its 66 ms import, paid by every mcuscoped
@@ -92,6 +95,37 @@ def is_newer(latest: str | None, current: str = __version__) -> bool:
     return new + (0,) * (width - len(new)) > have + (0,) * (width - len(have))
 
 
+async def in_daemon_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """`asyncio.to_thread` for a call that looks up a name.
+
+    A dead resolver holds its thread for tens of seconds, and both `asyncio.run` and the
+    interpreter's exit join every executor thread: Ctrl-C would hang that long, still
+    holding the capture lock. A daemon thread is abandoned instead.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+
+    def settle(result: Any, exc: BaseException | None) -> None:
+        if future.done():
+            return   # the waiter was cancelled
+        if exc is None:
+            future.set_result(result)
+        else:
+            future.set_exception(exc)
+
+    def run() -> None:
+        result, error = None, None
+        try:
+            result = fn(*args)
+        except Exception as exc:
+            error = exc
+        with contextlib.suppress(RuntimeError):   # the loop closed first
+            loop.call_soon_threadsafe(settle, result, error)
+
+    threading.Thread(target=run, name="mcuscope-lookup", daemon=True).start()
+    return await future
+
+
 def cache_path() -> Path:
     """Where the last check result is remembered, cross-platform via dirs.user_dir."""
     return Path(user_dir("cache")) / "update.json"
@@ -133,7 +167,7 @@ class UpdateChecker:
 
     def __init__(self, enabled: bool = True, current: str = __version__,
                  path: Path | None = None, url: str = PYPI_URL,
-                 transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 transport: httpx.BaseTransport | None = None) -> None:
         self.enabled = resolve_enabled(enabled)
         self.current = current
         self.url = url
@@ -186,8 +220,9 @@ class UpdateChecker:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             latest = data["latest"]
             checked_at = float(data["checked_at"])
-        except (OSError, ValueError, KeyError, TypeError, OverflowError):
-            # OverflowError: float() of an integer past the double range.
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            # OverflowError: float() of an integer past the double range. RecursionError:
+            # a file of nested brackets.
             return   # missing or corrupt: simply means the next check happens now
         if not math.isfinite(checked_at):
             # float() accepts "NaN" and "Infinity". NaN is the sticky one: min(nan, now)
@@ -259,22 +294,23 @@ class UpdateChecker:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
 
+    def _fetch(self) -> Any:
+        """The request; blocks (the name lookup, and loading the CA bundle)."""
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"mcuscope/{self.current} (update check)",
+        }
+        with httpx.Client(
+            timeout=HTTP_TIMEOUT_S, follow_redirects=True, transport=self._transport
+        ) as client:
+            resp = client.get(self.url, headers=headers)
+            resp.raise_for_status()
+            return resp.json().get("info", {}).get("version")
+
     async def check_once(self) -> bool:
         """One request. Returns True if a version was learned; never raises."""
         try:
-            headers = {
-                "Accept": "application/json",
-                "User-Agent": f"mcuscope/{self.current} (update check)",
-            }
-            # Built off the loop: the constructor loads the CA bundle into an SSL context.
-            client = await asyncio.to_thread(
-                httpx.AsyncClient,
-                timeout=HTTP_TIMEOUT_S, follow_redirects=True, transport=self._transport,
-            )
-            async with client:
-                resp = await client.get(self.url, headers=headers)
-                resp.raise_for_status()
-                latest = resp.json().get("info", {}).get("version")
+            latest = await in_daemon_thread(self._fetch)
         except Exception as exc:
             # Offline bench, proxy, DNS, PyPI outage, a body that is not the JSON we expect:
             # none of it is the user's problem, and none of it may reach the event loop.

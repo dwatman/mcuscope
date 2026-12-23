@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -258,6 +259,11 @@ def _port_conflict(host: str, port: int) -> str | None:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(addr)
         except OSError as exc:
+            # Windows answers EACCES for a port another process holds exclusively.
+            in_use = exc.errno == errno.EADDRINUSE or (
+                os.name == "nt" and exc.errno == errno.EACCES)
+            if not in_use:
+                return f"cannot bind {host}:{port}: {exc.strerror or exc}"
             return (
                 f"{host}:{port} is already in use ({exc.strerror or exc}). Another mcuscoped "
                 "or another service is listening there; stop it, or start this one on a "
@@ -288,9 +294,10 @@ class Server(uvicorn.Server):
 
 
 class _ShortCaptureError(logging.Filter):
-    """A corrupt capture is the user's to fix: uvicorn's lifespan log gets its message,
-    not a traceback. Starlette hands uvicorn the traceback as text, so it is recognised by
-    its last line, which names the exception class."""
+    """A capture that cannot be used (corrupt, locked, read-only, on a full disk) is the
+    user's to fix: uvicorn's lifespan log gets its message, not a traceback. Starlette hands
+    uvicorn the traceback as text, so it is recognised by its last line, which names the
+    exception class."""
 
     PREFIX = f"{CaptureUnreadable.__module__}.{CaptureUnreadable.__qualname__}: "
 
@@ -459,6 +466,9 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = os.path.abspath(os.path.expanduser(cfg_path))
     config_warnings: list[str] = []
     try:
+        if args.config is not None and not args.config.strip():
+            # `--config "$CFG"` with CFG unset, not "leave it at the default".
+            raise ConfigError("--config needs a file name")
         # A named file must exist; only the default location may be absent (SPEC 3.3).
         if cfg_path and not os.path.exists(cfg_path):
             raise ConfigError(f"no such config file: {cfg_path}")

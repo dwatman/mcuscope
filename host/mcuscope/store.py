@@ -479,7 +479,7 @@ class StoreError(RuntimeError):
 
 
 class CaptureUnreadable(StoreError):
-    """The capture file exists but SQLite cannot read it (corrupt, or not a database)."""
+    """The capture cannot be used: corrupt, not a database, or not openable for writing."""
 
 
 class CaptureLocked(StoreError):
@@ -1209,9 +1209,8 @@ class Store:
                 self._conn.close()
                 self._conn = None
             if type(exc) is not sqlite3.DatabaseError:
-                # Operational (full, locked, read-only, unopenable) or a code fault
-                # (Integrity, Programming...): the file is not to blame. Corruption and
-                # not-a-database raise the base class itself.
+                # A code fault (Integrity, Programming...): the file is not to blame.
+                # Corruption and not-a-database raise the base class itself.
                 raise
             raise CaptureUnreadable(
                 f"capture {self._db_path} is unreadable ({exc}): move it aside or set "
@@ -1235,6 +1234,17 @@ class Store:
     def _open_capture(self) -> None:
         """Open the writer and read what this run continues from. Every read of the existing
         file is here, so a corrupt one fails as CaptureUnreadable before anything runs."""
+        try:
+            self._read_capture()
+        except (sqlite3.OperationalError, OSError) as exc:
+            # Full, locked, read-only, unopenable: one line naming the file, and no advice to
+            # move it aside, which is for a corrupt one.
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            raise CaptureUnreadable(f"cannot open capture {self._db_path}: {exc}") from exc
+
+    def _read_capture(self) -> None:
         self._conn = conn = self._open_writer()
         # Seed past any id a stored session still refers to, not just past the live rows.
         # Sessions are never deleted by retention or `purge --all`, so an emptied `lines`

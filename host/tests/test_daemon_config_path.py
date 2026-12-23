@@ -115,6 +115,12 @@ def test_an_empty_variable_means_the_default(tmp_path, run_main, monkeypatch, ca
     assert run_main() == (0, True)
 
 
+def test_an_empty_flag_is_refused_not_the_default(tmp_path, run_main, capsys) -> None:
+    # `--config "$CFG"` with CFG unset would run on the user's real capture.
+    assert run_main("--config", "") == (1, False)
+    assert "--config needs a file name" in capsys.readouterr().err
+
+
 def test_a_named_directory_is_unreadable_not_missing(tmp_path, run_main, capsys) -> None:
     d = tmp_path / "adir.toml"
     d.mkdir()

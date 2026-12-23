@@ -51,6 +51,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.
   - Thread work runs on private pools, so nothing that must answer promptly queues behind analytics or on the *default* executor.
     Every `asyncio.to_thread` shares the default one; config writes and streamed exports still use it.
+    - A call that looks up a name (the release check, the PlotJuggler destination) runs through `update_check.in_daemon_thread`: `getaddrinfo` cannot be cancelled, and the loop's close and the interpreter's exit join every executor thread, so on a dead resolver a Ctrl-C hung with the capture lock held.
     - `match_executor()` runs the history regexes (`/lines?match=`, retrospective `/assert`), each of which can take its whole 30 s budget.
     - `read_executor()` runs every other offloaded read (`_offload`: the `/can/frames` join, the row counts, the plot reads; and `/lines` with a time bound) and the minute's tick checks, so none of them waits for a regex scan.
     - Live `/wait` and `/assert` matching has its own pool in `server.py` (`_live_scan`), so a live match is not reported late behind a history scan.
@@ -132,7 +133,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `_note` (stderr) and `_say` (stdout) are how `mcuscoped` and `mcu-sim` print: a closed stream drops the message and never owns the exit code (class 35).
 - **`config.py`** - TOML config via `tomlkit` + platformdirs. A missing file is fine.
   - A relative `storage.db_path` resolves against the file's directory (`Config.base_dir`, set by `read_config`), so `resolve_db_path` is always absolute and a restart from elsewhere finds the same capture.
-  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save.
+  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save, and keeps the entries the loader skipped (`_load_ports` tells it which).
+  - tomlkit files the lines above a header under the table before it, so a save cuts that tail off (`_take_tail`) before it adds a key or moves a table, or the comment heading the next section is separated from it or lost.
   - The storage bounds are one set of constants the loader and `PUT /config/storage` share: a value the file holds can always be sent back.
 - **`dirs.py`** - the one resolver for the data, config and cache dirs: `MCUSCOPE_*_DIR` if set, else platformdirs. Stdlib-only at import and platformdirs lazy, so `_stdio`'s crash path can use it without risking an exception.
 - **`pjstream.py`** - the PlotJuggler UDP fan-out (SPEC 3.7): one JSON datagram per decoded plot line, sent from `SerialPort`'s ingest path.
