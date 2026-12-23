@@ -203,6 +203,38 @@ async def test_a_command_says_when_its_turn_came() -> None:
     assert events == ["turn", "write"]
 
 
+async def test_a_command_answered_just_before_the_link_dropped_is_answered(tmp_path) -> None:
+    # A board that answers `reset` and re-enumerates: the OK is received and stored, and
+    # the disconnect behind it used to fail the command before the consumer reached it.
+    async with _consuming(tmp_path) as (store, port):
+        port.connected = True
+
+        def answer_then_drop() -> None:
+            port._on_bytes(time.time(), b"<1 OK bye\n")
+            port._on_disconnect()
+
+        port._link.write = lambda data: port._loop.call_soon_threadsafe(answer_then_drop)
+        result = await port.send_command("reset", 5000)
+        assert result["status"] == "ok" and result["data"] == "bye", result
+        assert not port._pending and not port._dropped
+
+
+async def test_a_drop_fails_only_the_commands_it_left_unanswered(tmp_path) -> None:
+    async with _consuming(tmp_path) as (store, port):
+        loop = asyncio.get_running_loop()
+        port.connected = True
+        old, new = _Pending(1, loop.create_future(), 0.0), _Pending(2, loop.create_future(), 0.0)
+        port._pending[1] = old
+        port._on_bytes(time.time(), b"a line, not an answer\n")
+        port._on_disconnect()
+        assert not old.future.done(), "the line ahead of the drop is not settled yet"
+        port._pending[2] = new      # the port reconnected, and another command went out
+        with pytest.raises(PortError, match="port board disconnected"):
+            await asyncio.wait_for(old.future, 5)
+        assert port._pending == {2: new} and not new.future.done()
+        new.future.cancel()
+
+
 async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
     store = _RowStore()
     port, wire = _port(store)

@@ -557,6 +557,9 @@ class SerialPort:
         self._cmd_lock = asyncio.Lock()
         self._raw_lock = asyncio.Lock()   # single-flight for send_raw (see send_raw)
         self._pending: dict[int, _Pending] = {}
+        # Disconnects whose unanswered commands wait for the lines received before them:
+        # (`_rx_in` then, the commands, what to fail them with). See _fail_dropped.
+        self._dropped: deque[tuple[int, list[_Pending], Exception]] = deque()
         self._can_undecodable = _EpisodeNotice()
         self._plot_bad_at: dict[str, float] = {}   # line type -> monotonic time of its last
         self._connected_at = 0.0                   # monotonic, for PLOT_DEF_GRACE_S
@@ -1136,14 +1139,31 @@ class SerialPort:
         self.connected = False
         self.target = None
         # Fail in-flight commands promptly: no response can arrive on a dead link,
-        # so callers should not wait out their full timeout.
-        self._fail_pending(PortDropped(f"port {self.alias} disconnected"))
+        # so callers should not wait out their full timeout. But not before the lines
+        # received ahead of the drop are settled: an answer can be among them.
+        exc = PortDropped(f"port {self.alias} disconnected")
+        if self._pending and self._rx_out < self._rx_in:
+            self._dropped.append((self._rx_in, list(self._pending.values()), exc))
+        else:
+            self._fail_pending(exc)
+
+    def _fail_dropped(self) -> None:
+        """Fail the commands a disconnect left unanswered, once every line received before
+        it is settled. Only those: the port can be connected again, with new ones."""
+        while self._dropped and self._dropped[0][0] <= self._rx_out:
+            _, pends, exc = self._dropped.popleft()
+            for pend in pends:
+                if not pend.future.done():
+                    pend.future.set_exception(exc)
+                if self._pending.get(pend.seq) is pend:
+                    del self._pending[pend.seq]
 
     def _fail_pending(self, exc: Exception) -> None:
         for pend in list(self._pending.values()):
             if not pend.future.done():
                 pend.future.set_exception(exc)
         self._pending.clear()
+        self._dropped.clear()
 
     def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None,
                   detail: str | None = None) -> None:
@@ -1285,6 +1305,7 @@ class SerialPort:
             log.warning("port %s: failed to store rx lines: %s", self.alias, exc)
         self._rx_out += len(batch)
         self._record_losses()
+        self._fail_dropped()
 
     # -- line storage + response matching ---------------------------------------------
 
