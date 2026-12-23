@@ -116,7 +116,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `_note` (stderr) and `_say` (stdout) are how `mcuscoped` and `mcu-sim` print: a closed stream drops the message and never owns the exit code (class 35).
 - **`config.py`** - TOML config via `tomlkit` + platformdirs. A missing file is fine.
   - A relative `storage.db_path` resolves against the file's directory (`Config.base_dir`, set by `read_config`), so `resolve_db_path` is always absolute and a restart from elsewhere finds the same capture.
-  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save.
+  - `save_ports` updates each `[[ports]]` table in place by alias, so keys this version does not model survive a settings save, and keeps the entries the loader skipped (`_load_ports` tells it which).
+  - tomlkit files the lines above a header under the table before it, so a save cuts that tail off (`_take_tail`) before it adds a key or moves a table, or the comment heading the next section is separated from it or lost.
   - The storage bounds are one set of constants the loader and `PUT /config/storage` share: a value the file holds can always be sent back.
 - **`dirs.py`** - the one resolver for the data, config and cache dirs: `MCUSCOPE_*_DIR` if set, else platformdirs. Stdlib-only at import and platformdirs lazy, so `_stdio`'s crash path can use it without risking an exception.
 - **`pjstream.py`** - the PlotJuggler UDP fan-out (SPEC 3.7): one JSON datagram per decoded plot line, sent from `SerialPort`'s ingest path.

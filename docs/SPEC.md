@@ -668,8 +668,13 @@ The daemon can edit its own config file so the whole setup is drivable from the 
 
 - Saving is **read-modify-write**: the current file is re-parsed with `tomlkit` at save time and only the affected keys are changed.
   - The result is written atomically (temp file + `os.replace`) with the parent directory created if needed.
+    A config path that is a symlink stays one: the file it names is replaced. A failed write removes its temp file.
   - Comments, ordering, and unknown keys elsewhere in the file survive, including hand edits made while the daemon is running.
+    A key the section lacks is added after its last one, so a comment standing above the next header stays there.
   - `PUT /config/ports` updates each `[[ports]]` table in place, matched by alias, so its unknown keys and comments survive; the list takes the body's order, a new alias appends a table and an omitted one drops its table.
+    Comments above a `[[ports]]` header move with that table, and those above a dropped one stay, over what follows it.
+    An entry the loader skipped (3.3) stays in the file unchanged, after the listed ones: `GET /config` never showed it, so its absence from the body asks for nothing. Listing its alias updates that entry instead.
+    Of a repeated alias only the entry the loader read is kept.
     An inline `ports = [{...}]` array is rewritten as `[[ports]]` tables: its keys survive, its comments do not.
 - The endpoints validate at least as strictly as the loader (alias grammar, device or serial_number required, bounds on port, baud, retention, cap and session floor).
   - The UI can therefore never write an entry the loader would skip.
