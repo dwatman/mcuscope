@@ -877,7 +877,10 @@ class SerialPort:
                 break
             self._link = link
             self._post(self._on_connect, dev, *port_identity(dev))
-            backoff = BACKOFF_MIN
+            # The backoff starts over only after a connection that proved itself: one that
+            # opens and drops at once (a TCP bridge whose serial side is down) would
+            # otherwise be retried, and written up in three rows, every BACKOFF_MIN for good.
+            opened, carried = time.monotonic(), False
             try:
                 while not self._stop.is_set():
                     # Block for the first byte of a burst, timestamp it, then drain whatever
@@ -887,6 +890,7 @@ class SerialPort:
                     data = link.read(1)
                     if not data:
                         continue                    # read timeout: loop to recheck the stop event
+                    carried = True
                     ts = time.time()
                     buf = bytearray(data)
                     try:
@@ -916,6 +920,8 @@ class SerialPort:
                 self._post(self._on_disconnect)
             if self._stop.is_set():
                 break
+            if carried or time.monotonic() - opened >= BACKOFF_MAX:
+                backoff = BACKOFF_MIN
             backoff = self._retry_wait(backoff)
             if backoff is None:
                 break

@@ -651,6 +651,41 @@ async def test_reader_posts_a_burst_the_drain_died_inside(tmp_path) -> None:
     assert port.lines_rx == 1
 
 
+def _flapping_waits(scripts: list[list]) -> list[float]:
+    """The backoff the reader asks `_retry_wait` for after each connection of `scripts`."""
+    waits: list[float] = []
+    pending = list(scripts)
+
+    def opener(device: str, baud: int) -> SourceLink:
+        return SourceLink(Scripted(pending.pop(0)), device=device)
+
+    port = SerialPort(None, None, "board", device="sim://flap", open_link_fn=opener)
+    port._post = lambda fn, *args: None
+
+    def retry_wait(backoff: float) -> float | None:
+        waits.append(backoff)
+        return min(backoff * 2, serial_link.BACKOFF_MAX) if pending else None
+
+    port._retry_wait = retry_wait
+    port._reader()
+    return waits
+
+
+def test_a_link_that_opens_and_drops_at_once_backs_off() -> None:
+    """A successful open reset the backoff, however short-lived: a bridge that accepts and
+    closes was retried every BACKOFF_MIN for good, three sys rows a time."""
+    dropped = [serial.SerialException("closed by peer")]
+    waits = _flapping_waits([dropped, dropped, dropped, [b"hello\n", *dropped], dropped])
+    # Doubling while nothing arrives; a prompt retry after the connection that carried data.
+    assert waits == [BACKOFF_MIN, 2 * BACKOFF_MIN, 4 * BACKOFF_MIN, BACKOFF_MIN, 2 * BACKOFF_MIN]
+
+
+def test_a_connection_that_stayed_open_restarts_the_backoff(monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "BACKOFF_MAX", 0.0)   # any time open is long enough
+    dropped = [serial.SerialException("closed by peer")]
+    assert _flapping_waits([dropped, dropped, dropped]) == [BACKOFF_MIN] * 3
+
+
 async def test_reader_closes_and_cancels_the_link_it_loses(tmp_path) -> None:
     """The teardown order the write lock exists for: cancel_write, then close.
 

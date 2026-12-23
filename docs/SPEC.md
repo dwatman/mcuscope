@@ -476,6 +476,7 @@ This keeps IRQ context out of the monitor entirely.
      - A replug therefore reconnects within a fraction of a second instead of waiting out the grown interval.
    - The settle is there because a node can appear a moment before it is openable, and a reappearance resets the backoff to its minimum rather than continuing to double.
    - The doubling backoff, 0.5 s to 5 s, applies when the device *is* present but will not open (busy, permissions, udev rules still landing).
+   - A connection that drops restarts it at 0.5 s only if it carried a byte or stayed open 5 s; one that opens and drops at once (a TCP bridge whose serial side is down) keeps doubling, since each round writes its connect and disconnect rows.
      - It also applies for transports with no presence test, i.e. `socket://`, `rfc2217://` and `sim://`.
    - "Present" is `os.path.exists` on POSIX and a match against the port enumeration on Windows (where `os.path.exists` cannot see a COM name).
      - For a `serial_number` port it is whether the enumeration resolves it.
