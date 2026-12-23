@@ -109,6 +109,7 @@ from .store import (
     MatchBudgetExceeded,
     PatternTooLarge,
     ReadBudgetExceeded,
+    ReadStopped,
     Store,
     StoreError,
     compile_user_regex,
@@ -705,11 +706,16 @@ def create_app(
         # A failed capture (file replaced, lock lost) refuses every read with its cause:
         # a 503 the client can act on, not a traceback per request. Sent inside the app
         # middleware, which adds the version and framing headers (class 87).
-        if isinstance(exc, CaptureLocked):
+        # A read cut short says why: the daemon is stopping, or the capture failed.
+        if isinstance(exc, (CaptureLocked, ReadStopped)):
             return JSONResponse(status_code=503, content={"error": str(exc)})
         if request.app.state.store.capture_error is None:
             raise exc   # a real fault: ServerErrorMiddleware logs it and answers 500
         return JSONResponse(status_code=503, content={"error": str(exc)})
+
+    @app.exception_handler(ClientLeft)
+    async def _client_left_error(request: Request, exc: ClientLeft):
+        return _client_gone()
 
     _register_routes(app)
     _mount_webui(app)
@@ -1809,7 +1815,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # Off the loop: the per-session count steps every id in that session's range, so the
         # cost follows the capture and `limit` reaches 1000.
         return {
-            "sessions": await store.list_sessions_safe(limit),
+            "sessions": await _for_client(request, store.list_sessions_safe(limit)),
             "active": store.active_session(),
         }
 
@@ -2212,10 +2218,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_lines_safe(
+            rows, truncated = await _for_client(request, store.query_lines_safe(
                 port=port, chans=chan, match=match, since_id=since_id, limit=limit,
                 order=order, data=data, context=context, **win.scope,
-            )
+            ))
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
         body = {"lines": rows, "truncated": truncated}
@@ -2320,7 +2326,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 media_type="text/csv",
                 headers=_attachment(export_filename("can", win.name, win.lo, win.hi, "csv")),
             )
-        rows, truncated, next_since_id = await store.can_frames_page_safe(limit=limit, **window)
+        rows, truncated, next_since_id = await _for_client(
+            request, store.can_frames_page_safe(limit=limit, **window))
         return {"frames": rows, "truncated": truncated, "next_since_id": next_since_id}
 
     @app.get("/can/ids")
@@ -2342,9 +2349,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_can_ids_safe(
+            rows, truncated = await _for_client(request, store.query_can_ids_safe(
                 port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
-            )
+            ))
         except ReadBudgetExceeded as exc:
             return _bad_request(str(exc))
         return {"ids": rows, "truncated": truncated}
@@ -2434,10 +2441,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return bad
         span = _session_range(_store(request), session)
         id_from, id_to = span.id_from, _upper_bound(span.id_to, id_to)
-        points = await _store(request).query_plot_series_safe(
+        points = await _for_client(request, _store(request).query_plot_series_safe(
             name=name, port=port, last_ms=last_ms, since_id=since_id,
             id_from=id_from, id_to=id_to, limit=limit, decimate=decimate,
-        )
+        ))
         return {"name": name, "port": port, "points": points}
 
     @app.get("/plot/history")
@@ -3514,6 +3521,32 @@ async def _client_left(request: Request) -> None:
     """Return once the client has disconnected (a GET has no body to lose)."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
+
+
+class ClientLeft(Exception):
+    """The client disconnected before its answer; nobody reads the 499 this becomes."""
+
+
+async def _for_client(request: Request, read: Awaitable[Any]) -> Any:
+    """Await a stored read, stopping it (the store does, on a cancel) if the client leaves
+    first: uvicorn does not cancel the handler, and each scan holds one of a few workers.
+
+    For a read made for this request alone. /plot/channels is not one: its rebuild is shared,
+    and one cut by every impatient client would never finish.
+    """
+    work = asyncio.ensure_future(read)
+    gone = asyncio.ensure_future(_client_left(request))
+    try:
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            raise ClientLeft
+        return work.result()
+    finally:
+        gone.cancel()
+        if not work.done():
+            work.cancel()
+        elif not work.cancelled():
+            work.exception()   # retrieved, also when this was cancelled as `work` failed
 
 
 def _client_gone() -> JSONResponse:

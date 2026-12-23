@@ -734,6 +734,7 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
 - **403**: the Host and same-origin guards and the loopback-only endpoints.
 - **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), or the daemon is shutting down.
+  A read of stored lines still running when the last two happen is cut short and answers so too.
 - **500**: an unhandled fault.
 
 400 and 422 are distinct classes and a client may branch on them: a 422 is never a request the daemon could serve later.
@@ -748,6 +749,7 @@ Body types are strict: `true` is not the integer 1 and `"yes"` is not a boolean;
 Query and path parameters hold the same line: an integer is ASCII digits (a leading `-` only on `since_id` and `decimate`), a number ASCII decimal with an optional exponent, a boolean `true`, `false`, `1` or `0`; anything else (`+2`, ` 3 `, `1_0`, `yes`) is a 422 `<name>: must be ...`.
 The non-finite words (`inf`, `nan`) pass the grammar to the time bounds' own 400 below.
 Times in queries are either absolute unix seconds (float) or relative via `last_ms`.
+A client that disconnects before its answer to `/lines`, `/can/*`, `/plot/series` or `/sessions` stops the read behind it.
 
 Every request is checked against a **Host allowlist** before it reaches a route: the `Host` header must name an IP literal, `localhost` (or `localhost.localdomain` / `ip6-localhost`), or the address the daemon was configured to bind.
 Anything else is 403.
