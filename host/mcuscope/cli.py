@@ -66,6 +66,7 @@ from .cli_output import (
     EXIT_EXCEPTIONS,
     USAGE_ERRORS,
     AtomicOut,
+    BadFieldError,
     LineDecoder,
     _field,
     _fmt_value,
@@ -249,7 +250,7 @@ def status(ctx: typer.Context) -> None:
     trim += f"  expired={expired}" if expired else ""   # deleted for age (retention_days)
     print(
         f"mcuscoped {one_line(body['version'])}  up {fmt_num(body['uptime_s'])}s  "
-        f"db {body['db_path']}{_capture_size(body)}{trim}"
+        f"db {one_line(body['db_path'])}{_capture_size(body)}{trim}"
     )
     print(f"  web UI: {_ui_url(s)}")
     # The store's writer task is what turns received lines into rows; with it dead the
@@ -352,7 +353,8 @@ def _port_state(pt: dict) -> str:
     if pt.get("write_failures"):
         # RX still flowing while every write times out is not "connected" in any useful
         # sense (a V3PWR VCP did this after a target power cycle); say so with the streak.
-        since = fmt_ts(pt["write_failing_since"]) if pt.get("write_failing_since") else "?"
+        since = fmt_ts(number_field(pt, "write_failing_since")) \
+            if pt.get("write_failing_since") else "?"
         return f"DEGRADED: {pt['write_failures']} write failures since {since}"
     return "connected"
 
@@ -543,7 +545,7 @@ def attach(
         was = f"serial {was_sn}" if was_sn else before.get("device")
         now = f"serial {serial}" if serial else target
         if was != now:
-            err(f"note: {body['alias']} was attached to {was}; it now names {now}")
+            err(one_line(f"note: {body['alias']} was attached to {was}; it now names {now}"))
     if save:
         for other in _save_port(client, body):
             err(f"note: {other} is saved for the same device; the daemon no longer attaches it "
@@ -583,7 +585,7 @@ def _await_open(client: Client, port: dict[str, Any]) -> dict[str, Any]:
 def _print_opened(verb: str, port: dict[str, Any], shown: str) -> None:
     """What became of an open. Never a failure: attaching a board that has no power yet is
     supported, and the daemon keeps retrying."""
-    head = f"{verb} {port['alias']} -> {shown}"
+    head = one_line(f"{verb} {port['alias']} -> {shown}")
     if port.get("connected"):
         print(f"{head} (connected)")
     elif port.get("disconnect_reason", "connecting") == "connecting":
@@ -634,8 +636,9 @@ def _unsaved_note(client: Client, body: dict[str, Any]) -> str:
     if entry is None or not entry["autoconnect"]:
         return "not saved: gone when the daemon stops (--save keeps it)"
     was = f"serial {entry['serial_number']}" if entry["serial_number"] else entry["device"]
-    return (f"not saved: the config still has {entry['alias']} as {was} @{entry['baud']}, "
-            "which the next daemon start attaches (--save replaces it)")
+    return one_line(
+        f"not saved: the config still has {entry['alias']} as {was} @{entry['baud']}, "
+        "which the next daemon start attaches (--save replaces it)")
 
 
 def _device_key(entry: dict[str, Any], devices: list[Any]) -> str | None:
@@ -2900,7 +2903,8 @@ def can_ids(
     if s.json_out:
         out_json(body)
         return
-    rows.sort(key=lambda r: (r["port"], r["bus"], r["can_id"], r["ext"]))
+    rows.sort(key=lambda r: (r["port"], number_field(r, "bus"), number_field(r, "can_id"),
+                             r["ext"]))
     show_port = bool(rows) and _port_column(s, rows)
     now = time.time()
     for row in rows:
@@ -3203,7 +3207,8 @@ def plot_channels(
     if active is not None:
         # Channels from firmware flashed weeks ago sit next to live ones with the same
         # last_value; the age is what tells them apart.
-        channels = [ch for ch in channels if now - (ch.get("last_ts") or 0) <= active]
+        channels = [ch for ch in channels
+                    if now - (number_field(ch, "last_ts") if ch.get("last_ts") else 0) <= active]
         body = {**body, "channels": channels}
     if s.json_out:
         out_json(body)
@@ -3919,9 +3924,10 @@ PITFALLS (read before writing your own commands)
     --to, --expect, --forbid, `wait --match`, `can dump --id` and `attach --alias` (exit 1);
     an empty --chan, --names or `lines --match` counts as not given.
   - Numbers are ASCII decimal: other scripts' digits, `_` and `+` are refused (exit 1).
-  - Text output shows line boundaries inside a line (\\x0b, \\u2028) escaped everywhere,
-    so one row stays one line; on a terminal other control bytes too (\\x1b, \\x07),
-    colour (SGR) kept. --json (and --csv) carry the bytes as captured.
+  - Text output shows line boundaries inside a line or a name (\\x0b, \\u2028) escaped
+    everywhere, so one row stays one line; on a terminal other control bytes too (\\x1b,
+    \\x07) and text direction characters (\\u202e), colour (SGR) kept. --json (and --csv)
+    carry the bytes as captured.
 
 GLOBAL OPTIONS (any position; before `--`)
   --json            one JSON object per command; tail, log export and can dump print JSONL
@@ -4450,7 +4456,7 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return decided_code()
     except KeyboardInterrupt:
         return _dispatch_error("interrupted", 1)
-    except (KeyError, IndexError) as exc:
+    except (KeyError, IndexError, BadFieldError) as exc:
         # A daemon response we index directly but that does not have the shape we index it
         # with (version skew, a proxy, the wrong port): a missing key or a short list.
         # Every command indexed body["..."] unguarded, so this reached the user as a rich

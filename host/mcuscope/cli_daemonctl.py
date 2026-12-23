@@ -659,7 +659,7 @@ class PortRestore:
             return
         err("attached before this restart; compare 'mcu ports', and attach what is missing with:")
         for pt in left:
-            err(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}"
+            err(one_line(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}")
                 + ("   (was released)" if pt.get("held") else ""))
 
 
@@ -702,7 +702,7 @@ def _attach_body(pt: dict[str, Any]) -> dict[str, Any]:
 
 def port_restore_line(res: dict[str, Any]) -> str:
     """One PortRestore.run result as text."""
-    head = f"{res['alias']} -> {res['device']}"
+    head = one_line(f"{res['alias']} -> {res['device']}")
     if res["result"] == "failed":
         return f"{head}: NOT attached again: {one_line(res['error'])}"
     sim = str(res["device"]).startswith("sim://")
@@ -714,5 +714,5 @@ def port_restore_line(res: dict[str, Any]) -> str:
                        + (", still released" if res.get("held") else ""),
             }[res["result"]]
     if "was" in res:
-        said += f", as {res['now']} (was {res['was']})"
+        said += one_line(f", as {res['now']} (was {res['was']})")
     return f"{head}: {said}"

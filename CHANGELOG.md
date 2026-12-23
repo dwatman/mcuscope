@@ -71,8 +71,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `--to` with a time copied from a printed row left that row out.
 - `mcu tail -f` says why the daemon refused it (a missing token), not only `HTTP 403`; a token with a line ending is a usage error, not "daemon unreachable".
 - `mcu session list` says when `--limit` cut the list (`truncated` under `--json`).
-- A line break in a session name or note, or in a device's description, could add a false row to `mcu session list`, `status`, `ports` and `devices`. It is shown as an escape now, and so are the characters that reverse text direction on a terminal.
-- A daemon answer with text where a number belongs is an `unexpected response from daemon` in `mcu session list`, `can dump`, `can ids` and `plot channels`, not a crash log.
+- A line break in a session name or note, or in a device's description, could add a false row to `mcu session list`, `status`, `ports`, `devices` and `attach`. It is shown as an escape now, and so are the characters that reverse text direction on a terminal.
+- A daemon answer with text where a number belongs is an `unexpected response from daemon` in `mcu session list`, `status`, `ports`, `can dump`, `can ids` and `plot channels`, not a crash log.
 - **Upgrade:** `--raw` without `--send` is refused on `mcu wait` and `assert`, as `--eol` is; an unknown `-p` is refused by `mcu release` and `reconnect` too.
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.

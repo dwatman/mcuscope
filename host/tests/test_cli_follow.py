@@ -522,7 +522,7 @@ def test_a_malformed_poll_or_frame_costs_that_item_not_the_follow(monkeypatch,
     """R16-2: `_list_field`'s die() sat outside both guards and ended `can dump -f`."""
     polls = [
         {"frames": [_frame(5), {"line_id": 4}], "truncated": False},
-        {"frames": [_frame(7), "junk"], "truncated": False},
+        {"frames": [{**_frame(6), "ts": "x"}, _frame(7), "junk"], "truncated": False},
         {"frames": "not a list"},
         {"frames": [_frame(9)], "truncated": False},
     ]
@@ -531,7 +531,7 @@ def test_a_malformed_poll_or_frame_costs_that_item_not_the_follow(monkeypatch,
     assert code == 0, err
     printed = [ln for ln in out.splitlines() if "id=100" in ln]
     assert len(printed) == 3, out   # frames 5, 7 and 9
-    assert "skipping bad frame" in err and "skipped 2 frames" in err, err
+    assert "skipping bad frame" in err and "skipped 3 frames" in err, err
     assert "skipping bad update: 'frames' is not a list" in err, err
     assert len(asked) == 5, asked   # the follow kept polling past every bad item
 

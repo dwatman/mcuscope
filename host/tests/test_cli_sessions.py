@@ -223,6 +223,11 @@ _STATUS = {"version": "1", "uptime_s": 1, "db_path": "x.db", "ports": [_PORT],
     (["devices"], {"devices": {"devices": [
         {"device": "/dev/x", "description": FORGED, "serial_number": FORGED}]}}, 2),
     (["status"], {"status": _STATUS}, 4),
+    (["status"], {"status": {**_STATUS, "db_path": FORGED, "ports": []}}, 4),
+    (["reconnect", "a"], {"ports": {"ports": [_PORT]}, "ports_a_reconnect": {"port": _PORT}}, 1),
+    (["attach", "--serial", FORGED, "--alias", "a"], {"ports": {"ports": [_PORT],
+                                                                "port": _PORT}}, 3),
+    (["cmd", "x"], {"cmd": {"status": "ok", "data": FORGED}}, 1),
 ])
 def test_a_name_with_line_breaks_stays_on_its_row(monkeypatch, capsys, argv, answers,
                                                   rows) -> None:
@@ -248,6 +253,12 @@ _CHANNEL = {"name": "t", "sid": 0, "last_ts": 1.0, "last_value": 1, "count": 1}
     (["session", "list"], "sessions", {"sessions": [_SESS]}, "started_ts"),
     (["can", "dump"], "can_frames", {"frames": [_FRAME]}, "ts"),
     (["can", "dump"], "can_frames", {"frames": [_FRAME]}, "can_id"),
+    (["can", "ids"], "can_ids", {"ids": [_ID, {**_ID, "can_id": 2}]}, "can_id"),
+    (["ports"], "ports", {"ports": [{**_PORT, "rx_idle_s": 1}]}, "rx_idle_s"),
+    (["ports"], "ports", {"ports": [
+        {**_PORT, "write_failures": 1, "write_failing_since": 1.0}]}, "write_failing_since"),
+    (["plot", "channels", "--active", "1e12"], "plot_channels", {"channels": [_CHANNEL]},
+     "last_ts"),
     (["can", "ids"], "can_ids", {"ids": [_ID], "now": 2.0}, "period_ms"),
     (["can", "ids"], "can_ids", {"ids": [_ID], "now": 2.0}, "last_ts"),
     (["plot", "channels"], "plot_channels", {"channels": [_CHANNEL], "now": 2.0}, "last_ts"),
@@ -260,7 +271,8 @@ def test_a_field_that_is_not_a_number_is_an_unexpected_response(
     extra = {"status": {"now": 2.0, "ports": []}}
     recorder(monkeypatch, **extra, **{path: body})
     assert cli.main([*argv, *UNREACHABLE]) == 0, capsys.readouterr().err
-    recorder(monkeypatch, **extra, **{path: {**body, key: [{**body[key][0], field: bad}]}})
+    rows = [{**body[key][0], field: bad}, *body[key][1:]]
+    recorder(monkeypatch, **extra, **{path: {**body, key: rows}})
     assert cli.main([*argv, *UNREACHABLE]) == 1
     assert f"unexpected response from daemon: '{field}' is not a number" \
         in capsys.readouterr().err

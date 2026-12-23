@@ -632,3 +632,14 @@ def test_stop_without_a_record_names_a_hung_daemon(monkeypatch, capsys) -> None:
     canned(monkeypatch, hang)
     assert cli.main(["daemon", "stop", *UNREACHABLE]) == 1
     assert "stopped answering" in capsys.readouterr().err
+
+
+def test_a_restored_port_with_a_line_break_stays_on_its_line(capsys) -> None:
+    dev = "/dev/a\u2028b"
+    line = cli_daemonctl.port_restore_line({"alias": "z", "device": dev, "result": "config",
+                              "was": dev, "now": dev})
+    assert len(line.splitlines()) == 1 and line.count("\\u2028") == 3
+    restore = object.__new__(cli_daemonctl.PortRestore)
+    restore.ports, restore.failed = [{"alias": "z", "device": dev, "baud": 9600}], []
+    restore.report_unfinished()
+    assert "  mcu attach /dev/a\\u2028b --baud 9600 --alias z\n" in capsys.readouterr().err

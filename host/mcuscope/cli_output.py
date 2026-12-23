@@ -211,15 +211,20 @@ def _field(body: Any, key: str, optional: bool = False) -> Any:
     return val
 
 
+class BadFieldError(ValueError):
+    """A daemon value of the wrong type. `main` reports it as an unexpected response, exit 1;
+    a follow's per-row guard skips the row, which a die() here would not let it do."""
+
+
 def number_field(row: dict[str, Any], key: str) -> Any:
-    """One documented number of a daemon row, or exit 1 with a clean message.
+    """One documented number of a daemon row, or BadFieldError.
 
     For the values a row formatter computes with or formats as a number: the scalar level of
     what _list_field and _field check.
     """
     val = row[key]
     if not isinstance(val, (int, float)):
-        die_daemon(f"unexpected response from daemon: {key!r} is not a number")
+        raise BadFieldError(f"{key!r} is not a number")
     return val
 
 
@@ -954,7 +959,7 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     status = res.get("status")
     if status == "ok":
         if not s.json_out:
-            print(res.get("data") or "ok")   # a command with no data still says it landed
+            print(one_line(res.get("data") or "ok"))   # a command with no data still says it landed
         raise typer.Exit(0)
     if status == "timeout":
         if not s.json_out:
@@ -978,7 +983,8 @@ def quiet_text(pt: dict[str, Any]) -> str:
     """
     if not pt.get("connected") or "rx_idle_s" not in pt:   # an older daemon does not say
         return ""
-    idle, pending = pt["rx_idle_s"], pt.get("rx_pending")
+    idle = None if pt["rx_idle_s"] is None else number_field(pt, "rx_idle_s")
+    pending = pt.get("rx_pending")
     said = []
     if pending:
         n = pending["bytes"]
@@ -1015,4 +1021,4 @@ def silence_text(res: dict[str, Any]) -> str:
 def cmd_err_text(res: dict[str, Any]) -> str:
     """`ERR <code> <name> <detail>` for a /cmd result that answered err."""
     detail = res.get("err_detail") or ""
-    return f"ERR {res.get('err_code')} {res.get('err_name')} {detail}".rstrip()
+    return one_line(f"ERR {res.get('err_code')} {res.get('err_name')} {detail}".rstrip())
