@@ -41,6 +41,26 @@ from . import protocol as p
 from .disconnects import Disconnect
 from .render import DATA_TOKENS, without_sgr
 
+
+async def _wait_for(aw: Any, timeout: float) -> Any:
+    """asyncio.wait_for for Python 3.10 and 3.11, where it swallows a cancel that arrives in
+    the loop pass `aw` finishes in: the caller then runs on, and whoever cancelled it and
+    waits for it to end waits for good. Here the cancel always wins. Not for an `aw` whose
+    result must not be dropped (a lock's acquire)."""
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if done:
+        return task.result()
+    task.cancel()
+    raise asyncio.TimeoutError
+
+
+wait_for = asyncio.wait_for if sys.version_info >= (3, 12) else _wait_for
+
 # An event row whose first token is not a plot or CAN data token (render.is_data_row is the
 # same rule in Python). Token by token, because SQLite's substr() ends at a NUL: a line
 # `!p\0 1 a=1`, which is noise, would pass for `!p`.
@@ -1733,7 +1753,7 @@ class Store:
             if hold and not self._hurry.is_set():
                 self.rx_waiting = False
                 try:
-                    await asyncio.wait_for(self._hurry.wait(), hold)
+                    await wait_for(self._hurry.wait(), hold)
                 except asyncio.TimeoutError:   # not builtin TimeoutError on 3.10
                     if self._queue.empty() and not self.rx_waiting:
                         self._hold_off_until = time.monotonic() + _HOLD_BACKOFF_S

@@ -55,6 +55,48 @@ async def test_a_barrier_says_where_the_rows_queued_before_it_end(tmp_path, monk
         await store.stop()
 
 
+async def test_a_cancel_wins_over_a_wait_that_has_just_finished() -> None:
+    """asyncio.wait_for of 3.10 and 3.11 returns the result and drops the cancel: the task
+    runs on, and whoever cancelled it waits for an end that does not come."""
+    event, reached = asyncio.Event(), []
+
+    async def held() -> None:
+        await store_mod._wait_for(event.wait(), 30)
+        reached.append("ran on")
+
+    task = asyncio.ensure_future(held())
+    await asyncio.sleep(0)
+    event.set()
+    for _ in range(2):          # the wait is over, and its caller has not run yet
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.wait({task}, timeout=5)
+    assert task.cancelled() and not reached
+    with pytest.raises(asyncio.TimeoutError):
+        await store_mod._wait_for(asyncio.Event().wait(), 0.01)
+    assert await store_mod._wait_for(asyncio.sleep(0, "done"), 5) == "done"
+
+
+@pytest.mark.parametrize("passes", range(6))
+async def test_a_capture_failure_as_a_hold_ends_stops_the_writer(tmp_path, passes) -> None:
+    store = await started_store(tmp_path / "hold.db")
+    try:
+        await _submit(store, "first")
+        await store.drain_writes()
+        store._hold_off_until = 0
+        hold = await _submit(store, "held")
+        await asyncio.sleep(0.02)           # the writer is in its hold
+        store.hurry()
+        for _ in range(passes):
+            await asyncio.sleep(0)
+        failing = asyncio.ensure_future(store._fail_capture("capture was replaced"))
+        done, _ = await asyncio.wait({failing}, timeout=5)
+        assert done and store._writer_task.done()
+        await asyncio.gather(hold, return_exceptions=True)
+    finally:
+        await store.stop()
+
+
 async def test_a_writer_that_dies_fails_what_is_still_queued(
     tmp_path, monkeypatch, caplog
 ) -> None:

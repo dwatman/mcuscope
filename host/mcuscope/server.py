@@ -118,6 +118,7 @@ from .store import (
     compile_user_regex,
     fold_breaks,
     session_name_refusal,
+    wait_for,
 )
 from .update_check import UpdateChecker, in_daemon_thread
 
@@ -2700,7 +2701,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 rows: list[Any] = []
                 stopping = False
                 try:
-                    rows.append(await asyncio.wait_for(q.get(), timeout=WS_KEEPALIVE_S))
+                    rows.append(await wait_for(q.get(), timeout=WS_KEEPALIVE_S))
                 except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
                     # Idle keepalive (see WS_KEEPALIVE_S). An empty array is a well-formed
                     # frame under SPEC 3.4 - every client already loops over the rows - so
@@ -2916,7 +2917,7 @@ async def _live_scan(fn: Callable[..., Any], *args: Any, deadline: float) -> Any
     loop = asyncio.get_running_loop()
     work = loop.run_in_executor(_pool("live-match", LIVE_MATCH_WORKERS), fn, *args)
     try:
-        return await asyncio.wait_for(
+        return await wait_for(
             work, timeout=max(0.0, deadline - loop.time()) + LIVE_SCAN_GRACE_S
         )
     except asyncio.TimeoutError:   # not builtin TimeoutError on 3.10
@@ -3315,7 +3316,7 @@ class CaptureWatch:
             remaining = min(remaining, _SETTLE_POLL_S)
         if remaining > 0:
             with suppress(asyncio.TimeoutError):  # not builtin TimeoutError on 3.10
-                rows.append(await asyncio.wait_for(q.get(), timeout=remaining))
+                rows.append(await wait_for(q.get(), timeout=remaining))
         while True:
             try:
                 rows.append(q.get_nowait())
