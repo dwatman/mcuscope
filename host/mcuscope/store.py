@@ -1843,7 +1843,8 @@ class Store:
 
         Each row is inserted on its own so a single bad one (a CHECK violation, a duplicate
         id) fails alone. Ids still come from the daemon's sequence, resynced first so a
-        foreign row cannot collide again.
+        foreign row cannot collide again. A failure that rolls the transaction back fails
+        every row inserted before it too: they are not there to commit.
         """
         self._resync_next_id()
         results: list[tuple[_WriteReq, dict[str, Any] | None, Exception | None]] = []
@@ -1854,6 +1855,12 @@ class Store:
                 results.append((item, row, None))
             except Exception as exc:  # one bad insert must not lose the others
                 log.warning("line insert failed: %s", exc)
+                assert self._conn is not None
+                if not self._conn.in_transaction:
+                    # SQLite rolled the transaction back by itself (database full, I/O
+                    # error), and the rows inserted before this one went with it.
+                    results = [(it, None, exc if err is None else err)
+                               for it, _row, err in results]
                 results.append((item, None, exc))
         return results
 
@@ -1889,8 +1896,11 @@ class Store:
         try:
             self._insert_children(line_id, can, plot)
         except Exception:
-            with contextlib.suppress(Exception):
-                self._conn.execute("DELETE FROM lines WHERE id = ?", (line_id,))
+            # Unless the failure rolled the transaction back, line row included: a DELETE
+            # would then open a new one, and hide the rollback from _insert_individually.
+            if self._conn.in_transaction:
+                with contextlib.suppress(Exception):
+                    self._conn.execute("DELETE FROM lines WHERE id = ?", (line_id,))
             raise
         row["id"] = line_id
         return row

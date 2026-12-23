@@ -261,6 +261,75 @@ async def test_a_batch_is_capped_by_plot_points_too(tmp_path, monkeypatch) -> No
         await store.stop()
 
 
+async def test_rows_lost_to_an_automatic_rollback_are_not_reported_stored(tmp_path) -> None:
+    # SQLITE_FULL at a statement rolls the whole transaction back by itself. The row-by-row
+    # fallback went on as if only that row had failed, so the rows inserted before it were
+    # resolved, broadcast and counted in the plot summary, and were not in the capture.
+    store = Store(str(tmp_path / "full.db"))
+    await store.start()
+    try:
+        def submit(i: int) -> asyncio.Future:
+            return store.submit_line_nowait(
+                ts=time.time(), port="A", dir="rx", chan="event", seq=None,
+                raw="x" * 100 + str(i), plot=[(i, None, "n", float(i))])
+
+        await asyncio.gather(*[submit(i) for i in range(300)])
+        pages = store._conn.execute("PRAGMA page_count").fetchone()[0]
+        store._conn.execute(f"PRAGMA max_page_count={pages + 20}")   # the database is full soon
+        seen = store.subscribe(maxsize=10_000)
+        res = await asyncio.gather(*[submit(i) for i in range(300, 2300)],
+                                   return_exceptions=True)
+        ok = {r["id"] for r in res if isinstance(r, dict)}
+        failed = [r for r in res if not isinstance(r, dict)]
+        assert ok and failed, "the capture took some of them and filled up"
+        stored = {r[0] for r in store._conn.execute("SELECT id FROM lines WHERE id > 300")}
+        assert ok == stored
+        assert store.write_errors == len(failed)
+        broadcast = set()
+        while not seen.empty():
+            broadcast.add(seen.get_nowait()["id"])
+        assert broadcast == stored
+        (chan,) = await store.query_plot_channels_safe()
+        assert chan["count"] == 300 + len(stored)
+    finally:
+        await store.stop()
+
+
+class _FullAtPoint:
+    """Connection proxy on which the plot point valued 13 does not fit: SQLite's own answer
+    to a full database, the transaction rolled back and the statement refused."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def executemany(self, sql, rows):
+        rows = list(rows)
+        if "plot_points" in sql and any(r[-1] == 13.0 for r in rows):
+            self._conn.rollback()
+            raise sqlite3.OperationalError("database or disk is full")
+        return self._conn.executemany(sql, rows)
+
+
+async def test_a_rollback_at_a_child_row_fails_the_rows_before_it(tmp_path) -> None:
+    store = Store(str(tmp_path / "child.db"))
+    await store.start()
+    store._conn = _FullAtPoint(store._conn)
+    try:
+        futs = [store.submit_line_nowait(
+            ts=time.time(), port="A", dir="rx", chan="event", seq=None, raw=f"!p {v}",
+            plot=[(1, None, "n", v)]) for v in (11.0, 12.0, 13.0, 14.0, 15.0)]
+        res = await asyncio.gather(*futs, return_exceptions=True)
+        assert [isinstance(r, dict) for r in res] == [False, False, False, True, True], res
+        stored = [r[0] for r in store._conn.execute("SELECT raw FROM lines ORDER BY id")]
+        assert stored == ["!p 14.0", "!p 15.0"]
+        assert store.write_errors == 3
+    finally:
+        await store.stop()
+
+
 class _SlowCommit:
     """Connection proxy whose commit() blocks, like a WAL checkpoint on contended media."""
 
