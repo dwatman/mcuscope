@@ -40,7 +40,7 @@ globalThis.fetch = async (url) => {
 };
 
 env.localStorage.setItem("termState", JSON.stringify({ timeMode: "host", panes: [
-  { port: "all", channels: ALL_CHANS, regex: "" },
+  { port: "all", channels: ALL_CHANS, data: true, regex: "", can: null },
   { port: 7, channels: "resp", regex: { a: 1 } },
   { port: "p1", channels: ["debug", "bogus"], regex: "line" },
   null,
@@ -61,6 +61,7 @@ async function startPage() {
   gated = false;
   pane.clearId = 0;   // an earlier test's clear
   if (!pane.autoscroll) T.setAutoscroll(pane, true);
+  T.rebuild(pane);    // resuming keeps the pages an earlier test loaded
   T.setAutoscroll(pane, false);
   assert.equal(pane.rows[0].id, 9001, "the paused pane holds the buffer");
   gated = true;
@@ -144,7 +145,7 @@ test("hand-edited pane configs fall back per field, and what is written back is 
   assert.equal(mixed.regexSrc, "line");
   assert.equal(nul.port, "all");
   const saved = JSON.parse(env.localStorage.getItem("termState")).panes;
-  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, regex: "" },
+  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, data: false, regex: "", can: null },
     "the bad values must not be persisted back, or a reload never recovers");
 });
 

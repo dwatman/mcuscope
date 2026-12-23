@@ -3,6 +3,9 @@ what a miss downloads (SPEC 4)."""
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from mcuscope import cli
@@ -65,3 +68,111 @@ def test_cli_session_delete_keeps_its_error_text_for_a_missing_name(stack: Stack
     r = run_mcu(stack, "session", "delete", "no-such-session")
     assert r.returncode == 1
     assert "no such session: no-such-session" in r.stderr
+
+
+# -- one bench, two people: whose session a start or a stop ends ----------------------------
+
+
+def _live_sessions(stack: Stack) -> dict:
+    with stack_client(stack) as c:
+        return c.get("/sessions").json()
+
+
+def test_a_start_names_the_session_it_ended(stack: Stack, capsys) -> None:
+    url = ["--url", stack.base_url]
+    assert cli.main(["session", "start", "agent-run", *url]) == 0
+    first = capsys.readouterr()
+    assert "note:" not in first.err, "ending the daemon's automatic session is not news"
+    ended = _live_sessions(stack)["active"]["id"]
+    assert cli.main(["session", "start", "human-run", *url]) == 0
+    assert f"note: this ended the running session {ended} (agent-run)" in capsys.readouterr().err
+
+
+def test_a_json_start_carries_the_closed_session(stack: Stack, capsys) -> None:
+    url = ["--url", stack.base_url]
+    closed = []
+    for name in ("one", "two"):
+        assert cli.main(["--json", "session", "start", name, *url]) == 0
+        body = json.loads(capsys.readouterr().out)
+        assert body["session"]["name"] == name
+        closed.append(body["closed"])
+        started = body["session"]["id"]
+    assert closed == [None, {"id": started - 1, "name": "one"}], "no stale open-ended row"
+
+
+def test_a_named_stop_leaves_someone_elses_session_running(stack: Stack, capsys) -> None:
+    url = ["--url", stack.base_url]
+    for name in ("agent-run", "human-run"):
+        assert cli.main(["session", "start", name, *url]) == 0
+    capsys.readouterr()
+    assert cli.main(["session", "stop", "agent-run", *url]) == 1
+    err = capsys.readouterr().err
+    assert "session agent-run is not running" in err and "human-run" in err, err
+    active = _live_sessions(stack)["active"]
+    assert active["name"] == "human-run"
+    assert cli.main(["session", "stop", str(active["id"]), *url]) == 0, "an id names it too"
+    assert _live_sessions(stack)["active"]["auto"]
+    assert cli.main(["session", "stop", "human-run", *url]) == 1
+    assert "no named session is running" in capsys.readouterr().err
+
+
+def test_a_named_stop_of_no_such_session(monkeypatch, capsys) -> None:
+    seen = recorder(monkeypatch, sessions={"sessions": [], "active": None})
+    assert cli.main(["--json", "session", "stop", "nope", *UNREACHABLE]) == 1
+    assert json.loads(capsys.readouterr().out)["kind"] == "no_such_session"
+    assert paths(seen) == ["/sessions"], "nothing was stopped"
+
+
+def test_a_named_stop_beaten_by_another_start_stops_nothing(stack: Stack, monkeypatch,
+                                                            capsys) -> None:
+    url = ["--url", stack.base_url]
+    assert cli.main(["session", "start", "mine", *url]) == 0
+    check = cli._running_or_exit
+
+    def check_then_lose_the_race(client, ref):
+        found = check(client, ref)
+        client.post("/sessions", {"name": "theirs"})
+        return found
+
+    monkeypatch.setattr(cli, "_running_or_exit", check_then_lose_the_race)
+    capsys.readouterr()
+    assert cli.main(["session", "stop", "mine", *url]) == 1
+    err = capsys.readouterr().err
+    assert "is not running" in err and "(theirs) is, and was left running" in err, err
+    assert _live_sessions(stack)["active"]["name"] == "theirs"
+
+
+def test_every_ended_session_is_named_to_exactly_one_of_two_racing_starts(stack: Stack) -> None:
+    """Read before the start, a session begun in between was closed with nobody told."""
+    names = [f"race-{i}" for i in range(12)]
+
+    def start(name: str) -> dict:
+        with stack_client(stack) as c:
+            return c.post("/sessions", json={"name": name}).json()
+
+    with ThreadPoolExecutor(4) as pool:
+        answers = list(pool.map(start, names))
+    last = _live_sessions(stack)["active"]
+    told = sorted(a["closed"]["name"] for a in answers if a["closed"])
+    assert told == sorted(set(names) - {last["name"]})
+    assert all(set(a["closed"]) == {"id", "name"} for a in answers if a["closed"])
+
+
+def test_a_stop_by_id_with_only_the_automatic_session_open(stack: Stack) -> None:
+    with stack_client(stack) as c:
+        r = c.post("/sessions/stop", json={"id": 999})
+        assert (r.status_code, r.json()["error"]) == (400, "no session is running")
+        assert c.post("/sessions/stop", json={"id": 0}).status_code == 422
+
+
+def test_session_list_marks_a_trimmed_session(monkeypatch, capsys) -> None:
+    def row(name: str, trimmed: bool) -> dict:
+        return {"id": 1, "name": name, "note": "n", "started_ts": 1.0, "ended_ts": 2.0,
+                "start_id": 1, "end_id": 9, "auto": False, "lines": 5, "trimmed": trimmed}
+
+    recorder(monkeypatch, sessions={"sessions": [row("cut", True), row("whole", False)]})
+    rc = cli.main(["session", "list", *UNREACHABLE])
+    out = capsys.readouterr().out
+    assert rc == 0
+    cut, whole = out.splitlines()
+    assert cut.endswith("5 lines (trimmed)  n") and whole.endswith("5 lines  n"), out

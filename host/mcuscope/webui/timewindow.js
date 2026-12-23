@@ -1,3 +1,5 @@
+import { SESSION_WINDOW } from "./layout.js";
+
 // ---- the time window, and where a time sits in it -----------------------------------
 //
 // "Given the active time mode, the window and the shared right edge, where does time t sit
@@ -12,6 +14,15 @@
 // keeps a zero or NaN window from producing a divide-by-zero projection.
 export function spanFor(timeMode, windowSec) {
   return (timeMode === "tick" ? windowSec * 1000 : windowSec) || 1;
+}
+
+// A selector's span in seconds, for a window ending at `edge` (epoch seconds). A session's runs from
+// the start of the newest one that began before the edge, so a paused panel keeps the run it froze
+// in; with none known it is an hour.
+export function windowSecs(picked, starts, edge) {
+  if (picked !== SESSION_WINDOW) return picked;
+  const start = starts.findLast((ts) => ts < edge);
+  return start === undefined ? 3600 : edge - start;
 }
 
 // One window object from an explicit [xmin, xmax], projected onto `width` pixels.
@@ -319,8 +330,10 @@ export function noteTickAnchor(anchors, port, id, ts, tick, cap = ANCHOR_CAP) {
 export const TICK_JUMP_SLACK_MS = 100;
 const TICK_EPOCH_CAP = 1000;        // per port; a boot-looping board must not grow it forever
 
-// port -> epochs {host, offset}, ascending by host.
-export function newTickClocks() { return new Map(); }
+// port -> epochs {host, offset}, ascending by host. `past` holds what comes before the page's own
+// samples (placeHistory).
+export function newTickClocks() { return Object.assign(new Map(), { past: new Map() }); }
+export function clearTickClocks(clocks) { clocks.clear(); clocks.past = new Map(); }
 
 // The newest epoch of `list` starting in [lo, hi] other than `not`, or null.
 function epochIn(list, lo, hi, not) {
@@ -335,7 +348,7 @@ function epochIn(list, lo, hi, not) {
 // The offset in force at host time `host` on `port`: what a terminal line's tick is drawn at.
 export function tickOffsetAt(clocks, port, host) {
   const e = epochIn(clocks.get(port) || [], -Infinity, host, null);
-  return e ? e.offset : 0;
+  return e ? e.offset : pastTickOffset(clocks, port, host);
 }
 
 // The offset a marker's own `tick` is drawn with: the one in force at `host`, the one before it or
@@ -344,7 +357,7 @@ export function tickOffsetAt(clocks, port, host) {
 export function tickOffsetNear(clocks, port, host, tick, est) {
   const list = clocks.get(port) || [];
   const i = list.findLastIndex((e) => e.host <= host);
-  const at = (k) => (k < 0 ? 0 : list[k].offset);
+  const at = (k) => (k < 0 ? pastTickOffset(clocks, port, host) : list[k].offset);
   let best = at(i);
   for (const k of [i - 1, i + 1]) {
     if (k < -1 || k >= list.length) continue;
@@ -395,13 +408,17 @@ export const HOST_STEP_S = 10;
 const HOST_EPOCH_CAP = 1000;   // a clock stepping back again and again must not grow it forever
 
 // epochs {id, offset, x (the drawn x it starts at)}, ascending by id; top: the newest row seen.
-export function newHostClock() { return { epochs: [], top: null }; }
+// `past` as the tick clocks have it.
+export function newHostClock() { return { epochs: [], top: null, past: [] }; }
+export function clearHostClock(clock) { clock.epochs.length = 0; clock.top = null; clock.past = []; }
 
 // Both clocks as they stand, for a surface that freezes: an epoch opened later must not move
-// what it shows.
+// what it shows. `past` is shared, not copied: it only grows backwards, and a frozen surface loads
+// its history too.
 export function snapshotClocks({ hostClock, tickClocks }) {
-  return { hostClock: { epochs: hostClock.epochs.slice(), top: hostClock.top },
-           tickClocks: new Map([...tickClocks].map(([port, list]) => [port, list.slice()])) };
+  return { hostClock: { epochs: hostClock.epochs.slice(), top: hostClock.top, past: hostClock.past },
+           tickClocks: Object.assign(new Map([...tickClocks].map(([port, list]) => [port, list.slice()])),
+                                     { past: tickClocks.past }) };
 }
 
 // The epoch in force for line `id`, or null.
@@ -417,7 +434,7 @@ export function hostEpochAt(clock, id) {
 
 // Where a row's host time is drawn.
 export function hostX(clock, id, ts) {
-  const e = hostEpochAt(clock, id);
+  const e = hostEpochAt(clock, id) || pastBefore(clock.past, "id", id);
   return ts + (e ? e.offset : 0);
 }
 
@@ -439,7 +456,101 @@ export function continueHost(clock, id, ts) {
 export function hostTsAt(clock, x) {
   let e = null;
   for (const c of clock.epochs) { if (c.x <= x) e = c; else break; }
+  if (!e) e = pastBefore(clock.past, "x", x);
   return x - (e ? e.offset : 0);
+}
+
+// ---- stored history, placed before what the page saw itself (plothistory.js) ----------
+//
+// The clocks above grow forwards, from the first sample the page ingested. History is loaded
+// behind that sample, so a reset or a clock step in it shifts what is older than the step: the
+// samples already drawn stay where they are. `past` lists those shifts, newest first, each the
+// offset in force before the point it names ({host, offset} per port; {id, x, offset}).
+
+// The past epoch in force at `v` on the axis `key`: the oldest one that starts after it.
+function pastBefore(past, key, v) {
+  for (let i = (past || []).length - 1; i >= 0; i--) if (v < past[i][key]) return past[i];
+  return null;
+}
+
+function pastTickOffset(clocks, port, host) {
+  const e = pastBefore(clocks.past && clocks.past.get(port), "host", host);
+  return e ? e.offset : 0;
+}
+
+// Drawn positions for stored samples `rows` ({id, ts, tick}, ascending) of `port` that end just
+// before the drawn sample `next` ({id, host, tick}, drawn values): {xsHost, xsTick, at}, where
+// at[i] is the row at that position, or -1 for a break. Walked newest first, so the join is where
+// the page's own samples say it is. A tick or a wall clock that steps back in capture order breaks
+// there and shifts everything older, as continueTick and continueHost do forwards.
+export function placeHistory(rows, port, { hostClock, tickClocks }, next) {
+  const hosts = [], ticks = [], at = [];
+  const put = (h, t, i) => {
+    const n = hosts.length;
+    hosts.push(Math.min(h, (n ? hosts[n - 1] : next.host) - 1e-4));
+    ticks.push(Math.min(t, (n ? ticks[n - 1] : next.tick) - 1e-4));
+    at.push(i);
+  };
+  let hOff = hostX(hostClock, next.id, 0), tOff = tickOffsetAt(tickClocks, port, next.host);
+  let newer = { id: next.id, host: next.host, x: next.tick, tick: next.tick - tOff };
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const { id, ts, tick } = rows[i];
+    let broke = false;
+    const late = newer.host + HOST_STEP_S;
+    if (ts + hOff > late) {
+      broke = true;
+      hOff = hostX(hostClock, id, 0);
+      if (ts + hOff > late) {
+        hOff = newer.host - ts;
+        const last = hostClock.past.at(-1);
+        hostClock.past.push({ id: last ? Math.min(last.id, newer.id) : newer.id, x: newer.host, offset: hOff });
+      }
+    }
+    const host = Math.min(ts + hOff, newer.host);
+    if (tick > newer.tick + TICK_JUMP_SLACK_MS) {
+      broke = true;
+      tOff = tickOffsetAt(tickClocks, port, host);
+      if (tick + tOff > newer.x + TICK_JUMP_SLACK_MS) {
+        tOff = newer.x - (newer.host - host) * 1000 - tick;
+        const list = tickClocks.past.get(port) || [];
+        const from = list.length ? Math.min(list.at(-1).host, newer.host) : newer.host;
+        // A reset inside one read burst has no host time of its own to be found by the next time.
+        if (!list.length || list.at(-1).host !== from || list.at(-1).offset !== tOff) list.push({ host: from, offset: tOff });
+        tickClocks.past.set(port, list);
+      }
+    }
+    if (broke) {
+      // Just after the older sample, where a live break sits, but short of the newer one.
+      const n = hosts.length, nh = n ? hosts[n - 1] : next.host, nt = n ? ticks[n - 1] : next.tick;
+      put(Math.min(host + 2e-4, nh), Math.min(tick + tOff + 2e-4, nt), -1);
+    }
+    put(host, tick + tOff, i);
+    newer = { id, host, x: tick + tOff, tick };
+  }
+  return { xsHost: hosts.reverse(), xsTick: ticks.reverse(), at: at.reverse() };
+}
+
+// The drawn host time at drawn tick `t`, from the [tick, host] samples either side of it: between
+// them by proportion, past the only one by the ms from it. Null with neither.
+export function hostBetween({ below, above }, t) {
+  if (below && above && above[0] > below[0]) {
+    return below[1] + (above[1] - below[1]) * (t - below[0]) / (above[0] - below[0]);
+  }
+  const s = below || above;
+  return s ? s[1] + (t - s[0]) / 1000 : null;
+}
+
+// How far a press may move, in px, and still be a click: past it, it is a drag (a zoom).
+const CLICK_PX = 3;
+
+// Call `fn(event)` for a click on `el` that was not a drag.
+export function onPlainClick(el, fn) {
+  let downX = null;
+  el.addEventListener("mousedown", (e) => { downX = e.clientX; });
+  el.addEventListener("click", (e) => {
+    if (downX !== null && Math.abs(e.clientX - downX) < CLICK_PX) fn(e);
+    downX = null;
+  });
 }
 
 // The anchor `row` is estimated from and the host gap to it in ms, or null.
@@ -466,4 +577,16 @@ export function estimateTickX(anchors, clocks, row, hostClock = null) {
   if (!f) return null;
   const host = hostClock ? hostX(hostClock, f.a.id, f.a.ts) : f.a.ts;
   return f.a.tick + tickOffsetAt(clocks, row.port || "-", host) + f.gap;
+}
+
+// The height of each open chart, in px: CHART_MIN_H, plus an equal share of what the plots column
+// leaves empty below its content, up to CHART_MAX_H. `view` is the column's visible height and
+// `content` what fills it now, with `n` charts drawn at `cur`. A column that is hidden (0) or
+// already full keeps the minimum, and the content then scrolls.
+export const CHART_MIN_H = 150;
+export const CHART_MAX_H = 420;
+export function chartHeight(view, content, n, cur) {
+  if (!(view > 0) || !n) return CHART_MIN_H;
+  const free = view - (content - n * (cur - CHART_MIN_H));
+  return Math.min(CHART_MAX_H, CHART_MIN_H + Math.max(0, Math.floor(free / n)));
 }

@@ -74,7 +74,12 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     A device present but unopenable keeps the doubling wait.
   - `cached_comports()` gives port enumeration a short shared TTL, so N polling reader threads do not each pay for a setupapi/sysfs scan.
     `/devices` shares it too, from a worker thread, because a setupapi scan is far too slow to run on the event loop.
-  - `_EpisodeNotice`: five conditions that shed data report once per episode rather than once per occurrence.
+  - `_EpisodeNotice`: a recurring condition reports once per episode rather than once per occurrence.
+    - Lost lines go through `SerialPort._lose`: every one is counted, placed and on record until a committed row holds it. A loss with lines still queued ahead of it waits as a `_Hole`, since its place is known only once they are stored.
+    - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
+      `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
+    - `stop()` lets the burst already handed to the store finish (`STOP_BURST_S`) before it counts and places what is stranded, so a refusal within that time is counted too.
+      A loss row it cannot wait for is followed in the alias's `_LossLedger`, which outlives the attachment.
   - A line that fails to store costs that line only: batching them into one comprehension once let a single malformed line discard the rest of the burst.
   - Counters carry across detach and reattach in `_carried`, keyed by alias, because the alias is the port slot.
 - **`server.py`** - `create_app(config)` builds the FastAPI app.
@@ -123,7 +128,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Off via `[update] check = false`; `MCUSCOPE_UPDATE_CHECK=0|1` overrides the config file either way.
     **conftest sets that env var**, so no test ever hits the network (a stubbed `httpx.MockTransport` covers the real path).
 - **`cli.py`** - the `mcu` typer app: the commands, the `-f` follow loops, and `main()`/`_dispatch()`/`console_entry()`.
-  Four single-reason modules sit beside it (next four bullets).
+  Five single-reason modules sit beside it (next five bullets).
   - **Exit-code contract (SPEC 4): 0 success/match, 1 error or bad usage, 2 a timeout the daemon reported, 3 daemon unreachable.**
     A daemon that accepted a request and stopped answering is `1`, not `2`: `2` on `cmd` means the board did not answer.
     `mcu assert` is the documented exception: `1` means the assertion failed (or checked no lines), and it never exits `2`.
@@ -136,6 +141,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Numbers on the command line are ASCII decimal: the root group (`cli_output.AsciiNumbersGroup`) gives every int or float parameter in the built tree `protocol.int_arg`'s grammar, checked on the raw text in `process_value` before typer converts it.
     A `typer.Option(min=, max=)` keeps its range, and an option added later cannot miss the grammar.
     Typer up to 0.28 converts through click ParamTypes and 0.29 through pydantic, so `cli_output.number_kind` reads both shapes and raises on a parameter showing neither; on 0.29 the range refusal is rewritten in click's words, so it reads the same on every supported typer.
+- **`cli_group.py`** - what holds for every command at once, as the root group class `McuGroup` over `AsciiNumbersGroup`: the `--help` panels and their order, hints for names people guess (`mcu grep`), and the refusal of a repeated single-value option.
+  - The refusal reads the parser's order list, the one place that still knows an option came twice: click keeps the last value and drops the rest.
+  - A new command must be named in `PANELS`; a test fails on one that is not.
 - **`cli_output.py`** - everything the CLI writes (human text, `--json` objects, stderr diagnostics) and the SPEC 4 exit discipline around writing it.
   - Holds `die()` and the module-level `--json` mode it reads (set once by the global callback, kept here so helpers with no `Settings` in hand report correctly).
   - Also `out_json`/`emit_stream`, the row/frame formatters and the confirmation prompt.
@@ -159,6 +167,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `daemon stop` still matches pids (`pid`, and on Windows `ppid`), because it must know which local process to signal.
   - A start answered with its id rewrites the pid record to name its own child (`_record_own_daemon`): a racing loser's record can land last, and its reap would leave the winner unrecorded.
   - `_stop_child` is the one terminate, grace (`DAEMON_STOP_GRACE_S`), kill sequence, shared with `_abandon_daemon`. On Windows terminating the launcher ends the interpreter through the launcher's kill-on-close job.
+  - `PortRestore` carries the attached ports over a restart. The new daemon's own `/ports` says which ones the config attached, so the CLI never reads the config to decide.
+    A port is recognised under a new alias by its device or serial number, joined through the `/devices` read before the stop; a serial-bound port's last known device is not used, since another board can have that name by now.
+    Released ports go to the daemon in the environment, not in a request after the start: by then autoconnect would have opened a port a flasher is using.
   The commands themselves stay in `cli.py`; the daemon's own side of the pid record lives in `pidfile.py`.
   `daemon start` keys its readiness wait on the store's `building index`/`built index` notices in the daemon's stderr file, matched as whole log lines and capped at 600 s, duplicated as literals (a test holds them equal) because importing `store.py` is heavy.
 

@@ -72,11 +72,11 @@ test("the window selector marks the current window and reports a click", () => {
   const picked = [];
   const group = buildWindowButtons(30, (secs) => picked.push(secs));
   const labels = group.children.filter((b) => b.className !== "zoom").map((b) => b.textContent);
-  assert.deepEqual(labels, ["5s", "30s", "5m"]);
-  assert.deepEqual(on(group), [false, true, false], "the current window is the marked one");
+  assert.deepEqual(labels, ["5s", "30s", "5m", "1h", "session"]);
+  assert.deepEqual(on(group), [false, true, false, false, false], "the current window is the marked one");
   group.children[2].emit("click");
   assert.deepEqual(picked, [300]);
-  assert.deepEqual(on(group), [false, false, true], "the group repaints its own selection");
+  assert.deepEqual(on(group), [false, false, true, false, false], "the group repaints its own selection");
   dropWindowButtons(group);   // leave the shared registry as this test found it
 });
 
@@ -93,8 +93,8 @@ test("a plain click reaches one panel; the event is passed through", () => {
   const b = buildWindowButtons(30, (secs) => seen.push(["b", secs]));
   a.children[0].emit("click", { shiftKey: false });
   assert.deepEqual(seen, [[5, false]], "a plain click must not touch the other panel");
-  assert.deepEqual(on(a), [true, false, false]);
-  assert.deepEqual(on(b), [false, true, false], "and must not repaint it either");
+  assert.deepEqual(on(a), [true, false, false, false, false]);
+  assert.deepEqual(on(b), [false, true, false, false, false], "and must not repaint it either");
   dropWindowButtons(a); dropWindowButtons(b);
 });
 
@@ -105,8 +105,8 @@ test("a shift-click applies the span to every selector, and repaints them all", 
   a.children[0].emit("click", { shiftKey: true });
   assert.deepEqual(seen, [["a", 5, true], ["b", 5, true]],
     "the panel that was not clicked must receive the span too, and know it was a shift-click");
-  assert.deepEqual(on(a), [true, false, false]);
-  assert.deepEqual(on(b), [true, false, false],
+  assert.deepEqual(on(a), [true, false, false, false, false]);
+  assert.deepEqual(on(b), [true, false, false, false, false],
     "a head still showing 30s while its chart draws 5s is the half-done state this prevents");
   dropWindowButtons(a); dropWindowButtons(b);
 });
@@ -129,13 +129,13 @@ test("a zoom unlights every span and shows its chip on every selector", () => {
   const a = buildWindowButtons(30, () => {});
   const b = buildWindowButtons(5, () => {});
   showZoom("1.20 s");
-  assert.deepEqual(on(a), [false, false, false], "a head lit on 30s while drawing 1.2 s lies");
-  assert.deepEqual(on(b), [false, false, false]);
+  assert.deepEqual(on(a), [false, false, false, false, false], "a head lit on 30s while drawing 1.2 s lies");
+  assert.deepEqual(on(b), [false, false, false, false, false]);
   assert.equal(chip(a).hidden, false);
   assert.equal(chip(b).textContent, "1.20 s ×");
   showZoom(null);
-  assert.deepEqual(on(a), [false, true, false], "each selector relights its own span");
-  assert.deepEqual(on(b), [true, false, false]);
+  assert.deepEqual(on(a), [false, true, false, false, false], "each selector relights its own span");
+  assert.deepEqual(on(b), [true, false, false, false, false]);
   assert.equal(chip(a).hidden, true);
   dropWindowButtons(a); dropWindowButtons(b);
 });
@@ -144,7 +144,7 @@ test("a selector built while zoomed comes up showing the chip", () => {
   showZoom("850 ms");
   const late = buildWindowButtons(30, () => {});
   assert.equal(chip(late).hidden, false, "a chart created mid-zoom must not claim 30s");
-  assert.deepEqual(on(late), [false, false, false]);
+  assert.deepEqual(on(late), [false, false, false, false, false]);
   showZoom(null);
   dropWindowButtons(late);
 });
@@ -160,8 +160,8 @@ test("a span clicked while zoomed leaves the zoom; so does the chip, without res
   a.children[0].emit("click", {});
   assert.deepEqual(calls, ["leave"], "a span click leaves the zoom but must not resume");
   assert.deepEqual(seen, [["a", 5]]);
-  assert.deepEqual(on(a), [true, false, false], "the clicked span is lit once the zoom is gone");
-  assert.deepEqual(on(b), [false, true, false], "the other selector relights its own span");
+  assert.deepEqual(on(a), [true, false, false, false, false], "the clicked span is lit once the zoom is gone");
+  assert.deepEqual(on(b), [false, true, false, false, false], "the other selector relights its own span");
   showZoom("2.00 s");
   chip(b).emit("click", {});
   assert.deepEqual(calls, ["leave", "leave"], "the chip's x leaves the zoom and keeps the freeze");

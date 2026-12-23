@@ -14,7 +14,7 @@
 <div class="app">
   <!-- ===== status / setup bar ===== -->
   <header class="statusbar">
-    <div class="brand"><b>MCU</b><span>scope</span><span class="ver" id="brandVer" title="Daemon version"></span></div>
+    <div class="brand" id="brand" tabindex="-1"><b>MCU</b><span>scope</span><span class="ver" id="brandVer" title="Daemon version"></span></div>
     <div class="daemon" id="daemon" title="Daemon address. To reach this page across the LAN, start mcuscoped with --host 0.0.0.0 and set MCUSCOPED_TOKEN; this page will then ask for the token.">
       <span class="dot off" id="daemonDot"></span>
       <span class="dim" id="daemonVer">connecting...</span>
@@ -40,6 +40,11 @@
     <button class="btn primary" id="attachBtn">+ Attach</button>
     <button class="iconbtn" id="settingsBtn" title="Settings" aria-label="Settings">&#9881;</button>
     <button class="theme-toggle" id="themeBtn" title="Toggle light / dark theme" aria-label="Toggle light / dark theme">&#9681;</button>
+    <div class="action-done" id="sessionDone" role="status" hidden>
+      <span id="sessionDoneText"></span>
+      <button class="iconbtn" id="sessionDoneGet" type="button" title="Download this run as a zip: capture db, lines, plot and CAN CSVs">download bundle</button>
+      <button class="x" id="sessionDoneDismiss" type="button" title="Dismiss (Settings &gt; Sessions keeps the download)" aria-label="Dismiss this notice">&times;</button>
+    </div>
     <div class="action-err" id="actionErr" role="status" hidden>
       <span id="actionErrText"></span>
       <button class="x" id="actionErrDismiss" type="button" title="Dismiss" aria-label="Dismiss this error">&times;</button>
@@ -51,7 +56,7 @@
     <!-- terminal: shared toolbar + one or more independently-filtered panes -->
     <section class="terminal-col">
       <div class="term-shared">
-        <button class="iconbtn" id="pauseAllBtn" title="Pause or resume every pane, chart and lane and the CAN table">pause all</button>
+        <button class="iconbtn" id="pauseAllBtn" title="Pause or resume every pane, chart and lane and the CAN table (Space, while nothing has the focus)">pause all</button>
         <button class="iconbtn" id="clearAllBtn" title="Clear every pane, chart and lane and re-zero relative time and tick (view only; the capture keeps every line)">clear all</button>
         <div class="spacer"></div>
         <div class="seg" id="timeSeg" role="radiogroup" aria-label="Timestamp base" title="Timestamp base for panes and plots (relative zero is shared; delta is the gap to the line above)">
@@ -60,6 +65,7 @@
           <button data-time="rel" role="radio" aria-checked="false">rel</button>
           <button data-time="delta" role="radio" aria-checked="false" title="Gap to the line above; the charts stay on host time">delta</button>
         </div>
+        <input class="mini" id="gotoTime" placeholder="go to 14:05:30" aria-label="Go to a time or line" autocomplete="off" title="Pause every pane at a host time, then Enter: 14:05, 14:05:30.250, or 2026-01-31 14:05 for another day; #1234 goes to that line id. Each pane keeps its filters; its back button returns">
         <button class="iconbtn" id="addPaneBtn" title="Add a pane">+ pane</button>
         <span class="dim" id="paneCount" title="panes open / maximum"></span>
       </div>
@@ -90,7 +96,7 @@
         </section>
         <div class="hdivider" id="canPlotDivider" tabindex="0" role="separator" aria-orientation="horizontal" aria-label="CAN table height" aria-valuemin="5" aria-valuemax="95" title="Drag, or focus and use the arrow keys, to cap the CAN table's height (it shrinks to fit fewer rows); double-click for the default"></div>
         <section class="side-sec" data-sec="plots">
-          <div class="sub-head plots-head"><h3>Plots</h3><span class="count" id="plotCount"></span><button class="iconbtn fold-cue" id="plotFold" hidden></button><span class="dim plot-hint" id="plotHint" hidden title="Drag across a chart to zoom every chart and the lanes to that span (they pause on it); double-click, or the x on the zoom chip, goes back to the window. Hover a terminal line to move every cursor to its time.">drag: zoom, dbl-click: reset</span><div class="spacer"></div><span class="dim" id="plotXLabel" title="Set with the time control above the terminal">x: host</span></div>
+          <div class="sub-head plots-head"><h3>Plots</h3><span class="count" id="plotCount"></span><button class="iconbtn fold-cue" id="plotFold" hidden></button><span class="dim plot-hint" id="plotHint" hidden title="Drag across a chart to zoom every chart and the lanes to that span (they pause on it); double-click, or the x on the zoom chip, goes back to the window. Click to take every paused terminal pane to that time. Hover a terminal line to move every cursor to its time.">drag: zoom, click: find in log</span><div class="spacer"></div><span class="dim" id="plotXLabel" title="Set with the time control above the terminal">x: host</span></div>
           <!-- one vertical scroll container: the analog charts and the digital panel scroll as a unit -->
           <div class="plots-scroll" id="plotsScroll">
             <div class="plots-body" id="plotCharts">
@@ -123,7 +129,7 @@
       </div>
       <select class="mini" id="cmdPort" title="Target port. The bracketed entry is auto: the sole attached port. With several attached, pick one; the bar will not send under (auto)."></select>
       <span class="cmd-prompt" id="prompt" title="cmd mode: sent with a seq, waits for the response">&gt;</span>
-      <input class="cmd" id="cmdInput" aria-label="Command" placeholder="type a command, Enter to send, up/down for history" autocomplete="off" spellcheck="false">
+      <input class="cmd" id="cmdInput" aria-label="Command" title="Press : outside a text box to get here" placeholder="type a command, Enter to send, up/down for history" autocomplete="off" spellcheck="false">
       <select class="mini" id="cmdEol" title="Line ending appended to each send. The bracketed entry is the port's own setting, used until you pick another. none appends nothing, for a target that frames its own input" aria-label="Line ending">
         <option value="">(LF)</option>
       </select>
@@ -175,8 +181,12 @@
       <span class="hint" id="aliasHint">its name here and in the CLI (mcu -p &lt;alias&gt;)</span>
     </div>
     <div class="field checkbox-field">
-      <label><input type="checkbox" id="saveToConfig" aria-describedby="saveHint"> Save to config</label>
-      <span class="hint" id="saveHint">also adds it to Settings &gt; Ports</span>
+      <label><input type="checkbox" id="attachIdentify" checked aria-describedby="identifyHint"> Identify the board (sends "ping")</label>
+      <span class="hint" id="identifyHint">on every connect; untick it for firmware without the MCUscope monitor</span>
+    </div>
+    <div class="field checkbox-field">
+      <label><input type="checkbox" id="saveToConfig" aria-describedby="saveHint"> Reconnect automatically when MCUscope starts</label>
+      <span class="hint" id="saveHint">keeps the port in the config file (Settings &gt; Ports)</span>
     </div>
     <div class="inline-err" role="alert" id="dlgErr"></div>
   </div>
@@ -217,7 +227,7 @@
       <span class="dim" id="cfgPath"></span>
       <span class="dim" id="cfgAuth"></span>
       <ul class="cfg-warn" id="cfgWarnings" aria-label="config file warnings" hidden></ul>
-      <span class="hint">Theme, colours, layout and export range are kept per browser, not in the config file.</span>
+      <span class="hint">Theme, colours, layout, hidden channels, chart windows, command port and export range are kept per browser, not in the config file.</span>
     </div>
 
     <section class="cfg-sec" id="cfgSecServer">
@@ -333,6 +343,7 @@
       </div>
       <button type="button" class="iconbtn" id="expReset" title="Forget the remembered range and go back to the open session">reset range</button>
     </div>
+    <div class="hint" id="expNote" hidden></div>
     <div id="expOptions"></div>
     <div class="inline-err" role="alert" id="expErr"></div>
   </div>
@@ -348,12 +359,13 @@
     <div class="term-toolbar">
       <select class="mini port-sel" title="Port filter"></select>
       <div class="channels" role="group" aria-label="Channel filter" title="Channel filter">
-        <button type="button" class="chk" data-ch="debug">dbg</button>
-        <button type="button" class="chk" data-ch="cmd">cmd</button>
-        <button type="button" class="chk" data-ch="resp">resp</button>
-        <button type="button" class="chk" data-ch="event">evt</button>
-        <button type="button" class="chk" data-ch="marker">mrk</button>
-        <button type="button" class="chk" data-ch="sys">sys</button>
+        <button type="button" class="chk" data-ch="debug" title="DBG: text the firmware prints (chan debug)">dbg</button>
+        <button type="button" class="chk" data-ch="cmd" title="CMD: what was sent to the board (chan cmd)">cmd</button>
+        <button type="button" class="chk" data-ch="resp" title="RESP: the monitor's answers to commands (chan resp)">resp</button>
+        <button type="button" class="chk" data-ch="event" title="EVT: event lines starting with ! (chan event), such as !e firmware notices. The DATA chip adds plot and CAN lines">evt</button>
+        <button type="button" class="chk" data-ch="data" title="DATA: plot and CAN data lines (!p, !pd, !ps, !can), part of EVT. Off by default: the charts and the CAN table show them decoded">data</button>
+        <button type="button" class="chk" data-ch="marker" title="MRK: markers from the firmware or from mcu mark (chan marker)">mrk</button>
+        <button type="button" class="chk" data-ch="sys" title="SYS: MCUscope's own notices, such as connects and lost lines (chan sys)">sys</button>
       </div>
       <div class="match-group">
         <input class="mini match" placeholder="regex" aria-label="Regex filter">
@@ -371,9 +383,12 @@
     <div class="term-footer">
       <button type="button" class="pill live" title="Click to pause / resume autoscroll">live</button>
       <span class="shown dim" title="Lines in this pane; the view keeps the newest 5000"></span>
+      <span class="hidden-data dim" hidden></span>
       <div class="spacer"></div>
       <span class="dim hint"></span>
       <button type="button" class="iconbtn older" hidden>search older</button>
+      <button type="button" class="iconbtn newer" title="Read the next pages of the capture for lines this pane's filter matches" hidden>search newer</button>
+      <button type="button" class="iconbtn back" title="Back to the lines and filters this pane had before the jump" hidden>back</button>
     </div>
   </div>
 </template>

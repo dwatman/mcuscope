@@ -150,6 +150,8 @@ const sidebar = $("sidebar");
 // read before it name the old capture.
 export const state = { timeMode: "host", anchorTs: null, anchorTick: null, maxId: 0, knownAliases: [],
                        captureGen: 0,
+                       sessionKnown: false,                // a /status poll has answered, or failed
+                       sessionStarts: [],                  // host times the last few sessions started at, newest last
                        portEol: Object.create(null),       // alias -> the port's own eol, from /status
                        portTarget: Object.create(null) };  // alias -> `<name>` from OK monitor, null before it answers
 
@@ -162,7 +164,7 @@ const BUFFER_SLACK = 512;  // overshoot tolerated before trimming (see pushBuffe
 // adhocTick, can.js: canTick), since this module is the dependency-graph leaf and cannot
 // import them. Each returns the tick of a line its decoder accepts, else null; until a
 // module loads, its lines carry no tick, which is the safe answer.
-export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, reportError: () => {},
+export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment: () => {}, fillMarkers: () => {}, reportError: () => {},
                        plotSampleTick: () => null, adhocTick: () => null, canTick: () => null };
 
 // Text from outside the page (a session name, a device string) as the chrome shows it. Every
@@ -208,8 +210,6 @@ function portColor(alias) {
 // The aliases of a capture that no longer exists are as stale as its rows (see api.js
 // resetForDbReset, which drops every other wire-keyed model).
 export function clearPortColors() { portColorCache.clear(); }
-
-function pad2(n) { return String(n).padStart(2, "0"); }
 
 // A form field's value as a whole number, or NaN for anything else: optional minus, decimal
 // digits, surrounding whitespace. parseInt() reads "1e9" as 1 and Number() reads "0x3E8",
@@ -513,7 +513,7 @@ function setCmdModeFor(alias, mode) {
   try { localStorage.setItem(MODE_KEY, JSON.stringify(cmdModes)); } catch { /* private mode */ }
 }
 
-export { $, api, root, sidebar, pad2, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
+export { $, api, root, sidebar, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
          userText, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
          BUFFER_MAX, BUFFER_SLACK, PLOT_CAP, PLOT_SLACK, downloadPath, navigates, saveBlob,
          getToken, setToken, promptForToken, resetTokenPrompt,

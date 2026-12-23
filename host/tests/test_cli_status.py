@@ -7,6 +7,7 @@ import json
 import pytest
 
 from mcuscope import cli
+from mcuscope.cli_output import fmt_size
 from tests.support import STATUS, UNREACHABLE, recorder
 
 # -- improvement 6: trimmed lines in `mcu status` --------------------------------------
@@ -74,3 +75,53 @@ def test_devices_with_none_attached_prints_only_its_message(monkeypatch, capsys)
     recorder(monkeypatch, devices={"devices": []})
     assert cli.main(["devices", *UNREACHABLE]) == 0
     assert capsys.readouterr().out == "no serial devices found\n"
+
+
+# -- where the UI is, how big the capture is, and what is wrong with either -----------------
+
+
+def _status(monkeypatch, capsys, **body) -> str:
+    recorder(monkeypatch, status={**STATUS, **body})
+    assert cli.main(["status", *UNREACHABLE]) == 0
+    return capsys.readouterr().out
+
+
+def test_status_names_the_web_ui(monkeypatch, capsys) -> None:
+    assert f"web UI: {UNREACHABLE[1]}/ui/" in _status(monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(("body", "shown"), [
+    ({"db_size_bytes": 5 * 2**20, "db_max_bytes": 0, "db_content_bytes": 1}, "(5.0 MB)"),
+    # The cap is measured against the content, not the file beside it.
+    ({"db_size_bytes": 24 * 2**20, "db_max_bytes": 2**21, "db_content_bytes": 2**20},
+     "(24 MB; 1.0 MB of the 2.0 MB cap used)"),
+])
+def test_status_shows_the_capture_size(monkeypatch, capsys, body, shown) -> None:
+    assert shown in _status(monkeypatch, capsys, **body).splitlines()[0]
+
+
+def test_status_shows_config_warnings(monkeypatch, capsys) -> None:
+    out = _status(monkeypatch, capsys, config_warnings=["config: max_db_bytes too small", "b\nc"])
+    assert "  config warning: max_db_bytes too small\n" in out
+    assert "  config warning: b\\x0ac\n" in out, "one warning is one line"
+
+
+def test_status_says_lines_were_not_saved(monkeypatch, capsys) -> None:
+    assert "LINES NOT SAVED: write_errors=7" in _status(monkeypatch, capsys, write_errors=7)
+    assert "NOT SAVED" not in _status(monkeypatch, capsys, write_errors=0)
+
+
+@pytest.mark.parametrize("command", ["status", "ports"])
+def test_undecodable_plot_lines_show_per_port(monkeypatch, capsys, command) -> None:
+    port = {"alias": "b", "device": "d", "baud": 1, "connected": True, "lines_rx": 1,
+            "lines_tx": 0, "plot_undecodable": 4}
+    recorder(monkeypatch, status={**STATUS, "ports": [port]}, ports={"ports": [port]})
+    assert cli.main([command, *UNREACHABLE]) == 0
+    assert "plot_undecodable=4" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("n", "text"), [
+    (0, "0 B"), (1023, "1023 B"), (1536, "1.5 kB"), (31 * 2**20, "31 MB"), (2**41, "2.0 TB"),
+])
+def test_sizes_read_as_in_the_web_ui(n, text) -> None:
+    assert fmt_size(n) == text

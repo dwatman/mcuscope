@@ -16,7 +16,7 @@ let range = loadRange();
 // where the panel cannot offer the remembered one (applyShownAvailability), and the
 // difference is not persisted: the remembered choice belongs to the user, not to the panel.
 let renderMode = range.mode;
-let ctx = null;          // the call in progress: {kind, watermark, shown, options, build}
+let ctx = null;          // the call in progress: {kind, note, watermark, shown, options, build}
 let values = {};         // current option values, by field name
 let fields = new Map();  // field name -> input element
 let derived = new Set(); // fields still showing a default derived from the others (not edited)
@@ -234,6 +234,8 @@ export function openExportDialog(opts) {
   range = loadRange();
   $("expTitle").textContent = TITLES[ctx.kind] || "Export";
   $("expErr").textContent = "";
+  $("expNote").textContent = ctx.note || "";
+  $("expNote").hidden = !ctx.note;
   buildOptions();
   applyShownAvailability();
   render();

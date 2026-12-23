@@ -20,6 +20,21 @@ const cmdHistory = [];      // oldest-first; persisted in localStorage
 let histIdx = -1;           // -1 = editing a fresh line, else index into cmdHistory
 let histDraft = "";         // in-progress line stashed while browsing history
 
+// The picked port is remembered per browser. It is taken up once, from the first list of
+// attached ports the page sees, and only if it is in it: a board that attaches later must not
+// change the target under a command being typed.
+const PORT_KEY = "mcuscope.cmdPort";
+let savedPort = null;
+try { savedPort = localStorage.getItem(PORT_KEY); } catch { /* private mode */ }
+
+function rememberPort() {
+  savedPort = null;
+  try {
+    const v = cmdPortValue();
+    if (v) localStorage.setItem(PORT_KEY, v); else localStorage.removeItem(PORT_KEY);
+  } catch { /* private mode */ }
+}
+
 function loadCmdHistory() {
   try {
     const h = JSON.parse(localStorage.getItem("cmdHistory"));
@@ -54,7 +69,11 @@ function setCmdOffline(on) {
 function populateCmdPort() {
   const sel = $("cmdPort");
   if (!sel) return;
-  const cur = sel.value || "auto";
+  let cur = sel.value || "auto";
+  if (savedPort !== null && state.knownAliases.length) {
+    if (state.knownAliases.includes(savedPort)) cur = savedPort;
+    savedPort = null;
+  }
   const opts = ["auto", ...state.knownAliases];
   if (cur !== "auto" && !opts.includes(cur)) opts.push(cur);
   sel.textContent = "";
@@ -233,11 +252,24 @@ async function submitCmd() {
       const nm = r.err_name ? `${r.err_name} (${r.err_code})` : `err ${r.err_code}`;
       report("err", "err", r.err_detail ? `${nm}: ${r.err_detail}` : nm, r.latency_ms);
     } else {
-      report("wait", "timeout", `no response in ${timeout} ms`, null);
+      report("wait", "timeout", `no response in ${timeout} ms${silenceText(r)}`, null);
     }
   } catch (e) {
     report("err", "error", httpErrText(e), null);
   }
+}
+
+// What the port did while a command went unanswered, from the /cmd timeout's own counts: the
+// CLI's silence_text (cli_output.py) says the same.
+export function silenceText(r) {
+  if (!Number.isInteger(r.rx_bytes) || !Number.isInteger(r.rx_lines)) return "";
+  if (r.rx_bytes === 0) return "; the port sent nothing meanwhile";
+  if (r.rx_lines === 0) {
+    return `; it sent ${r.rx_bytes} byte${r.rx_bytes === 1 ? "" : "s"} with no line ending (wrong baud rate?)`;
+  }
+  const lines = `; it sent ${r.rx_lines} other line${r.rx_lines === 1 ? "" : "s"}`;
+  return r.ever_answered ? lines
+    : `${lines}, but has not answered as a monitor since the daemon started; for a plain console use raw mode`;
 }
 
 // AbortSignal.timeout raises a DOMException whose .message is browser-speak; translate it.
@@ -301,7 +333,7 @@ function initCmdBar() {
     else if (e.key === "ArrowDown") { e.preventDefault(); historyNext(); }
   });
   $("cmdEol").addEventListener("change", () => setEol($("cmdEol").value));
-  $("cmdPort").addEventListener("change", () => { syncCmdEol(); syncCmdMode(); });
+  $("cmdPort").addEventListener("change", () => { rememberPort(); syncCmdEol(); syncCmdMode(); });
   $("cmdResult").addEventListener("click", hideResult);
   $("markerBtn").addEventListener("click", submitMarker);
   $("markerInput").addEventListener("input", () => { markerEdits++; });

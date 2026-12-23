@@ -31,11 +31,11 @@ mcu daemon stop
 ```
 
 `mcu daemon start` prints the web UI address, `http://127.0.0.1:8558/ui/` by default.
-Add `--open` to open it in your browser, and `--sim` to attach the simulator.
+Add `--open` to open it in your browser (also when the daemon is already running), and `--sim` to attach the simulator.
 To run the daemon in the foreground instead (for its log output, or under a service manager), run `mcuscoped`: Ctrl+C stops it, and it takes the same `--open` and `--sim`.
 
 Capture continues while no browser or terminal is connected.
-`mcu status` shows the daemon, the running session, and each port with its receive and transmit counts.
+`mcu status` shows the daemon, the capture's size, the web UI address, the running session, and each port with its receive and transmit counts.
 
 ## Ports
 
@@ -53,17 +53,26 @@ mcu attach /dev/ttyACM0 --baud 115200 --alias board     # Linux
 mcu attach COM7 --baud 115200 --alias board             # Windows
 mcu ports                                               # what is attached right now
 mcu detach board
+mcu release board                                       # lend the port to a flasher
+mcu reconnect board                                     # and take it back
 ```
+
+`mcu attach` prints whether the port opened, and the reason when it did not.
+It keeps retrying either way, so a board can be attached before it has power.
 
 - `--baud` defaults to 115200.
 - `--alias` is the name you use for the port afterwards. It defaults to the device's base name.
 - `--serial SN` attaches by USB serial number (the fourth column of `mcu devices`) instead of by device name.
 - `--eol none|lf|crlf` sets the line ending added to everything sent to the port (default `lf`).
+- `--no-identify` skips the `ping` sent on every connect, for firmware that is not the monitor.
+- `--save` keeps the port in the config file as well.
 
 ### Keeping a port across restarts
 
 A port attached from the shell stays until you detach it or the daemon stops.
-To have it reattach at every daemon start, tick **Save to config** in the attach dialog, or add it to the [config file](CONFIGURATION.md#reattach-a-board-at-every-start).
+`mcu daemon restart` attaches it again; a stop and a start, or a crash, does not.
+That includes a port whose entry you removed from the config file: `mcu detach` it too.
+To have it reattach at every daemon start, pass `--save`, tick **Reconnect automatically when MCUscope starts** in the attach dialog, or add it to the [config file](CONFIGURATION.md#reattach-a-board-at-every-start).
 
 Device names can change when a board is replugged.
 Two things stay stable:
@@ -93,10 +102,15 @@ Everything can be driven from the browser at `http://127.0.0.1:8558/ui/`.
 
 - **Top bar**: one chip per port with its connection state, **+ Attach**, the session button and the settings gear.
 - **Terminal**: live scrollback, with a filter per pane for port, channel and regex.
+  - Plot and CAN data lines are hidden until you tick **DATA** on the pane; the footer counts them.
+  - **go to** takes every pane to a time (`14:05:30`) or a line id (`#1234`), and **show around** on a line of a filtered pane shows its neighbours; **back** in the footer returns.
   - Panes can be paused, cleared, exported, and placed side by side (**+ pane**).
   - A command box sends monitor commands or raw lines, and a marker box drops an annotation.
 - **CAN**: a table with one row per id showing the latest frame, its period and its age, grouped by port and bus. It exports to CSV.
 - **Plots**: realtime charts for plot channels, and a digital/enum panel for bit traces and state bands.
+  - Click a chart or a lane to take every paused pane to that time; drag to zoom.
+  - Each chart shows the last 5 s, 30 s, 5 min or hour, or the whole session. The older part is read back from the capture, so it is there after a reload too.
+    Zoom into a long window to see that stretch in full detail.
   - Both share one time axis and cursor. Each chart exports to CSV.
   - Markers draw as vertical lines across both; hover one for its text. A dashed line is an estimated position.
 - **Time and view controls**: the **host / tick / rel / delta** switch sets the timestamp base for panes and plots, and **CAN / Plots / Both** picks what the right side shows.
@@ -113,7 +127,9 @@ mcu tail -f                                   # follow live
 mcu tail -n 50 --chan debug                   # the last 50 debug lines
 mcu lines --last-ms 2000                      # everything in the last two seconds
 mcu lines --chan debug --match 'state:'       # filter by channel and regex
+mcu lines --chan debug --chan sys             # two channels
 mcu lines --from 19:53:00 --to 19:54:30       # a clock-time window today
+mcu lines --match 'ERR' -C 5                  # each match with the 5 lines before and after it
 ```
 
 A filtered line looks like this:
@@ -122,9 +138,10 @@ A filtered line looks like this:
 23:56:22.911  debug| state: ARMED -> RUN
 ```
 
-- `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`.
+- `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`. It reads the line as captured, not the text `--decode` shows.
 - A time window is `--last-ms N`, or `--from` and `--to` (`HH:MM[:SS[.mmm]]` today, or an ISO date-time), or `--session NAME`.
-- `mcu lines` returns 100 rows unless you raise `--limit`, and says so when it cut the result.
+- `mcu lines` returns 100 rows unless you raise `--limit` (or `-n`), and says so when it cut the result.
+- With `-C N`, `>` marks the matching lines and `--` separates groups. The other filters apply to the surrounding lines too, and `--limit` counts matches.
 
 ### Decoded samples
 
@@ -142,7 +159,14 @@ mcu lines --last-ms 5000 --decode --changes
 
 `s1` and `s2` are stream numbers.
 That turns a long capture into a list of state transitions.
-`--names state,gpio` limits it to the fields you name.
+`--names state,gpio` limits it to the fields you name, and `--deadband vbus=1` ignores moves of 1 or less in `vbus`.
+
+`--no-data` leaves out the plot and CAN data lines, so a busy board's text is readable.
+Together they show the firmware's text with only its state changes between:
+
+```bash
+mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
+```
 
 ### Export
 
@@ -181,7 +205,7 @@ mcu adc read vbat                 # -> raw=4106 mv=3309
 ```
 
 Chip-select, pin and channel names are whatever your firmware's port file defines.
-Addresses and data are hexadecimal.
+Addresses and data are hexadecimal. Data bytes can be written together or apart: `00AABB` or `00 AA BB`.
 
 Other things to send:
 
@@ -207,6 +231,7 @@ mcu can stat                      # -> rx=614 tx=1 err=0 state=active
 mcu can dump -n 20                # the 20 newest received frames
 mcu can dump --id 100 -f          # follow one id live
 mcu can dump --csv --last-ms 60000 -o can.csv
+mcu can ids                       # every id seen: frames, period, last seen
 mcu can filter 100 700            # software receive filter: id 0x100, mask 0x700
 mcu can filter all
 ```
@@ -259,12 +284,13 @@ A session names a span of the capture, so one run can be pulled back out of a lo
 ```bash
 mcu session start boot-test --note 'cold start, 3V3 rail'
 # ... run the test ...
-mcu session stop
+mcu session stop            # or `mcu session stop boot-test`, refused if another run is active
 mcu session list
 mcu lines --session boot-test
 mcu plot export --session boot-test --names tri -o run.csv
 ```
 
+Only one session runs at a time: starting one ends the one before, and says which.
 Starting and stopping a session adds marker lines to the capture, so the boundaries show in the terminal too.
 The session button in the web UI does the same.
 
@@ -308,6 +334,18 @@ mcu wait --match 'monitor 1' --send ping --timeout 2000     # send a command, th
 
 It prints the matching line and exits 0, or exits 2 on a timeout.
 
+A board can finish booting before `mcu wait` has started.
+Take a line id first, and look from there:
+
+```bash
+mcu mark 'flashing'                                         # prints: marker 48211
+# ... flash the board ...
+mcu wait --since-id 48211 --match 'boot ok' --timeout 10000
+```
+
+`--since-id` searches the lines stored after that one, then goes on waiting.
+`mcu assert` takes it too.
+
 `mcu assert` judges a whole window and gives one pass or fail answer:
 
 ```bash
@@ -326,6 +364,7 @@ PASS  47 lines checked in 573 ms
 - Every `--expect` must match at least once and no `--forbid` may match. Both can be repeated.
 - Exit 0 is a pass and 1 is a fail.
 - A window with no lines at all fails as `EMPTY`, because a `--forbid` over nothing proves nothing. `--allow-empty` accepts it.
+- A `PASS` followed by a `note:` about the tick going back means the board may have reset during the window. The verdict stays a pass. This needs firmware that sends ticks, as the monitor does.
 - Both commands judge only lines the board sent. Your own command text, markers and daemon notices never match.
 
 ## Scripting

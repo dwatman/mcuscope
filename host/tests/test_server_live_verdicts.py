@@ -122,8 +122,9 @@ def test_a_live_verdict_over_no_lines_is_empty(c) -> None:
 
 READS = [
     ("GET", "/lines", {}), ("GET", "/lines/export", {}), ("GET", "/can/frames", {}),
+    ("GET", "/can/ids", {}),
     ("GET", "/plot/channels", {}), ("GET", "/plot/series", {"name": "v"}),
-    ("GET", "/plot/export", {"names": "v"}),
+    ("GET", "/plot/export", {"names": "v"}), ("GET", "/plot/history", {"names": "v"}),
 ]
 
 

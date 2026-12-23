@@ -1,0 +1,25 @@
+{
+  "event": {
+    "!p v=1": true,
+    "!p 120 v=1 w=2": true,
+    "!pd 0 a:u1": true,
+    "!ps 0 12 01": true,
+    "!can 5 - 100 01": true,
+    "!can1 5 - 100 01": true,
+    "!can9 5 - 100 01": true,
+    "!p": true,
+    "!p ": true,
+    "!can0 5 - 100 01": false,
+    "!can10 5 - 100 01": false,
+    "!pump on": false,
+    "!pds 1": false,
+    "!P v=1": false,
+    "!p\tv=1": false,
+    "!p\u00a0v=1": false,
+    "!e plot 3 badarg def": false,
+    "!boot v1.2": false,
+    "!": false,
+    " !p v=1": false
+  },
+  "other_channels": ["debug", "cmd", "resp", "marker", "sys"]
+}

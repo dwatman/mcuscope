@@ -1,11 +1,14 @@
+import { HIDDEN_KEY, SESSION_WINDOW, WINDOWS_KEY, parseHidden, parseWindows } from "./layout.js";
+import { windowSecs } from "./timewindow.js";
+
 // ---- chart chrome: the colour store and the shared window selector -------------------
 //
 // The analog charts and the digital lanes share a colour palette, a native colour picker
-// with a documented Firefox workaround, and a 5s/30s/5m window selector. Here rather than
+// with a documented Firefox workaround, and a window selector. Here rather than
 // in state.js, which every module reads, so colour persistence is not filed beside the
 // auth token's retry budget.
 
-const PLOT_WINDOWS = [[5, "5s"], [30, "30s"], [300, "5m"]];
+const PLOT_WINDOWS = [[5, "5s"], [30, "30s"], [300, "5m"], [3600, "1h"], [SESSION_WINDOW, "session"]];
 // What a chart, the digital panel and the history seed all come up showing. Shared so
 // the seed pulls the span the UI is about to draw, rather than its own guess at it.
 export const PLOT_WINDOW_DEFAULT = 30;
@@ -88,14 +91,72 @@ export function openColorPicker(value, onInput, onChange) {
   inp.click();
 }
 
+// Which channels and lanes are switched off, per browser (SPEC 9.2). `kind` is "charts" or
+// "lanes"; the key names the port and stream as well as the channel, so a name hidden on one
+// board stays shown on another. Capped, since a solo hides a whole device-named set at a click.
+const HIDDEN_MAX = 1000;
+// Keys whose last write failed: what is stored there is older than what this page holds.
+const refused = new Set();
+function store(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); refused.delete(key); } catch { refused.add(key); }
+}
+let hidden = parseHidden(null);
+// Read again before each write too: another tab may have stored its own since, and a write of
+// what this one loaded would undo it.
+function readHidden() {
+  if (refused.has(HIDDEN_KEY)) return;
+  try {
+    const raw = localStorage.getItem(HIDDEN_KEY);
+    if (raw !== null) hidden = parseHidden(raw);
+  } catch { /* private mode: this page's own stand */ }
+}
+readHidden();
+export function isHidden(kind, key) { return hidden[kind].has(key); }
+// `entries` is [key, shown] for every row the click may have moved.
+export function saveShown(kind, entries) {
+  readHidden();
+  const set = hidden[kind];
+  for (const [key, shown] of entries) {
+    if (shown) set.delete(key); else set.add(key);
+  }
+  for (const key of set) { if (set.size <= HIDDEN_MAX) break; set.delete(key); }
+  store(HIDDEN_KEY, { charts: [...hidden.charts], lanes: [...hidden.lanes] });
+}
+
 // Every selector built so far -> {onSelect, secs, chip}. A shift-click drives them all,
 // which is what makes "set the window everywhere" one click instead of one per chart plus
 // one for the lanes; it is kept here so neither panel has to know the other has a selector.
 const windowGroups = new Map();
 // The last shift-clicked span: a group state, so a chart created later (a new stream, after
 // clear-all or a capture reset, both of which keep it, as they keep the pause-all latch) takes it.
-let groupSecs = PLOT_WINDOW_DEFAULT;
-export function groupWindow() { return groupSecs; }
+// Remembered per browser with each panel's own plain click, which a shift-click replaces.
+const parseStoredWindows = (raw) =>
+  parseWindows(raw, PLOT_WINDOWS.map(([secs]) => secs), PLOT_WINDOW_DEFAULT);
+let windows = parseStoredWindows(null);
+function readWindows() {   // before each write too, as readHidden
+  if (refused.has(WINDOWS_KEY)) return;
+  try {
+    const raw = localStorage.getItem(WINDOWS_KEY);
+    if (raw !== null) windows = parseStoredWindows(raw);
+  } catch { /* private mode */ }
+}
+readWindows();
+export function panelWindow(key) { return windows.own[key] ?? windows.group; }
+// The widest span any panel may come up with: what the history seed asks for.
+// `now` (epoch seconds) is where a whole-session span ends.
+export function widestWindow(starts = [], now = 0) {
+  return Math.max(...[windows.group, ...Object.values(windows.own)].map((w) => windowSecs(w, starts, now)));
+}
+// Whether any panel is remembered with a whole-session span.
+export function showsSession() { return [windows.group, ...Object.values(windows.own)].includes(SESSION_WINDOW); }
+function saveWindow(key, secs, all) {
+  readWindows();
+  if (all) { windows.group = secs; windows.own = Object.create(null); }
+  else if (key === null) return;
+  else if (secs === windows.group) delete windows.own[key];
+  else windows.own[key] = secs;
+  store(WINDOWS_KEY, windows);
+}
 
 // The shared drag zoom's chip text, or null while there is none. A selector whose surface is
 // frozen on the zoom shows it in place of a lit span, since no span button is what that surface
@@ -110,12 +171,12 @@ export function onZoomControls({ leave, exit }) { zoomLeave = leave; zoomExit = 
 export function leaveZoom() { zoomLeave(); }
 export function exitZoom() { zoomExit(); }
 
-// Shared window selector (5s/30s/5m) for both the analog chart heads and the digital head.
+// Shared window selector for both the analog chart heads and the digital head.
 // `current` is the selected seconds; `onSelect(secs, event)` fires on click; `onZoom()` says
 // whether the surface draws a standing zoom (it is frozen). Picking a span also leaves a drag
 // zoom, since the span is then what the panel should draw; the freeze stays, which is the pause
-// button's to lift.
-export function buildWindowButtons(current, onSelect, onZoom = () => true) {
+// button's to lift. `key` names the panel its picks are remembered under (panelWindow).
+export function buildWindowButtons(current, onSelect, onZoom = () => true, key = null) {
   const win = document.createElement("div");
   win.className = "plot-win";
   win.setAttribute("role", "radiogroup");
@@ -126,9 +187,10 @@ export function buildWindowButtons(current, onSelect, onZoom = () => true) {
     b.setAttribute("role", "radio");
     b.textContent = label;
     b.dataset.secs = String(secs);
-    b.title = `Show the last ${label}; shift-click to set every chart and the digital lanes`;
+    b.title = (secs === SESSION_WINDOW ? "Show everything since the session started" : `Show the last ${label}`)
+      + "; shift-click to set every chart and the digital lanes";
     b.addEventListener("click", (e) => {
-      if (e && e.shiftKey) groupSecs = secs;
+      saveWindow(key, secs, !!(e && e.shiftKey));
       const hit = e && e.shiftKey ? [...windowGroups.values()] : [group];
       for (const g of hit) { g.secs = secs; g.onSelect(secs, e); }
       zoomLeave();

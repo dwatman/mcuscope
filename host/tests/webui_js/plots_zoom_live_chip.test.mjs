@@ -19,9 +19,9 @@ function row(raw, ts) {
   state.maxId = ++nextId;
   P.plotIngest({ id: nextId, ts, port: "p1", chan: "event", raw });
 }
-// A selector's three spans and its chip, as the user sees them.
+// A selector's spans and its chip, as the user sees them.
 const look = (win) => ({
-  chip: !win.children[3].hidden,
+  chip: !win.children.at(-1).hidden,
   lit: win.children.map((b) => b.getAttribute("aria-checked") === "true"),
 });
 
@@ -34,7 +34,7 @@ test("a chart born live under a standing zoom lights its own span; paused, it sh
   const lanesWin = env.byId("digitalHead").children.find((el) => el.className === "plot-ctl").children[0];
   P.onSelect(a, { select: { left: 0, width: 10 }, posToVal: (px) => 10 + px / 100, setSelect() {} });
   assert.ok(TW.getZoom());
-  assert.deepEqual(look(a.winEl), { chip: true, lit: [false, false, false, true] },
+  assert.deepEqual(look(a.winEl), { chip: true, lit: [false, false, false, false, false, true] },
     "positive control: a chart frozen on the zoom shows the chip");
   assert.equal(look(lanesWin).chip, true, "positive control: the paused lanes show it too");
 
@@ -43,9 +43,9 @@ test("a chart born live under a standing zoom lights its own span; paused, it sh
   for (let i = 0; i < 20; i++) row(`!ps 1 ${(i + 1).toString(16)} 0002`, 20 + i * 0.1);
   const b = P.charts.get("p1|s1");
   assert.equal(b.paused, false);
-  assert.deepEqual(look(b.winEl), { chip: false, lit: [false, true, false, false] },
+  assert.deepEqual(look(b.winEl), { chip: false, lit: [false, true, false, false, false, false] },
     "the live chart's selector must name the 30 s span it draws, not the zoom");
 
   P.setChartPaused(b, true);   // now frozen, it draws the zoom
-  assert.deepEqual(look(b.winEl), { chip: true, lit: [false, false, false, true] });
+  assert.deepEqual(look(b.winEl), { chip: true, lit: [false, false, false, false, false, true] });
 });

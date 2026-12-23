@@ -101,10 +101,13 @@ def test_the_negative_limit_cases_cover_every_route_with_a_limit(stack: Stack) -
         if any(q["in"] == "query" and q["name"] == "limit" for q in op.get("parameters", []))
     }
     # /plot/series needs a `name` too, so it has a test of its own below.
-    assert {"/lines", "/can/frames", "/sessions", "/plot/series", "/plot/channels"} == derived
+    assert {"/lines", "/can/frames", "/can/ids", "/sessions", "/plot/series",
+            "/plot/channels"} == derived
 
 
-@pytest.mark.parametrize("path", ["/lines", "/can/frames", "/sessions", "/plot/channels"])
+@pytest.mark.parametrize(
+    "path", ["/lines", "/can/frames", "/can/ids", "/sessions", "/plot/channels"]
+)
 def test_a_negative_limit_is_refused(stack: Stack, path: str) -> None:
     with stack_client(stack) as c:
         assert c.get(path, params={"limit": -5}).status_code == 422, path
@@ -208,3 +211,33 @@ async def test_ws_refuses_a_port_no_attached_alias_can_satisfy(stack: Stack) -> 
     async with websockets.connect(base + f"/ws?port={stack.alias}") as ws:
         frame = json.loads(await asyncio.wait_for(ws.recv(), 5.0))
     assert isinstance(frame, list) and frame
+
+
+# -- data=0 (SPEC 3.4) ----------------------------------------------------------------
+
+
+def test_data_0_leaves_plot_and_can_lines_out_of_a_read_and_an_export(stack: Stack) -> None:
+    store = stack.app.state.store
+    for raw in ("!p quiet_t=1", "!e quiet notice", "!can 5 - 100 01", "!pd 7 a:u1",
+                "!ps 7 1 01"):
+        on_loop(stack, store.add_line(
+            ts=_time.time(), port="quietboard", dir="rx", chan="event", seq=None, raw=raw))
+    on_loop(stack, store.add_line(
+        ts=_time.time(), port="quietboard", dir="rx", chan="debug", seq=None,
+        raw="!p in debug text"))
+    with stack_client(stack) as c:
+        def read(**kw):
+            return [r["raw"] for r in c.get(
+                "/lines", params={"port": "quietboard", "order": "asc", **kw}).json()["lines"]
+                if r["port"]]
+
+        def export(**kw):
+            text = c.get("/lines/export", params={
+                "port": "quietboard", "format": "jsonl", **kw}).text
+            return [r["raw"] for r in map(json.loads, text.splitlines()) if r["port"]]
+
+        for ask in (read, export):
+            assert len(ask()) == 6 and ask(data="1") == ask(), "the default keeps every line"
+            assert ask(data="0") == ["!e quiet notice", "!p in debug text"]
+            assert ask(data="false", match="notice") == ["!e quiet notice"]
+        assert c.get("/lines", params={"data": "no"}).status_code == 422

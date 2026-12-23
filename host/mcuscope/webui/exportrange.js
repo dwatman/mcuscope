@@ -28,11 +28,34 @@ export function validate(o) {
 }
 
 export function loadRange() {
-  try { return validate(JSON.parse(localStorage.getItem(KEY))); } catch { return defaultRange(); }
+  let range;
+  try { range = validate(JSON.parse(localStorage.getItem(KEY))); } catch { range = defaultRange(); }
+  if (preferred !== null) { range.mode = "session"; range.session = range.offered = preferred; }
+  return range;
 }
 
 export function saveRange(range) {
+  // Exporting the preferred run as offered is no choice of another: it stays preferred. Its id
+  // is stored as the open session under any mode, since only this page may hold it. `offered`
+  // is what loadRange preferred: an open dialog saves again after a refusal, or after another
+  // run has started, when `preferred` is gone.
+  const id = range.session == null ? null : String(range.session);
+  const offered = id !== null && (id === preferred || id === range.offered);
+  if (offered) range = { ...range, session: null };
+  if (!offered || range.mode !== "session") preferred = null;
   try { localStorage.setItem(KEY, JSON.stringify(validate(range))); } catch { /* private mode */ }
+}
+
+// Point the range at one session until an Export saves another choice: the run just ended in the
+// status bar. Held by this page only, since a stored id would name another run once the capture
+// is replaced. Null names none and drops a stored session too, so the dialog preselects the
+// open run.
+let preferred = null;
+export function preferredSession() { return preferred; }
+export function preferSession(id) {
+  if (id !== null) { preferred = String(id); return; }
+  preferred = null;
+  saveRange({ ...loadRange(), session: null });
 }
 
 // Clock bounds the wrong way round select nothing; the dialog refuses them inline rather

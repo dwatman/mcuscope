@@ -23,7 +23,7 @@ To use a different file, start the daemon with `mcu daemon start --config PATH`,
 
 ### Reattach a board at every start
 
-Tick **Save to config** in the web UI's attach dialog, or add the port by hand:
+Tick **Reconnect automatically when MCUscope starts** in the web UI's attach dialog (for a port already attached, click its name in the top bar), or add the port by hand:
 
 ```toml
 [[ports]]

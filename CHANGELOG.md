@@ -9,6 +9,14 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Added
 
+- `mcu ai-guide` opens with three worked recipes: after flashing, a board that sometimes crashes, and a quiet view of a noisy board. The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
+- A board that restarts unnoticed is now pointed out: when its tick goes back, a `sys` row says `tick went back A -> B (target reset?)`, `mcu status` and `mcu ports` show `resets=`, and `mcu assert` reports `resets` with a note after a `PASS`. The verdict does not change. It needs firmware that sends ticks (`!p`, `!ps`, `!can` or `!m @tick`).
+- `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.
+- `mcu lines --match RE -C N` shows N lines before and after each match (`context` on `/lines`).
+- Web UI: a pane shows the firmware's own colours, and tints a line that names an error or a warning (a fixed list of words and logger prefixes).
+- Web UI: each channel chip says in its tooltip what its channel holds.
+- `--no-data` on `mcu lines`, `tail` and `log export` leaves out plot and CAN data lines, and `data=0` on `/lines` and `/lines/export`.
+- `--deadband name=V` on `mcu lines`, `tail` and `log export`: `--changes` ignores a move of V or less. With `--no-data --names` it gives the firmware's text and its state changes in one command.
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
 - Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
@@ -17,6 +25,18 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Fixed
 
+- Web UI: a pane's regex, and `mcu tail -f --match`, match a coloured line without its colour codes too, as the daemon does.
+- Web UI: colour codes no longer show as stray characters, nor are they copied.
+- Web UI: the port tag stays while a pane holds lines of more than one board, when only one is attached now.
+- Web UI: the daemon chip's tooltip gives the command that starts the daemon when nothing answers.
+- **Upgrade:** `mcu assert` and `/assert` answer `incomplete`, exit 1, where they passed over a window with lines missing from the capture itself: received lines dropped before storage (over-long, unterminated, a full queue, a failing store, cut off by a disconnect), or a `--session` whose oldest lines are gone.
+  - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
+  - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
+- **Upgrade:** a pattern (`mcu lines`, `log export`, `wait`, `assert`) matches a line as captured or with its colour codes removed, so `--forbid '^<err>'` sees an error printed in red. Patterns that name the escape still match.
+- `mcu daemon restart` dropped every port attached by hand, said nothing and exited 0, so a session that carried on recorded nothing. It now attaches them again and prints one line per port; one that was released stays released, without being opened.
+- `mcu attach` read like a success for a port that did not open. It waits up to a second for the first attempt and prints the reason, with a hint for a permission error or a busy port. The exit code stays 0.
+- `mcu session start` could miss naming a session that someone else had started at the same moment, and `mcu session stop NAME` could stop it; the daemon now decides both.
+- "restart daemon to apply" no longer shows for good on a daemon started with `--port` or `--host`: only a value saved since the start raises it.
 - Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
@@ -27,6 +47,15 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Changed
 
+- **Upgrade:** Web UI: terminal panes hide plot and CAN data lines (`!p`, `!pd`, `!ps`, `!can`), in layouts you already have too. The footer counts them, and the new DATA chip on a pane shows them again.
+  - A pane with a filter loads up to 200 matching lines of its own when it opens, so it no longer starts nearly empty beside a busy board.
+  - A pane's export leaves them out while they are hidden, and the export dialog says so.
+- **Upgrade:** opening a capture from an older version builds one more index, once.
+- Web UI: copying lines from a pane gives one line per row, as `mcu lines` prints it.
+- Web UI: charts grow to use the free height of the plots column, up to 420 px each.
+- Web UI: a pane's regex box takes the free space of its row.
+- **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
+- `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
 
 ## [0.5.0] - 2026-11-25

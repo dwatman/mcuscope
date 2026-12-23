@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import get_args
 
 import pytest
 
-from mcuscope.store import WINDOW_TS_SLACK_S, Store, _make_regexp
+from mcuscope.server import Chan
+from mcuscope.store import CHANS, WINDOW_TS_SLACK_S, Store, _make_regexp
 from tests.support import add_sys, captured_plan, run_coro
 from tests.test_store_plot_summary import query_plot_channels
 
@@ -109,6 +111,66 @@ async def test_the_single_column_filters_keep_their_own_index(store) -> None:
         store, lambda: store.query_lines(chans=C5, limit=5)))
     plan = _plan(store, lambda: store.query_lines(port="busy", limit=5))
     assert not any("TEMP B-TREE" in r for r in plan), plan
+
+
+@pytest.mark.parametrize("bound,kw", BOUNDS)
+@pytest.mark.parametrize("port,chans", [
+    (None, None), ("busy", None), ("quiet", ["event"]), (None, ["debug", "event"]),
+])
+async def test_a_read_without_data_lines_seeks_every_channel(store, port, chans, bound, kw) -> None:
+    """Text behind a million samples costs a page: each channel is its own seek, and the event
+    rows come from the partial index that holds no sample."""
+    for order in ("desc", "asc"):
+        plan = _plan(store, lambda o=order: store.query_lines(
+            port=port, chans=chans, limit=5, order=o, data=False, **kw))
+        reads = [r for r in plan if " lines" in r and "PRIMARY KEY" not in r]
+        event = [r for r in reads if "idx_lines_plain_event" in r]
+        assert len(event) >= 1, f"{bound} {order}: {plan}"
+        assert all("chan=?" in r for r in reads if r not in event), f"{bound} {order}: {plan}"
+        assert not any("TEMP B-TREE" in r for r in plan), plan
+
+
+async def test_every_channel_has_an_arm_without_data_lines() -> None:
+    assert set(CHANS) == set(get_args(Chan))
+
+
+async def test_a_pattern_without_data_lines_stops_at_a_full_page(store) -> None:
+    """One arm per channel ran the pattern to the end of every channel that never matches."""
+    for i in range(300):
+        for chan, raw in (("debug", f"temp {i}"), ("cmd", "scan"), ("event", f"!p temp={i}")):
+            await store.add_line(ts=time.time(), port="busy", dir="rx", chan=chan, seq=None,
+                                 raw=raw)
+    for port in (None, "busy"):
+        tried: list[str] = []
+        store._conn.create_function(
+            "REGEXP", 2, lambda pattern, raw, t=tried: (t.append(raw), pattern in raw)[1])
+        page, more = store.query_lines(limit=5, data=False, match="temp", port=port)
+        assert [r["raw"] for r in page] == [f"temp {i}" for i in range(299, 294, -1)] and more
+        assert len(tried) < 40, f"{port}: {len(tried)} lines searched for a page of 5"
+        assert not any(raw.startswith("!p") for raw in tried), "a sample reached the pattern"
+
+
+async def test_a_page_without_data_lines_is_the_filtered_page(store) -> None:
+    async def add(chan, raw, port="busy"):
+        await store.add_line(ts=time.time(), port=port, dir="rx", chan=chan, seq=None, raw=raw)
+
+    for i in range(30):
+        await add("event", f"!p v={i}")
+        if i % 10 == 0:
+            await add("event", f"!e notice {i}")
+    await add("event", "!e other", port="quiet")
+    await store.add_line(ts=time.time(), port="", dir="-", chan="sys", seq=None, raw="attached")
+    every = [r for r in store.query_lines(limit=1000)[0] if not r["raw"].startswith("!p ")]
+    assert store.query_lines(limit=1000, data=False)[0] == every
+    page, more = store.query_lines(limit=4, data=False)
+    assert page == every[:4] and more
+    page, more = store.query_lines(limit=1000, data=False, order="asc", port="busy")
+    assert page == [r for r in reversed(every) if r["port"] in ("busy", "")] and not more
+    page, _ = store.query_lines(limit=1000, data=False, port="busy", own_rows=False)
+    assert page == [r for r in every if r["port"] == "busy"]
+    page, _ = await store.query_lines_safe(
+        limit=1000, data=False, chans=["event", "event"], match="notice")
+    assert [r["raw"] for r in page] == ["!e notice 20", "!e notice 10", "!e notice 0"]
 
 
 async def test_port_and_chan_rows_are_the_filtered_rows_newest_first(store) -> None:

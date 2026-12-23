@@ -61,6 +61,15 @@ class ProtocolError(ValueError):
     """A line that should have parsed as a command or response did not."""
 
 
+class PlotUndefined(ProtocolError):
+    """A `!ps` sample whose stream has no `!pd` definition yet (normal on a late connect)."""
+
+
+def _quote(token: str) -> str:
+    """A wire token as a reason names it, cut so a garbage line cannot fill the sys row."""
+    return f'"{token}"' if len(token) <= 40 else f'"{token[:40]}..."'
+
+
 class LineClass(str, Enum):
     """Classification of a line by its first character (SPEC 2.2)."""
 
@@ -127,6 +136,24 @@ def repeat_refusal(
         return 'repeat_ms requires send_mode "raw"'
     if not REPEAT_MIN_MS <= repeat_ms <= timeout_ms:
         return f"repeat_ms must be between {REPEAT_MIN_MS} and timeout_ms ({timeout_ms})"
+    return None
+
+
+# /lines `context` (SPEC 3.4): lines each side of a match, and rows one answer can hold.
+CONTEXT_MAX = 100
+CONTEXT_ROWS_MAX = 21000
+
+
+def context_refusal(context: int, limit: int, *, has_match: bool) -> str | None:
+    """Why this /lines `context` is unacceptable, or None if it is fine (SPEC 3.4).
+
+    Here for the reason repeat_refusal is.
+    """
+    if not has_match:
+        return "context needs match"
+    if limit * (2 * context + 1) > CONTEXT_ROWS_MAX:
+        return (f"context {context} allows a limit of at most "
+                f"{CONTEXT_ROWS_MAX // (2 * context + 1)} matches")
     return None
 
 
@@ -514,47 +541,54 @@ def parse_can_event(raw: str) -> CanFrame | None:
 
 
 def parse_can_event_tokens(parts: list[str]) -> CanFrame | None:
-    """`parse_can_event` over an already split, terminator-free line (the ingest path
-    tokenizes each rx line once and hands the tokens to every decoder)."""
-    if len(parts) != 5:
+    """`parse_can_event` over an already split, terminator-free line."""
+    try:
+        return decode_can_event_tokens(parts)
+    except ProtocolError:
         return None
+
+
+def decode_can_event_tokens(parts: list[str]) -> CanFrame:
+    """`parse_can_event_tokens`, raising ProtocolError with the reason for the ingest path
+    (which tokenizes each rx line once and hands the tokens to every decoder)."""
+    if len(parts) != 5:
+        raise ProtocolError(f"{len(parts) - 1} fields, expected 4 (tick flags id data)")
     bus = parse_can_family(parts[0], "!can")
     if bus is None:
-        return None
+        raise ProtocolError(f"bad tag {_quote(parts[0])}")
     _, tick_s, flags_s, id_s, payload_s = parts
+    # is_decimal_token(), not isdigit() or even isdecimal(): those are true for
+    # characters int() rejects (superscripts) or silently converts (other scripts'
+    # digits), and neither bounds the length.
+    if not is_decimal_token(tick_s) or int(tick_s) > TICK_MS_MAX:
+        raise ProtocolError(f"bad tick {_quote(tick_s)}")
+    tick = int(tick_s)
     try:
-        # is_decimal_token(), not isdigit() or even isdecimal(): those are true for
-        # characters int() rejects (superscripts) or silently converts (other scripts'
-        # digits), and neither bounds the length. The except below catches it too, belt
-        # and braces.
-        if not is_decimal_token(tick_s):
-            return None
-        tick = int(tick_s)
-        if tick > TICK_MS_MAX:
-            return None
         ext, rtr = parse_can_flags(flags_s)
+    except ProtocolError:
+        raise ProtocolError(f"bad flags {_quote(flags_s)}") from None
+    try:
         can_id = parse_hex_int(id_s)
-        if can_id > (CAN_ID_MAX_EXT if ext else CAN_ID_MAX_STD):
-            return None
-        if rtr:
-            # The ASCII set, not isdecimal(): the same rule the sid and tick tokens follow.
-            # `'٣'.isdecimal()` is true and `int()` converts it to 3, so a garbled line
-            # decoded into a can_frames row instead of being kept as a generic event.
-            if len(payload_s) != 1 or payload_s not in "0123456789":
-                return None
-            dlc = int(payload_s)
-            if dlc > 8:
-                return None
-            return CanFrame(can_id=can_id, ext=ext, rtr=True, dlc=dlc, tick_ms=tick, bus=bus)
-        if payload_s == "-":
-            data = b""
-        else:
-            data = hex_to_bytes(payload_s)
-        if len(data) > 8:
-            return None
-        return CanFrame(can_id=can_id, data=data, ext=ext, rtr=False, tick_ms=tick, bus=bus)
     except (ProtocolError, ValueError):
-        return None
+        raise ProtocolError(f"bad id {_quote(id_s)}") from None
+    if can_id > (CAN_ID_MAX_EXT if ext else CAN_ID_MAX_STD):
+        raise ProtocolError(
+            f"id {_quote(id_s)} does not fit {'29' if ext else '11'} bits")
+    if rtr:
+        # The ASCII set, not isdecimal(): the same rule the sid and tick tokens follow.
+        # `'٣'.isdecimal()` is true and `int()` converts it to 3, so a garbled line
+        # decoded into a can_frames row instead of being kept as a generic event.
+        if len(payload_s) != 1 or payload_s not in "012345678":
+            raise ProtocolError(f"bad RTR length {_quote(payload_s)}")
+        return CanFrame(can_id=can_id, ext=ext, rtr=True, dlc=int(payload_s),
+                        tick_ms=tick, bus=bus)
+    try:
+        data = b"" if payload_s == "-" else hex_to_bytes(payload_s)
+    except (ProtocolError, ValueError):
+        raise ProtocolError(f"bad data {_quote(payload_s)}") from None
+    if len(data) > 8:
+        raise ProtocolError(f"{len(data)} data bytes, more than 8")
+    return CanFrame(can_id=can_id, data=data, ext=ext, rtr=False, tick_ms=tick, bus=bus)
 
 
 def format_can_id(can_id: int) -> str:
@@ -605,8 +639,9 @@ def parse_can_tx_args(args: tuple[str, ...] | list[str]) -> CanFrame:
 #
 # Two formats share one downstream pipeline: ad-hoc `!p` name=value pairs, and typed
 # streams (`!pd` definition, `!ps` samples decoded against the latest def per sid).
-# Every decoder returns None on a malformed line so the daemon stores it as a generic
-# event rather than raising (mirrors parse_can_event).
+# Every public decoder returns None on a malformed line so the daemon stores it as a generic
+# event rather than raising (mirrors parse_can_event). The `_*_tokens` forms raise
+# ProtocolError instead, whose text is the reason the ingest path reports (SPEC 2.5).
 
 # type token -> (byte width, signed, is_float). Widths are the on-wire hex field's
 # byte count; the hex token itself is exactly twice as many characters (zero-padded).
@@ -709,37 +744,41 @@ def parse_plot_value(text: str) -> float | None:
 
 def parse_plot_adhoc(raw: str) -> PlotSample | None:
     """Decode an ad-hoc `!p <tick> name=value ...` line, or None if malformed."""
-    return _parse_plot_adhoc_tokens(split_tokens(normalize_line(raw)))
-
-
-def _parse_plot_adhoc_tokens(parts: list[str]) -> PlotSample | None:
-    if len(parts) < 3 or parts[0] != "!p":
+    try:
+        return _parse_plot_adhoc_tokens(split_tokens(normalize_line(raw)))
+    except ProtocolError:
         return None
+
+
+def _parse_plot_adhoc_tokens(parts: list[str]) -> PlotSample:
+    if not parts or parts[0] != "!p":
+        raise ProtocolError("not a !p line")
+    if len(parts) < 2:
+        raise ProtocolError("no tick")
     tick_s = parts[1]
-    if not is_decimal_token(tick_s):
-        return None
-    tick = int(tick_s)
-    if tick > TICK_MS_MAX:
-        return None
+    if not is_decimal_token(tick_s) or int(tick_s) > TICK_MS_MAX:
+        raise ProtocolError(f"bad tick {_quote(tick_s)}")
+    if len(parts) < 3:
+        raise ProtocolError("no name=value after the tick")
     points: list[tuple[str, float]] = []
     seen: set[str] = set()
     for pair in parts[2:]:
         name, sep, value_s = pair.partition("=")
-        if not sep or not _valid_plot_name(name):
-            return None
+        if not sep:
+            raise ProtocolError(f"{_quote(pair)} is not name=value")
+        if not _valid_plot_name(name):
+            raise ProtocolError(f"bad name {_quote(name)}")
         # SPEC 2.5: names are unique within one line. Two writers for one name in one sample
         # cannot be stored or charted coherently (the web UI pushes both into a single chart's
         # y array, one x apart), so the whole line is malformed.
         if name in seen:
-            return None
+            raise ProtocolError(f"name {_quote(name)} given twice")
         seen.add(name)
         value = parse_plot_value(value_s)
         if value is None:
-            return None
+            raise ProtocolError(f"bad value {_quote(value_s)} for {name}")
         points.append((name, value))
-    if not points:
-        return None
-    return PlotSample(tick_ms=tick, sid=None, points=tuple(points))
+    return PlotSample(tick_ms=int(tick_s), sid=None, points=tuple(points))
 
 
 def parse_plot_def(raw: str) -> PlotDef | None:
@@ -747,17 +786,22 @@ def parse_plot_def(raw: str) -> PlotDef | None:
 
     Returns None on any malformation so the caller stores it as a generic event.
     """
-    return _parse_plot_def_tokens(split_tokens(normalize_line(raw)))
-
-
-def _parse_plot_def_tokens(parts: list[str]) -> PlotDef | None:
-    if len(parts) < 3 or parts[0] != "!pd":
+    try:
+        return _parse_plot_def_tokens(split_tokens(normalize_line(raw)))
+    except ProtocolError:
         return None
+
+
+def _parse_plot_def_tokens(parts: list[str]) -> PlotDef:
+    if not parts or parts[0] != "!pd":
+        raise ProtocolError("not a !pd line")
+    if len(parts) < 3:
+        raise ProtocolError("needs a stream id and at least one channel")
     sid = parts[1]
     # SPEC 2.5 says a single ASCII digit, so test the ASCII set rather than isdigit()/
     # isdecimal(), both of which accept other scripts' digits.
     if len(sid) != 1 or sid not in "0123456789":
-        return None
+        raise ProtocolError(f"bad stream id {_quote(sid)}")
     channels: list[PlotChannel] = []
     # SPEC 2.5: every emitted name in one definition is unique, channel names and bit lane
     # names in one namespace. A lane sharing an analog channel's name reclassifies that
@@ -766,17 +810,15 @@ def _parse_plot_def_tokens(parts: list[str]) -> PlotDef | None:
     for spec in parts[2:]:
         chan = _parse_channel_spec(spec)
         if chan is None:
-            return None
+            raise ProtocolError(f"bad channel {_quote(spec)}")
         emitted = [chan.name]
         if chan.lanes:
             emitted.extend(x for x in chan.lanes if x is not None)
         for name in emitted:
             if name in seen:
-                return None
+                raise ProtocolError(f"name {_quote(name)} given twice")
             seen.add(name)
         channels.append(chan)
-    if not channels:
-        return None
     return PlotDef(sid=sid, channels=tuple(channels))
 
 
@@ -892,29 +934,38 @@ def decode_plot_sample(raw: str, definition: PlotDef) -> PlotSample | None:
     field width disagrees with the definition, or no finite point is left, so it is
     stored as a generic event.
     """
-    return _decode_plot_sample_tokens(split_tokens(normalize_line(raw)), definition)
-
-
-def _decode_plot_sample_tokens(parts: list[str], definition: PlotDef) -> PlotSample | None:
-    if len(parts) != 4 or parts[0] != "!ps":
+    try:
+        return _decode_plot_sample_tokens(split_tokens(normalize_line(raw)), definition)
+    except ProtocolError:
         return None
+
+
+def _decode_plot_sample_tokens(parts: list[str], definition: PlotDef) -> PlotSample:
+    if not parts or parts[0] != "!ps":
+        raise ProtocolError("not a !ps line")
+    if len(parts) != 4:
+        raise ProtocolError(f"{len(parts) - 1} fields, expected 3 (stream tick values)")
     sid, tick_s, values_s = parts[1], parts[2], parts[3]
     if sid != definition.sid:
-        return None
+        raise ProtocolError(f"stream {_quote(sid)} is not {definition.sid}")
     if not _TICK_HEX_RE.fullmatch(tick_s):
-        return None
+        raise ProtocolError(f"bad tick {_quote(tick_s)}")
     # Base 16 is exempt from CPython's int() digit limit, so no length gate is needed here.
     tick = int(tick_s, 16)
     if tick > TICK_MS_MAX:
-        return None
+        raise ProtocolError(f"bad tick {_quote(tick_s)}")
     values = values_s.split(",")
     if len(values) != len(definition.channels):
-        return None
+        raise ProtocolError(
+            f"stream {sid} has {len(values)} values, its !pd declares "
+            f"{len(definition.channels)}")
     points: list[tuple[str, float]] = []
     for hex_tok, chan in zip(values, definition.channels, strict=True):
         decoded = _decode_field(hex_tok, chan.type)
         if decoded is None:
-            return None
+            raise ProtocolError(
+                f"bad value {_quote(hex_tok)} for {chan.name} ({chan.type}: "
+                f"{_PLOT_TYPES[chan.type][0] * 2} hex digits)")
         if chan.kind == "bits":
             bits = int(decoded)
             for i, lane in enumerate(chan.lanes or ()):
@@ -935,7 +986,7 @@ def _decode_plot_sample_tokens(parts: list[str], definition: PlotDef) -> PlotSam
                 continue
             points.append((chan.name, decoded))
     if not points:
-        return None
+        raise ProtocolError(f"stream {sid} sample has no finite value")
     return PlotSample(tick_ms=tick, sid=sid, points=tuple(points))
 
 
@@ -965,9 +1016,13 @@ class PlotDecoder:
         return self._learn_tokens(split_tokens(normalize_line(raw)), keep_existing)
 
     def _learn_tokens(self, parts: list[str], keep_existing: bool = False) -> bool:
-        definition = _parse_plot_def_tokens(parts)
-        if definition is None:
+        try:
+            definition = _parse_plot_def_tokens(parts)
+        except ProtocolError:
             return False
+        return self._keep(definition, keep_existing)
+
+    def _keep(self, definition: PlotDef, keep_existing: bool = False) -> bool:
         if keep_existing and definition.sid in self._defs:
             return False
         # Reinserted, not updated in place, so the map's order is learn recency. Two streams
@@ -1000,18 +1055,24 @@ class PlotDecoder:
 
     def feed_tokens(self, parts: list[str]) -> PlotSample | None:
         """`feed` over an already split, terminator-free line."""
-        if not parts:
+        try:
+            return self.decode_tokens(parts)
+        except ProtocolError:
             return None
-        tag = parts[0]
+
+    def decode_tokens(self, parts: list[str]) -> PlotSample | None:
+        """`feed_tokens`, raising ProtocolError with the reason a line yields nothing
+        (PlotUndefined for a sample ahead of its definition). None is a `!pd` learned."""
+        tag = parts[0] if parts else ""
         if tag == "!pd":
-            self._learn_tokens(parts)
+            self._keep(_parse_plot_def_tokens(parts))
             return None
         if tag == "!ps":
             if len(parts) < 2:
-                return None
+                raise ProtocolError("no stream id")
             definition = self._defs.get(parts[1])
             if definition is None:
-                return None
+                raise PlotUndefined(f"no valid !pd seen for stream {_quote(parts[1])}")
             return _decode_plot_sample_tokens(parts, definition)
         return _parse_plot_adhoc_tokens(parts)
 
@@ -1021,7 +1082,14 @@ class PlotDecoder:
 
     def points_from_tokens(self, parts: list[str]) -> list[PlotPoint] | None:
         """`points` over an already split, terminator-free line."""
-        sample = self.feed_tokens(parts)
+        try:
+            return self.decode_points(parts)
+        except ProtocolError:
+            return None
+
+    def decode_points(self, parts: list[str]) -> list[PlotPoint] | None:
+        """`points_from_tokens`, raising as decode_tokens does (the ingest path)."""
+        sample = self.decode_tokens(parts)
         if sample is None:
             return None
         return [(sample.tick_ms, sample.sid, name, value) for name, value in sample.points]

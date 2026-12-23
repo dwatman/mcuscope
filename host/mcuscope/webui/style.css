@@ -58,9 +58,13 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 .daemon.flash-err { border-color: var(--crit); color: var(--crit); }
 /* the last failed action's reason, on its own line under the bar until dismissed (statusbar.js) */
 .action-err { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--crit) 45%, var(--border)); border-radius: var(--r); background: color-mix(in srgb, var(--crit) 10%, transparent); color: var(--crit); font-family: var(--font-mono); font-size: 11.5px; }
+/* a run ended in the status bar and its download, in the same place (statusbar.js) */
+.action-done { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r); background: var(--accent-soft); color: var(--text); font-family: var(--font-mono); font-size: 11.5px; }
+.action-done #sessionDoneText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-done .iconbtn { flex: none; }
 .action-err #actionErrText { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.action-err .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
-.action-err .x:hover { color: var(--text); }
+.action-err .x, .action-done .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
+.action-err .x:hover, .action-done .x:hover { color: var(--text); }
 /* stream (WebSocket) health: shown while the capture stream is down/reconnecting, so the "live"
    pills can not keep reading green when no data is actually flowing */
 .stream-warn { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: 100px; color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); font-family: var(--font-mono); font-size: 11px; }
@@ -88,6 +92,8 @@ body.stream-down .pill.live { color: var(--warn); border-color: color-mix(in srg
 .ports .none { color: var(--text-faint); font-size: 11.5px; font-style: italic; }
 .chip { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--r); font-family: var(--font-mono); font-size: 11.5px; }
 .chip .alias { font-weight: 600; color: var(--text); }
+.chip button.alias { padding: 0; border: 0; background: none; font-family: inherit; font-size: inherit; cursor: pointer; }
+.chip button.alias:hover { text-decoration: underline; }
 .chip .meta { color: var(--text-dim); }
 /* Loss indicators (dropped rx lines on a port chip, size-cap trims on the db readout):
    only shown when non-zero, so they read as a warning rather than as more dim metadata. */
@@ -105,11 +111,14 @@ body.stream-down .pill.live { color: var(--warn); border-color: color-mix(in srg
 /* The board behind the port reads as a different kind of name from the port path beside it. */
 .chip .meta.target { font-style: italic; }
 .chip .meta.target::before { content: "\2192  "; font-style: normal; }
-.chip.disc { opacity: .62; }
+/* Never dimmed with `opacity`: that makes the chip a stacking context, which traps its hover card
+   under the toolbar below. */
+.chip.disc .alias { color: var(--text-dim); }
 /* Hover card with the full port identity, one item per line and never wrapped. Suppressed
-   while a button inside the chip is hovered, since those carry their own native titles. */
+   while a button inside the chip is hovered, since those carry their own native titles; the
+   alias has none, and is where a hover usually lands. */
 .chip { position: relative; }
-.chip[data-tip]:hover:not(:has(button:hover))::after { content: attr(data-tip); position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--r); background: var(--panel-2); color: var(--text); font: 11px var(--font-mono); line-height: 1.5; white-space: pre; box-shadow: var(--shadow); pointer-events: none; }
+.chip[data-tip]:hover:not(:has(button:not(.alias):hover))::after { content: attr(data-tip); position: absolute; top: calc(100% + 4px); left: 0; z-index: 20; padding: 4px 8px; border: 1px solid var(--border); border-radius: var(--r); background: var(--panel-2); color: var(--text); font: 11px var(--font-mono); line-height: 1.5; white-space: pre; box-shadow: var(--shadow); pointer-events: none; }
 /* The dot is a button: click disconnects (held, red), click again reconnects. */
 .chip button.dot { border: 0; padding: 0; cursor: pointer; position: relative; }
 /* 8 px to see, about 20 by 24 px to hit: dropping a live capture should not need careful aim */
@@ -156,13 +165,14 @@ button:focus-visible, .iconbtn:focus-visible, input:focus-visible, select:focus-
 .terminal-col { display: grid; grid-template-rows: auto 1fr; min-width: 0; min-height: 0; }
 .term-shared { display: flex; align-items: center; gap: 10px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .terminal-area { display: flex; min-width: 0; min-height: 0; overflow-x: auto; }
+#gotoTime { flex: 0 1 178px; min-width: 60px; }
 .pane { flex: 1 1 0; min-width: 240px; display: grid; grid-template-rows: auto 1fr auto; min-height: 0; position: relative; }
 .pane + .pane { border-left: 1px solid var(--border); }
 .jump { position: absolute; right: 14px; bottom: 40px; z-index: 4; display: none; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 11px; color: #04222a; background: var(--accent); border: none; border-radius: 100px; padding: 5px 12px; cursor: pointer; box-shadow: var(--shadow); }
 :root[data-theme="light"] .jump { color: #fff; }
 .jump.show { display: inline-flex; }
 .port-sel { max-width: 110px; }
-input.match.invalid { border-color: var(--crit); color: var(--crit); }
+input.match.invalid, #gotoTime.invalid { border-color: var(--crit); color: var(--crit); }
 .ln .port-tag { flex: none; min-width: 46px; font-weight: 600; }
 /* the port colour makes the light theme's six-colour terminal busy; dim it there */
 :root[data-theme="light"] .ln .port-tag { color: var(--text-dim) !important; }
@@ -173,11 +183,10 @@ input.match.invalid { border-color: var(--crit); color: var(--crit); }
 .pane .term-toolbar { padding-right: 32px; }
 .pane .closepane { position: absolute; top: 6px; right: 8px; z-index: 3; }
 .term-toolbar { display: flex; align-items: center; gap: 6px; padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-/* Line breaking uses the 60 px basis, so the row fits one line down to a pane of about 535 px (two
+/* Line breaking uses the 60 px basis, so the row fits one line down to a pane of about 575 px (two
    panes beside the default sidebar at 1600 px are 585). The huge grow factor out-bids the spacer,
-   so the box rests at 90 px where there is room and widens into free space only on focus. */
-.match-group { position: relative; display: inline-flex; align-items: center; flex: 1000000 0 60px; min-width: 0; max-width: 90px; transition: max-width .12s; }
-.match-group:focus-within { max-width: 260px; }
+   so the box takes the row's free space and two panes' patterns can be told apart. */
+.match-group { position: relative; display: inline-flex; align-items: center; flex: 1000000 0 60px; min-width: 0; max-width: 480px; }
 .match-group .match { flex: 1 1 0; min-width: 0; padding-right: 18px; }
 .match-clear { position: absolute; right: 2px; border: none; background: none; color: var(--text-faint); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px; }
 .match-clear:hover { color: var(--text); }
@@ -189,6 +198,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .chk[data-ch="cmd"]    { color: var(--ch-cmd); }
 .chk[data-ch="resp"]   { color: var(--ch-ok); }
 .chk[data-ch="event"]  { color: var(--ch-event); }
+.chk[data-ch="data"]   { color: var(--ch-event); }
 .chk[data-ch="marker"] { color: var(--ch-marker); }
 .chk[data-ch="sys"]    { color: var(--ch-sys); }
 /* ON: tinted fill + colored border in the channel's colour. OFF: greyed, plain border. */
@@ -201,9 +211,12 @@ input.mini::placeholder { color: var(--text-faint); }
 .vlist { padding: 0; }   /* paddingTop/Bottom set by the virtualizer to stand in for off-screen rows */
 /* Fixed 18px rows (must equal LINE_H in app.js): the virtualizer renders only the visible
    screenful, so the scrollback stays a ~50-node DOM no matter how many lines are buffered. */
-.ln { display: flex; gap: 12px; padding: 0 14px; white-space: pre; height: 18px; line-height: 18px; overflow: hidden; }
+.ln { position: relative; display: flex; gap: 12px; padding: 0 14px; white-space: pre; height: 18px; line-height: 18px; overflow: hidden; }
 .ln:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .ln.copied { background: var(--accent-soft); }   /* brief flash after a double-click copy */
+.ln.sought { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }   /* where a jump landed */
+.ln .around { position: absolute; z-index: 1; background: var(--panel); right: 6px; top: 0; height: 18px; padding: 0 6px; line-height: 16px; font-size: 10.5px; user-select: none; }
+.ln .around::before { content: "show around"; }
 .ln .msg mark { background: color-mix(in srgb, var(--warn) 30%, transparent); color: inherit; border-radius: 2px; }
 /* --ts-ch: the widest stamp the pane has drawn in this time base (terminal.js), right-aligned
    so digits line up as a stamp grows from 9.901s to 11.901s */
@@ -215,6 +228,14 @@ input.mini::placeholder { color: var(--text-faint); }
    text in a title tooltip, since the fixed 18px row height rules out wrapping. */
 .ln .msg { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .ln.debug .tag { color: var(--ch-debug); } .ln.debug .msg { color: var(--text-dim); }
+/* A level word in the firmware's own text (pane.js lineLevel). */
+.ln.lvl-err .msg { color: var(--ch-err); } .ln.lvl-warn .msg { color: var(--warn); }
+/* The firmware's own colours (pane.js sgrRuns), 0-7 then bright 8-15, in the theme's palette so
+   each stays readable on both backgrounds. Black and white are the faint and the full text. */
+.sgr0, .sgr8 { color: var(--text-faint); } .sgr7, .sgr15 { color: var(--text); }
+.sgr1, .sgr9 { color: var(--ch-err); }     .sgr2, .sgr10 { color: var(--ch-ok); }
+.sgr3, .sgr11 { color: var(--warn); }      .sgr4, .sgr12 { color: var(--ch-cmd); }
+.sgr5, .sgr13 { color: var(--ch-event); }  .sgr6, .sgr14 { color: var(--accent); }
 .ln.cmd   .tag { color: var(--ch-cmd); }   .ln.cmd .msg { color: var(--ch-cmd); }
 .ln.resp  .tag { color: var(--ch-ok); }    .ln.resp .msg { color: var(--text); }
 .ln.resp.err .tag { color: var(--ch-err); } .ln.resp.err .msg { color: var(--ch-err); }
@@ -231,8 +252,10 @@ input.mini::placeholder { color: var(--text-faint); }
 .term-footer > * { flex: none; white-space: nowrap; }
 .term-footer .spacer { flex: 1 1 0; }
 .term-footer .shown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.term-footer .hidden-data { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; cursor: help; }
 .term-footer .hint { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* gives way first */
 .term-footer .older { padding-block: 0; }
+.term-footer .newer, .term-footer .back { padding-block: 0; }
 .pill { font-family: var(--font-mono); font-size: 10.5px; padding: 2px 8px; border-radius: 100px; border: 1px solid var(--border); cursor: pointer; user-select: none; background: transparent; }
 .pill:hover { border-color: var(--border-strong); }
 .pill.live { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); }
@@ -351,8 +374,10 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
 .plot-head .pnames { flex: 1 1 0; min-width: 4ch; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plot-head .count { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
 .plot-head .iconbtn { padding: 2px 7px; }
-.plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .plot-head .paused-tag { font-size: 10px; color: var(--warn); }
+.plot-head .history-tag { font-size: 10px; color: var(--text-dim); white-space: nowrap; }
+.plot-head .history-tag.bad { color: var(--warn); }
 .plot-win { display: inline-flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
 .plot-win button { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); background: var(--panel); border: none; border-right: 1px solid var(--border); padding: 2px 6px; cursor: pointer; }
 .plot-win button.zoom { color: #04222a; background: var(--accent); white-space: nowrap; }
@@ -418,7 +443,7 @@ dialog::backdrop { background: rgba(4,8,12,.55); backdrop-filter: blur(2px); }
 .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
 .field label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
 .field select, .field input, .field textarea { font-family: var(--font-mono); font-size: 12.5px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px 10px; width: 100%; }
-.field .hint { font-size: 10.5px; color: var(--text-faint); }
+.field .hint, #expNote { font-size: 10.5px; color: var(--text-faint); }
 .field textarea { resize: vertical; }
 .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .inline-err { color: var(--crit); font-size: 11.5px; min-height: 1em; }

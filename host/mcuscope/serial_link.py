@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import sys
@@ -22,8 +23,8 @@ import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple
 
 import serial
 from serial.tools import list_ports
@@ -32,7 +33,19 @@ from . import link as _link
 from . import pjstream
 from . import protocol as p
 from .link import Link, is_url_device, open_link
-from .store import Store, StoreError, fold_breaks
+from .store import (
+    RESET_MORE,
+    RESET_ROW,
+    RX_CUT,
+    RX_DROPPED,
+    RX_MORE,
+    RX_OVERFLOW,
+    RX_UNSTORABLE,
+    Store,
+    StoreError,
+    fold_breaks,
+    rx_span,
+)
 
 # Joining a reader thread must never queue behind unrelated work, because detach and
 # shutdown both wait on it. Reserving the *default* executor for that was the previous
@@ -68,9 +81,13 @@ PRESENCE_SETTLE_S = 0.15  # grace after a device reappears, before the first ope
 # cache never hits: at 0.2 s against a 0.25 s poll, eight polls cost eight real scans.
 COMPORTS_TTL_S = 0.3      # shared cache window over list_ports.comports()
 RX_SAFETY_CAP = 4096    # drop a partial line longer than this (SPEC: 4 KB host cap)
+RX_PENDING_S = 1.0      # an unterminated line this long without a byte is not one in flight
+RX_PENDING_TEXT = 80    # how much of its end /status shows
+_PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, cursor, bell, backspace
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
+STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already has
 # Distinct failure notices recorded per disconnected episode. Reconnect retries repeat
 # for as long as the device stays away, so a sys row per attempt buries the capture in
 # exactly the state where it most needs reading: an unplugged board overnight is
@@ -87,6 +104,15 @@ IDENTIFY_TIMEOUT_MS = 1000   # the connect-time `ping` that names the board (SPE
 # 100 lines/s, and firmware re-broadcasts `!pd` every 5 s, so this is only a bridge over
 # the rebroadcast gap, never the source of truth for a definition.
 PLOT_DEF_LOOKBACK = 20000
+
+# An undecodable `!p`/`!pd`/`!ps` this long after the last one of its type is a new episode.
+# By time, not ended by a line that decodes: firmware printing a good and a bad `!p` side by
+# side would otherwise get a sys row per line.
+PLOT_BAD_QUIET_S = 10.0
+# How long after connect a `!ps` with no definition is expected: firmware repeats each `!pd`
+# about every 5 s (SPEC 2.5), so a late connect sees samples first. Longer than that period,
+# or a board whose clock runs slow is announced on some connects.
+PLOT_DEF_GRACE_S = 7.0
 
 log = logging.getLogger(__name__)
 
@@ -230,7 +256,7 @@ def _response_seq(line: str) -> int | None:
 class _RxPrep:
     """A received line whose write is queued: what `_settle_rx_line` needs to finish it."""
 
-    __slots__ = ("future", "cls", "seq", "resp", "names")
+    __slots__ = ("future", "cls", "seq", "resp", "names", "after")
 
     def __init__(
         self,
@@ -239,12 +265,14 @@ class _RxPrep:
         seq: int | None,
         resp: p.Response | None,
         names: frozenset[str] = frozenset(),
+        after: int | None = None,
     ) -> None:
         self.future = future
         self.cls = cls
         self.seq = seq
         self.resp = resp
         self.names = names   # ad-hoc names this line admitted: given back if it is not stored
+        self.after = after   # the newest stored line when this one was queued
 
 
 class _Pending:
@@ -254,6 +282,43 @@ class _Pending:
         self.seq = seq
         self.future = future
         self.sent_ts = sent_ts
+
+
+def _hms(ts: float) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(ts))
+
+
+# A tick this far below the last one of its line type is a reset (as in the web UI, SPEC 9.2);
+# less is lines printed out of order.
+TICK_BACK_MS = 100
+# Unless the counter can have wrapped since: the monitor's is 32 bits, a hand-written one may
+# be 16. The slack is for lines the host stamps late.
+TICK_WRAPS = (2**16, 2**32)
+TICK_WRAP_SLACK_MS = 1000
+TICK_DRIFT = 0.01   # of the elapsed time: an MCU on its internal RC oscillator
+# Past this share of the counter's range that allowance fits any tick, so it proves no wrap
+# (16 bits: a silence of about 26 minutes).
+TICK_WRAP_MAX_SHARE = 0.25
+RESET_ROW_GAP_S = 1.0   # at most one sys row per port in this time
+
+
+def tick_went_back(prev: int, tick: int, elapsed_s: float) -> bool:
+    """Whether `tick`, `elapsed_s` of host time after `prev`, means the target restarted.
+
+    Not when a wrap explains it: the counter had time to reach its end, and stands about where
+    it would after that time. The second half is what tells a board flashed within its first
+    minute from a 16-bit counter that wrapped.
+    """
+    if prev - tick <= TICK_BACK_MS:
+        return False
+    elapsed = max(0.0, elapsed_s) * 1000
+    for wrap in TICK_WRAPS:
+        if prev < wrap <= prev + elapsed + TICK_WRAP_SLACK_MS:
+            off = (tick - prev - elapsed) % wrap
+            allowed = TICK_WRAP_SLACK_MS + elapsed * TICK_DRIFT
+            if min(off, wrap - off) <= allowed <= wrap * TICK_WRAP_MAX_SHARE:
+                return False
+    return True
 
 
 def _discard_pending_future(fut: asyncio.Future) -> None:
@@ -276,9 +341,9 @@ def _discard_pending_future(fut: asyncio.Future) -> None:
 class _EpisodeNotice:
     """Report a recurring condition once per episode, not once per occurrence.
 
-    Five conditions in SerialPort shed data and want a sys row: unterminated garbage, an
-    oversized line, rx queue overflow, a line that would not store, a `!can` that would not
-    decode. Only the once-per-episode rule lives here; the clear conditions genuinely differ
+    Unterminated garbage, an oversized line, rx queue overflow, a replaced byte and a `!can`
+    that would not decode each want one sys row per episode. Only that rule lives here
+    (`SerialPort._lose` accounts for the lost lines); the clear conditions genuinely differ
     (a clean line, a clean burst, a drain below half), so `clear()` is still the caller's.
     """
 
@@ -299,6 +364,63 @@ class _EpisodeNotice:
     def clear(self) -> None:
         """The condition stopped: the next occurrence starts a new episode."""
         self._armed = True
+
+
+@dataclass(frozen=True)
+class _Loss:
+    """Lost received lines: how many, when, and where in the capture, as the newest stored
+    line id at the first and the last of them."""
+
+    n: int
+    first_ts: float
+    last_ts: float
+    first_id: int
+    last_id: int
+
+    def __add__(self, other: _Loss) -> _Loss:
+        return _Loss(self.n + other.n,
+                     min(self.first_ts, other.first_ts), max(self.last_ts, other.last_ts),
+                     min(self.first_id, other.first_id), max(self.last_id, other.last_id))
+
+    def times(self) -> str:
+        return f"{_hms(self.first_ts)} and {_hms(self.last_ts)}"
+
+    def where(self) -> str:
+        return rx_span(self.first_id, self.last_id)
+
+
+class _LossLedger:
+    """An alias's placed losses that no committed sys row records yet. It belongs to the alias
+    and not to one attachment: a row can still be on its way when its port has stopped."""
+
+    def __init__(self) -> None:
+        self.lost: _Loss | None = None               # no row yet, or it was refused
+        self.rows: dict[asyncio.Task, _Loss] = {}    # filed, and not yet committed
+
+    def add(self, loss: _Loss) -> None:
+        self.lost = loss if self.lost is None else self.lost + loss
+
+    def follow(self, task: asyncio.Task, loss: _Loss, text: str) -> None:
+        """`task` stores the row of `loss`; if that fails, the loss is back without one."""
+        def done(t: asyncio.Task) -> None:
+            del self.rows[t]
+            if t.cancelled() or t.exception() is not None or not t.result():
+                log.warning("row not stored: %s", text)   # the record if no later one lands
+                self.add(loss)
+
+        self.rows[task] = loss
+        task.add_done_callback(done)
+
+    def pending(self) -> list[_Loss]:
+        return [*([self.lost] if self.lost is not None else []), *self.rows.values()]
+
+
+class _Hole(NamedTuple):
+    """A loss with received lines still ahead of it: its place is known once they are stored."""
+
+    behind: int        # `_rx_in` at the loss: every line up to there is ahead of it
+    loss: _Loss
+    text: str | None   # its sys row, or None inside an episode already announced
 
 
 @dataclass(frozen=True)
@@ -350,7 +472,9 @@ class SerialPort:
         self._rx_bytes = bytearray()
         # Set when the cap dropped a line's head: the rest of that line, up to and including
         # its LF, is discarded too rather than stored as a line of its own.
-        self._rx_discarding = False
+        self._rx_discarding: _Loss | None = None
+        self.discarded_at = 0.0           # monotonic, of the last bytes discarded with it
+        self._discard_announced = False   # that line has a sys row of its own
         # Producer (_on_bytes, a loop callback) and consumer (_consume, a task) both run
         # on the event-loop thread, so a plain deque plus a wake Event does the job that
         # an asyncio.Queue would - without its per-item getter/waiter bookkeeping, which
@@ -358,6 +482,12 @@ class SerialPort:
         self._rx_lines: deque[tuple[float, str]] = deque()
         self._rx_wake = asyncio.Event()
         self._consumer_task: asyncio.Task | None = None
+        self._last_burst = False   # stop(): finish the burst in hand and exit
+        # Lines queued so far, and those since stored, refused or shed: a loss is placed once
+        # the second count reaches what the first one was at the time (see _Hole).
+        self._rx_in = 0
+        self._rx_out = 0
+        self._holes: deque[_Hole] = deque()
         self._queue_overflow = _EpisodeNotice()
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -366,6 +496,8 @@ class SerialPort:
         self._raw_lock = asyncio.Lock()   # single-flight for send_raw (see send_raw)
         self._pending: dict[int, _Pending] = {}
         self._can_undecodable = _EpisodeNotice()
+        self._plot_bad_at: dict[str, float] = {}   # line type -> monotonic time of its last
+        self._connected_at = 0.0                   # monotonic, for PLOT_DEF_GRACE_S
         self.plot_decoder = p.PlotDecoder()   # typed-stream defs for this port (SPEC 2.5)
         # Distinct ad-hoc `!p` names stored so far this run (SPEC 2.5): the store keeps a stats
         # row per name, so a device cannot mint them without bound. Carried across re-attach.
@@ -373,20 +505,37 @@ class SerialPort:
 
         self.connected = False
         # Closed on request (POST /ports/{alias}/disconnect) and not retrying; the attachment
-        # stays so reconnect resumes it with the same parameters. Memory only: a restart
-        # attaches every configured port afresh.
+        # stays so reconnect resumes it with the same parameters. Memory only: `mcu daemon
+        # restart` carries it to the next daemon, a stop and start does not.
         self.held = False
         # Why the port is down (SPEC 3.4), null while connected. Loop-side only: the reader
         # thread passes its reason through _post like every other state change it observes.
         # "connecting" until the first open attempt resolves: null is reserved for a
         # connected port, and the attach response is built before that attempt.
         self.disconnect_reason: str | None = "connecting"
+        self.disconnect_detail: str | None = None   # the failure's own text, beside the reason
         self.description: str | None = None   # pyserial's description of the port last landed on
         self.lines_rx = 0
         self.lines_tx = 0
+        self.rx_bytes = 0            # every byte read, a line's end or not
+        self.last_rx_ts: float | None = None   # when this attachment last read one
+        self._last_rx_at = 0.0       # the same, monotonic: its age survives a clock step
+        self._rx_open = 0            # bytes read since the last LF, kept or discarded
+        self.answered = False        # a well-formed monitor response has arrived this daemon run
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
+        self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
         self.plot_name_refused = 0   # `!p` lines refused past the ad-hoc name cap (still stored)
+        self.resets = 0              # times a tick went back: the target may have restarted
+        # Line type (and `!ps` stream) -> its last (tick, host time). Apart, because `!can`
+        # ticks are stamped at reception and printed later, a stream can send buffered
+        # samples, and a hand-written `!p` may use another counter.
+        self.ticks: dict[str, tuple[int, float]] = {}
+        self._reset_row_at = -math.inf   # monotonic
+        self._reset_timer: asyncio.TimerHandle | None = None   # writes the row held back
+        self._reset_text = ""            # the latest one's "A -> B"
+        self._resets_unsaid = 0          # counted, and in no row yet
+        self.resets_pending = 0          # those, and the ones whose row is still on its way
         # Write health (SPEC 3.2): a port whose RX still flows while every write times out
         # reads as connected on every other counter. One immutable value, swapped in one
         # store: _write_bytes runs on a worker thread and status() reads on the loop, so
@@ -401,10 +550,10 @@ class SerialPort:
         self._name_overflow = _EpisodeNotice()
         # The open drop episode (SPEC 2.2): its sys row goes in when a line stores again,
         # since the store that refused the lines would refuse the notice too.
-        self._unstorable_n = 0
-        self._unstorable_first = 0.0
-        self._unstorable_last = 0.0
+        self._unstorable: _Loss | None = None
         self._unstorable_why = ""
+        self.ledger = _LossLedger()   # PortManager passes on the alias's own
+        self._newest = 0
         # Per-episode failure bookkeeping, all loop-side (see _on_error): reasons already
         # recorded, notices withheld as repeats, and failed open attempts, which the next
         # successful connect reports as a single count.
@@ -422,15 +571,26 @@ class SerialPort:
         self._thread.start()
 
     async def hold(self) -> None:
-        self.held = True
-        self.disconnect_reason = "manual"
+        self._mark_held()
         # Filed here: the reader's own disconnect row is withheld once the stop event is set.
         self._spawn_sys(f"port {self.alias} disconnected on request; reconnect to resume")
         await self.stop("disconnect")
 
+    def _mark_held(self) -> None:
+        self.held = True
+        self.disconnect_reason = "manual"
+        self.disconnect_detail = None
+
+    def start_held(self) -> None:
+        """In place of start(): attached but never opened, as hold() leaves a port."""
+        self._mark_held()
+        self._spawn_sys(f"port {self.alias} attached, still disconnected on request; "
+                        "reconnect to resume")
+
     async def stop(self, cause: str = "detach") -> None:
         """Stop the reader and consumer; `cause` names the stop in the dropped-lines row."""
         self._stop.set()
+        behind = False
         link = self._link
         if link is not None:
             # Native ports implement this; pyserial's URL handlers (socket://, rfc2217://)
@@ -461,6 +621,14 @@ class SerialPort:
                         _join_pool, self._close_link_locked, link
                     )
         if self._consumer_task is not None:
+            # Its burst is already with the store, so give it a moment to land: a refusal is
+            # then counted, and the losses below are placed after its lines.
+            self._last_burst = True
+            self._rx_wake.set()
+            await asyncio.wait(
+                {self._consumer_task},
+                timeout=STOP_BURST_S if cause != "shutdown" else STOP_BURST_S / 5)
+            behind = not self._consumer_task.done()
             self._consumer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._consumer_task
@@ -468,24 +636,30 @@ class SerialPort:
         # shedding path: with a store that is behind, a detach or a reconnect threw away
         # up to RX_QUEUE_MAX received lines while /status still reported rx_dropped 0.
         # The partial line too: _on_disconnect leaves it for this row once stopping.
-        if self._unstorable_n:
+        if self._unstorable is not None:
             self._close_unstorable(stopping=True)   # no later line will end the episode
         stranded = len(self._rx_lines)
         partial = self._take_partial()
         if stranded or partial:
             self._rx_lines.clear()
-            self.rx_dropped += stranded + (1 if partial else 0)
             lost = []
             if stranded:
                 lost.append(f"{stranded} received line{'s' if stranded != 1 else ''} "
                             "not yet stored")
             if partial:
                 lost.append(f"a {partial}-byte partial line")
-            text = f"port {self.alias}: dropped {' and '.join(lost)} at {cause}"
+            text = f"{RX_DROPPED.format(port=self.alias)}{' and '.join(lost)} at {cause}"
             # The row goes through the store that was behind, and the barrier below may
             # cancel it: the log line is the record that cannot be lost.
             log.warning(text)
-            self._spawn_sys(text, stopping=True)
+            self._lose(stranded + (1 if partial else 0), text)
+        self._rx_out = self._rx_in      # nothing more will be taken from the queue
+        self._record_losses(
+            stopping=True, newest=self._store.max_queued_id() if behind else None)
+        self._say_resets(stopping=True)
+        if cause == "detach":
+            # Without it the board's lines simply stop, which reads later as a hung board.
+            self._spawn_sys(f"port {self.alias} detached", stopping=True)
         # A PortError (not cancel()): CancelledError is a BaseException and would blow
         # through send_command's caller instead of resolving as a normal error envelope.
         self._fail_pending(PortError(f"port {self.alias} detached"))
@@ -493,7 +667,9 @@ class SerialPort:
         # so no task dies pending at loop close.
         if self._bg_tasks:
             _done, still_pending = await asyncio.wait(set(self._bg_tasks), timeout=2.0)
-            for task in still_pending:
+            # A loss row is left to finish, since its ledger must learn whether it was stored.
+            # A stopping store resolves it, unless it still waits for room in a full queue.
+            for task in still_pending - self.ledger.rows.keys():
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
@@ -589,7 +765,7 @@ class SerialPort:
                 # port read exactly like one still retrying, and it never retried again.
                 msg = f"device lookup failed: {exc}"
             if dev is None:
-                self._post(self._on_error, msg, True, "no_device")
+                self._post(self._on_error, msg, True, "no_device", msg)
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -601,7 +777,8 @@ class SerialPort:
                 # board that went away between the resolve and the open, and only this
                 # moment can tell them apart.
                 reason = "open_failed" if self._device_present() else "no_device"
-                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason)
+                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason,
+                           str(exc))
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -640,7 +817,8 @@ class SerialPort:
                         if buf:
                             self._post(self._on_bytes, ts, bytes(buf))
             except Exception as exc:
-                self._post(self._on_error, f"read error: {exc}", False, "read_error")
+                self._post(self._on_error, f"read error: {exc}", False, "read_error",
+                           str(exc))
             finally:
                 # Under the write lock, so a write blocked inside the driver finishes before
                 # the handle goes away (see _write_bytes). cancel_write first, where the
@@ -676,7 +854,7 @@ class SerialPort:
 
     # -- loop-side callbacks ----------------------------------------------------------
 
-    def _spawn_sys(self, text: str, stopping: bool = False) -> None:
+    def _spawn_sys(self, text: str, stopping: bool = False) -> asyncio.Task | None:
         """Fire-and-forget a sys-row write, keeping a strong task reference.
 
         The event loop holds only weak references to tasks, so an unreferenced
@@ -689,15 +867,96 @@ class SerialPort:
             # Stopping: stop() has (or is about to have) awaited the _bg_tasks barrier;
             # a task spawned after it would die pending at loop close. The reader thread
             # can still post callbacks that land here after the join timeout.
-            return
+            return None
         task = self._loop.create_task(self._store_sys(text))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _spawn_loss(self, text: str, loss: _Loss, stopping: bool = False) -> None:
+        """_spawn_sys for a row recording `loss`, which is kept if the row is not stored."""
+        task = self._spawn_sys(text, stopping)
+        if task is None:
+            self.ledger.add(loss)
+        else:
+            self.ledger.follow(task, loss, text)
+
+    def _newest_line(self) -> int:
+        if self._store.writer_alive:
+            self._newest = self._store.max_id()
+        return self._newest
+
+    def _lose(self, n: int, text: str, notice: _EpisodeNotice | None = None) -> None:
+        """Account for `n` received lines that will not be stored.
+
+        `text` is their sys row; inside an episode `notice` has already announced they are
+        only counted, and one closing row gives the count (see _record_losses).
+        """
+        self.rx_dropped += n
+        announce = notice is None or not notice.triggered
+        if notice is not None:
+            notice.report(lambda: None)
+        now, at = time.time(), self._newest_line()
+        self._holes.append(
+            _Hole(self._rx_in, _Loss(n, now, now, at, at), text if announce else None))
+        self._record_losses()
+
+    def _record_losses(self, stopping: bool = False, newest: int | None = None) -> None:
+        """Write the row of each loss whose place is now known, and the closing row of an
+        episode that is over. A stopping port keeps them for stop(), whose rows still land.
+
+        `newest`: what to place them by when lines ahead of them are still being stored."""
+        if self._stop.is_set() and not stopping:
+            return
+        while self._holes and self._holes[0].behind <= self._rx_out:
+            _, loss, text = self._holes.popleft()
+            loss = replace(loss, last_id=max(
+                loss.last_id, self._newest_line() if newest is None else newest))
+            if text is not None:
+                self._spawn_loss(text + loss.where(), loss, stopping)
+            else:
+                self.ledger.add(loss)
+        over = self._unstorable is None and not self._holes and not any(
+            n.triggered for n in (self._unterminated, self._oversized, self._queue_overflow))
+        if self.ledger.lost is not None and (over or stopping):
+            loss, self.ledger.lost = self.ledger.lost, None
+            self._spawn_loss(
+                f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
+                f"{'s' if loss.n != 1 else ''} between {loss.times()}{loss.where()}",
+                loss, stopping)
+
+    def unrecorded_loss(self) -> list[_Loss]:
+        """Lost lines in no committed sys row yet."""
+        now, newest = time.time(), self._newest_line()
+        open_ = [x for x in (self._unstorable, self._rx_discarding) if x is not None]
+        return [*open_, *self.ledger.pending(),
+                *(replace(h.loss, last_ts=now, last_id=newest) for h in self._holes)]
+
+    @property
+    def rx_loss_ahead(self) -> int:
+        """Lines in `rx_dropped` that were received behind lines not yet stored."""
+        return sum(h.loss.n for h in self._holes)
+
+    def _announce_cut_now(self) -> None:
+        """The row of a line cut by a disconnect waits for its place (see _Hole), but not past
+        the row of the next connect: it goes out as it stands, and a second row places it."""
+        if self._stop.is_set():
+            return
+        cut = RX_CUT.format(port=self.alias)
+        for i, hole in enumerate(self._holes):
+            if hole.text is not None and hole.text.startswith(cut):
+                self._spawn_loss(hole.text + hole.loss.where(), hole.loss)
+                self._holes[i] = hole._replace(
+                    text=f"{RX_DROPPED.format(port=self.alias)}the partial line cut off above")
 
     def _on_connect(self, dev: str, short: str | None = None,
                     description: str | None = None) -> None:
+        self._announce_cut_now()
         self.connected = True
+        self._connected_at = time.monotonic()
+        self._plot_bad_at.clear()
         self.disconnect_reason = None
+        self.disconnect_detail = None
         self.resolved_device = short or dev
         self.description = description
         # Report the retries as one number on the way back up. The individual attempts were
@@ -733,13 +992,37 @@ class SerialPort:
         if res.get("status") == "ok" and len(parts) >= 3 and parts[0] == "monitor":
             self.target = parts[2]
             self._spawn_sys(f"port {self.alias} target: {' '.join(parts)}")
+            if p.is_decimal_token(parts[1]) and int(parts[1]) > p.PROTO_VERSION:
+                self._spawn_sys(
+                    f"port {self.alias}: the monitor speaks protocol {parts[1]}, newer than "
+                    f"this MCUscope knows ({p.PROTO_VERSION}); some of its lines may not "
+                    f"decode, so upgrade MCUscope")
 
     def _take_partial(self) -> int:
         """Drop the unterminated line in progress and return its length; the caller counts it."""
         partial = len(self._rx_bytes)
         self._rx_bytes.clear()
-        self._rx_discarding = False   # the line being discarded ended with the link
+        self._rx_open = 0
+        self._end_discard()   # the line being discarded ended with the link
         return partial
+
+    def _end_discard(self) -> None:
+        """The line whose head the cap dropped has ended. It was counted and placed there; if
+        anything else was stored since, its end is lost from a later place too."""
+        head, self._rx_discarding = self._rx_discarding, None
+        if head is None:
+            return
+        own_row = self._discard_announced and not self.ledger.rows and not self._holes
+        if head.last_id > head.first_id + own_row:
+            text = f"{RX_DROPPED.format(port=self.alias)}the rest of an unterminated line"
+            if self._discard_announced and self._rx_out == self._rx_in:
+                # Nothing is ahead of it, so its place is where its last bytes came: a
+                # disconnect can end it much later.
+                self._spawn_loss(text + head.where(), head, self._stop.is_set())
+                return
+            self._holes.append(_Hole(
+                self._rx_in, head, text if self._discard_announced else None))
+            self._record_losses()
 
     def _on_disconnect(self) -> None:
         # Drop any partial line from the old connection. Keeping it glued the trailing
@@ -749,11 +1032,10 @@ class SerialPort:
         # this row is withheld, so stop() takes the partial for its own row instead.
         partial = 0 if self._stop.is_set() else self._take_partial()
         if partial:
-            self.rx_dropped += 1
-        if self.connected:
-            self.connected = False
-            note = f" (dropped a {partial}-byte partial line)" if partial else ""
-            self._spawn_sys(f"port {self.alias} disconnected{note}")
+            self._lose(1, f"{RX_CUT.format(port=self.alias)}a {partial}-byte partial line)")
+        elif self.connected:
+            self._spawn_sys(f"port {self.alias} disconnected")
+        self.connected = False
         self.target = None
         # Fail in-flight commands promptly: no response can arrive on a dead link,
         # so callers should not wait out their full timeout.
@@ -765,7 +1047,8 @@ class SerialPort:
                 pend.future.set_exception(exc)
         self._pending.clear()
 
-    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None) -> None:
+    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None,
+                  detail: str | None = None) -> None:
         """Record a port failure once per distinct reason per disconnected episode.
 
         `attempt` marks a failed (re)connect attempt, which is what repeats: those are
@@ -776,9 +1059,11 @@ class SerialPort:
         latched: the next attempt's reason replaces it, so a link that dropped and is now
         unplugged reads `no_device` within one retry interval. A held port keeps `manual`,
         which a callback still in flight when hold() ran would otherwise overwrite.
+        `detail` is the failure's own text and is replaced with it.
         """
         if reason is not None and not self.held:
             self.disconnect_reason = reason
+            self.disconnect_detail = detail
         if attempt:
             self._open_failures += 1
         if msg in self._err_seen or len(self._err_seen) >= MAX_ERR_NOTICES:
@@ -791,12 +1076,19 @@ class SerialPort:
         self._spawn_sys(f"port {self.alias}: {msg}")
 
     def _on_bytes(self, ts: float, data: bytes) -> None:
-        if self._rx_discarding:
+        self.rx_bytes += len(data)
+        self.last_rx_ts, self._last_rx_at = ts, time.monotonic()
+        end = data.rfind(b"\n")
+        self._rx_open = self._rx_open + len(data) if end < 0 else len(data) - end - 1
+        if self._rx_discarding is not None:
             # The rest of a line whose head the cap dropped: counted then, never stored.
+            self.discarded_at = time.monotonic()
+            self._rx_discarding = replace(
+                self._rx_discarding, last_ts=time.time(), last_id=self._newest_line())
             end = data.find(b"\n")
             if end < 0:
                 return
-            self._rx_discarding = False
+            self._end_discard()
             data = data[end + 1:]
         buf = self._rx_bytes
         buf.extend(data)
@@ -805,15 +1097,16 @@ class SerialPort:
                 # Oversized partial line with no terminator: drop it, but record the loss.
                 dropped = len(buf)
                 buf.clear()
-                self.rx_dropped += 1
-                self._rx_discarding = True
+                self._discard_announced = not self._unterminated.triggered
                 # Latched like the !can decode notice: a target emitting continuous
                 # unterminated garbage would otherwise write a sys row per line. The latch
                 # clears as soon as a complete line arrives, so each episode reports once.
-                self._unterminated.report(lambda: self._spawn_sys(
-                    f"port {self.alias}: dropped an unterminated line after {dropped} "
+                self._lose(1, (
+                    f"{RX_DROPPED.format(port=self.alias)}an unterminated line after {dropped} "
                     f"bytes, over the {RX_SAFETY_CAP} byte cap; discarding to its end"
-                ))
+                ), self._unterminated)
+                now, at = time.time(), self._newest_line()
+                self._rx_discarding = _Loss(0, now, now, at, at)
             return
         self._unterminated.clear()
         # Split the whole burst in one pass and keep only the trailing partial line.
@@ -838,6 +1131,7 @@ class SerialPort:
                 replaced += 1
             # One CR only (SPEC 2.1); any other is content, which the store folds.
             queue.append((ts, raw.decode("ascii", "replace").removesuffix("\r")))
+            self._rx_in += 1
         if replaced:
             self.rx_replaced += replaced
             self._replaced.report(lambda: self._spawn_sys(
@@ -847,14 +1141,13 @@ class SerialPort:
         else:
             self._replaced.clear()
         if oversized:
-            self.rx_dropped += oversized
             # Latched per episode like the unterminated case beside it; the latch clears
             # on the first burst that carries no oversized line.
-            self._oversized.report(lambda: self._spawn_sys(
-                f"port {self.alias}: dropped {oversized} received "
+            self._lose(oversized, (
+                f"{RX_DROPPED.format(port=self.alias)}{oversized} received "
                 f"line{'s' if oversized != 1 else ''} longer than the "
                 f"{RX_SAFETY_CAP} byte cap"
-            ))
+            ), self._oversized)
         else:
             self._oversized.clear()
         excess = len(queue) - RX_QUEUE_MAX
@@ -863,32 +1156,36 @@ class SerialPort:
             # the loss once per overflow episode (plus a running counter).
             for _ in range(excess):
                 queue.popleft()
-            self.rx_dropped += excess
-            self._queue_overflow.report(lambda: self._spawn_sys(
-                f"port {self.alias}: rx queue overflow, dropping oldest lines"
-            ))
+            self._rx_out += excess
+            self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping oldest lines",
+                       self._queue_overflow)
         if not self._rx_wake.is_set():
             self._rx_wake.set()
 
     async def _consume(self) -> None:
-        queue = self._rx_lines
-        while True:
-            if not queue:
+        while not self._last_burst:
+            if self._rx_lines:
+                await self._consume_burst()
+            else:
                 self._rx_wake.clear()
                 await self._rx_wake.wait()
-                continue
-            # Take the whole burst that is already queued, not one line at a time: the
-            # store can then commit it as a single batch (see _store_rx_batch).
-            batch = [queue.popleft() for _ in range(min(len(queue), RX_BATCH_MAX))]
-            if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
-                self._queue_overflow.clear()   # drained: re-arm the overflow sys row
-            try:
-                await self._store_rx_batch(batch)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                # The lines are lost to storage; say so instead of dropping them silently.
-                log.warning("port %s: failed to store rx lines: %s", self.alias, exc)
+
+    async def _consume_burst(self) -> None:
+        """Take the whole burst that is already queued, not one line at a time: the store can
+        then commit it as a single batch (see _store_rx_batch)."""
+        queue = self._rx_lines
+        batch = [queue.popleft() for _ in range(min(len(queue), RX_BATCH_MAX))]
+        if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
+            self._queue_overflow.clear()   # drained: re-arm the overflow sys row
+        try:
+            await self._store_rx_batch(batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The lines are lost to storage; say so instead of dropping them silently.
+            log.warning("port %s: failed to store rx lines: %s", self.alias, exc)
+        self._rx_out += len(batch)
+        self._record_losses()
 
     # -- line storage + response matching ---------------------------------------------
 
@@ -923,38 +1220,35 @@ class SerialPort:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._drop_rx_line(exc)
+                self._drop_rx_line(exc, prep.after)
 
-    def _drop_rx_line(self, exc: Exception) -> None:
+    def _drop_rx_line(self, exc: Exception, after: int | None = None) -> None:
         """Account for one received line that could not be classified or stored.
 
         Counted with the other rx drops (so `/status` and `mcu ports` show it). No sys row
         now: the store that refused the line would refuse the row, so the episode is
         recorded when a line stores again (`_close_unstorable`) or at stop. Logged once,
-        then at close.
+        then at close. `after`: the newest stored line when it was queued, which a refused
+        commit can be well past.
         """
         self.rx_dropped += 1
-        now = time.time()
-        if not self._unstorable_n:
-            self._unstorable_first = now
+        if self._unstorable is None:
             log.warning("port %s: dropping unstorable rx line: %s", self.alias, exc)
-        self._unstorable_n += 1
-        self._unstorable_last = now
+        now, at = time.time(), self._newest_line()
+        loss = _Loss(1, now, now, at if after is None else after, at)
+        self._unstorable = loss if self._unstorable is None else self._unstorable + loss
         self._unstorable_why = str(exc) or type(exc).__name__
 
     def _close_unstorable(self, stopping: bool = False) -> None:
         """Write the one row for the drop episode that just ended (a line stored, or stop)."""
-        n, why = self._unstorable_n, self._unstorable_why
-        first, last = self._unstorable_first, self._unstorable_last
-        self._unstorable_n = 0
-        def stamp(t: float) -> str:
-            return time.strftime("%H:%M:%S", time.localtime(t))
-        text = (f"port {self.alias}: {n} rx line{'s' if n != 1 else ''} could not be stored "
-                f"between {stamp(first)} and {stamp(last)}: {why}")
+        loss, self._unstorable = self._unstorable, None
+        assert loss is not None
+        text = (f"port {self.alias}: {loss.n} rx line{'s' if loss.n != 1 else ''}"
+                f"{RX_UNSTORABLE}{loss.times()}{loss.where()}: {self._unstorable_why}")
         # At stop the row goes through a store that may still be refusing: the log line is
         # the record that cannot be lost, so it carries the whole text.
         log.warning(text)
-        self._spawn_sys(text, stopping=stopping)
+        self._spawn_loss(text, loss, stopping)
 
     async def _submit_rx_line(self, ts: float, line: str) -> _RxPrep:
         """Classify and decode one received line, and queue its write (no await of the row)."""
@@ -976,6 +1270,7 @@ class SerialPort:
             seq = _response_seq(line)
             with contextlib.suppress(p.ProtocolError):
                 resp = p.parse_response(line)
+                self.answered = True
         elif cls is p.LineClass.EVENT:
             chan = "event"
             # Dispatch on the whole first token, not a prefix: `startswith("!can")` also
@@ -989,11 +1284,18 @@ class SerialPort:
             tag = parts[0]
             if p.parse_can_family(tag, "!can") is not None:   # `!can`, `!can1`..`!can9`
                 can = self._decode_can(parts)
+                if can is not None:
+                    self._note_tick(tag, can["tick_ms"], ts)
             elif tag in ("!p", "!pd", "!ps"):
                 # A sample with no known def, or a width mismatch, yields None and is
                 # stored as a plain event (SPEC 2.5).
-                plot = self.plot_decoder.points_from_tokens(parts)
+                try:
+                    plot = self.plot_decoder.decode_points(parts)
+                except p.ProtocolError as exc:
+                    self._plot_undecodable(tag, exc)
                 if plot:
+                    sid = plot[0][1]
+                    self._note_tick(tag if sid is None else f"{tag} {sid}", plot[0][0], ts)
                     fresh = frozenset(pt[2] for pt in plot) - self.plot_names
                     if len(self.plot_names) + len(fresh) > p.ADHOC_NAMES_MAX:
                         # The whole line: a part-plotted sample would misalign its channels.
@@ -1009,7 +1311,9 @@ class SerialPort:
                         ))
                 if plot and self._pj is not None:
                     self._pj.send(self.alias, ts, plot)   # fire-and-forget (SPEC 3.7)
-            elif tag == "!m" and p.parse_marker(line) is not None:
+            elif tag == "!m" and (marker := p.parse_marker(line)) is not None:
+                if marker.tick_ms is not None:
+                    self._note_tick(tag, marker.tick_ms, ts)
                 # A firmware marker files under chan "marker", so it lands in the same
                 # filter and the same full-width divider as `mcu mark` and the session
                 # boundaries. An unparseable one stays a generic event, as with !can.
@@ -1019,12 +1323,13 @@ class SerialPort:
         self.lines_rx += 1
         kw = dict(ts=ts, port=self.alias, dir="rx", chan=chan, seq=seq, raw=line, can=can,
                   plot=plot)
+        after = self._newest_line()
         try:
             fut = self._store.submit_line_nowait(**kw)   # no await on the common path
         except asyncio.QueueFull:
             fut = await self._store.submit_line(**kw)    # backpressure: wait for room
         self.plot_names |= fresh   # only once queued, so a refused submit spends no slot
-        return _RxPrep(fut, cls, seq, resp, fresh)
+        return _RxPrep(fut, cls, seq, resp, fresh, after)
 
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""
@@ -1041,7 +1346,7 @@ class SerialPort:
                         PortError(f"response received but storing it failed: {exc}")
                     )
             raise
-        if self._unstorable_n:
+        if self._unstorable is not None and not self._stop.is_set():
             self._close_unstorable()   # a line stored cleanly: the drop episode is over
         if prep.cls is p.LineClass.RESPONSE and prep.seq is not None:
             pend = self._pending.pop(prep.seq, None)
@@ -1053,11 +1358,54 @@ class SerialPort:
         """Store one received line: the single-line form of the batch path above."""
         return await self._settle_rx_line(await self._submit_rx_line(ts, line))
 
+    def _note_tick(self, kind: str, tick: int, ts: float) -> None:
+        """Count a restart of the target seen in its own clock, and say so in a sys row."""
+        prev = self.ticks.get(kind)
+        self.ticks[kind] = (tick, ts)
+        if prev is None or not tick_went_back(prev[0], tick, ts - prev[1]):
+            return
+        # One restart, one count: every other line type starts again from its next line.
+        self.ticks = {kind: (tick, ts)}
+        self.resets += 1
+        self.resets_pending += 1
+        self._resets_unsaid += 1
+        self._reset_text = f"{prev[0]} -> {tick}"
+        wait = self._reset_row_at + RESET_ROW_GAP_S - time.monotonic()
+        if wait <= 0:
+            self._say_resets()
+        elif self._reset_timer is None:
+            self._reset_timer = self._loop.call_later(wait, self._say_resets)
+
+    def _say_resets(self, stopping: bool = False) -> None:
+        """One sys row for the resets counted since the last one, so the rows add up."""
+        if self._stop.is_set() and not stopping:
+            return      # _spawn_sys would refuse the row: stop() writes it
+        if self._reset_timer is not None:
+            self._reset_timer.cancel()
+            self._reset_timer = None
+        n, self._resets_unsaid = self._resets_unsaid, 0
+        if not n:
+            return
+        self._reset_row_at = time.monotonic()
+        more = RESET_MORE.format(n=n - 1) if n > 1 else ""
+        task = self._spawn_sys(f"{RESET_ROW.format(port=self.alias)}{self._reset_text} "
+                               f"(target reset?){more}", stopping)
+
+        def written(_task: asyncio.Task | None = None) -> None:
+            self.resets_pending -= n
+
+        if task is None:
+            written()
+        else:
+            task.add_done_callback(written)
+
     def _decode_can(self, parts: list[str]) -> dict[str, Any] | None:
-        frame = p.parse_can_event_tokens(parts)
-        if frame is None:
+        try:
+            frame = p.decode_can_event_tokens(parts)
+        except p.ProtocolError as exc:
+            why = str(exc)
             self._can_undecodable.report(
-                lambda: self._spawn_sys(f"port {self.alias}: !can decode failure")
+                lambda: self._spawn_sys(f"port {self.alias}: !can decode failure: {why}")
             )
             return None
         self._can_undecodable.clear()
@@ -1070,6 +1418,17 @@ class SerialPort:
             "dlc": frame.dlc,
             "data": bytes(frame.data),
         }
+
+    def _plot_undecodable(self, tag: str, exc: p.ProtocolError) -> None:
+        """Count a plot line that is not plotted; one sys row per episode and line type."""
+        now = time.monotonic()
+        if isinstance(exc, p.PlotUndefined) and now - self._connected_at < PLOT_DEF_GRACE_S:
+            return
+        self.plot_undecodable += 1
+        last = self._plot_bad_at.get(tag)
+        self._plot_bad_at[tag] = now
+        if last is None or now - last >= PLOT_BAD_QUIET_S:
+            self._spawn_sys(f"port {self.alias}: {tag} not plotted: {exc}")
 
     async def prime_plot_defs(self) -> None:
         """Rebuild the typed-stream def cache from this port's recently stored `!pd` lines.
@@ -1085,7 +1444,8 @@ class SerialPort:
         """
         await learn_stored_plot_defs(self._store, self.alias, self.plot_decoder)
 
-    async def _store_sys(self, text: str) -> None:
+    async def _store_sys(self, text: str) -> bool:
+        """Store one sys row; False when the store refused it."""
         try:
             await self._store.add_line(
                 ts=time.time(), port=self.alias, dir="-", chan="sys", seq=None, raw=text
@@ -1095,6 +1455,8 @@ class SerialPort:
             # only as asyncio's "Task exception was never retrieved" traceback. A store that
             # has stopped refusing a sys row is expected shutdown noise, not a fault.
             log.debug("port %s: sys row dropped: %s", self.alias, exc)
+            return False
+        return True
 
     # -- transmit ---------------------------------------------------------------------
 
@@ -1283,6 +1645,7 @@ class SerialPort:
             # returns; sent_ts is replaced by when the write actually began.
             pend = _Pending(seq, fut, time.time())
             self._pending[seq] = pend
+            lines_before, bytes_before = self._rx_in, self.rx_bytes
             try:
                 pend.sent_ts = await self._loop.run_in_executor(
                     _write_pool, self._write_bytes, payload
@@ -1318,6 +1681,11 @@ class SerialPort:
                     "seq": seq,
                     "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
                     "line_id": None,
+                    # What the port did instead, which tells dead wiring from a wrong baud
+                    # rate from firmware with no monitor in it.
+                    "rx_lines": self._rx_in - lines_before,
+                    "rx_bytes": self.rx_bytes - bytes_before,
+                    "ever_answered": self.answered,
                 }
             except BaseException:
                 # Same cleanup for the non-timeout exits. CancelledError (client
@@ -1356,8 +1724,21 @@ class SerialPort:
                 "line_id": row["id"],
             }
 
+    def _rx_pending(self, idle: float) -> dict[str, Any] | None:
+        """What arrived since the last line ending, once it is more than a line in flight: no
+        row holds it, so a prompt or a wrong baud rate would look like silence (SPEC 3.4)."""
+        if not self._rx_open or (idle < RX_PENDING_S and self._rx_open <= p.MAX_LINE_BYTES):
+            return None
+        # Its end, where a prompt is, as a terminal would show it. None when it is not text,
+        # which is what a wrong baud rate reads as, and when the cap has dropped it.
+        tail = bytes(self._rx_bytes[-RX_PENDING_TEXT:]).decode("ascii", "replace")
+        text = _PENDING_CTL.sub("", tail).replace("\t", " ").rstrip("\r ").split("\r")[-1].strip()
+        return {"bytes": self._rx_open, "text": text if text and text.isprintable()
+                and "\ufffd" not in text else None}
+
     def status(self) -> dict[str, Any]:
         health = self._write_health   # one load; see __init__
+        idle = time.monotonic() - self._last_rx_at
         return {
             "alias": self.alias,
             # A serial_number attach reports the device it landed on once connected, which
@@ -1370,6 +1751,7 @@ class SerialPort:
             "baud": self.baud,
             # Line ending this port appends when a request does not name one.
             "eol": self.eol,
+            "identify": self.identify,
             "connected": self.connected,
             "held": self.held,
             # Why it is down, null while connected: connecting (no open attempt has
@@ -1377,12 +1759,20 @@ class SerialPort:
             # not on the host), open_failed (present but the open raised), read_error (the
             # link dropped mid-session).
             "disconnect_reason": None if self.connected else self.disconnect_reason,
+            # The OS's or pyserial's own words for it, null when there are none.
+            "disconnect_detail": None if self.connected else self.disconnect_detail,
             # The port it landed on (a by-id path resolved to its /dev/ttyACM*), and pyserial's
             # description of it; both None until the first connect, kept across a disconnect.
             "resolved_device": self.resolved_device,
             "description": self.description,
             "lines_rx": self.lines_rx,
             "lines_tx": self.lines_tx,
+            # Whether a port with no new lines is quiet: bytes read, when the last one came and
+            # how long ago (null until this attachment reads one), and text with no line ending.
+            "rx_bytes": self.rx_bytes,
+            "last_rx_ts": self.last_rx_ts,
+            "rx_idle_s": None if self.last_rx_ts is None else round(idle, 1),
+            "rx_pending": self._rx_pending(idle),
             # Consecutive failed writes, with the last error and when it happened; a port
             # that receives but cannot send shows here and nowhere else.
             "write_failures": health.failures,
@@ -1396,7 +1786,12 @@ class SerialPort:
             "rx_dropped": self.rx_dropped,
             "rx_replaced": self.rx_replaced,
             "plot_name_refused": self.plot_name_refused,
+            "plot_undecodable": self.plot_undecodable,
+            "resets": self.resets,
         }
+
+
+_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
 
 
 class PortManager:
@@ -1428,10 +1823,17 @@ class PortManager:
         # logged, not delivered). The last write error rides along too (SPEC 3.4 keeps it on
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
-        # rx_replaced, plot_name_refused, plot_names).
+        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, rx_bytes, what
+        # answered as a monitor, resets, the last ticks, and the board they came from).
         self._carried: dict[
-            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str]]
+            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, int,
+                       _Binding | None, int, dict[str, tuple[int, float]], _Binding]
         ] = {}
+        # Ports being detached: out of _ports, their final counters not yet in _carried.
+        self._stopping: dict[str, SerialPort] = {}
+        # A loss a detached port could not get into a sys row (its store was refusing) stays
+        # here: the next attach of the alias writes it, and a verdict reads it meanwhile.
+        self._ledgers: dict[str, _LossLedger] = {}
         # Set by stop_all(): the manager is shutting down and takes no new ports. Checked
         # under the lock in attach, because priming now runs before the lock is taken.
         self._closed = False
@@ -1446,8 +1848,12 @@ class PortManager:
         identify: bool = True,
         eol: str = p.DEFAULT_EOL,
         replaces: SerialPort | None = None,
+        held: bool = False,
     ) -> SerialPort:
         """Attach `alias`, replacing any port already under it.
+
+        `held` registers it as hold() would leave it, without opening the device even once:
+        a port lent to a flasher must not be touched when a restart brings it back.
 
         `replaces` is for reconnect: the port the caller read under `alias`. A detach, a
         re-attach or a disconnect that lands during the prime raises PortError rather
@@ -1505,9 +1911,21 @@ class PortManager:
             carried = self._carried.get(alias)     # written by the detach above
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
-                 port.rx_replaced, port.plot_name_refused, port.plot_names) = carried
+                 port.rx_replaced, port.plot_name_refused, port.plot_names,
+                 port.plot_undecodable, port.rx_bytes, answered,
+                 port.resets, ticks, ticked) = carried
+                # A flash is a release and a reconnect, so the clock before it is kept; another
+                # board under the alias has a clock of its own.
+                if ticked == (port.device, port.serial_number):
+                    port.ticks = ticks
+                # The alias may name another board now, which has answered nothing yet.
+                port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
-            port.start()
+            port.ledger = self._ledgers.setdefault(alias, port.ledger)
+            if held:
+                port.start_held()
+            else:
+                port.start()
             self._ports[alias] = port
             return port
 
@@ -1527,6 +1945,7 @@ class PortManager:
         port = self._ports.pop(alias, None)
         if port is None:
             return False
+        self._stopping[alias] = port
         try:
             # Snapshot after stop(), not before: stop() adds the lines stranded in the rx
             # queue to rx_dropped, and an earlier snapshot erased exactly those drops on
@@ -1541,10 +1960,19 @@ class PortManager:
             self._carried[alias] = (
                 port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, port._write_health,
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
+                port.plot_undecodable, port.rx_bytes,
+                (port.device, port.serial_number) if port.answered else None,
+                port.resets, port.ticks, (port.device, port.serial_number),
             )
+            del self._stopping[alias]
+            self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile
+            for loss in port.unrecorded_loss():
+                if loss not in port.ledger.pending():   # its reader outlived the stop
+                    port.ledger.add(loss)
             while len(self._carried) > CARRIED_MAX:
                 gone = next(iter(self._carried))
                 del self._carried[gone]
+                self._ledgers.pop(gone, None)
                 self.carried_evicted += 1
                 if self.carried_evicted == 1:   # once: a client looping aliases must not flood
                     log.warning(
@@ -1555,6 +1983,46 @@ class PortManager:
 
     def get(self, alias: str) -> SerialPort | None:
         return self._ports.get(alias)
+
+    def rx_dropped(self, alias: str | None = None) -> dict[str, int]:
+        """Received lines lost so far, per alias (just `alias` when given), detached ones
+        included: what a live verdict compares across its window (SPEC 3.4)."""
+        totals = {a: c[2] for a, c in self._carried.items()}
+        totals.update((a, pt.rx_dropped) for a, pt in self._stopping.items())
+        totals.update((a, pt.rx_dropped) for a, pt in self._ports.items())
+        return totals if alias is None else {alias: totals.get(alias, 0)}
+
+    def resets(self, alias: str | None = None) -> int:
+        """Times a tick went back so far, on `alias` or on every port, detached ones included."""
+        totals = {a: c[11] for a, c in self._carried.items()}
+        totals.update((a, pt.resets) for a, pt in self._stopping.items())
+        totals.update((a, pt.resets) for a, pt in self._ports.items())
+        return sum(totals.values()) if alias is None else totals.get(alias, 0)
+
+    def resets_before(self, alias: str | None = None) -> int:
+        """resets as a live window opens: without those in no stored row yet, which a stored
+        window ending here does not hold either."""
+        pending = {a: pt.resets_pending for a, pt in (*self._stopping.items(),
+                                                      *self._ports.items())}
+        return self.resets(alias) - (
+            sum(pending.values()) if alias is None else pending.get(alias, 0))
+
+    def rx_dropped_before(self, alias: str | None = None) -> dict[str, int]:
+        """rx_dropped as a live window opens: without the losses it will still reach, since
+        the lines around them are judged inside it."""
+        totals = self.rx_dropped(alias)
+        for a, pt in (*self._stopping.items(), *self._ports.items()):
+            if a in totals:
+                totals[a] -= pt.rx_loss_ahead
+        return totals
+
+    def unrecorded_loss(self, alias: str | None = None) -> dict[str, list[_Loss]]:
+        """Lost lines in no committed sys row, per alias (just `alias` when given), detached
+        ones included."""
+        out = {a: ledger.pending() for a, ledger in self._ledgers.items()}
+        for a, pt in (*self._stopping.items(), *self._ports.items()):
+            out[a] = pt.unrecorded_loss()
+        return out if alias is None else {alias: out.get(alias, [])}
 
     def list(self) -> list[SerialPort]:
         return list(self._ports.values())
@@ -1569,4 +2037,5 @@ class PortManager:
         # would leave that port running. The flag makes such an attach refuse instead.
         self._closed = True
         while self._ports:
-            await self.detach(next(iter(self._ports)))
+            async with self._lock:
+                await self._detach_locked(next(iter(self._ports), ""), "shutdown")

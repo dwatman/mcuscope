@@ -162,16 +162,17 @@ test("a lane stream born while paused holds nothing the export covers", async ()
 
 test("a lane window reaching past the trimmed index and every vertex exports from the oldest sample drawn", async () => {
   resetAll();
+  const base = state.maxId + 100;   // above what an earlier test cleared, as ids always are
   row("!pd 1 f:u1:/b0", 1);
   const total = PLOT_CAP + PLOT_SLACK + 10;
-  for (let i = 0; i < total; i++) D.digitalIngest("p1", [["b0", i % 2, BIT]], { host: 10 + i * 0.001, tick: i, id: 101 + i }, "p1|s1");
-  state.maxId = 100 + total;
+  for (let i = 0; i < total; i++) D.digitalIngest("p1", [["b0", i % 2, BIT]], { host: 10 + i * 0.001, tick: i, id: base + 1 + i }, "p1|s1");
+  state.maxId = base + total;
   zoom("tick", -1, total + 1);
   const q = await exportShown(D.exportDigital);
   const oldest = total - (PLOT_CAP + 9);   // the index and the lane's vertices both start here
-  assert.equal(q.has("since_id"), false, "a trimmed index names no id before its oldest sample");
+  assert.ok(Number(q.get("since_id")) <= base, "a trimmed index names no id before its oldest sample: only the clear point bounds it");
   assert.equal(q.get("since_ts"), String(10 + oldest * 0.001 - 1e-6));
-  assert.equal(q.get("id_to"), String(100 + total));
+  assert.equal(q.get("id_to"), String(base + total));
 });
 
 test("tick base: a lanes zoom holding no sample offers no shown window", () => {

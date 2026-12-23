@@ -30,7 +30,7 @@ from . import protocol as p
 
 # fmt_line is re-exported for cli.py; the daemon imports it from render directly.
 from .render import fmt_line as fmt_line
-from .render import fmt_ts
+from .render import fmt_ts, one_line
 
 if TYPE_CHECKING:
     from .cli_client import Settings
@@ -438,6 +438,35 @@ def fmt_age(seconds: float) -> str:
     return f"{int(seconds)}s"
 
 
+def fmt_size(n: int) -> str:
+    """A byte count as the web UI shows it (statusbar.js `fmtBytes`): 512 B, 4.2 MB, 31 MB."""
+    if n < 1024:
+        return f"{n} B"
+    value, units = n / 1024, ("kB", "MB", "GB", "TB")
+    i = 0
+    while value >= 1024 and i < len(units) - 1:
+        value, i = value / 1024, i + 1
+    return f"{value:.1f} {units[i]}" if value < 10 else f"{value:.0f} {units[i]}"
+
+
+_HEX_BYTES = re.compile(r"(?:[0-9A-Fa-f]{2})+")
+
+
+def hex_bytes(parts: Iterable[str]) -> str:
+    """DATA arguments as the one hex token the wire takes, each a whole number of bytes.
+
+    Judged one by one: `1 2` joined would send the single byte 0x12.
+    """
+    parts = list(parts)
+    for part in parts:
+        if not _HEX_BYTES.fullmatch(part):
+            raise typer.BadParameter(
+                f"{part!r} is not whole hex bytes; write two digits a byte, as 01 or 01FF",
+                param_hint="DATA",
+            )
+    return "".join(parts)
+
+
 # [0-9], never \d: re matches every Unicode decimal digit with \d, so Arabic-Indic digits
 # opened a window at 12:30. Every sibling grammar in the tree spells the set out.
 _CLOCK_RE = re.compile(
@@ -503,13 +532,19 @@ class LineDecoder:
     Definitions and the --changes baseline are per port: a sid is unique only within one.
     """
 
-    def __init__(self, names: Iterable[str] | None = None, changes: bool = False) -> None:
+    def __init__(
+        self, names: Iterable[str] | None = None, changes: bool = False,
+        bands: dict[str, float] | None = None,
+    ) -> None:
         self._pds: dict[str | None, p.PlotDecoder] = {}
         self.names = ",".join(names) if names is not None else None   # as --names took it
         self._names = set(names) if names is not None else None
         self.changes = changes
         self._changes = changes
-        self._last: dict[tuple[str | None, str], tuple[str, ...]] = {}
+        self.bands = bands or {}   # --deadband: field -> the largest move that is no change
+        self._banded: set[str] = set()   # --deadband names some numeric field answered to
+        # Per stream, each field's (name, text, number or None) as last printed.
+        self._last: dict[tuple[str | None, str], list[tuple[str, str, float | None]]] = {}
         self._seen: set[str] = set()   # --names entries some sample carried
 
     def unmatched_names(self) -> list[str]:
@@ -517,6 +552,25 @@ class LineDecoder:
         if self.names is None:
             return []
         return [n for n in dict.fromkeys(self.names.split(",")) if n and n not in self._seen]
+
+    def unused_bands(self) -> list[str]:
+        """The --deadband names no rendered numeric field carried: they banded nothing."""
+        return [n for n in self.bands if n not in self._banded]
+
+    def _moved(self, key: tuple[str | None, str], fields: list[Any]) -> bool:
+        """Whether any field changed since this stream's last printed sample. A move within
+        a field's band is none, measured from what was printed, so a slow drift still shows."""
+        last = self._last.get(key)
+        if last is None or [f[0] for f in last] != [f[0] for f in fields]:
+            return True
+        for (_n, was, was_num), (name, text, _names, num) in zip(last, fields, strict=True):
+            band = self.bands.get(name)
+            if band is not None and num is not None and was_num is not None:
+                if abs(num - was_num) > band:
+                    return True
+            elif text != was:
+                return True
+        return False
 
     def share_changes(self, other: LineDecoder) -> None:
         """Continue `other`'s --changes baseline, so a sample it printed is not new here."""
@@ -551,20 +605,21 @@ class LineDecoder:
             if not fields:
                 return None
         key = f"s{sample.sid}" if sample.sid is not None else "p:" + ",".join(f[0] for f in fields)
-        rendered = tuple(f"{name}={text}" for name, text, _ in fields)
-        if self._changes and self._last.get((port, key)) == rendered:
+        self._banded |= {f[0] for f in fields if f[3] is not None and f[0] in self.bands}
+        if self._changes and not self._moved((port, key), fields):
             return None
-        self._last[(port, key)] = rendered
-        return f"{key} " + " ".join(rendered)
+        self._last[(port, key)] = [(name, text, num) for name, text, _, num in fields]
+        return f"{key} " + " ".join(f"{name}={text}" for name, text, *_ in fields)
 
     def _fields(
         self, sample: p.PlotSample, pd: p.PlotDecoder
-    ) -> list[tuple[str, str, set[str]]]:
-        """(name, rendered value, names it answers to) per channel, in definition order."""
+    ) -> list[tuple[str, str, set[str], float | None]]:
+        """(name, rendered value, names it answers to, number) per channel, in definition
+        order. The number is None where the value renders as a label (an enum, bit lanes)."""
         definition = pd.definition(sample.sid) if sample.sid is not None else None
         if definition is None:
-            return [(n, _fmt_value(v), {n}) for n, v in sample.points]
-        out: list[tuple[str, str, set[str]]] = []
+            return [(n, _fmt_value(v), {n}, v) for n, v in sample.points]
+        out: list[tuple[str, str, set[str], float | None]] = []
         # By name: SPEC 2.5 drops a non-finite point, so the points are not one per channel.
         # Names are unique within a definition, lanes included. A missing point renders `-`.
         points = dict(sample.points)
@@ -572,7 +627,7 @@ class LineDecoder:
             if ch.kind == "bits":
                 lanes = [lane for lane in (ch.lanes or ()) if lane is not None]
                 on = [lane for lane in lanes if points.get(lane)]
-                out.append((ch.name, "|".join(on) or "-", {ch.name, *lanes}))
+                out.append((ch.name, "|".join(on) or "-", {ch.name, *lanes}, None))
                 continue
             value = points.get(ch.name)
             if value is None:
@@ -582,7 +637,7 @@ class LineDecoder:
                 text = label if label is not None else str(int(value))
             else:
                 text = _fmt_value(value) + (ch.unit or "")
-            out.append((ch.name, text, {ch.name}))
+            out.append((ch.name, text, {ch.name}, None if ch.kind == "enum" else value))
         return out
 
 
@@ -765,9 +820,29 @@ def fmt_frame(fr: dict[str, Any]) -> str:
     )
 
 
+def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
+    """One /can/ids row (SPEC 3.4) as `mcu can ids` prints it; ids and buses as fmt_frame."""
+    port = f"[{one_line(row['port']) or '-'}] " if show_port else ""
+    tag = f"bus={row['bus']} " if row["bus"] != 1 else ""
+    period = row["period_ms"]
+    if period is None:
+        every = "-"
+    elif period < 1000:
+        every = f"{period:g}ms"
+    else:
+        every = f"{period / 1000:.1f}s"
+    data = "remote" if row["rtr"] else row["data_hex"] or "-"
+    return (
+        f"{port}{tag}id={row['can_id']:X} {'x' if row['ext'] else '-'} n={row['count']} "
+        f"period={every} last={fmt_ts(row['last_ts'])} age={fmt_age(now - row['last_ts'])} "
+        f"dlc={row['dlc']} data={data}"
+    )
+
+
 def note_truncated(
     body: dict[str, Any], limit: int, opt: str = "--limit",
     fallback: str = "use 'mcu log export' for every row", beyond: str = "older",
+    unit: str = "rows",
 ) -> None:
     """Warn on stderr when /lines capped the result set.
 
@@ -781,14 +856,15 @@ def note_truncated(
     limit did this" and offered "raise --limit" where raising it changes nothing. That
     remedy is only offered when the user's own limit was the binding cap.
     `opt` and `fallback` come from the caller: the remedy names options its command has.
-    `beyond` is "newer" for a `--since-id` page, which walks upwards.
+    `beyond` is "newer" for a `--since-id` page, which walks upwards; `unit` is what the
+    limit counts.
     """
     if not body.get("truncated"):
         return
     rows = body.get("lines")
     got = len(rows) if isinstance(rows, list) else 0
     remedy = f"raise {opt} or {fallback}" if got == limit else fallback
-    err(f"note: results truncated at {got} rows; {beyond} matches exist ({remedy})")
+    err(f"note: results truncated at {got} {unit}; {beyond} matches exist ({remedy})")
 
 
 # Typer vendors its own copy of click (`typer._click`), so a control-flow exception raised
@@ -841,12 +917,57 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     if status == "timeout":
         if not s.json_out:
             where = f" on port {s.port}" if s.port else ""
-            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms; raise "
-                "--timeout, or check the port with 'mcu status'")
+            err(f"timeout: no response to {text!r}{where} within {timeout_ms} ms"
+                f"{silence_text(res)}; raise --timeout, or check the port with 'mcu status'")
         raise typer.Exit(2)
     if not s.json_out:
         err(cmd_err_text(res))
     raise typer.Exit(1)
+
+
+QUIET_AFTER_S = 10
+
+
+def quiet_text(pt: dict[str, Any]) -> str:
+    """What a connected /ports entry says about a port that shows no lines, or "": bytes with no
+    line ending yet, nothing received, or how long it has been silent.
+
+    webui/statusbar.js portQuiet says the same.
+    """
+    if not pt.get("connected") or "rx_idle_s" not in pt:   # an older daemon does not say
+        return ""
+    idle, pending = pt["rx_idle_s"], pt.get("rx_pending")
+    said = []
+    if pending:
+        n = pending["bytes"]
+        said.append(f"{n} byte{'s' if n != 1 else ''} received with no line ending"
+                    + (f": {one_line(pending['text'])}" if pending.get("text")
+                       else " (wrong baud rate?)"))
+    if idle is None:
+        said.append("nothing received")
+    elif idle >= QUIET_AFTER_S:
+        said.append(f"silent {fmt_age(idle)}")
+    return "  " + ", ".join(said) if said else ""
+
+
+def silence_text(res: dict[str, Any]) -> str:
+    """`; ...`: what the port did while the command of a /cmd timeout went unanswered.
+
+    webui/cmdbar.js silenceText says the same.
+    """
+    lines, count = res.get("rx_lines"), res.get("rx_bytes")
+    if not isinstance(lines, int) or not isinstance(count, int):
+        return ""
+    if not count:
+        return "; the port sent nothing meanwhile"
+    if not lines:
+        return (f"; it sent {count} byte{'s' if count != 1 else ''} with no line ending "
+                "(wrong baud rate?)")
+    text = f"; it sent {lines} other line{'s' if lines != 1 else ''}"
+    if res.get("ever_answered") is False:
+        text += (", but has not answered as a monitor since the daemon started; for a "
+                 "plain console use 'mcu send'")
+    return text
 
 
 def cmd_err_text(res: dict[str, Any]) -> str:

@@ -14,7 +14,7 @@ import pytest
 
 from mcuscope import cli, cli_client
 from mcuscope.config import default_config_path
-from tests.support import CHILD_TEXT, Stack
+from tests.support import CHILD_TEXT, STATUS, Stack, recorder
 from tests.test_cli import MCU, _answers, _daemon_config, _spawn_env, run_mcu
 
 DEAD = "http://127.0.0.1:1"
@@ -486,3 +486,39 @@ def test_httpx_is_not_imported_for_help_version_or_the_guide() -> None:
 def test_the_guide_gives_the_powershell_control_character_form() -> None:
     assert "([char]3)" in cli.AI_GUIDE
     assert "--order" in cli.AI_GUIDE and "mcu config path" in cli.AI_GUIDE
+
+
+# -- daemon start --open against a daemon already running -------------------------------------
+
+
+@pytest.mark.parametrize(("extra", "device", "config", "rc"), [
+    ([], "/dev/x", None, 0),
+    (["--sim"], "sim://board", None, 0),           # the quick start line, run again
+    (["--sim"], "/dev/x", None, 1),
+    (["--config"], "/dev/x", "same", 0),
+    (["--config"], "/dev/x", "other", 1),
+])
+def test_open_with_a_daemon_running_opens_its_page(monkeypatch, capsys, tmp_path, extra, device,
+                                                   config, rc) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url))
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: pytest.fail("must not spawn"))
+    cfg = tmp_path / "c.toml"
+    cfg.write_text("", encoding="utf-8")
+    if config:
+        extra = [*extra, str(cfg)]
+    recorder(monkeypatch, ports={"ports": [{"device": device}]}, status={
+        **STATUS, "config_path": str(cfg if config == "same" else tmp_path / "running.toml")})
+    assert cli.main(["daemon", "start", "--open", *extra, "--url", DEAD]) == rc
+    out = capsys.readouterr()
+    assert opened == [f"{DEAD}/ui/"]
+    assert f"{DEAD}/ui/" in out.out + out.err
+    if rc:
+        assert "already running without" in out.err and "daemon restart" in out.err
+
+
+def test_without_open_a_running_daemon_is_still_refused(monkeypatch, capsys) -> None:
+    monkeypatch.setattr("webbrowser.open", lambda url: pytest.fail("must not open"))
+    recorder(monkeypatch)
+    assert cli.main(["daemon", "start", "--url", DEAD]) == 1
+    assert "daemon already running" in capsys.readouterr().err

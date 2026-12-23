@@ -1,4 +1,4 @@
-import { lineTick } from "./state.js";
+import { api, lineTick } from "./state.js";
 import { continueHost, firstAtOrAfter, hostX, tickOffsetNear, TICK_JUMP_SLACK_MS } from "./timewindow.js";
 
 // ---- markers on the charts and the digital lanes (SPEC 9.2) --------------------------
@@ -43,7 +43,29 @@ function seedMarkers(list) {
 }
 
 function heldMarkers() { return rows; }
-function clearMarkers() { rows = []; }
+function clearMarkers() { rows = []; older = { from: Infinity, busy: false, retryAt: 0 }; }
+
+// The markers a window reaching back past the page's own needs: `from` is the host time they are
+// held from. A cleared page starts a new `older`, so an answer still out finds it is not wanted.
+let older = { from: Infinity, busy: false, retryAt: 0 };
+
+// Load the markers from host time `ts` on, newest first, then `changed()` when any was new.
+// Lines at or below `floorId` were cleared.
+async function fillMarkers(ts, floorId, changed) {
+  const o = older;
+  if (!(ts < o.from) || o.busy || Date.now() < o.retryAt) return;
+  o.busy = true;
+  const q = new URLSearchParams({ chan: "marker", since_ts: String(ts), since_id: String(floorId), limit: "1000" });
+  try {
+    const body = await api("GET", "/lines?" + q.toString(), undefined, undefined, { background: true });
+    if (o !== older) return;
+    o.from = ts;
+    if (seedMarkers((body && body.lines) || [])) changed();
+  } catch (e) {
+    o.retryAt = Date.now() + 10000;
+    console.error("marker history failed:", e);
+  } finally { o.busy = false; }
+}
 
 // A marker's text as shown. A firmware marker's raw line is stored whole ("!m @123 boot done"),
 // so the wire prefix goes; a host marker (dir "-") is the user's text as typed, prefix or not
@@ -157,5 +179,5 @@ function drawMarkerLines(g, lines, { x0 = 0, top, bottom, scale = 1, color, head
   g.restore();
 }
 
-export { markerIngest, seedMarkers, heldMarkers, clearMarkers, markerText, sampleNeighbours,
+export { markerIngest, seedMarkers, fillMarkers, heldMarkers, clearMarkers, markerText, sampleNeighbours,
          placeMarker, markerLines, lineNear, lineTag, paintTag, drawMarkerLines, MARKER_CAP, MARKER_SLACK };

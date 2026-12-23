@@ -49,6 +49,15 @@ T.initTerminal();
 const pane = T.panes[0];
 const older = pane.el.querySelector(".older");
 
+// Resumed and paused again. A live pane short of a page fetches one of its own (terminal.js
+// fillPane): let it land, then drop its rows, so the buffer alone is what the pane pauses on.
+async function repause() {
+  T.setAutoscroll(pane, true);
+  await tick(10);
+  T.rebuild(pane);
+  T.setAutoscroll(pane, false);
+}
+
 test("a walk its filter empties offers to search older, and that fetches the next page", async () => {
   T.applyRegex(pane, "wanted");
   T.rebuild(pane);
@@ -95,11 +104,12 @@ test("a walk that reaches the capture's start with no match offers nothing more"
   }
 });
 
-test("a pane its rows overflow is told to scroll, one they do not is offered the button", () => {
+test("a pane its rows overflow is told to scroll, one they do not is offered the button", async () => {
   T.applyRegex(pane, "wanted");
   T.setAutoscroll(pane, true);
   assert.equal(older.hidden, true, "a live pane is not offered it");
-  T.setAutoscroll(pane, false);
+  await tick(10);
+  await repause();
   assert.equal(pane.hintEl.textContent, "older lines not loaded");
   assert.equal(older.hidden, false);
   // Each row is 18 px. One spare row is the least that scrolls without landing at the bottom.
@@ -122,8 +132,7 @@ test("a pane its rows overflow is told to scroll, one they do not is offered the
 
 test("a paused pane its filter empties finds the match older than the buffer", async () => {
   T.applyRegex(pane, "noise");
-  T.setAutoscroll(pane, true);
-  T.setAutoscroll(pane, false);
+  await repause();
   assert.equal(pane.rows.length, 0, "setup: nothing loaded matches");
   assert.equal(pane.hintEl.textContent, "older lines not loaded");
   assert.equal(older.hidden, false);
@@ -135,11 +144,11 @@ test("a paused pane its filter empties finds the match older than the buffer", a
   assert.equal(older.hidden, true, "the pane scrolls now");
 });
 
-test("a scrollback that changes size on its own is measured again, until its pane closes", () => {
+test("a scrollback that changes size on its own is measured again, until its pane closes", async () => {
   T.applyRegex(pane, "wanted");
-  T.setAutoscroll(pane, true);
+  await repause();
   pane.viewH = 5 * 18;   // as measured while other panes made this one's toolbar wrap
-  T.setAutoscroll(pane, false);
+  T.render(pane);
   assert.equal(older.hidden, true, "setup: the ten rows overflowed the old height");
   assert.equal(pane.hintEl.title, pane.hintEl.textContent);
   const ro = observers.find((o) => o.els.includes(pane.scrollEl));

@@ -74,3 +74,10 @@ test("the pane footer stays one line, so offering search older does not resize t
   }
   assert.match(decl(".term-footer .older"), /padding-block\s*:\s*0/, "no taller than the pill");
 });
+
+test("a disconnected chip is not faded: opacity would trap its hover card under the toolbar", () => {
+  for (const [sel, decl] of rules(css)) {
+    if (!/\.chip(?![\w-])/.test(sel) || /::|button/.test(sel)) continue;
+    assert.doesNotMatch(decl, /(?:^|[;\s])(?:opacity|filter|transform|isolation)\s*:/, sel);
+  }
+});

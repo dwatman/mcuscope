@@ -1,7 +1,8 @@
 // The pane toolbar's one-row budget. Two panes beside the default sidebar at a 1600 px window
 // are about 585 px, and the row needed about 600, so `clear` dropped to a row of its own. The
-// stub cannot lay it out; measured in headless Firefox, the row now breaks below about 531 px.
-// These pin what that figure rests on, and that a narrower pane wraps export and clear together.
+// stub cannot lay it out; measured in headless Chromium with the DATA chip, the row breaks below
+// about 575 px. These pin what that figure rests on, and that a narrower pane wraps export and
+// clear together.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -26,11 +27,11 @@ test("the row's spacing: 6 px gaps and a 10 px left padding, the close button's 
   assert.match(rule(".chk"), /padding: 2px 5px;/);
 });
 
-test("the regex box breaks lines at 60 px, rests at 90 and widens only into free space on focus", () => {
+test("the regex box breaks lines at 60 px and takes the row's free space", () => {
   const g = rule(".match-group");
   assert.match(g, /flex: 1000000 0 60px;/, "the basis is what flex-wrap breaks on");
-  assert.match(g, /max-width: 90px;/);
-  assert.match(rule(".match-group:focus-within"), /max-width: 260px;/);
+  assert.match(g, /max-width: 480px;/);
+  assert.ok(!css.includes(".match-group:focus-within"), "it grew on focus alone, and moved the buttons");
 });
 
 test("export and clear are one flex item, right-aligned when it wraps; close stays outside it", () => {

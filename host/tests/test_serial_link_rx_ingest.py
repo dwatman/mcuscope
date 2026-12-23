@@ -11,7 +11,7 @@ import time
 import pytest
 
 from mcuscope import protocol as p
-from mcuscope.serial_link import SerialPort
+from mcuscope.serial_link import RX_SAFETY_CAP, SerialPort
 from mcuscope.store import Store
 
 CASES = json.loads(
@@ -263,7 +263,8 @@ async def test_an_unstorable_episode_names_its_first_and_last_drop(
         await asyncio.gather(*list(port._bg_tasks))
         (notice,) = [r for r in _rows(store, "sys") if "could not be stored" in r]
         assert notice == (f"port board: 3 rx lines could not be stored between "
-                          f"{stamp(1_000_000.0)} and {stamp(1_000_200.0)}: Silent")
+                          f"{stamp(1_000_000.0)} and {stamp(1_000_200.0)} "
+                          "(after line 0): Silent")
     finally:
         store.submit_line_nowait = real
         await store.stop()
@@ -298,7 +299,8 @@ async def test_an_episode_open_at_stop_with_the_store_still_failing_is_logged_wh
         with caplog.at_level("WARNING"):
             await port.stop("detach")
         assert (f"port board: 2 rx lines could not be stored between {stamp(1_000_000.0)} "
-                f"and {stamp(1_000_100.0)}: disk is full") in caplog.text
+                f"and {stamp(1_000_100.0)} "
+                "(after line 0): disk is full") in caplog.text
         store.submit_line_nowait, store.add_line = real_submit, real_add
         assert not [r for r in _rows(store, "sys") if "could not be stored" in r]
     finally:
@@ -324,6 +326,43 @@ async def test_send_raw_returns_the_tx_echo_row(tmp_path) -> None:
         await store.stop()
 
 
+@pytest.mark.parametrize(("data", "pending"), [
+    (b"done\r\n", None),
+    (b"done\r\n\x1b[1;32muart:~$ \x1b[m", {"bytes": 18, "text": "uart:~$"}),
+    (b"\x81\x02\xfe" * 100, {"bytes": 300, "text": None}),
+    (b"ok " * 50, {"bytes": 150, "text": ("ok " * 50)[-80:].strip()}),
+    (b"Progress 10%\rProgress 20%\r", {"bytes": 26, "text": "Progress 20%"}),
+    (b"name:\tok> hel\x08\x1b[J\x07", {"bytes": 18, "text": "name: ok> hel"}),
+    (b"a" * (RX_SAFETY_CAP + 1), {"bytes": RX_SAFETY_CAP + 1, "text": None}),
+])
+async def test_what_has_no_line_ending_yet_is_reported(tmp_path, data, pending) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        assert port.status()["rx_idle_s"] is None and port.status()["rx_pending"] is None
+        await _ingest(port, data)
+        port._last_rx_at -= 5
+        st = port.status()
+        assert st["rx_pending"] == pending
+        assert st["rx_bytes"] == len(data) and 5 <= st["rx_idle_s"] < 60 and st["last_rx_ts"]
+        await _ingest(port, b"\n")
+        assert port.status()["rx_pending"] is None
+    finally:
+        await store.stop()
+
+
+async def test_a_line_in_flight_is_not_pending_until_it_is_too_long(tmp_path) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        await _ingest(port, b"x" * p.MAX_LINE_BYTES)
+        assert port.status()["rx_pending"] is None
+        await _ingest(port, b"x")
+        assert port.status()["rx_pending"]["bytes"] == p.MAX_LINE_BYTES + 1
+        port._on_disconnect()
+        assert port.status()["rx_pending"] is None, "the link's end ended it"
+    finally:
+        await store.stop()
+
+
 async def test_the_counters_and_the_name_set_survive_a_re_attach() -> None:
     from mcuscope.serial_link import PortManager
     from tests.support import UNOPENABLE
@@ -333,11 +372,12 @@ async def test_the_counters_and_the_name_set_survive_a_re_attach() -> None:
     mgr = PortManager(store, asyncio.get_running_loop())
     try:
         port = await mgr.attach("t", device=UNOPENABLE)
-        port.rx_replaced, port.plot_name_refused = 7, 3
+        port.rx_replaced, port.plot_name_refused, port.rx_bytes = 7, 3, 99
         port.plot_names.update(f"n{i}" for i in range(p.ADHOC_NAMES_MAX))
         await mgr.detach("t")
         again = await mgr.attach("t", device=UNOPENABLE)
-        assert (again.rx_replaced, again.plot_name_refused) == (7, 3)
+        assert (again.rx_replaced, again.plot_name_refused, again.rx_bytes) == (7, 3, 99)
+        assert again.status()["last_rx_ts"] is None, "this attachment has read nothing"
         assert len(again.plot_names) == p.ADHOC_NAMES_MAX
         # A replacing attach (a baud change) carries them the same way.
         third = await mgr.attach("t", device=UNOPENABLE, baud=9600)
@@ -378,7 +418,7 @@ async def test_an_open_unstorable_episode_is_recorded_at_stop(tmp_path, caplog) 
         (notice,) = [r for r in _rows(store, "sys") if "could not be stored" in r]
         assert notice.startswith("port board: 2 rx lines could not be stored between ")
         assert "port board: 2 rx lines could not be stored between " in caplog.text
-        assert port._unstorable_n == 0
+        assert port._unstorable is None
     finally:
         store.submit_line_nowait = real
         await store.stop()
