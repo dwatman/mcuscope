@@ -94,3 +94,28 @@ test("a row that comes while the new capture's first page is out waits for it", 
     assert.deepEqual(buffer.map((r) => r.id), rows(1, 31, "new").map((r) => r.id));
   } finally { globalThis.fetch = real; }
 });
+
+test("rows staged while /status is out do not hide the new capture's history", async () => {
+  const pane = panes[0];
+  const { charts } = await import(webuiUrl("plots.js"));
+  capture = "five";
+  stored = rows(1, 30, "new");
+  stored[4] = makeRow(5, { chan: "event", raw: "!p 5 a=7" });
+  let release;
+  const out = new Promise((r) => { release = r; });
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opt) => {
+    if (String(url).startsWith("/status")) await out;
+    return real(url, opt);
+  };
+  try {
+    const sock = open();
+    sock.onmessage({ data: JSON.stringify([{ capture: "five" }, ...stored.slice(20)]) });
+    await settle();
+    release();
+    await settle();
+  } finally { globalThis.fetch = real; }
+  assert.equal(pane.clearId, 0, "the reset's own wipe was taken for the user's clear");
+  assert.deepEqual(pane.rows.map((r) => r.id), rows(1, 30, "new").map((r) => r.id));
+  assert.deepEqual(charts.get("p1|adhoc")?.ys.get("a"), [7], "the charts hid what the panes did");
+});
