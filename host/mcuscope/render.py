@@ -6,6 +6,7 @@ Pure formatting, no click/typer: `/lines/export?format=text` must render a row e
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -16,6 +17,18 @@ _BREAKS = {
     c: (f"\\x{c:02x}" if c < 0x100 else f"\\u{c:04x}")
     for c in (0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029)
 }
+
+# SGR (colour) sequences: what cli_output keeps on a terminal, and what a user pattern may
+# match a line without (SPEC 3.4).
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def without_sgr(text: str) -> str | None:
+    """`text` with its colour sequences removed, or None when it carries none."""
+    if "\x1b" not in text:
+        return None
+    plain = SGR.sub("", text)
+    return None if plain == text else plain
 
 
 def fmt_ts(ts: float) -> str:

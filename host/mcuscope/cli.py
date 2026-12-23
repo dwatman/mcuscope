@@ -1581,9 +1581,10 @@ def assert_(
     ),
     allow_dropped: bool = typer.Option(
         False, "--allow-dropped",
-        help="Judge a window the daemon shed lines from (by default that is a failure, "
+        help="Judge a window with lines missing: shed, lost before storage, or trimmed from "
+             "the --session (by default that is a failure, "
              "'incomplete' unless a --forbid matched, or there is no --forbid and every "
-             "--expect matched: a shed line may have been the forbidden or expected one).",
+             "--expect matched: a missing line may have been the forbidden or expected one).",
     ),
 ) -> None:
     """Judge a capture window: every --expect seen, no --forbid seen. Exit 0 pass, 1 fail.
@@ -1639,6 +1640,9 @@ def assert_(
     if res.get("dropped"):
         err(f"warning: {res['dropped']} lines were shed during the window; "
             "the verdict does not cover them, so retry rather than trust it")
+    gaps = res.get("gaps") or []
+    for gap in gaps:
+        err(f"warning: the capture has a gap in the window: {one_line(gap)}")
     if s.json_out:
         out_json(res)
     else:
@@ -1667,8 +1671,13 @@ def assert_(
             print("EMPTY  the window held no lines, so nothing was judged (wrong -p, --session "
                   "or --chan, or a silent board?); --allow-empty accepts it")
         elif res["status"] == "incomplete":
-            print(f"INCOMPLETE  {res.get('dropped')} lines were shed unjudged, so a clean "
-                  "result is unproven; retry, or --allow-dropped judges it anyway")
+            lost = [f"{res['dropped']} lines were shed unjudged"] if res.get("dropped") else []
+            if gaps:
+                lost.append("the capture lost lines of the window (see the warning)")
+            # A stored window's gap is there on every retry.
+            retry = "retry, or " if timeout or res.get("dropped") else ""
+            print(f"INCOMPLETE  {' and '.join(lost)}, so a clean "
+                  f"result is unproven; {retry}--allow-dropped judges it anyway")
         else:
             verdict = "PASS" if res["status"] == "pass" else "FAIL"
             print(f"{verdict}  {res['checked_lines']} lines checked in "
@@ -1728,9 +1737,11 @@ def session_list(
         state = "running" if sess["ended_ts"] is None else "ended"
         kind = "auto" if sess.get("auto") else "named"
         note = f"  {sess['note']}" if sess["note"] else ""
+        # Its oldest lines went to retention, the size cap or a purge.
+        trimmed = " (trimmed)" if sess.get("trimmed") else ""
         print(
             f"{sess['id']:<5} {sess['name']:<26} {fmt_datetime(sess['started_ts'])} "
-            f"{kind:<6} {state:<8} {sess['lines']} lines{note}"
+            f"{kind:<6} {state:<8} {sess['lines']} lines{trimmed}{note}"
         )
 
 
@@ -3115,10 +3126,13 @@ PITFALLS (read these first)
     "send_failed", exit 1, cmd_result says which (ERR on stderr). On `assert` it is a
     FAILED verdict, and its --forbid lines print "not judged": nothing was.
   - A verdict over a window that held no lines is "empty", exit 1 (a --forbid over nothing
-    proves nothing); --allow-empty accepts it. A window the daemon shed lines from
-    ("dropped" > 0) is "incomplete", exit 1, unless a --forbid matched or there is no
-    --forbid and every --expect matched (a shed line may have been the forbidden or the
-    expected one): retry, or --allow-dropped judges it anyway. A retrospective
+    proves nothing); --allow-empty accepts it. A window with lines missing is
+    "incomplete", exit 1, unless a --forbid matched or there is no --forbid and every
+    --expect matched (a missing line may have been the forbidden or the expected one).
+    "dropped" > 0: the live feed shed them, so retry. "gaps" (list of texts): the capture
+    itself lost them (dropped before storage, or a --session trimmed by retention; session
+    list marks it "(trimmed)"), so a stored window stays incomplete and only
+    --allow-dropped judges it anyway. A retrospective
     assert with no --session or --last-ms judges the whole capture.
   - `lines` returns the newest 100 by default and --limit counts raw rows before
     --changes/--names filter. For a whole run use `log export` (every row by default).
@@ -3297,7 +3311,8 @@ VERDICTS (one pass/fail answer instead of a log to read)
   Live windows close as soon as every --expect is met; --min-window holds one open so
   --forbid covers it. With no --expect the whole window is used. --chan, --raw and --eol
   work as in wait; --allow-empty and --allow-dropped as in PITFALLS. At most 16 --expect
-  and --forbid patterns in total.
+  and --forbid patterns in total. A pattern matches a line as captured or without its
+  colour codes, so --forbid '^<err>' also sees a red "<err>" line.
   status (--json): pass (exit 0); fail, empty, incomplete (exit 1); "reason" says why.
 
 SESSIONS (name a run, then query just that run)

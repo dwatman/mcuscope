@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -454,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         # Logged here, once; GET /status carries them (A-5).
         for warning in config_warnings:
             logging.getLogger("mcuscope.config").warning("%s", warning)
+        saved_server = replace(config.server)   # before --host/--port, for the restart badge
         config = _apply_overrides(config, args)
     except ConfigError as exc:
         _stdio._note(f"mcuscoped: {exc}")
@@ -521,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
             config, config_path=cfg_path,
             shutdown_cb=lambda: signal.raise_signal(signal.SIGTERM),
             open_link_fn=open_link_fn, config_warnings=config_warnings,
-            start_id=_start_id(),
+            start_id=_start_id(), saved_server=saved_server,
         )
         app.state.capture_lock = lock   # the lifespan registers lock.verify with the store
         url = _ui_url(config)

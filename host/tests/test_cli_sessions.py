@@ -65,3 +65,16 @@ def test_cli_session_delete_keeps_its_error_text_for_a_missing_name(stack: Stack
     r = run_mcu(stack, "session", "delete", "no-such-session")
     assert r.returncode == 1
     assert "no such session: no-such-session" in r.stderr
+
+
+def test_session_list_marks_a_trimmed_session(monkeypatch, capsys) -> None:
+    def row(name: str, trimmed: bool) -> dict:
+        return {"id": 1, "name": name, "note": "n", "started_ts": 1.0, "ended_ts": 2.0,
+                "start_id": 1, "end_id": 9, "auto": False, "lines": 5, "trimmed": trimmed}
+
+    recorder(monkeypatch, sessions={"sessions": [row("cut", True), row("whole", False)]})
+    rc = cli.main(["session", "list", *UNREACHABLE])
+    out = capsys.readouterr().out
+    assert rc == 0
+    cut, whole = out.splitlines()
+    assert cut.endswith("5 lines (trimmed)  n") and whole.endswith("5 lines  n"), out
