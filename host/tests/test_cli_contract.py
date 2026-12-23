@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -246,6 +247,8 @@ def test_log_export_keeps_a_file_it_could_not_open(monkeypatch, tmp_path, capsys
     target = tmp_path / "keep.txt"
     target.write_text("PRECIOUS DATA\n", encoding="utf-8")
     target.chmod(0o444)
+    if os.access(target, os.W_OK):
+        pytest.skip("this user (root) writes a read-only file anyway")
     rc = cli.main(["log", "export", "-o", str(target), *UNREACHABLE])
     err = capsys.readouterr().err
     assert rc == 1, err

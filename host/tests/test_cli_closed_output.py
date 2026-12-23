@@ -53,12 +53,13 @@ needs_full = pytest.mark.skipif(not os.path.exists(FULL), reason="needs /dev/ful
 
 def _child(tmp_path, stdout: str, *argv: str, routes=None, url="http://127.0.0.1:1",
            timeout: float = 60, stream: str = "stdout",
-           crash: bool = False) -> tuple[int | str, str, list[str]]:
+           crash: bool = False, unbuffered: bool = False) -> tuple[int | str, str, list[str]]:
     """(exit code or "hung", the other stream's text, crash-log dir listing) with `stream`
     attached, closed or full."""
     data = tmp_path / f"data-{stream}-{stdout}"
     env = child_env(MCUSCOPE_URL=url, SWEEP_ROUTES=json.dumps(routes or {}),
-                    MCUSCOPE_DATA_DIR=str(data))
+                    MCUSCOPE_DATA_DIR=str(data),
+                    PYTHONUNBUFFERED="1" if unbuffered else "")
     if crash:
         env["SWEEP_CRASH"] = "1"
     fd = None
@@ -92,28 +93,60 @@ LINES = {"/lines": [200, {"truncated": False, "lines": [
 ]}], "/lines/export": [200, "a short export row"]}
 
 
-# -- the final flush keeps the command's own code ------------------------------------------
+# -- a failed write keeps the command's own code -------------------------------------------
+#
+# Buffered, the write that fails is main()'s final flush; unbuffered (PYTHONUNBUFFERED, usual
+# in containers) it is the command's own print, before the command has raised its exit code.
+
+both_bufferings = pytest.mark.parametrize("unbuffered", [False, True],
+                                          ids=["buffered", "unbuffered"])
 
 
-def test_a_failing_assert_with_stdout_closed_still_exits_1(tmp_path) -> None:
-    """`mcu assert ... | head -0` read as a pass: the flush's broken pipe returned 0."""
+@both_bufferings
+def test_a_failing_assert_with_stdout_closed_still_exits_1(tmp_path, unbuffered) -> None:
+    """`mcu assert ... | head -0` read as a pass: the broken pipe returned 0."""
     rc, err, files = _child(tmp_path, "closed", "assert", "--expect", "never",
-                            routes=ASSERT_FAIL)
+                            routes=ASSERT_FAIL, unbuffered=unbuffered)
     assert _child(tmp_path, "attached", "assert", "--expect", "never",
                   routes=ASSERT_FAIL)[0] == 1
     assert rc == 1, err
     assert "FAILED  expect 'never'" in err and files == []
 
 
-def test_daemon_status_not_running_with_stdout_closed_is_still_3(tmp_path) -> None:
-    rc, err, files = _child(tmp_path, "closed", "daemon", "status")
+def test_a_failing_assert_whose_text_overflows_the_buffer_still_exits_1(tmp_path) -> None:
+    """Past one buffer of text a print fails mid-command in a buffered process too."""
+    line = {"raw": "x" * 200}
+    body = {**ASSERT_FAIL["/assert"][1], "forbid": [{"pattern": "bad", "matched": True,
+                                                     "line": line}],
+            "expect": [{"pattern": f"p{i}", "matched": True, "line": line} for i in range(200)]}
+    rc, err, files = _child(tmp_path, "closed", "assert", "--expect", "p",
+                            routes={"/assert": [200, body]})
+    assert rc == 1, err
+    assert files == []
+
+
+@both_bufferings
+def test_a_passing_assert_with_stdout_closed_is_still_0(tmp_path, unbuffered) -> None:
+    body = {**ASSERT_FAIL["/assert"][1], "status": "pass", "expect": []}
+    rc, err, files = _child(tmp_path, "closed", "assert", "--forbid", "x",
+                            routes={"/assert": [200, body]}, unbuffered=unbuffered)
+    assert rc == 0, err
+    assert files == []
+
+
+@both_bufferings
+def test_daemon_status_not_running_with_stdout_closed_is_still_3(tmp_path, unbuffered) -> None:
+    rc, err, files = _child(tmp_path, "closed", "daemon", "status", unbuffered=unbuffered)
     assert rc == 3, err
     assert files == []
 
 
 @needs_full
-def test_daemon_status_not_running_into_a_full_disk_is_3_and_says_so(tmp_path) -> None:
-    rc, err, files = _child(tmp_path, "full", "daemon", "status")
+@both_bufferings
+def test_daemon_status_not_running_into_a_full_disk_is_3_and_says_so(
+    tmp_path, unbuffered
+) -> None:
+    rc, err, files = _child(tmp_path, "full", "daemon", "status", unbuffered=unbuffered)
     assert rc == 3, err
     assert "cannot write output" in err and files == []
 

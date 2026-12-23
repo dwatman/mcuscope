@@ -169,6 +169,12 @@ export class FakeEl {
     this._changed();
     return c;
   }
+  insertBefore(c, ref) {
+    const after = this.children.splice(this.children.indexOf(ref));
+    this.appendChild(c);
+    this.children.push(...after);
+    return c;
+  }
   append(...cs) { for (const c of cs) this.appendChild(c); }
   replaceChildren(...cs) {
     this.children = []; this._text = ""; this._changed();

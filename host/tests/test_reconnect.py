@@ -1006,7 +1006,7 @@ async def test_stop_does_not_wait_out_a_store_that_is_not_answering(tmp_path) ->
         port = SerialPort(store, asyncio.get_running_loop(), "board")
         never = asyncio.Event()
 
-        async def wedged(text: str) -> None:
+        async def wedged(text: str, *_) -> None:
             await never.wait()
 
         port._store_sys = wedged

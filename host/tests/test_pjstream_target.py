@@ -20,7 +20,9 @@ def _v6_localhost(host, port, *args, **kw):
 
 
 def test_every_surface_reports_the_resolved_target(tmp_path: Path, monkeypatch) -> None:
-    if not socket.has_ipv6:
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).close()   # has_ipv6 is the build's
+    except OSError:
         pytest.skip("no IPv6 socket support")
     config = Config(storage=StorageConfig(db_path=str(tmp_path / "cap.db")))
     app = create_app(config, config_path=tmp_path / "config.toml")

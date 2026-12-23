@@ -322,9 +322,30 @@ _OUT_FAILED = False
 
 
 def reset_output_state() -> None:
-    """Clear the failed-stdout flag; main() is callable more than once in one process."""
-    global _OUT_FAILED
+    """Clear the failed-stdout flag and the decided code; main() is callable more than once
+    in one process."""
+    global _OUT_FAILED, _DECIDED
     _OUT_FAILED = False
+    _DECIDED = 0
+
+
+_DECIDED = 0
+
+
+def decided(code: int) -> int:
+    """Record, before its first print, the exit code a command has already reached; returns it.
+
+    A print into a closed pipe or a full disk ends the command there. Whether that happens
+    mid-command or at main()'s final flush is only a matter of buffering (PYTHONUNBUFFERED,
+    or more than one buffer of text), and must not decide whether a failed verdict reads 0.
+    """
+    global _DECIDED
+    _DECIDED = code
+    return code
+
+
+def decided_code() -> int:
+    return _DECIDED
 
 
 def output_failed() -> bool:

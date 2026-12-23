@@ -101,6 +101,7 @@ from .store import (
     DAEMON_STOP_ROW,
     MATCH_BUDGET_S,
     MATCH_TIMEOUT_S,
+    STOP_FLUSH_S,
     CaptureLocked,
     CaptureMark,
     MatchBudgetExceeded,
@@ -636,15 +637,24 @@ def create_app(
             # time the daemon was up rather than trailing past its own shutdown notice.
             # Only an automatic session belongs to this daemon run; a named one stays open
             # and is resumed by the next start (see startup above).
+            async def end_run() -> None:
+                with suppress(Exception):
+                    active = store.active_session()
+                    if active is not None and active["auto"]:
+                        await store.stop_session()
+                with suppress(Exception):
+                    await store.add_line(
+                        ts=time.time(), port="", dir="-", chan="sys", seq=None,
+                        raw=DAEMON_STOP_ROW,
+                    )
+
+            # Both wait on a commit, which another process's write lock puts off for as long
+            # as it is held. Without the rows the next start closes the session and says the
+            # stop was not clean, which is then true.
+            give_up = loop.time() + STOP_FLUSH_S
             with suppress(Exception):
-                active = store.active_session()
-                if active is not None and active["auto"]:
-                    await store.stop_session()
-            with suppress(Exception):
-                await store.add_line(
-                    ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_STOP_ROW
-                )
-            await store.stop()
+                await asyncio.wait_for(end_run(), STOP_FLUSH_S)
+            await store.stop(max(give_up - loop.time(), STOP_FLUSH_S / 10))
 
     app = FastAPI(
         title="mcuscoped", version=__version__, lifespan=lifespan,
@@ -1389,6 +1399,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Lines the capture was handed and could not store. Non-zero means received
             # lines were lost, which no other field on this response reveals.
             "write_errors": store.write_errors,
+            "write_error_detail": store.write_error_detail,   # why the last one failed
             # False means the single store writer has exited: nothing is being captured at
             # all, and every further write fails fast. No other field here moves for it.
             "writer_alive": store.writer_alive,

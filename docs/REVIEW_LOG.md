@@ -1,5 +1,22 @@
 # Review round log
 
+## 2026-12-23 - Faults noticed while the December improvements were built, Linux
+
+Each was reproduced first; every new test fails with its fix reverted.
+
+- **The daemon did not stop while another process held the capture's write lock** (class 103). Measured with a real `mcuscoped --sim`: still running 40 s after SIGTERM before, exit after 6.1 s now, with the number of unsaved rows in the log.
+- **`mcu assert` and `mcu daemon status` exited 0 on a failure when stdout closed early and Python was unbuffered** (class 35). Five commands print to stdout ahead of a non-zero exit: `assert`, `daemon status` and `daemon restart` now record the code first; a follow ends with 0 by design (SPEC 4), and `wait` prints only its match, which is 0.
+- **`mcu assert --since-id --timeout` could count one reset twice**: the row's commit and the task that marked it as stored were two moments. Pending is now read off the write itself.
+- **A drag selection lost its start when the list scrolled** (class 107). In Chromium, a wheel drag over 137 lines copied 17 before and 137 now; after a further scroll, 0 before and 137 now.
+- **`mcu status` counted unsaved lines without the reason**: `write_error_detail`.
+- Two tests failed as root or without IPv6 for reasons of their own, and now skip there.
+
+A fresh review of the change found one fault: with the write queue full, the locked stop cancelled the writer and logged no count of the rows it lost. Fixed, with the count now asserted for a queue with room and a full one, including callers waiting for room.
+It also led to `mcu daemon stop` waiting 15 s (a locked stop with a request parked took 11.7 s against its 10 s), and to a copy keeping the held end lines when the lines between were trimmed.
+
+Left as they are: beside a backward step of the wall clock the reduced trace of a long chart window can be thinner for a few seconds (exports hold every sample), and the reset detection limits listed in SPEC 3.2.
+Not run: Windows by hand, and a real board.
+
 ## 2026-12-22 - Owed browser checks run, three web UI faults fixed, Linux
 
 Every browser check this log and `IMPLEMENTATION_PLAN.md` still listed was run on 463332b with Playwright's Chromium against the simulator; three faults came out, fixed in the same change.
