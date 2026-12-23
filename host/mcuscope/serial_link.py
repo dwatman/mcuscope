@@ -1291,7 +1291,9 @@ class SerialPort:
             for _ in range(excess):
                 queue.popleft()
             self._rx_out += excess
-            self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping oldest lines",
+            # With its count, like every loss row: the closing row has only what came after.
+            self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping the oldest "
+                               f"{excess} line{'s' if excess != 1 else ''}",
                        self._queue_overflow)
         if not self._rx_wake.is_set():
             self._rx_wake.set()

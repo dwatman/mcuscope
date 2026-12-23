@@ -1268,6 +1268,8 @@ async def test_the_overflow_notice_rearms_once_the_queue_drains(tmp_path, monkey
         await port.stop()
         rows = [row for row in _sys_rows(store) if "queue overflow" in row]
         assert len(rows) == 2, rows
+        # Each says how many it shed, so the rows add up to rx_dropped after a restart too.
+        assert all("rx queue overflow, dropping the oldest 4 lines (" in r for r in rows), rows
     finally:
         await store.stop()
 
