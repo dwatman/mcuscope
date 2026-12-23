@@ -8,7 +8,8 @@ non-zero if any check fails. Skipped cleanly when no C compiler or make is
 available (e.g. a bare Windows box without a toolchain), so the Python suite still passes
 there.
 
-`make port-template` builds the shipped port template with every shim block enabled.
+`make port-template` builds the shipped port template with every shim block enabled, from a
+copy beside monitor.h; `make cpp` links a C++ application against the module.
 
 `make arm-check` is deliberately not run here: it needs arm-none-eabi-gcc, which no developer
 box is required to have, so a pytest case would skip on nearly every machine. CI's
@@ -24,9 +25,11 @@ from pathlib import Path
 
 import pytest
 
+from mcuscope import __version__
 from tests.support import CHILD_TEXT
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+MONITOR = REPO_ROOT / "firmware" / "monitor"
 FW_TESTS = REPO_ROOT / "firmware" / "tests"
 
 # Same flags firmware/tests/Makefile's asan target uses, for the can-we-even-link probe.
@@ -41,6 +44,7 @@ def _cc() -> str | None:
 
 
 CC = _cc()
+CXX = next((c for c in ("c++", "g++", "clang++") if shutil.which(c)), None)
 needs_toolchain = pytest.mark.skipif(CC is None, reason="no C compiler / make on PATH")
 
 
@@ -49,7 +53,7 @@ _SUMMARY_RE = re.compile(r"^(\d+)/(\d+) checks passed$", re.MULTILINE)
 
 def _make(target: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["make", "-C", str(FW_TESTS), target, f"CC={CC}"],
+        ["make", "-C", str(FW_TESTS), target, f"CC={CC}", f"CXX={CXX}"],
         capture_output=True,
         **CHILD_TEXT,
     )
@@ -130,13 +134,94 @@ def test_port_template_enables_every_shim_the_header_declares() -> None:
     shims = header.split("// --- bus shims", 1)[1].split("// --- internal interface", 1)[0]
     declared = set(re.findall(r"^\w[\w ]*?\b(mon_\w+)\(", shims, re.MULTILINE))
     template = (
-        REPO_ROOT / "firmware" / "monitor" / "port_template" / "monitor_port_template.c"
+        MONITOR / "port_template" / "monitor_port.c.txt"
     ).read_text()
     defined = set(re.findall(r"^\w[\w ]*?\b(mon_\w+)\(", template, re.MULTILINE))
     assert declared and defined == declared
     guards = re.findall(r"^#\s*if.*$", template, re.MULTILINE)
     assert len(guards) == 6, guards
     assert all(g.startswith("#ifdef MON_TEMPLATE_ALL ") for g in guards), guards
+
+
+def test_a_build_of_every_c_file_compiles_only_the_monitor() -> None:
+    # CubeIDE and Arduino compile every source below the copied directory: a template they
+    # picked up would define monitor_port_init() a second time.
+    sources = {p.name for p in MONITOR.rglob("*") if p.suffix in (".c", ".cc", ".cpp", ".s", ".S")}
+    assert sources == {"monitor.c", "monitor_cmds.c"}
+
+
+@needs_toolchain
+@pytest.mark.skipif(CXX is None, reason="no C++ compiler on PATH")
+def test_the_module_links_into_a_cpp_application() -> None:
+    _assert_all_checks_ran(_make("cpp"), "C++ application")
+
+
+def test_monitor_version_is_the_package_version() -> None:
+    # A copied monitor names its release from this define (`info` mon=), so it moves with
+    # __version__ (docs/RELEASING.md).
+    header = (MONITOR / "monitor.h").read_text(encoding="utf-8")
+    assert re.findall(r'^#define MONITOR_VERSION "([^"]*)"$', header, re.MULTILINE) == [__version__]
+
+
+VAR_DRIVER = """
+#include "monitor.h"
+#include <stdint.h>
+static int32_t kp_milli = 1250, limit_ma = 1200;
+%s
+#include <assert.h>
+static char out[512];
+static const char *in;
+static size_t rd(uint8_t *b, size_t max) {
+    size_t n = strlen(in) < max ? strlen(in) : max;
+    memcpy(b, in, n);
+    in += n;
+    return n;
+}
+static bool wr(const uint8_t *b, size_t n) {
+    assert(strlen(out) + n < sizeof out);
+    strncat(out, (const char *)b, n);
+    return true;
+}
+int main(void) {
+    static const monitor_port_t port = {rd, wr, NULL, "t"};
+    static const char *const lines[] = {
+        ">1 var\\n", ">2 var kp 3000\\n", ">3 var kp\\n", ">4 var kp 99999\\n", ">5 var nope 1\\n",
+        ">6 var kp 3x\\n", ">7 var lim -500\\n", ">8 var kp 1 2\\n", ">9 var\\n",
+    };
+    monitor_init(&port);
+    assert(monitor_register("var", cmd_var));
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        in = lines[i];
+        monitor_poll();
+    }
+    fputs(out, stdout);
+    return 0;
+}
+"""
+
+
+@needs_toolchain
+def test_the_var_recipe_in_the_guide_builds_and_answers(tmp_path: Path) -> None:
+    guide = (MONITOR / "INTEGRATION.md").read_text(encoding="utf-8")
+    section = guide.split("### Change variables while running", 1)[1]
+    recipe = section.split("```c\n", 1)[1].split("```", 1)[0]
+    src = tmp_path / "var.c"
+    src.write_text(VAR_DRIVER % recipe, encoding="utf-8", newline="")
+    exe = tmp_path / "var.exe"
+    built = subprocess.run(
+        [CC, "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{MONITOR}", str(src),
+         str(MONITOR / "monitor.c"), str(MONITOR / "monitor_cmds.c"), "-o", str(exe)],
+        capture_output=True,
+        **CHILD_TEXT,
+    )
+    assert built.returncode == 0, built.stderr
+    ran = subprocess.run([str(exe)], capture_output=True, **CHILD_TEXT)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.splitlines() == [
+        "<1 OK kp=1250 lim=1200", "<2 OK kp=3000", "<3 OK kp=3000", "<4 ERR 2 badarg",
+        "<5 ERR 2 badarg", "<6 ERR 2 badarg", "<7 OK lim=-500", "<8 ERR 2 badarg",
+        "<9 OK kp=3000 lim=-500",
+    ]
 
 
 def _compile_eventf_call(tmp_path: Path, call: str) -> subprocess.CompletedProcess[str]:

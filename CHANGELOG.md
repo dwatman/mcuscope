@@ -11,6 +11,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
+- Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
+- Firmware: `monitor.h` can be included from C++; before, a C++ application or an Arduino sketch did not link.
+- Docs: the integration guide covers use under an RTOS, a bus function the linker ignores, and a table-driven `var` command that changes variables while the firmware runs.
 
 ### Fixed
 
@@ -18,6 +21,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+- Docs: the example plot line lost every negative value that was not whole (`temp=0.-50`); it now prints a scaled integer, `temp=%de-2`.
+- Firmware: the port template did not compile where the guide says to put it, and clashed with your copy in an IDE that builds every `.c` file.
+  It is now `port_template/monitor_port.c.txt`, to be copied to `monitor_port.c`, and the guide and the template both call `monitor_port_init()`.
 
 ### Changed
 

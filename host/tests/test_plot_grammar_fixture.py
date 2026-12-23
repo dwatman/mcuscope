@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 
 import pytest
 
 from mcuscope.protocol import decode_plot_sample, parse_plot_adhoc, parse_plot_def
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 CASES = json.loads(
     (pathlib.Path(__file__).parent / "plot_grammar_cases.json").read_text(encoding="utf-8")
@@ -43,7 +46,23 @@ def test_plot_def_cases(case: dict) -> None:
 
 @pytest.mark.parametrize("case", CASES["adhoc"], ids=lambda c: c["line"])
 def test_plot_adhoc_cases(case: dict) -> None:
-    assert (parse_plot_adhoc(case["line"]) is not None) is case["valid"], case["why"]
+    sample = parse_plot_adhoc(case["line"])
+    assert (sample is not None) is case["valid"], case["why"]
+    if "values" in case:
+        assert sample is not None
+        assert [name for name, _ in sample.points] == case["points"], case["why"]
+        assert [value for _, value in sample.points] == case["values"], case["why"]
+
+
+@pytest.mark.parametrize("page", ["README.md", "docs/FIRMWARE.md"])
+def test_the_documented_plot_printf_is_a_fixture_case(page: str) -> None:
+    """The printf a newcomer copies must plot below zero, in both parsers."""
+    text = (REPO_ROOT / page).read_text(encoding="utf-8")
+    formats = re.findall(r'printf\("(!p [^"]*)\\n"', text)
+    assert len(formats) == 1, formats
+    # Python's % reads these conversions (%lu, %d) as C does.
+    line = formats[0] % (1234, -50, 1200)
+    assert [c["values"] for c in CASES["adhoc"] if c["line"] == line] == [[-0.5, 1200]], line
 
 
 @pytest.mark.parametrize("case", CASES["sample"], ids=lambda c: f"{c['def']} | {c['line']}")
