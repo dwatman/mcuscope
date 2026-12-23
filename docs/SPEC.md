@@ -1917,7 +1917,7 @@ Panels:
       Warning: `WARNING WARN WRN`, `[W]`, `<wrn>`, or a leading `W (<digits>)`.
       The list is fixed. It is a reading aid only: it filters nothing and no verdict uses it.
     - Copying a selection across lines gives each selected line whole, as `mcu lines` prints it (host time, `[port]` while the tag shows, channel, text), without colour codes.
-      A drag that scrolls the list, or a scroll before the copy, keeps the whole selection; where its first lines have since been trimmed from the pane, the copy says so in their place, between the ends that are left.
+      A drag that scrolls the list, or a scroll before the copy, keeps the whole selection; where its first lines have since been trimmed from the pane, the copy says so in their place.
       A selection inside one cell of a line (its text, a marker's label, a timestamp) copies those characters, one that reaches lines of another pane is left to the browser, and a double-click copies the line's text without colour codes.
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
       - The estimate is the tick of the nearest earlier line from the same port that carries one, plus the host-time gap in ms.

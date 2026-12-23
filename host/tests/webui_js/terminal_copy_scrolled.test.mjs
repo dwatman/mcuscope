@@ -133,7 +133,7 @@ test("lines trimmed from the pane since they were selected are said to be missin
   scrollTo(20);
   select(start, drawn(225));
   const text = copied();
-  assert.match(text, /^.*line 105\n\(any lines between these are no longer in the pane\)\n.*line 201\n/);
+  assert.match(text, /^.*line 105\n\(any other lines selected here are no longer in the pane\)\n.*line 201\n/);
   assert.deepEqual(ids(text), [105, ...span(201, 225)]);
   pane.rows = all;
 });
@@ -146,8 +146,30 @@ test("a selection trimmed from the pane whole still copies the lines it started 
   const all = pane.rows;
   pane.rows = all.slice(200);
   scrollTo(20);
-  assert.match(copied(), /^.*line 105\n\(any lines between these are no longer in the pane\)\n.*line 110\n$/);
+  assert.match(copied(), /^.*line 105\n\(any other lines selected here are no longer in the pane\)\n.*line 110\n$/);
   select(start, start);
   assert.deepEqual(ids(copied()), [105]);
   pane.rows = all;
+});
+
+test("a trimmed end the drag only touched still has the lines missing after it announced", () => {
+  const notice = "(any other lines selected here are no longer in the pane)";
+  const all = pane.rows;
+  for (const [touched, want] of [[105, [notice, "line 110"]], [110, ["line 105", notice]]]) {
+    paused();
+    scrollTo(100);
+    const start = drawn(105), end = drawn(110);
+    select(start, end, touched === 105 ? start : end);
+    pane.rows = all.slice(200);
+    scrollTo(20);
+    const lines = copied().trimEnd().split("\n");
+    assert.deepEqual(lines.map((l, i) => l.endsWith(want[i])), [true, true], lines.join("|"));
+    if (touched === 105) {
+      select(start, drawn(225), start);
+      const text = copied();
+      assert.ok(text.startsWith(notice + "\n"), text.slice(0, 80));
+      assert.deepEqual(ids(text), span(201, 225));
+    }
+    pane.rows = all;
+  }
 });

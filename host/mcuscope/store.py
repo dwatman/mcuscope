@@ -1431,7 +1431,7 @@ class Store:
         """Resolve the futures of anything the writer never got to; returns how many rows
         that was, those nobody awaits any more included.
 
-        A cancelled writer (queue full at shutdown, or the 5 s deadline) leaves requests in
+        A cancelled writer (queue full at shutdown, or the deadline) leaves requests in
         the queue whose futures nobody completes, and `SerialPort._store_rx_batch` awaits
         exactly those - so the awaiter hangs until the loop closes and dies pending. Failing
         them turns that into an ordinary StoreError the caller already handles.

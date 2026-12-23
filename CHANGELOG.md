@@ -55,7 +55,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Fixed
 
-- The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits.
+- The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
 - `mcu assert --since-id` with `--timeout` could count one board reset twice.
 - Web UI: selecting lines by a drag that scrolls the pane, or scrolling before copying, lost most of the selection. The whole of it is copied now.
