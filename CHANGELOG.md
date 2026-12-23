@@ -89,6 +89,12 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Changed
 
+- **Upgrade (Linux):** a serial port MCUscope has open is refused to other programs as "busy", as on Windows. Before, both opened it and each lost part of the bytes with no sign of it.
+  - A flasher on the same UART (esptool, a UART bootloader) needs `mcu release ALIAS` first and `mcu reconnect ALIAS` after. A debug probe (SWD) is not affected.
+  - `echo x > /dev/ttyUSB0` fails while the port is attached; use `mcu send`.
+  - The port is free again after a release, a detach, a stop, or a daemon that is killed.
+  - A port another program already has open is not opened either, and `mcu status` names that program.
+- **Upgrade:** a device already attached under one alias is refused under a second one. If the config names one device twice, the first entry is attached and a `sys` row says why the other was not.
 - **Upgrade:** Web UI: terminal panes hide plot and CAN data lines (`!p`, `!pd`, `!ps`, `!can`), in layouts you already have too. The footer counts them, and the new DATA chip on a pane shows them again.
   - A pane with a filter loads up to 200 matching lines of its own when it opens, so it no longer starts nearly empty beside a busy board.
   - A pane's export leaves them out while they are hidden, and the export dialog says so.

@@ -53,7 +53,7 @@ mcu attach /dev/ttyACM0 --baud 115200 --alias board     # Linux
 mcu attach COM7 --baud 115200 --alias board             # Windows
 mcu ports                                               # what is attached right now
 mcu detach board
-mcu release board                                       # lend the port to a flasher
+mcu release board                                       # lend the port to a flasher, which gets "busy" otherwise
 mcu reconnect board                                     # and take it back
 ```
 

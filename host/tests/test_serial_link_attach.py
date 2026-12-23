@@ -7,6 +7,7 @@ import asyncio
 import collections
 import contextlib
 import gc
+import os
 import re
 import threading
 import time
@@ -19,7 +20,7 @@ from mcuscope import serial_link
 from mcuscope.link import Link, SourceLink
 from mcuscope.serial_link import JOIN_TIMEOUT, PortError, PortManager, SerialPort
 from mcuscope.store import Store, StoreError
-from tests.support import UNOPENABLE, until
+from tests.support import UNOPENABLE, symlink_or_skip, until
 
 
 def _never_opens(dev: str, baud: int):
@@ -610,3 +611,110 @@ async def test_the_loss_count_follows_an_alias_through_a_detach(mgr) -> None:
     assert mgr.rx_dropped("a") == {"a": 4}
     again = await mgr.attach("a", OLD, identify=False)
     assert mgr.rx_dropped() == {"a": 4} and again.plot_undecodable == 2
+
+
+# -- one device under two aliases ------------------------------------------------------
+# On Linux both opens used to succeed, and each reader got part of the bytes.
+
+
+class _Usb:
+    def __init__(self, device: str, serial_number: str) -> None:
+        self.device, self.serial_number, self.description = device, serial_number, None
+
+
+@pytest.fixture
+def usb(tmp_path, monkeypatch) -> str:
+    """A device file with a by-id link beside it, enumerated with serial number SN1."""
+    path = os.path.realpath(tmp_path / "ttyACM0")
+    open(path, "w").close()
+    monkeypatch.setattr(serial_link, "cached_comports", lambda *a: [_Usb(path, "SN1")])
+    return path
+
+
+async def test_a_device_already_attached_is_refused_under_a_second_alias(mgr, usb) -> None:
+    first = await mgr.attach("a", usb, identify=False)
+    with pytest.raises(PortError, match="is already attached as a; detach that first"):
+        await mgr.attach("b", usb, identify=False)
+    assert mgr.get("a") is first and mgr.get("b") is None
+    await mgr.attach("a", usb, baud=9600, identify=False)       # its own alias: a baud change
+    await mgr.detach("a")
+    await mgr.attach("b", usb, identify=False)
+
+
+async def test_a_by_id_link_to_an_attached_device_is_refused(mgr, usb, tmp_path) -> None:
+    by_id = tmp_path / "usb-by-id"
+    symlink_or_skip(by_id, usb)
+    await mgr.attach("a", str(by_id), identify=False)
+    with pytest.raises(PortError, match="already attached as a"):
+        await mgr.attach("b", usb, identify=False)
+
+
+async def test_a_serial_number_on_an_attached_device_is_refused(mgr, usb) -> None:
+    await mgr.attach("a", usb, identify=False)
+    with pytest.raises(PortError, match="^serial SN1 is already attached as a"):
+        await mgr.attach("b", serial_number="SN1", identify=False)
+    # Known by number alone while unplugged.
+    await mgr.attach("c", serial_number="AWAY", identify=False)
+    with pytest.raises(PortError, match="already attached as c"):
+        await mgr.attach("d", serial_number="AWAY", identify=False)
+
+
+async def test_a_refused_retarget_leaves_the_old_attachment_running(mgr, usb) -> None:
+    await mgr.attach("a", usb, identify=False)
+    other = await mgr.attach("b", NEW, identify=False)
+    with pytest.raises(PortError, match="already attached as a"):
+        await mgr.attach("b", usb, identify=False)
+    assert mgr.get("b") is other and other._thread.is_alive()
+
+
+async def test_a_released_port_keeps_its_device(mgr, usb) -> None:
+    await mgr.attach("a", usb, identify=False)
+    await mgr.hold("a")
+    with pytest.raises(PortError, match="already attached as a"):
+        await mgr.attach("b", usb, identify=False)
+
+
+async def test_two_connections_to_one_url_are_allowed(mgr) -> None:
+    await mgr.attach("a", "socket://127.0.0.1:9", identify=False)
+    await mgr.attach("b", "socket://127.0.0.1:9", identify=False)
+
+
+def test_com_names_are_compared_as_windows_does(monkeypatch) -> None:
+    class _Port:
+        alias, device, serial_number = "a", "COM12", None
+
+    with monkeypatch.context() as m:
+        m.setattr(serial_link.os, "name", "nt")
+        same = serial_link._names_same_port(r"\\.\com12", None, _Port())
+        other = serial_link._names_same_port("COM1", None, _Port())
+    assert same and not other
+
+
+async def test_a_failing_enumeration_does_not_block_an_attach(mgr, usb, monkeypatch) -> None:
+    def boom(*a):
+        raise OSError("setupapi")
+
+    await mgr.attach("a", usb, identify=False)
+    monkeypatch.setattr(serial_link, "cached_comports", boom)
+    await mgr.attach("b", serial_number="SN1", identify=False)
+
+
+async def test_a_shutdown_during_the_device_comparison_leaves_no_port_behind(
+        mgr, monkeypatch) -> None:
+    """With nothing attached stop_all() returns without the lock, so an attach that awaits
+    after its check of _closed would start a port no one stops."""
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(serial_link, "_join_pool", pool)
+    release = threading.Event()
+    pool.submit(release.wait, 10.0)
+    try:
+        attaching = asyncio.create_task(mgr.attach("a", NEW, identify=False))
+        await until(lambda: pool._work_queue.qsize() == 1)      # in the comparison
+        await mgr.stop_all()
+        release.set()
+        with pytest.raises(PortError, match="detached"):
+            await attaching
+        assert mgr.list() == []
+    finally:
+        release.set()
+        pool.shutdown()

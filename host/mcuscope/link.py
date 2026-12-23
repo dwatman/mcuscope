@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import errno
+import logging
+import os
 import sys
 import threading
 import time
@@ -21,6 +24,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import serial
+
+log = logging.getLogger(__name__)
 
 READ_TIMEOUT = 0.2      # seconds; lets the reader thread notice the stop event
 WRITE_TIMEOUT = 2.0     # seconds; a blocked write raises SerialTimeoutException instead
@@ -122,6 +127,7 @@ class SerialLink(Link):
     def __init__(self, ser: serial.SerialBase, device: str) -> None:
         self._ser = ser
         self.device = device
+        self._locked = False        # open_link locked the port, so close() has to undo it
         # Lowercased: the URL grammar is case-insensitive, so SOCKET:// is the same port.
         self._socket_drain = device.lower().startswith("socket://")
 
@@ -196,7 +202,39 @@ class SerialLink(Link):
         self._ser.send_break(seconds)
         return True
 
+    def lock_tty(self) -> None:
+        """Make the kernel refuse any further open of this tty (EBUSY, except to root).
+
+        pyserial's `exclusive` is an advisory flock, which only programs that ask see.
+        """
+        import fcntl
+        import termios
+
+        self._locked = True         # pyserial's flock, at least
+        if not _can_lock_tty(self.device):
+            return
+        try:
+            fcntl.ioctl(self._ser.fd, termios.TIOCEXCL)
+        except OSError as exc:
+            # Capturing without the lock beats not capturing.
+            log.warning("%s: cannot lock the port against other programs: %s", self.device, exc)
+
+    def _unlock_tty(self) -> None:
+        """Undo open_link's locks by hand. TIOCEXCL belongs to the tty and the flock to the
+        open file, so our close alone would leave the first set while anything else has the
+        port open, and the second held by a forked child's copy."""
+        import fcntl
+        import termios
+
+        self._locked = False
+        with contextlib.suppress(Exception):   # an unplugged device refuses, and has no flag
+            fcntl.ioctl(self._ser.fd, termios.TIOCNXCL)
+        with contextlib.suppress(Exception):
+            fcntl.flock(self._ser.fd, fcntl.LOCK_UN)
+
     def close(self) -> None:
+        if self._locked:
+            self._unlock_tty()
         self._ser.close()
 
 
@@ -237,12 +275,97 @@ def _win32_break(ser: Any, seconds: float) -> None:
             f"ClearCommBreak failed ({ctypes.WinError(ctypes.get_last_error())})")
 
 
+_CONSOLES = "/sys/class/tty/console/active"     # the ttys the kernel logs to
+
+
+def _is_pty(path: str) -> bool:
+    return path.startswith("/dev/pts/")
+
+
+def _can_lock_tty(device: str) -> bool:
+    """Whether TIOCEXCL on `device` is certain to go away if the daemon is killed.
+
+    The kernel drops the flag at the tty's last close, so it must not be set on a tty that
+    something else keeps open for good: a pty lives as long as its master, and a serial
+    console is held by the kernel. Killed there, the daemon left the port busy to everyone,
+    itself included (measured on both). Those get pyserial's flock alone, which always dies
+    with the process.
+    """
+    if sys.platform != "linux":
+        return False
+    real = os.path.realpath(device)
+    if _is_pty(real):
+        return False
+    try:
+        with open(_CONSOLES, encoding="ascii") as fh:
+            return os.path.basename(real) not in fh.read().split()
+    except OSError:
+        return True     # no console driver
+
+
+def _program_holding(device: str, ours: bool = False) -> str | None:
+    """`name (pid N)` of another process that has `device` open, None if none is visible.
+    With `ours`, this process counts too.
+
+    From /proc, so on Linux only, and blind to other users' processes unless we are root.
+    readlink, never stat: a stat through an fd can block on a dead network mount.
+    """
+    if sys.platform != "linux":
+        return None
+    real = os.path.realpath(device)
+    me = str(os.getpid())
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or (pid == me and not ours):
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue        # not ours to read, or gone
+        for fd in fds:
+            try:
+                if os.readlink(f"/proc/{pid}/fd/{fd}") != real:
+                    continue
+                if pid == me:
+                    return "this MCUscope, under another alias"
+                with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
+                    return f"{fh.read().strip()} (pid {pid})"
+            except OSError:
+                continue
+    return None
+
+
+def _busy(device: str, holder: str | None) -> serial.SerialException:
+    return serial.SerialException(
+        errno.EBUSY, f"{device} is already open in {holder or 'another program'}")
+
+
 def open_link(device: str, baud: int) -> Link:
-    """Open `device` and wrap it. Raises whatever pyserial raises."""
-    ser = serial.serial_for_url(
-        device, baudrate=baud, timeout=READ_TIMEOUT, write_timeout=WRITE_TIMEOUT
-    )
-    return SerialLink(ser, device)
+    """Open `device` and wrap it. Raises whatever pyserial raises.
+
+    A local port is opened for this process alone, as Windows does by itself: two readers
+    of one tty each get part of the bytes, and neither can tell.
+    """
+    def opened(**extra: Any) -> SerialLink:
+        return SerialLink(serial.serial_for_url(
+            device, baudrate=baud, timeout=READ_TIMEOUT, write_timeout=WRITE_TIMEOUT, **extra
+        ), device)
+
+    if os.name != "posix" or is_url_device(device):
+        return opened()
+    # Asked before the open, which would raise DTR and so reset some boards. It is also what
+    # keeps lock_tty safe: with the port to ourselves, the kernel clears the flag however we
+    # die. A pty's own server (socat, `mcu-sim --pty`) usually holds the slave open.
+    if not _is_pty(os.path.realpath(device)) and (holder := _program_holding(device)):
+        raise _busy(device, holder)
+    try:
+        link = opened(exclusive=True)
+    except serial.SerialException as exc:
+        # EAGAIN: the flock is taken. EBUSY: the kernel's lock.
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY):
+            raise _busy(device, _program_holding(device, ours=True)) from exc
+        raise
+    link.lock_tty()
+    return link
 
 
 # -- a link whose bytes come from somewhere other than a port ----------------------------

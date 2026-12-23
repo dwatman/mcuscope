@@ -216,6 +216,33 @@ def _normalize_com(name: str) -> str:
     return name.upper().removeprefix("\\\\.\\")
 
 
+def _names_same_port(
+    device: str | None, serial_number: str | None, other: SerialPort
+) -> bool:
+    """Whether a device or serial number about to be attached is the port `other` is on.
+
+    Links are resolved, so a by-id path matches the /dev/ttyACM* it points at. URLs are left
+    out: what two connections to one address mean is up to the far end. Can enumerate the
+    ports: never call it on the loop.
+    """
+    if serial_number and serial_number == other.serial_number:
+        return True
+
+    def port_of(dev: str | None, sn: str | None) -> str | None:
+        if sn:
+            dev = next((i.device for i in cached_comports() if i.serial_number == sn), None)
+        if is_url_device(dev):
+            return None
+        return _normalize_com(dev) if os.name == "nt" else os.path.realpath(dev)
+
+    try:
+        mine = port_of(device, serial_number)
+        return mine is not None and mine == port_of(other.device, other.serial_number)
+    except Exception as exc:    # a setupapi hiccup: the open itself still refuses a second one
+        log.debug("cannot compare ports with %s: %s", other.alias, exc)
+        return False
+
+
 class PortError(RuntimeError):
     """Raised when an operation needs a connected port and there is none."""
 
@@ -1901,6 +1928,11 @@ class PortManager:
         # nothing starts until start() below.
         await port.prime_plot_defs()  # recover typed-stream defs (SPEC 9.2)
         async with self._lock:
+            # First, since it awaits: stop_all() does not take the lock when there is nothing
+            # to stop, so from the check of _closed to start() nothing may.
+            others = [pt for a, pt in self._ports.items() if a != alias]
+            twin = await self._loop.run_in_executor(_join_pool, lambda: next(
+                (pt for pt in others if _names_same_port(device, serial_number, pt)), None))
             # Re-checked here, not before the prime: stop_all() can drain every port while
             # this attach sits in its (unlocked) prime query, and starting the port then
             # left a reader thread and a device handle running with no owner, writing into
@@ -1918,6 +1950,11 @@ class PortManager:
                     raise PortError(f"port {alias} was disconnected during the reconnect")
             if not replacing and len(self._ports) >= MAX_PORTS:
                 raise PortError(f"too many ports attached (max {MAX_PORTS})")
+            if twin is not None:
+                # Before the detach below, so a refusal leaves the old attachment running.
+                raise PortError(
+                    f"{device or f'serial {serial_number}'} is already attached as "
+                    f"{twin.alias}; detach that first, or use it under that name")
             if replacing:
                 old = self._ports[alias]
                 # Replacing an alias is how a baud change is done.
