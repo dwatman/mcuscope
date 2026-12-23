@@ -490,7 +490,7 @@ def test_csv_export_does_not_rewrite_a_captured_line(client) -> None:
     for raw in HOSTILE_CELLS:
         _add(client, ts=T0, raw=raw)
     body = client.get("/lines/export", params={"format": "csv", "chan": "debug"}).text
-    cells = [line.rsplit(",", 1)[-1] for line in body.splitlines()[1:]]
+    cells = [line.split(",")[7] for line in body.splitlines()[1:]]
     unquoted = [c[1:-1].replace('""', '"') if c.startswith('"') else c for c in cells]
     assert unquoted == ["'" + raw for raw in HOSTILE_CELLS], body
     # And the quoting that keeps the file parseable is still there.
@@ -498,11 +498,11 @@ def test_csv_export_does_not_rewrite_a_captured_line(client) -> None:
     last = client.get(
         "/lines/export", params={"format": "csv", "chan": "debug"}
     ).text.splitlines()[-1]
-    assert last.endswith('"has, a comma and ""quotes"""'), last
+    assert last.endswith(',"has, a comma and ""quotes"""'), last
     # Same class, same fix: `dir` is `rx`, `tx` or `-`, and the guard was rewriting every
     # sys and marker row's `-` into `'-`, so the csv column disagreed with the JSON one.
     whole = client.get("/lines/export", params={"format": "csv"}).text
-    dirs = {line.split(",")[3] for line in whole.splitlines()[1:]}
+    dirs = {line.split(",")[4] for line in whole.splitlines()[1:]}
     assert dirs <= {"rx", "tx", "-"}, dirs
 
 

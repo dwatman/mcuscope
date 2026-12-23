@@ -49,7 +49,7 @@ function setMode(mode) { range.mode = renderMode = mode; paint(); }
 
 // Options are declared by the caller: {name, type: select|check|text, label, choices, value,
 // placeholder, enabledBy}. `enabledBy` names a checkbox field this one follows, or is
-// {field, equals} to follow a select's value. A choice is a value or a [value, text] pair.
+// {field, equals: [values]} to follow a select's value. A choice is a value or a [value, text] pair.
 // A function `value(values)` is a default derived from the fields above it: it follows their
 // changes until the user edits this field.
 function buildOptions() {
@@ -134,7 +134,7 @@ function gateOptions() {
   for (const f of ctx.options || []) {
     if (!f.enabledBy) continue;
     const by = f.enabledBy;
-    fields.get(f.name).disabled = typeof by === "string" ? !values[by] : values[by.field] !== by.equals;
+    fields.get(f.name).disabled = typeof by === "string" ? !values[by] : !by.equals.includes(values[by.field]);
   }
 }
 
@@ -230,6 +230,7 @@ export function plotExportPath(p, v, names, port) {
 export function openExportDialog(opts) {
   ctx = opts;
   openCapture = state.captureGen;
+  $("expGo").textContent = "Export";
   $("expGo").disabled = false;   // an Export still pending from a closed dialog holds nothing here
   range = loadRange();
   $("expTitle").textContent = TITLES[ctx.kind] || "Export";
@@ -261,9 +262,12 @@ async function doExport() {
   const btn = $("expGo");
   if (btn.disabled) return;
   btn.disabled = true;
+  btn.textContent = "Preparing...";   // a large capture is searched for seconds before the download
   const gen = dialogGen, mine = ctx;
   // Not once another panel's dialog has opened: the button is that dialog's now.
-  try { await exportNow(gen); } finally { if (ctx === mine) btn.disabled = false; }
+  try { await exportNow(gen); } finally {
+    if (ctx === mine) { btn.disabled = false; btn.textContent = "Export"; }
+  }
 }
 
 async function exportNow(gen) {
@@ -293,7 +297,7 @@ async function exportNow(gen) {
   saveRange(range);           // remembered on Export only, so Cancel leaves the last one alone
   if (!path) { closeExport(); return; }   // the caller downloaded it itself (CAN snapshot)
   const fmt = values.format || "csv";
-  const ext = { text: "txt", jsonl: "jsonl" }[fmt] || "csv";
+  const ext = { text: "txt", jsonl: "jsonl", candump: "log" }[fmt] || "csv";
   // Closed only once the download is away. A refusal belongs beside the range and options
   // that produced it, not in a toast over a dialog that has already gone.
   const err = await downloadPath(path, `${ctx.kind}.${ext}`, `${ctx.kind} export`,

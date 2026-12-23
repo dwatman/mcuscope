@@ -58,8 +58,24 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu assert --expect-reset` accepts the one disconnect of a planned reset, for a board whose own USB is the serial port: it must begin in the window and be over within 10 s (`expect_reset` on `/assert`). `disconnects` in the answer lists when a port was not open.
   It has been tested with a simulated port, and not yet with a real board on its own USB.
 
+- **Upgrade:** every CSV export now starts with a `time` column, the local date and time (all but the web UI's snapshot of its CAN table), so a script that finds columns by position must move one to the right. Reading them by name works as before.
+- **Upgrade:** a text export (`mcu log export`, the web UI, a bundle's `lines.txt`) that covers more than one day starts each line with the date.
+- Exports say more about each row. CAN and plot CSVs have the `port`; the long plot CSV has the `unit`; the CAN CSV has a `frame` column (`123#1E05`) that a spreadsheet does not turn into a number.
+- `mcu can dump --candump` writes the log that can-utils, python-can and SavvyCAN read (`format=candump` on `/can/frames`), and so does a choice in the web UI's CAN export.
+- `mcu plot export` without `--names` exports every channel.
+- A session bundle has a candump log per port, the unit of each plot column, and `lost`, which names received lines missing from the run (`manifest.json`).
+
 ### Fixed
 
+- Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
+- `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
+- `mcu log export`, `can dump` and `plot export` refuse `-o DIR/` and an empty `-o`, as `session export` did; `-o DIR/` with no such directory wrote a file called `DIR`.
+- `mcu --json plot export --wide` refuses a channel called `ts` or `tick_ms`, which replaced the sample's own time.
+- `mcu log export --limit N` with `--names` or `--changes` counts the lines it read in its note about older matches.
+- `mcu session export` gave up on a session that took the daemon over 5 minutes to build (a bundle of about 4 million lines).
+- A session bundle failed when one of its text files passed 2 GB.
+- Web UI: an export from a capture of millions of lines ended in `no reply from daemon` after 2 s. A decoded plot export also starts faster there.
+- The files in a session bundle were dated 1980.
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
 - Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.

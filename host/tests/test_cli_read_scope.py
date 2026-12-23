@@ -333,7 +333,9 @@ def test_an_export_walk_continues_from_the_highest_integer_id(monkeypatch, capsy
                                   "log", "export", "--decode", "--limit", "0",
                                   "-o", str(out_file))
     assert rc == 0, err
-    assert [q.get("since_id") for q in asked] == [None, "1"], asked
+    # The limit=1 pair asks for the window's ends, for the date on each line.
+    walk = [q.get("since_id") for q in asked if q["limit"] != "1"]
+    assert walk == [None, "1"], asked
     assert "row 4" in out_file.read_text()
 
 
