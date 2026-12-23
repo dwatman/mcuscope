@@ -96,6 +96,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: a paused pane that was at its bottom resumed by itself when the window grew.
 - Web UI: "N new" on a paused pane left out lines, and a pane whose regex was dropped as too slow kept the lines it had already hidden out of view.
 - Web UI: a regex that hangs the page is no longer tried again at each reload; it stays in the box, switched off.
+- Web UI: a marker or a session name with invisible or direction-changing characters could disguise its row in a pane; they are written out as `<U+202E>`.
 - Web UI: a pane with every channel chip off came back with all of them on.
 - Web UI: a paused pane scrolled right after a jump could stay blank until the next scroll.
 - Web UI: a CAN id's period read near 0 when its frames arrived in batches; it is taken from the board's ticks now.

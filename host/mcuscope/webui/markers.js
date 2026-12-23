@@ -1,4 +1,4 @@
-import { api, lineTick } from "./state.js";
+import { api, lineTick, writtenOut } from "./state.js";
 import { continueHost, firstAtOrAfter, hostX, tickOffsetNear, TICK_JUMP_SLACK_MS } from "./timewindow.js";
 
 // ---- markers on the charts and the digital lanes (SPEC 9.2) --------------------------
@@ -145,7 +145,7 @@ function lineNear(lines, px) {
 // estimated tick in the terminal.
 function lineTag(line) {
   const text = line.marks.slice(0, TAG_LINES)
-    .map(({ row, est }) => (est ? "~ " : "") + markerText(row).replace(/[\r\n]+/g, " "));
+    .map(({ row, est }) => (est ? "~ " : "") + writtenOut(markerText(row).replace(/[\r\n]+/g, " ")));
   if (line.marks.length > TAG_LINES) text.push(`+${line.marks.length - TAG_LINES} more`);
   return text.join("\n");
 }

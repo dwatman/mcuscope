@@ -193,10 +193,13 @@ export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment
 // presentation selector (U+FE0E/FE0F) right after a non-ASCII emoji stays, so a name like
 // "\u2764\uFE0F" reads as written; after a letter or digit it is escaped like the rest.
 const INVISIBLE_RE = /([^\P{Emoji}\0-\x7F][\uFE0E\uFE0F])|[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]/gu;
-function userText(s) {
-  const shown = String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
+function userText(s) { return "\u2068" + writtenOut(s) + "\u2069"; }
+
+// The same without the isolate, for text that ends its line: a marker or a sys row in a pane,
+// where a selection would copy the two isolate characters too.
+function writtenOut(s) {
+  return String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
     || `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
-  return "\u2068" + shown + "\u2069";
 }
 
 // Bounds the daemon enforces on the values these dialogs send, mirrored client-side so the
@@ -533,7 +536,7 @@ function setCmdModeFor(alias, mode) {
 }
 
 export { $, api, root, sidebar, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
-         userText, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
+         userText, writtenOut, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
          BUFFER_MAX, BUFFER_SLACK, PLOT_CAP, PLOT_SLACK, downloadPath, navigates, saveBlob,
          getToken, backgroundToken, setToken, promptForToken, resetTokenPrompt,
          getEol, setEol, eolField, isEol, fillEolOptions, DEFAULT_EOL, getCmdMode, setCmdModeFor };

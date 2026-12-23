@@ -1,5 +1,5 @@
 import { $, api, hooks, state, buffer, portColor, lineTick, noteRowTick,
-         tickAnchors, userText } from "./state.js";
+         tickAnchors, userText, writtenOut } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
          historyFloor, planHistoryPage, planNewerPage, parseMoment, momentText, nearestRow, narrowGap, emptyPaneText,
          paneHint, offersOlder, offersNewer, tsColumnWidth, paneCfgFromStorage,
@@ -144,7 +144,7 @@ function lineEl(pane, row, prev) {
     const text = document.createElement("span");
     text.className = "divider-text";
     text.textContent = chan === "gap" ? row.raw
-      : "marker: " + markerText(row);
+      : "marker: " + writtenOut(markerText(row));
     div.appendChild(text);
     // Clipped like a .msg line (see below), with the same escape; a gap explains itself.
     div.title = chan === "gap" ? gapTitle(row) : text.textContent;
@@ -168,13 +168,15 @@ function lineEl(pane, row, prev) {
   d.appendChild(tag);
   const msg = document.createElement("span");
   msg.className = "msg";
-  const { text, runs, at } = sgrRuns(row.raw);
+  // A sys row can name a session or a device, which are typed text as a marker's is.
+  const raw = chan === "sys" ? writtenOut(row.raw) : row.raw;
+  const { text, runs, at } = sgrRuns(raw);
   // The regex hit is wrapped in <mark>, charged to the same budget as the filter test, so a
   // pattern that backtracks here is dropped exactly as one that backtracks there. A pattern that
   // matches only the captured form (it names the escape) marks the text its match covers.
   let m = pane.regex ? regexExec(pane, text) : null, mark = null;
   if (m) mark = { from: m.index, to: m.index + m[0].length };
-  else if (pane.regex && text !== row.raw && (m = regexExec(pane, row.raw))) {
+  else if (pane.regex && text !== raw && (m = regexExec(pane, raw))) {
     mark = { from: at(m.index), to: at(m.index + m[0].length) };
   }
   if (mark && mark.from === mark.to) mark = null;
