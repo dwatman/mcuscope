@@ -1301,6 +1301,7 @@ Each check runs detached, with no bearing on anything else the daemon does:
   - The result (`{latest, checked_at}`) is cached under `platformdirs.user_cache_dir("mcuscope")/update.json`, so the interval survives restarts.
     - A daemon started twenty times in an afternoon still makes one request.
   - A failed request is logged at debug level, changes nothing, and is held off for an hour before another is attempted. The request times out after 5 s.
+    A stop does not wait for one in flight, a stalled name lookup included.
   - The cache is advisory: missing, corrupt, non-finite or future timestamps only mean the next check happens sooner.
 - **Triggered by demand, not by a timer**: the daemon considers a check once at startup and again on every `GET /status` - which is what both `mcu status` and the web UI's poll issue.
   - There is no polling task: the cache is what enforces the daily rate, and a timer would only have been asking it the same question on a schedule.
@@ -1340,6 +1341,7 @@ Wire format: one UDP datagram per decoded plot line (`!p` / `!ps`), JSON, no fra
 
 Delivery is fire-and-forget: `sendto` on one shared non-blocking UDP socket, errors ignored, nothing retried or buffered.
 The stream is a viewer path with no delivery guarantee; the capture in SQLite remains the record, and a send failure must never touch it.
+A configured stream is enabled at startup without holding the daemon up: a name that takes over a second to resolve is finished in the background, `enabled` reads false until then, a failure is added to `config_warnings`, and a `PUT /plotjuggler` meanwhile takes precedence.
 The destination is resolved when the stream is enabled or retargeted, not per datagram; a dest set while the stream is off is grammar-checked only, and pays its lookup on the next enable.
 A name with several addresses resolves to the system's first `getaddrinfo` result (on a dual-stack host that can prefer IPv6); every surface reporting the stream (`/status`, `GET`/`PUT /plotjuggler`) carries that address as `target` beside the `dest` asked for, and the daemon logs it on every (re)enable.
 A destination that resolves to a multicast, unspecified, or limited-broadcast (255.255.255.255) address is refused: it would widen the audience beyond the named recipient, which is what the write bar below exists to prevent.

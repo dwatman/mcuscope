@@ -43,6 +43,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.
   - Thread work runs on private pools, so nothing that must answer promptly queues behind analytics or on the *default* executor.
     Every `asyncio.to_thread` shares the default one; config writes and streamed exports still use it.
+    - A call that looks up a name (the release check, the PlotJuggler destination) runs through `update_check.in_daemon_thread`: `getaddrinfo` cannot be cancelled, and the loop's close and the interpreter's exit join every executor thread, so on a dead resolver a Ctrl-C hung with the capture lock held.
     - `match_executor()` runs the history regexes (`/lines`, retrospective `/assert`), the `/can/frames` join, the row counts and every other `_offload` read: the heaviest reads the API serves.
     - Live `/wait` and `/assert` matching has its own pool in `server.py` (`_live_scan`), so a live match is not reported late behind a history scan.
     - `serial_link.py` joins reader threads on `_join_pool` (detach and shutdown wait on it) and runs device writes (`/send`, `/cmd`, `/break`) on `_write_pool`.

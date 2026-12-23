@@ -8,14 +8,16 @@ import asyncio
 import inspect
 import sqlite3
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from mcuscope import pjstream
+from mcuscope import pjstream, server
 from mcuscope.config import Config, PlotJugglerConfig, ServerConfig, StorageConfig
 from mcuscope.serial_link import PortManager, SerialPort
 from mcuscope.server import create_app
+from mcuscope.store import CaptureUnreadable, Store, StoreError
 from mcuscope.update_check import UpdateChecker
 from tests.support import UNOPENABLE
 
@@ -81,6 +83,87 @@ def test_a_startup_that_enables_the_stream_warns_nothing(tmp_path) -> None:
     with _client(app) as c:
         status = c.get("/status").json()
         assert status["plotjuggler"]["enabled"] is True and status["config_warnings"] == []
+
+
+class _SlowResolver:
+    """`pjstream._resolve` parked until `release`; `error` is what it then raises."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.release = threading.Event()
+        self.error: Exception | None = None
+        real = pjstream._resolve
+
+        def resolve(dest: str):
+            if dest.startswith("viewer.lan"):
+                self.release.wait(10)
+                if self.error is not None:
+                    raise self.error
+                dest = "127.0.0.1:9870"
+            return real(dest)
+
+        monkeypatch.setattr(pjstream, "_resolve", resolve)
+        monkeypatch.setattr(server, "PJ_START_WAIT_S", 0.01)
+
+
+def _until(c: TestClient, done) -> dict:
+    deadline = time.monotonic() + 10
+    while not done(status := c.get("/status").json()):
+        assert time.monotonic() < deadline, status
+        time.sleep(0.01)
+    return status
+
+
+SLOW = PlotJugglerConfig(enabled=True, dest="viewer.lan:9870")
+
+
+def test_a_slow_resolver_does_not_hold_up_the_start_or_a_save(tmp_path, monkeypatch) -> None:
+    slow = _SlowResolver(monkeypatch)
+    with _client(_app(tmp_path, pj=SLOW)) as c:
+        try:
+            assert c.get("/status").json()["plotjuggler"]["enabled"] is False
+            assert c.put("/config/update", json={"check": False}).status_code == 200
+            assert not slow.release.is_set()
+        finally:
+            slow.release.set()
+        status = _until(c, lambda s: s["plotjuggler"]["enabled"])
+        assert status["config_warnings"] == []
+
+
+def test_a_late_resolver_failure_is_still_a_config_warning(tmp_path, monkeypatch) -> None:
+    slow = _SlowResolver(monkeypatch)
+    slow.error = OSError("resolver down")
+    with _client(_app(tmp_path, pj=SLOW)) as c:
+        assert c.get("/status").json()["config_warnings"] == []
+        slow.release.set()
+        status = _until(c, lambda s: s["config_warnings"])
+        assert status["config_warnings"] == [
+            "plotjuggler: cannot enable for 'viewer.lan:9870': resolver down"]
+
+
+def test_a_request_outranks_the_start_still_resolving(tmp_path, monkeypatch) -> None:
+    slow = _SlowResolver(monkeypatch)
+    app = _app(tmp_path, pj=SLOW)
+    with _client(app) as c:
+        assert c.put("/plotjuggler", json={"enabled": False}).status_code == 200
+        slow.release.set()
+        _until(c, lambda _s: app.state.pj_start.done())
+        assert app.state.pj_start.cancelled()
+        assert c.get("/plotjuggler").json()["enabled"] is False
+
+
+# -- a disk already full at the start ---------------------------------------------------------
+
+
+def test_a_first_row_that_cannot_be_written_names_the_capture(tmp_path, monkeypatch) -> None:
+    async def full(self, **_kw):
+        raise StoreError("commit failed: database or disk is full")
+
+    monkeypatch.setattr(Store, "add_line", full)
+    with pytest.raises(CaptureUnreadable) as info:   # what the daemon's log prints on one line
+        with _client(_app(tmp_path)):
+            pass
+    assert str(info.value) == (
+        f"cannot write capture {tmp_path / 'cap.db'}: commit failed: database or disk is full")
 
 
 def test_saving_an_enabled_stream_the_runtime_would_refuse_is_refused(tmp_path) -> None:
