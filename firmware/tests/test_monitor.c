@@ -1093,8 +1093,8 @@ static void test_registry_limits(void) {
 	// "sensor" was already registered once in main(); registering it again must fail.
 	check_int("duplicate name rejected", monitor_register("sensor", h_sensor), 0);
 
-	// MON_REG_SLOTS is 8; main() already registered six. Fill the rest.
-	static const char *names[] = {"e1", "e2"};
+	// MON_REG_SLOTS is 8; main() already registered seven. Fill the rest.
+	static const char *names[] = {"e1"};
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
 		check_int(names[i], monitor_register(names[i], h_extra), 1);
 	}
@@ -1182,8 +1182,7 @@ static void test_tx_drop_counter(void) {
 	check_int("tx dropped starts 0", (long)monitor_tx_dropped(), 0);
 
 	fake_tx_set_reject(true);
-	fake_feed(">1 ping\n");
-	run();
+	monitor_eventf("x lost");
 	check("rejected line not sent", fake_tx(), "");
 	check_int("tx dropped counts reject", (long)monitor_tx_dropped(), 1);
 
@@ -2063,6 +2062,110 @@ static void test_refused_notices(void) {
 	reset_all();
 }
 
+// --- a reply the port refuses is held, not lost (SPEC 2.3) ------------------------------
+
+static int g_count_calls;
+
+static int h_count(int argc, char **argv, char *resp, size_t resp_max) {
+	(void)argc; (void)argv;
+	snprintf(resp, resp_max, "call=%d", ++g_count_calls);
+	return 0;
+}
+
+static void polls(int n) {
+	for (int i = 0; i < n; i++) {
+		monitor_poll();
+	}
+}
+
+static void test_held_reply(void) {
+	const uint8_t v = 7;
+	mon_plot_def_t d = {.sid = '1', .body = "a:u1"};
+
+	// Held with its payload, sent once there is room, and the next command waits for it.
+	reset_all();
+	fake_set_tick(0xFFFFFFF0u);   // the times below span the tick wrap
+	g_count_calls = 0;
+	fake_tx_set_reject(true);
+	fake_feed(">1 count\n>2 count\n");
+	run();
+	check_int("next command waits", g_count_calls, 1);
+	fake_tx_set_reject(false);
+	run();
+	check("held reply sent once, in order", fake_tx(), "<1 OK call=1\n<2 OK call=2\n");
+	check_int("held reply is not a lost line", (long)monitor_tx_dropped(), 0);
+
+	// An error reply is held the same way.
+	reset_all();
+	fake_tx_set_reject(true);
+	fake_feed(">3 nope\n");
+	run();
+	fake_tx_set_reject(false);
+	run();
+	check("held error reply", fake_tx(), "<3 ERR 1 badcmd\n");
+
+	// Room for a sample but not for the reply: for 50 ms samples still go out, then they are
+	// refused and counted until the reply is sent.
+	reset_all();
+	fake_set_tick(0xFFFFFFF0u);
+	monitor_plot(&d, 0, &v, 1);
+	fake_tx_reset();
+	fake_tx_set_room(11);   // "!ps 1 0 07\n" fits, "<4 OK call=3\n" does not
+	fake_feed(">4 count\n");
+	run();
+	fake_set_tick(0xFFFFFFF0u + 49u);
+	monitor_poll();
+	monitor_plot(&d, 0, &v, 1);
+	check("samples go out in a short hold", fake_tx(), "!ps 1 0 07\n");
+	fake_tx_set_room(11);
+	fake_set_tick(0xFFFFFFF0u + 50u);
+	monitor_poll();
+	monitor_plot(&d, 0, &v, 1);
+	check("then make way for the reply", fake_tx(), "!ps 1 0 07\n");
+	check_int("and are counted", (long)monitor_tx_dropped(), 1);
+	fake_tx_set_room(1000);
+	fake_tx_reset();
+	monitor_poll();
+	monitor_plot(&d, 0, &v, 1);
+	check("reply, then samples again", fake_tx(), "!e txdrop 1\n<4 OK call=3\n!ps 1 0 07\n");
+
+	// One that never fits is dropped and counted after 250 ms, and commands go on.
+	reset_all();
+	fake_set_tick(0);
+	fake_tx_set_reject(true);
+	fake_feed(">5 ping\n>6 ping\n");
+	run();
+	fake_set_tick(249);
+	monitor_poll();
+	check_int("still held", (long)monitor_tx_dropped(), 0);
+	fake_set_tick(250);
+	monitor_poll();
+	check_int("dropped and counted", (long)monitor_tx_dropped(), 1);
+	fake_tx_set_reject(false);
+	run();
+	check("commands go on", fake_tx(), "!e txdrop 1\n<6 OK monitor 1 testmon\n");
+
+	// monitor_init forgets it.
+	reset_all();
+	fake_tx_set_reject(true);
+	fake_feed(">7 ping\n");
+	run();
+	reset_all();
+	run();
+	check("init forgets a held reply", fake_tx(), "");
+
+	// No clock: the same in polls, 100 and 500.
+	reset_all();
+	monitor_init(&g_port_noclock);
+	fake_tx_set_reject(true);
+	fake_feed(">8 ping\n");
+	polls(1 + 499);
+	check_int("clockless still held", (long)monitor_tx_dropped(), 0);
+	monitor_poll();
+	check_int("clockless dropped", (long)monitor_tx_dropped(), 1);
+	reset_all();
+}
+
 // --- monitor_init(NULL) from a handler stops the monitor ---------------------------------
 
 static int h_stop(int argc, char **argv, char *resp, size_t resp_max) {
@@ -2167,6 +2270,7 @@ int main(void) {
 	monitor_register("errcode", h_errcode);
 	monitor_register("wait", h_wait);
 	monitor_register("stop", h_stop);
+	monitor_register("count", h_count);
 
 	test_basic();
 	test_i2c();
@@ -2219,6 +2323,7 @@ int main(void) {
 	test_refused_definition();
 	test_refused_notices();
 	test_stop_from_handler();
+	test_held_reply();
 	test_clockless_port();
 	test_plot_name_uniqueness();
 	test_plot_unit_charset();

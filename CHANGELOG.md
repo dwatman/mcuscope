@@ -60,6 +60,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 ### Fixed
 
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
+- Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.
 - Firmware: the `!e plot`, `!e can bus` and `cut=<n>` notices are no longer lost when the TX buffer is full, and a command response over 245 bytes answers `ERR 8` at every sequence number instead of only at large ones.
 - Firmware: a build that uses `monitor_plot` but not `monitor_mark` or `monitor_eventf` is about 0.9 KB smaller.

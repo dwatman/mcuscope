@@ -114,6 +114,8 @@ static size_t port_uart_read(uint8_t *buf, size_t max) {
 
 Enqueue `len` bytes (one complete line, including the trailing `\n`) into your TX ring **atomically**: either the whole line goes in or none of it does.
 Return `false` if it does not fit right now; the monitor drops that line and counts it.
+A command's reply is the exception: it is held for up to 250 ms and tried again at every poll.
+No other command is read meanwhile, and after 50 ms the monitor refuses its own plot and event lines (counted) until the reply is out.
 Once there is room again it sends `!e txdrop <n>`, the number of lines lost since the last such notice.
 Notices are at least 1 s apart, and up to 16 s while lines keep being lost.
 The notice needs up to 21 bytes of the ring itself, so leave at least that much room beyond what one loop pass sends; without it, each notice can cost another line.
@@ -734,6 +736,7 @@ Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-s
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
 The flash figures predate release 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
+Holding a refused reply adds another 0.2 KB (0.3 KB at -O2) and 12 bytes.
 A build that calls `monitor_plot` but neither `monitor_mark` nor `monitor_eventf` is about 0.9 KB smaller than the second row.
 
 RAM:

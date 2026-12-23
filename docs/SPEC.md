@@ -150,6 +150,12 @@ The monitor announces it with `!e txdrop <n>`, `<n>` being the lines dropped sin
 - `monitor_init` forgets drops not yet announced.
 - Only lines the monitor sends are counted; text the application writes to the UART itself is not.
 
+A command reply `uart_write` refuses is held and retried at each `monitor_poll`, since a lost one reads as a timeout of a command that did run:
+- No further command is read while a reply is held.
+- After 50 ms (on a port with no clock, 100 `monitor_poll` calls) the monitor's other lines, except `!e txdrop`, are refused until the reply is sent, and counted.
+  On a link overloaded for good, short lines would otherwise take every gap before a long reply fits.
+- After 250 ms (500 calls) the reply is dropped and counted.
+
 Handlers are allowed to block briefly (a few ms bus timeout) inside the superloop; this is accepted for v1 and must be documented in the firmware integration notes.
 
 ### 2.4 v1 command set
@@ -1506,6 +1512,7 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
 - Measured before 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
+  Holding a refused reply (2.3) adds another 0.2 KB (0.3 KB at -O2) and 12 bytes.
   Without `monitor_mark` and `monitor_eventf` the second row is about 0.9 KB smaller.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
