@@ -1496,8 +1496,8 @@ static void test_argument_limits(void) {
 	expect_cmd("gpio get no name", ">1 gpio get\n", "<1 ERR 2 badarg\n");
 	expect_cmd("adc read no name", ">1 adc read\n", "<1 ERR 2 badarg\n");
 
-	// 7-bit addresses. D0 and C8 are the 8-bit forms of the present 0x50 and 0x48 with the
-	// top bit set, so a masked address would answer OK.
+	// 7-bit addresses. D0 and C8 are the present 50 and 48 with bit 7 set, so a masked
+	// address would answer OK.
 	expect_cmd("i2c wr addr past 7F", ">1 i2c wr D0 00\n", "<1 ERR 2 badarg\n");
 	expect_cmd("i2c wrrd addr past 7F", ">1 i2c wrrd D0 00 1\n", "<1 ERR 2 badarg\n");
 	expect_cmd("i2c rd addr past 7F", ">1 i2c rd C8 1\n", "<1 ERR 2 badarg\n");
@@ -1577,22 +1577,25 @@ static void test_silent_lines_and_init(void) {
 
 static void test_plot_rebroadcast_period(void) {
 	reset_all();
-	fake_set_tick(0xFFFFFF00u);
+	fake_set_tick(0xFFFFF000u);
 	mon_plot_def_t d = {.sid = '9', .body = "a:u1"};   // '9' is the last valid sid
 	const uint8_t one = 1;
 	check_int("plot sid 9", monitor_plot(&d, 0, &one, 1), 0);
 	fake_tx_reset();
-	fake_set_tick(0xFFFFFF00u + 4999u);   // the tick has wrapped
+	fake_set_tick(0xFFFFF000u + 10u);     // now is large, the due time is not
+	run();
+	check("rebroadcast not early before a wrap", fake_tx(), "");
+	fake_set_tick(0xFFFFF000u + 4999u);   // the tick has wrapped
 	run();
 	check("rebroadcast not early across a wrap", fake_tx(), "");
-	fake_set_tick(0xFFFFFF00u + 5000u);
+	fake_set_tick(0xFFFFF000u + 5000u);
 	run();
 	check("rebroadcast once across a wrap", fake_tx(), "!pd 9 a:u1\n");
 	fake_tx_reset();
-	fake_set_tick(0xFFFFFF00u + 9999u);
+	fake_set_tick(0xFFFFF000u + 9999u);
 	run();
 	check("second rebroadcast not early", fake_tx(), "");
-	fake_set_tick(0xFFFFFF00u + 10000u);
+	fake_set_tick(0xFFFFF000u + 10000u);
 	run();
 	check("second rebroadcast", fake_tx(), "!pd 9 a:u1\n");
 }
