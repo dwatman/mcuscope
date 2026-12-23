@@ -89,6 +89,7 @@ typedef struct {
 
 static plot_stream_t g_plots[MON_PLOT_MAX_STREAMS];
 static uint16_t g_plot_rejected;   // bit per sid digit: "!e plot <sid> badarg" sent once
+static uint16_t g_plot_refused;    // the same: the port refused that notice, counted once
 
 // The plot hot path in monitor_plot() writes into g_out with no per-byte bounds
 // check, so prove the worst case fits at compile time (negative array size stands
@@ -470,13 +471,19 @@ static void event_begin(mon_buf_t *b) {
 
 // Send the whole event line of `len` bytes (LF included) that sits in g_out. Every whole
 // event goes out through here, so one of the open episode's type ends it (SPEC 2.3), the
-// notice with the count first.
-// False if the port refused the line, which is then counted.
-static bool event_send(size_t len) {
+// notice with the count first. False if the port refused the line, which the caller counts
+// or retries.
+static bool event_try(size_t len) {
 	if (g_ovf_send_hook) {
 		g_ovf_send_hook(len);
 	}
-	return write_line(g_out, len);
+	return send_line(g_out, len);
+}
+
+static void event_send(size_t len) {
+	if (!event_try(len)) {
+		g_tx_dropped++;
+	}
 }
 
 // Send the event line of `len` bytes (no LF yet) that sits in g_out. An over-long line
@@ -903,11 +910,7 @@ static bool emit_pd(const plot_stream_t *s) {
 	if (b.over) {
 		return true;   // the application rewrote its body too long: nothing to send or retry
 	}
-	size_t len = (size_t)(b.p - g_out);
-	if (g_ovf_send_hook) {
-		g_ovf_send_hook(len);
-	}
-	return send_line(g_out, len);
+	return event_try((size_t)(b.p - g_out));
 }
 
 // Send the definition when `force` is set or PD_PERIOD has elapsed. One the port refuses is
@@ -972,8 +975,11 @@ static int plot_reject(char sid, const char *why) {
 		mon_put_str(&b, " badarg ");
 		mon_put_str(&b, why);
 		mon_put_ch(&b, '\n');
-		if (event_send((size_t)(b.p - g_out))) {
+		if (event_try((size_t)(b.p - g_out))) {
 			g_plot_rejected |= bit;
+		} else if (!(g_plot_refused & bit)) {
+			g_plot_refused |= bit;   // one lost line, however often it is tried again
+			g_tx_dropped++;
 		}
 	}
 	return MONITOR_ERR_BADARG;
@@ -1003,6 +1009,7 @@ static void plot_poll(uint32_t now) {
 
 static void plot_reset(void) {
 	g_plot_rejected = 0;
+	g_plot_refused = 0;
 	g_pd_polls = 0;
 	for (int i = 0; i < MON_PLOT_MAX_STREAMS; i++) {
 		g_plots[i].used = false;
@@ -1141,7 +1148,8 @@ MON_WEAK bool mon_can_rx_pop(mon_can_frame_t *f) {
 	return false;
 }
 
-static bool g_can_bus_noted;   // "!e can bus <n> dropped" sent since monitor_init
+static bool g_can_bus_noted;     // "!e can bus <n> dropped" sent since monitor_init
+static bool g_can_bus_refused;   // the port refused that notice, counted once
 
 static void emit_can_event(const mon_can_frame_t *f) {
 	char *o = g_out;
@@ -1205,7 +1213,11 @@ static void drain_can(void) {
 				mon_put_str(&b, "!e can bus ");
 				mon_put_u32(&b, f.bus);
 				mon_put_str(&b, " dropped\n");
-				g_can_bus_noted = event_send((size_t)(b.p - g_out));
+				g_can_bus_noted = event_try((size_t)(b.p - g_out));
+				if (!g_can_bus_noted && !g_can_bus_refused) {
+					g_can_bus_refused = true;
+					g_tx_dropped++;
+				}
 			}
 			continue;
 		}
@@ -1366,6 +1378,7 @@ void monitor_init(const monitor_port_t *port) {
 	g_ovf_count = 0;   // an episode open at re-init is dropped with its count
 #ifndef MON_NO_CAN
 	g_can_bus_noted = false;
+	g_can_bus_refused = false;
 #endif
 }
 

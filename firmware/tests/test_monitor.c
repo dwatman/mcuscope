@@ -2022,6 +2022,8 @@ static void test_refused_notices(void) {
 	reset_all();
 	fake_tx_set_reject(true);
 	monitor_plot(&bad, 0, &v, 1);
+	monitor_plot(&bad, 0, &v, 1);
+	check_int("refused plot notice counted once", (long)monitor_tx_dropped(), 1);
 	fake_tx_set_reject(false);
 	monitor_plot(&bad, 0, &v, 1);
 	monitor_plot(&bad, 0, &v, 1);
@@ -2029,6 +2031,7 @@ static void test_refused_notices(void) {
 
 	reset_all();
 	fake_tx_set_reject(true);
+	push_frame_bus(5, 0x100, 1);
 	push_frame_bus(5, 0x100, 1);
 	monitor_poll();
 	fake_tx_set_reject(false);

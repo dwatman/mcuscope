@@ -1505,7 +1505,7 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
-- Measured before 0.6.0, which adds about 0.4 KB to the first row and 0.5 KB to the second (0.55 and 0.75 KB at -O2), and 12 bytes of RAM.
+- Measured before 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
   Without `monitor_mark` and `monitor_eventf` the second row is about 0.9 KB smaller.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
@@ -1624,10 +1624,11 @@ typedef struct {
 // Performance contract: after the first call per stream, the hot path is a
 // length check, nibble-lookup-table hex encoding into a static line buffer, and
 // one uart_write call. No printf/snprintf, no division, no allocation. Order of
-// a few hundred cycles for a typical 4-channel line.
+// a few hundred cycles for a typical 4-channel line. While the port is refusing a due
+// "!pd", each call also formats and offers that line again.
 // Channel and lane names share one namespace per stream. The first rejection of a
 // sid emits "!e plot <sid> badarg def|body|len|full" once (section 2.5), tried again at
-// the next rejection if the port refused it.
+// the next rejection if the port refused it (one dropped line, however many tries).
 int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
                  const void *data, size_t len);
 

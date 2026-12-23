@@ -733,7 +733,7 @@ Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-s
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
-The flash figures predate release 0.6.0, which adds about 0.4 KB to the first row and 0.5 KB to the second (0.55 and 0.75 KB at -O2), and 12 bytes of RAM.
+The flash figures predate release 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
 A build that calls `monitor_plot` but neither `monitor_mark` nor `monitor_eventf` is about 0.9 KB smaller than the second row.
 
 RAM:
@@ -815,7 +815,7 @@ void app_start(void) {
 - Size `MONITOR_TASK_STACK` from the stack figures in [Footprint](#7-footprint), plus your deepest shim or handler. FreeRTOS counts it in words, ESP-IDF in bytes.
 - Make the RX ring at least 256 bytes, so that it holds a whole command line.
   - A poll reads at most 64 bytes. At a 100 Hz tick and 115200 baud about 115 bytes arrive between two polls, so a long command waits in the ring while it is read.
-- Size the CAN RX ring for the time between polls too: at a 100 Hz tick that is 10 ms, about 80 frames on a full 1 Mbit/s bus.
+- Size the CAN RX ring for the time between polls too: at a 100 Hz tick that is 10 ms, about 80 eight-byte frames on a full 1 Mbit/s bus, or 200 with no data.
 - A command handler holds the mutex until it returns, so a slow one also delays every task that emits. It must not wait for a task that is itself waiting to emit.
 
 What to expect in each environment:
