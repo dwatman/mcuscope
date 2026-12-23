@@ -506,6 +506,7 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
     only for PortError. Seen as a Windows 3.11/3.12 CI failure of the sibling test above,
     where to_thread dispatch is slow enough for the cancel to land inside the write.
     Deterministic here: the write blocks until released, so the cancel always lands in it.
+    identify is off, as above: its ping, blocked here too, kept this command from being sent.
     """
     from mcuscope.serial_link import SerialPort
 
@@ -522,7 +523,7 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
         await store.start()
         port = SerialPort(
             store, asyncio.get_running_loop(), "board",
-            device=f"socket://127.0.0.1:{tcp_port}",
+            device=f"socket://127.0.0.1:{tcp_port}", identify=False,
         )
         port.start()
         release = threading.Event()
@@ -539,9 +540,9 @@ def test_cancelling_a_command_mid_write_does_not_leak_its_pending_entry(tmp_path
             port._write_bytes = blocked_write
             task = asyncio.ensure_future(port.send_command("ping", 10_000))
             deadline = time.monotonic() + 5.0
-            while 2 not in port._pending and time.monotonic() < deadline:
+            while not port._pending and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
-            assert 2 in port._pending, "the command never registered a pending entry"
+            assert port._pending, "the command never registered a pending entry"
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
