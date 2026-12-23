@@ -1223,9 +1223,9 @@ async def test_a_write_to_a_broken_handle_is_a_port_error(tmp_path) -> None:
 # -- the remaining episode notices -----------------------------------------------------
 
 
-async def test_the_can_decode_notice_rearms_on_a_frame_that_decodes(tmp_path) -> None:
-    """One sys row per episode, not per bad frame - and a frame that decodes ends the
-    episode, so the next bout of garbage is news again."""
+async def test_the_can_decode_notice_is_one_row_per_quiet_spell(tmp_path, monkeypatch) -> None:
+    """One sys row per episode, not per bad frame. A frame that decodes does not end it: one
+    bad id among good frames was a row each time. Every one is counted."""
     store = Store(str(tmp_path / "can.db"))
     await store.start()
     try:
@@ -1234,9 +1234,12 @@ async def test_the_can_decode_notice_rearms_on_a_frame_that_decodes(tmp_path) ->
             assert port._decode_can("!can not a frame".split()) is None
         assert port._decode_can("!can 100 - 100 DEADBEEF".split()) is not None
         assert port._decode_can("!can still not a frame".split()) is None
+        monkeypatch.setattr(serial_link, "PLOT_BAD_QUIET_S", 0.0)    # the quiet spell passed
+        assert port._decode_can("!can not a frame again".split()) is None
         await _settle(port)
         rows = [row for row in _sys_rows(store) if "decode failure" in row]
         assert len(rows) == 2, rows
+        assert port.status()["can_undecodable"] == 5
     finally:
         await store.stop()
 

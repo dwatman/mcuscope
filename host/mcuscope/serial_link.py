@@ -114,9 +114,10 @@ IDENTIFY_TIMEOUT_MS = 1000   # the connect-time `ping` that names the board (SPE
 # the rebroadcast gap, never the source of truth for a definition.
 PLOT_DEF_LOOKBACK = 20000
 
-# An undecodable `!p`/`!pd`/`!ps` this long after the last one of its type is a new episode.
-# By time, not ended by a line that decodes: firmware printing a good and a bad `!p` side by
-# side would otherwise get a sys row per line.
+# An undecodable `!p`/`!pd`/`!ps`/`!can`, or a line with a byte above 0x7F, this long after the
+# last one of its kind is a new episode (see SerialPort._opens_episode). By time, not ended by
+# a line that decodes: firmware printing a good and a bad `!p` side by side, or `25.3°C`
+# once a second, would otherwise get a sys row per line.
 PLOT_BAD_QUIET_S = 10.0
 # How long after connect a `!ps` with no definition is expected: firmware repeats each `!pd`
 # about every 5 s (SPEC 2.5), so a late connect sees samples first. Longer than that period,
@@ -386,10 +387,11 @@ def _discard_pending_future(fut: asyncio.Future) -> None:
 class _EpisodeNotice:
     """Report a recurring condition once per episode, not once per occurrence.
 
-    Unterminated garbage, an oversized line, rx queue overflow, a replaced byte and a `!can`
-    that would not decode each want one sys row per episode. Only that rule lives here
-    (`SerialPort._lose` accounts for the lost lines); the clear conditions genuinely differ
-    (a clean line, a clean burst, a drain below half), so `clear()` is still the caller's.
+    Unterminated garbage, an oversized line and rx queue overflow each want one sys row per
+    episode. Only that rule lives here (`SerialPort._lose` accounts for the lost lines); the
+    clear conditions genuinely differ (a clean line, a clean burst, a drain below half), so
+    `clear()` is still the caller's. Lines that are stored but not decoded have episodes by
+    time instead (PLOT_BAD_QUIET_S).
     """
 
     def __init__(self) -> None:
@@ -570,8 +572,8 @@ class SerialPort:
         # Disconnects whose unanswered commands wait for the lines received before them:
         # (`_rx_in` then, the commands, what to fail them with). See _fail_dropped.
         self._dropped: deque[tuple[int, list[_Pending], Exception]] = deque()
-        self._can_undecodable = _EpisodeNotice()
-        self._plot_bad_at: dict[str, float] = {}   # line type -> monotonic time of its last
+        # Kind (a line type, or "0x7F") -> monotonic time of its last undecodable line.
+        self._plot_bad_at: dict[str, float] = {}
         self._connected_at = 0.0                   # monotonic, for PLOT_DEF_GRACE_S
         self.plot_decoder = p.PlotDecoder()   # typed-stream defs for this port (SPEC 2.5)
         # Distinct ad-hoc `!p` names stored so far this run (SPEC 2.5): the store keeps a stats
@@ -600,6 +602,7 @@ class SerialPort:
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
         self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
+        self.can_undecodable = 0     # `!can` lines that did not decode (still stored)
         self.plot_name_refused = 0   # `!p` lines refused past the ad-hoc name cap (still stored)
         self.resets = 0              # times a tick went back: the target may have restarted
         # Line type (and `!ps` stream) -> its last (tick, host time). Apart, because `!can`
@@ -622,7 +625,6 @@ class SerialPort:
         # Once-per-episode sys rows for the ways a port sheds data (see _EpisodeNotice).
         self._unterminated = _EpisodeNotice()
         self._oversized = _EpisodeNotice()
-        self._replaced = _EpisodeNotice()
         self._name_overflow = _EpisodeNotice()
         # The open drop episode (SPEC 2.2): its sys row goes in when a line stores again,
         # since the store that refused the lines would refuse the notice too.
@@ -1268,12 +1270,10 @@ class SerialPort:
             self._rx_in += 1
         if replaced:
             self.rx_replaced += replaced
-            self._replaced.report(lambda: self._spawn_sys(
-                f"port {self.alias}: received bytes above 0x7F, stored as U+FFFD and counted "
-                f"in rx_replaced; a baud mismatch looks like this"
-            ))
-        else:
-            self._replaced.clear()
+            if self._opens_episode("0x7F"):
+                self._spawn_sys(
+                    f"port {self.alias}: received bytes above 0x7F, stored as U+FFFD and "
+                    f"counted in rx_replaced; a baud mismatch looks like this")
         if oversized:
             # Latched per episode like the unterminated case beside it; the latch clears
             # on the first burst that carries no oversized line.
@@ -1583,12 +1583,10 @@ class SerialPort:
         try:
             frame = p.decode_can_event_tokens(parts)
         except p.ProtocolError as exc:
-            why = str(exc)
-            self._can_undecodable.report(
-                lambda: self._spawn_sys(f"port {self.alias}: !can decode failure: {why}")
-            )
+            self.can_undecodable += 1
+            if self._opens_episode("!can"):
+                self._spawn_sys(f"port {self.alias}: !can decode failure: {exc}")
             return None
-        self._can_undecodable.clear()
         return {
             "tick_ms": frame.tick_ms,
             "bus": frame.bus,
@@ -1605,10 +1603,16 @@ class SerialPort:
         if isinstance(exc, p.PlotUndefined) and now - self._connected_at < PLOT_DEF_GRACE_S:
             return
         self.plot_undecodable += 1
-        last = self._plot_bad_at.get(tag)
-        self._plot_bad_at[tag] = now
-        if last is None or now - last >= PLOT_BAD_QUIET_S:
+        if self._opens_episode(tag):
             self._spawn_sys(f"port {self.alias}: {tag} not plotted: {exc}")
+
+    def _opens_episode(self, kind: str) -> bool:
+        """Note an undecodable line of `kind`; whether it gets the sys row of a new episode.
+        Every one is counted by its caller, so the rows need not add up."""
+        now = time.monotonic()
+        last = self._plot_bad_at.get(kind)
+        self._plot_bad_at[kind] = now
+        return last is None or now - last >= PLOT_BAD_QUIET_S
 
     async def prime_plot_defs(self) -> None:
         """Rebuild the typed-stream def cache from this port's recently stored `!pd` lines.
@@ -1993,6 +1997,7 @@ class SerialPort:
             "rx_replaced": self.rx_replaced,
             "plot_name_refused": self.plot_name_refused,
             "plot_undecodable": self.plot_undecodable,
+            "can_undecodable": self.can_undecodable,
             "resets": self.resets,
         }
 
@@ -2027,10 +2032,11 @@ class PortManager:
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
         # rx_replaced, plot_name_refused, plot_names, plot_undecodable, rx_bytes, what
-        # answered as a monitor, resets, the last ticks, and the board they came from).
+        # answered as a monitor, resets, the last ticks, the board they came from, and
+        # can_undecodable).
         self._carried: dict[
             str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, int,
-                       _Binding | None, int, dict[str, tuple[int, float]], _Binding]
+                       _Binding | None, int, dict[str, tuple[int, float]], _Binding, int]
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
@@ -2138,7 +2144,7 @@ class PortManager:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
                  port.plot_undecodable, port.rx_bytes, answered,
-                 port.resets, ticks, ticked) = carried
+                 port.resets, ticks, ticked, port.can_undecodable) = carried
                 # A flash is a release and a reconnect, so the clock before it is kept; another
                 # board under the alias has a clock of its own.
                 if ticked == (port.device, port.serial_number):
@@ -2212,6 +2218,7 @@ class PortManager:
                 port.plot_undecodable, port.rx_bytes,
                 (port.device, port.serial_number) if port.answered else None,
                 port.resets, port.ticks, (port.device, port.serial_number),
+                port.can_undecodable,
             )
             del self._stopping[alias]
             self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile

@@ -70,7 +70,7 @@ Application debug lines must not begin with `<` or `!` (document this; do not en
 A firmware also sanitizes each outgoing line: any byte outside printable ASCII is replaced before the line is pushed, so application text reaching an event or response payload cannot embed an LF and forge a second protocol line.
 
 The daemon stores a received debug line as ASCII, with U+FFFD for each byte above 0x7F.
-It counts the lines that carried one (`rx_replaced` on `/status` and in `mcu ports`) and writes one sys row per episode, ended by the first burst with none; a baud mismatch looks like this.
+It counts the lines that carried one (`rx_replaced` on `/status` and in `mcu ports`) and writes one sys row per episode, which ends after 10 s without such a line or at a reconnect (not at the first clean line: a degree sign printed once a second is one row, not one a second); a baud mismatch looks like this.
 A received line the capture refuses is counted in `rx_dropped`; the sys row comes when a line stores again ("port X: N rx lines could not be stored between A and B (after lines F to L): reason"), since the failing store would refuse the row too.
 Every episode's row text is also logged at WARNING when the episode closes.
 A line refused only after a detach, release or reconnect had stopped waiting for the store is counted on the alias all the same, and the `dropped N more received lines` row below is written by the alias's next attachment.
@@ -777,7 +777,7 @@ A long soak is watched with repeated calls rather than one held request, so a st
             "disconnect_detail": "[Errno 13] ..." | null,
             "resolved_device": "/dev/ttyACM0" | null, "description": "STLINK-V3PWR" | null,
             "lines_rx": n, "lines_tx": n, "rx_bytes": n, "last_rx_ts": ts | null, "rx_idle_s": 0.4 | null,
-            "rx_pending": {"bytes": n, "text": "uart:~$" | null} | null, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n, "plot_undecodable": n, "resets": n,
+            "rx_pending": {"bytes": n, "text": "uart:~$" | null} | null, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n, "plot_undecodable": n, "can_undecodable": n, "resets": n,
             "write_failures": n, "last_write_error": "Write timeout" | null,
             "last_write_error_ts": ts | null, "write_failing_since": ts | null,
             "target": "charger" | null}]}
@@ -813,6 +813,7 @@ A port's `device` is the device string it was attached with; a port attached by 
 Unlike the `sys` rows above it is not latched: the next retry's outcome replaces it, so a link that dropped and is now unplugged reads `read_error` and then `no_device` within one retry interval.
 `rx_replaced` counts received lines that carried a byte above 0x7F (2.2), and `plot_name_refused` the plot lines (`!p`, `!ps`) refused past the per-port plot name cap (2.5).
 `plot_undecodable` counts the `!p`, `!pd` and `!ps` lines that did not decode (2.5).
+`can_undecodable` counts the `!can` lines that did not decode (3.5); they are stored as events all the same.
 `resets` counts the times the board's tick went back (3.2), which a reset of the target does.
 `rx_dropped` is the running count of received lines a port could not capture: shed under back pressure (SPEC 3.2 drop-oldest), over the line cap, refused by the store, or cut off mid-line by a disconnect or detach.
 `write_failures` is the count of consecutive writes that failed (timeout, closed handle, cut short), `write_failing_since` when that streak began, and `last_write_error`/`last_write_error_ts` the most recent failure, which stay on record after the streak; the next write that lands ends the streak, as does a disconnect.
@@ -1280,7 +1281,7 @@ CREATE TABLE meta(                       -- small key/value side table
 
 Port `''` rows are context for every board: a `port=` read returns them beside the named port's (3.4), while `/wait` and `/assert` judge only the named port's rows.
 
-A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure and its reason (`port X: !can decode failure: id "800" does not fit 11 bits`) once per burst, not per line.
+A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure and its reason (`port X: !can decode failure: id "800" does not fit 11 bits`) once per episode, not per line: a new row after 10 s without such a line or after a reconnect, as for an undecodable plot line (2.5). Every one is counted in `can_undecodable` on `/status`.
 
 A fourth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
 

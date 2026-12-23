@@ -69,7 +69,9 @@ def test_the_ingest_section_covers_every_kind() -> None:
     assert {c["kind"] for c in CASES["ingest"]} == {"plot", "def", "can"}
 
 
-async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(tmp_path) -> None:
+async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(
+    tmp_path, monkeypatch
+) -> None:
     store, port = await _port(tmp_path)
     try:
         await _ingest(port, b"t=25\xb0C\nx\xff\n")
@@ -81,10 +83,14 @@ async def test_a_replaced_byte_is_counted_and_announced_once_per_episode(tmp_pat
                           "in rx_replaced; a baud mismatch looks like this"]
         await _ingest(port, b"more\xb0\n")
         assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 1   # same episode
+        # A clean line does not end the episode: `25.3\xb0C` once a second was a row a second.
         await _ingest(port, b"clean\n")
         await _ingest(port, b"again\xb0\n")
+        assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 1
+        monkeypatch.setattr(serial_link, "PLOT_BAD_QUIET_S", 0.0)    # the quiet spell passed
+        await _ingest(port, b"later\xb0\n")
         assert sum("U+FFFD" in r for r in _rows(store, "sys")) == 2   # a new episode
-        assert port.rx_replaced == 4
+        assert port.rx_replaced == 5
     finally:
         await store.stop()
 
