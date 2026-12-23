@@ -461,6 +461,8 @@ class _LossLedger:
         newest stored line, `first` a port that has yet to open for the first time."""
         if not self.is_down:
             self.downs.append(LinkDown(time.perf_counter(), time.time(), after, first))
+        elif first and self.downs[-1].away:
+            self.downs[-1].away[-1][1] = (after, time.time())
         return self.downs[-1]
 
     def up(self, newest: int) -> None:
@@ -726,7 +728,7 @@ class SerialPort:
         self._say_resets(stopping=True)
         if cause == "detach":
             # Without it the board's lines simply stop, which reads later as a hung board.
-            down.gone = True
+            down.away.append([(self._newest_line(), time.time()), None])
             self._spawn_sys(LINK_DETACHED.format(port=self.alias), True, down.write)
         elif cause == "re-attach" and was_connected:
             self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} to re-attach", True, down.write)
@@ -2066,13 +2068,26 @@ class PortManager:
         async with self._lock:
             return await self._detach_locked(alias)
 
-    async def hold(self, alias: str) -> bool:
+    async def hold(self, alias: str) -> list[str] | None:
+        """Release `alias`; None if there is no such port.
+
+        Another alias of the same device waits for it to come free, and would take it from the
+        program it is lent to: those are released too, and returned.
+        """
+        bound = {a: pt.binding for a, pt in self._ports.items()}
+        # Off the loop and before the lock, as in attach.
+        keys = await asyncio.to_thread(_port_keys, bound) if len(bound) > 1 else {}
         async with self._lock:
             port = self._ports.get(alias)
             if port is None:
-                return False
-            await port.hold()
-            return True
+                return None
+            twins = [pt for a, pt in self._ports.items()
+                     if a != alias and not pt.connected and not pt.held and a in keys
+                     and keys[a] == keys.get(alias) and pt.binding == bound[a]
+                     and port.binding == bound[alias]]
+            for pt in [*twins, port]:   # the waiting ones first, or one could open it between
+                await pt.hold()
+            return [pt.alias for pt in twins]
 
     async def _detach_locked(self, alias: str, cause: str = "detach") -> bool:
         port = self._ports.pop(alias, None)
