@@ -3814,6 +3814,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     stored_uncut: list[str] = []      # the same without what an accepted reset cut off
     stored_down: list[Disconnect] = []
 
+    since_line = 0
+
     def down_now() -> list[Disconnect]:
         """The window's disconnects so far."""
         if not from_board:
@@ -3821,7 +3823,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         attached = {pt.alias for pt in watched}
         found = disconnects.in_live_window(
             ports.downs(port_filter), opened_pc, attached,
-            None if body.since_id is None else (body.since_id, stored_down))
+            None if body.since_id is None else (since_line, stored_down))
         away = {d.port for d in found if d.whole_window}
         return disconnects.of_window(found, port_filter, bool(attached - away))
 
@@ -3832,6 +3834,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         if body.since_id is None:
             watch.open()
         else:
+            since_line = _window_start(store, body.since_id)
             # To the newest line now, and not after the search: the counters have the rest.
             stored_resets = await store.tick_resets_safe(
                 port=port_filter, id_from=body.since_id + 1, id_to=store.max_id())
@@ -3984,6 +3987,15 @@ def _ended_session(store: Store, body: AssertBody, win: _Window) -> bool:
         and session["end_id"] == win.scope["id_to"]
 
 
+def _window_start(store: Store, since_id: int) -> int:
+    """The line a window after `since_id` begins at. For the whole capture that is its oldest
+    line: a purge took what was before it."""
+    if since_id > 0:
+        return since_id
+    oldest = store.min_id()
+    return store.max_id() if oldest is None else max(oldest - 1, 0)
+
+
 async def _stored_disconnects(
     store: Store, body: AssertBody, win: _Window, downs: dict[str, list[LinkDown]]
 ) -> list[Disconnect]:
@@ -3992,11 +4004,7 @@ async def _stored_disconnects(
     found, any_up = await store.disconnects_safe(
         port=body.port, id_from=id_from,
         **{k: win.scope[k] for k in ("id_to", "floor_ts", "ceil_ts")})
-    lo = id_from
-    if not lo and win.scope["floor_ts"] is None:
-        # The whole capture begins at its oldest line: a purge took what was before it.
-        oldest = store.min_id()
-        lo = store.max_id() if oldest is None else max(oldest - 1, 0)
+    lo = id_from if win.scope["floor_ts"] is not None else _window_start(store, id_from)
     found = disconnects.joined(
         found, downs, id_from=lo, floor_ts=win.scope["floor_ts"],
         id_to=win.scope["id_to"] if _ended_session(store, body, win) else None)

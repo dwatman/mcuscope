@@ -461,8 +461,8 @@ class _LossLedger:
         newest stored line, `first` a port that has yet to open for the first time."""
         if not self.is_down:
             self.downs.append(LinkDown(time.perf_counter(), time.time(), after, first))
-        elif first and self.downs[-1].gone:
-            self.downs[-1].back = (after, time.time())
+        elif first and self.downs[-1].away:
+            self.downs[-1].away[-1][1] = (after, time.time())
         return self.downs[-1]
 
     def up(self, newest: int) -> None:
@@ -728,7 +728,7 @@ class SerialPort:
         self._say_resets(stopping=True)
         if cause == "detach":
             # Without it the board's lines simply stop, which reads later as a hung board.
-            down.gone, down.back = True, None
+            down.away.append([(self._newest_line(), time.time()), None])
             self._spawn_sys(LINK_DETACHED.format(port=self.alias), True, down.write)
         elif cause == "re-attach" and was_connected:
             self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} to re-attach", True, down.write)

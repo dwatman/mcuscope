@@ -859,6 +859,7 @@ function notePageAnchors(pane, served) {
 // where the board had sent none yet). A sys row starts a new stretch: it can tell of a reset.
 const PROBE_GAP_S = 5;
 const PROBES_AT_ONCE = 20;
+const PROBE_MISSES = 40;   // in a row, after which a port is taken to send no ticks
 const PROBE_LINES = 500;   // how far back each looks: a tick further off is a poor estimate
 async function fillAnchors(pane) {
   const f = pane.frozenAnchors;
@@ -876,9 +877,13 @@ async function fillAnchors(pane) {
     if (last === null || !tickNear(f.map, r, PROBE_GAP_S)) want.push(r);
   }
   for (const r of want) asked.add(r.id);
+  const misses = new Map();
   for (let i = 0; i < want.length; i += PROBES_AT_ONCE) {
-    const found = (await Promise.all(want.slice(i, i + PROBES_AT_ONCE).map(tickLineNear))).filter(Boolean);
-    if (pane.frozenAnchors !== f) return;
+    const batch = want.slice(i, i + PROBES_AT_ONCE).filter((r) => !(misses.get(r.port) >= PROBE_MISSES));
+    const got = await Promise.all(batch.map(tickLineNear));
+    if (pane.frozenAnchors !== f || state.timeMode !== "tick") return;
+    batch.forEach((r, k) => misses.set(r.port, got[k] ? 0 : (misses.get(r.port) || 0) + 1));
+    const found = got.filter(Boolean);
     if (!found.length) continue;
     notePageAnchors(pane, found);
     render(pane);
@@ -888,8 +893,9 @@ async function fillAnchors(pane) {
 // The line with a tick nearest before `r` on its port, else the first after it, or null.
 async function tickLineNear(r) {
   const look = async (order, since, to) => {
-    const q = new URLSearchParams({ port: r.port, chan: "event", match: "^!((p|ps|can) |m @)", limit: "1",
+    const q = new URLSearchParams({ port: r.port, chan: "event", match: "^!((p|ps|can[1-9]?) |m +@[0-9])", limit: "1",
                                     order, since_id: String(Math.max(0, since)), id_to: String(to) });
+    q.append("chan", "marker");
     return (await api("GET", "/lines?" + q.toString(), undefined, undefined, { background: true })).lines[0];
   };
   try { return await look("desc", r.id - PROBE_LINES, r.id) || await look("asc", r.id, r.id + PROBE_LINES); }

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -27,8 +28,10 @@ class LinkDown:
     start_ts: float
     after: int                 # the newest stored line then
     first: bool = False        # attached, and not open yet for the first time
-    gone: bool = False         # the port was detached meanwhile
-    back: tuple[int, float] | None = None   # and attached again: the newest stored line, the time
+    # When the port was detached meanwhile, and attached again (None: not yet): each the newest
+    # stored line and the time. Bounded, for a client that loops over a port that never opens.
+    away: deque[list[tuple[int, float] | None]] = field(
+        default_factory=lambda: deque(maxlen=64))
     until: int = 0             # the newest stored line when it ended
     end: float | None = None   # as `start`; None while it lasts
     end_ts: float | None = None
@@ -129,9 +132,8 @@ def joined(
             if _over(rec, id_from, floor_ts) or (id_to is not None and rec.after >= id_to):
                 continue
             before = rec.after < id_from or (floor_ts is not None and rec.start_ts < floor_ts)
-            if before and rec.gone and not (rec.back is not None and (
-                    rec.back[0] < id_from or (floor_ts is not None and rec.back[1] < floor_ts))):
-                continue    # not attached when the window began
+            if before and _was_away(rec, id_from, floor_ts):
+                continue
             # Attached and not open yet: no hole in a window it was attached in (SPEC 3.4).
             if rec.first and (not before or alias in told):
                 continue
@@ -151,6 +153,15 @@ def _over(rec: LinkDown, id_from: int, floor_ts: float | None) -> bool:
     """Whether it had ended when a window after line `id_from`, or from `floor_ts`, began."""
     return rec.end_ts is not None and (
         rec.until < id_from or (floor_ts is not None and rec.end_ts < floor_ts))
+
+
+def _was_away(rec: LinkDown, id_from: int, floor_ts: float | None) -> bool:
+    """Whether the port was not attached when that window began."""
+    def past(at: tuple[int, float] | None) -> bool:
+        return at is not None and (
+            at[0] < id_from or (floor_ts is not None and at[1] < floor_ts))
+
+    return any(past(gone) and not past(back) for gone, back in rec.away)
 
 
 def _in_order(found: Iterable[Disconnect]) -> list[Disconnect]:

@@ -689,7 +689,11 @@ def test_a_port_detached_and_attached_again_before_the_window_is_a_gap(c) -> Non
     live = _assert(c, port="new", since_id=back, allow_empty=True, timeout_ms=50)
     assert live["status"] == "incomplete" and len(live["disconnects"]) == 1, live
     on_loop(c, ports.detach("new"))
-    assert _assert(c, port="new", since_id=_mark(c), allow_empty=True)["status"] == "pass"
+    gone = _mark(c)
+    on_loop(c, _settled(attach()))
+    # Each window by what the port was as it began, whatever became of it since.
+    for since, want in ((away, "pass"), (back, "incomplete"), (gone, "pass")):
+        assert _assert(c, port="new", since_id=since, allow_empty=True)["status"] == want, since
 
 
 def test_a_port_down_before_a_restart_is_one_disconnect_live_and_stored(c) -> None:
@@ -717,6 +721,7 @@ def test_a_disconnect_from_before_a_purge_is_no_gap_of_the_whole_capture(c) -> N
     assert _assert(c, allow_empty=True)["status"] == "pass", "an empty capture too"
     on_loop(c, _feed(c, b"hello\n"))
     assert _assert(c)["status"] == "pass"
+    assert _assert(c, since_id=0, timeout_ms=50)["status"] == "pass", "nor of the live one"
     on_loop(c, _reset(c, after=b"ready\n"))
     assert len(_assert(c)["disconnects"]) == 1, "and one since the purge still is"
     assert len(_assert(c, since_id=since)["disconnects"]) == 1

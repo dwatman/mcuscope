@@ -9,10 +9,11 @@ installDom();
 // Every 10th line is text and the rest plot samples, one line a second; the board resets at 585.
 let gap = 1;   // s a line
 const tickOf = (id) => (id >= 585 ? (id - 585) * 1000 + 5 : id * 1000);
+let sample = (id) => ({ chan: "event", raw: `!p ${tickOf(id)} a=1` });
 let sysAt = 0;
 const captured = (id) => (id === sysAt ? makeRow(id, { ts: 1000 + id * gap, port: "p1", chan: "sys", raw: "port p1: tick went back" })
   : makeRow(id, { ts: 1000 + id * gap, port: "p1", ...(id % 10
-  ? { chan: "event", raw: `!p ${tickOf(id)} a=1` } : { chan: "debug", raw: "text " + id }) }));
+  ? sample(id) : { chan: "debug", raw: "text " + id }) }));
 let probes = [], data = true, firstTick = 0;
 globalThis.fetch = async (url) => {
   const q = new URL(url, "http://x").searchParams;
@@ -23,7 +24,7 @@ globalThis.fetch = async (url) => {
   for (let i = 0; i <= hi - lo && lines.length < Number(q.get("limit")); i++) {
     const row = captured(asc ? lo + i : hi - i);
     if (row.id < firstTick && row.chan === "event") continue;
-    if (row.chan === "event" && (q.get("data") === "0" || !data)) continue;
+    if (row.chan !== "debug" && row.chan !== "sys" && (q.get("data") === "0" || !data)) continue;
     if ((re && !re.test(row.raw)) || (q.has("chan") && !q.getAll("chan").includes(row.chan))) continue;
     lines.push(row);
   }
@@ -97,6 +98,28 @@ test("the lines after a sys row are not estimated from before the reset it tells
     const pane = await page("tick");
     assert.equal(estimate(pane, captured(600)), tickOf(599) + 100, "from the sample just before it");
   } finally { gap = 1; sysAt = 0; }
+});
+
+test("every kind of line that carries a tick is found", async () => {
+  await import(webuiUrl("can.js"));
+  const plot = sample;
+  try {
+    for (const [chan, line] of [["event", (t) => `!can2 ${t} - 100 00`], ["event", (t) => `!can ${t} - 100 00`],
+                                ["marker", (t) => `!m @${t} here`]]) {
+      sample = (id) => ({ chan, dir: "rx", raw: line(tickOf(id)) });
+      const pane = await page("tick", { channels: new Set(["debug", "event"]) });
+      const text = pane.rows.filter((r) => r.chan === "debug" && r.id < 1000);
+      assert.ok(text.length && text.every((r) => estimate(pane, r) === tickOf(r.id)), line(1));
+    }
+  } finally { sample = plot; }
+});
+
+test("a port with no ticks is given up on", async () => {
+  data = false;
+  try {
+    await page("tick");
+    assert.equal(probes.length, 80, "40 stretches of the 100, before and after each");
+  } finally { data = true; }
 });
 
 test("a board that sends no ticks keeps reading ~-", async () => {
