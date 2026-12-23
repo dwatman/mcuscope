@@ -36,6 +36,10 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: hidden channels and lanes, each chart's time window, the sidebar view and the command bar's port survive a reload.
 - Web UI: ending a named session offers its bundle for download, and the export dialog preselects that session instead of the automatic one that follows it.
 - Web UI: the export dialog says which of the pane's filters apply.
+- `mcu release ALIAS` lends a port to another program, such as a flasher on the same UART, and `mcu reconnect ALIAS` takes it back.
+- `mcu attach --save` keeps the port in the config file, and `--no-identify` skips the `ping` sent on connect; without `--save` a note says the port is gone when the daemon stops.
+- A command that times out says what the port did meanwhile: sent nothing, sent bytes with no line ending, or sent lines but has not answered as a monitor since the daemon started (`rx_lines`, `rx_bytes`, `ever_answered` on `/cmd`).
+- Web UI: a port that would not open shows the system's error text in its hover (`disconnect_detail` on `/status`).
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
 ### Fixed
@@ -48,6 +52,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
   - The new `gaps` list says what is missing; `--allow-dropped` judges the window anyway.
   - A run of dropped lines now also gets a closing `sys` row with the count its first row did not include.
 - **Upgrade:** a pattern (`mcu lines`, `log export`, `wait`, `assert`) matches a line as captured or with its colour codes removed, so `--forbid '^<err>'` sees an error printed in red. Patterns that name the escape still match.
+- `mcu daemon restart` dropped every port attached by hand, said nothing and exited 0, so a session that carried on recorded nothing. It now attaches them again and prints one line per port; one that was released stays released, without being opened.
+- `mcu attach` read like a success for a port that did not open. It waits up to a second for the first attempt and prints the reason, with a hint for a permission error or a busy port. The exit code stays 0.
+- `mcu session start` could miss naming a session that someone else had started at the same moment, and `mcu session stop NAME` could stop it; the daemon now decides both.
 - "restart daemon to apply" no longer shows for good on a daemon started with `--port` or `--host`: only a value saved since the start raises it.
 - Web UI: the cursor on the charts and lanes goes when the pointer leaves a chart, instead of staying until it enters something else.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.

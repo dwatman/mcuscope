@@ -67,6 +67,7 @@ from .config import (
     Config,
     ConfigConflict,
     ConfigError,
+    HeldPorts,
     PortConfig,
     ServerConfig,
     StorageConfig,
@@ -269,6 +270,8 @@ class PortAttach(_Body):
     serial_number: str | None = Field(default=None, max_length=MAX_SERIAL_LEN)
     baud: int = Field(default=115200, gt=0, le=MAX_BAUD)
     eol: Eol = PortConfig.eol
+    identify: bool = True
+    held: bool = False      # attach without opening, as POST /ports/{alias}/disconnect leaves it
 
 
 class SendBody(_Body):
@@ -381,6 +384,11 @@ class SessionBody(_Body):
     note: str = Field(default="", max_length=1024)
 
 
+class SessionStopBody(_Body):
+    # Stop only if this session is the running one; omitted, stop whichever runs.
+    id: int | None = Field(default=None, ge=1, le=MAX_LINE_ID)
+
+
 class ConfigServerBody(_Body):
     # On every PUT /config/* body: the GET /config revision the edit was based on (SPEC 3.3.1).
     revision: str | None = None
@@ -470,6 +478,7 @@ def create_app(
     config_warnings: list[str] | None = None,
     start_id: str | None = None,
     saved_server: ServerConfig | None = None,
+    held_ports: HeldPorts = HeldPorts(),  # noqa: B008 - frozen
 ) -> FastAPI:
     """Build the app. `shutdown_cb`, when given, makes POST /shutdown live: the real
     daemon passes a callback that ends the process; without one (tests, embedding)
@@ -482,6 +491,9 @@ def create_app(
     `saved_server` is `[server]` as the config file held it, before `--host`/`--port`
     overrode it for this run (default: `config.server`, nothing overridden); see
     `_server_restart_required`.
+
+    `held_ports` are the configured ports to attach without opening: those `mcu daemon restart`
+    found released (SPEC 3.4).
 
     `start_id`, the id `mcu daemon start` handed this daemon, is echoed on every response.
     """
@@ -582,7 +594,7 @@ def create_app(
                     try:
                         await ports.attach(
                             pc.alias, pc.device, pc.baud, pc.serial_number,
-                            pc.identify, pc.eol,
+                            pc.identify, pc.eol, held=pc in held_ports,
                         )
                     except PortError as exc:
                         # One bad config entry must not abort startup: log it, record a
@@ -1431,7 +1443,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return _bad_request(f"invalid {field}")
         try:
             pt = await _ports(request).attach(
-                body.alias, body.device, body.baud, body.serial_number, eol=body.eol
+                body.alias, body.device, body.baud, body.serial_number, body.identify,
+                body.eol, held=body.held,
             )
         except PortError as exc:  # rejected device scheme, port cap, etc.
             return _bad_request(str(exc))
@@ -1771,10 +1784,15 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.post("/sessions")
     async def start_session(request: Request, body: SessionBody):
-        return {"session": await _store(request).start_session(body.name.strip(), body.note)}
+        # `closed` comes from the start itself: a client reading the running session first
+        # would miss one that another client started in between.
+        session, closed = await _store(request).replace_session(body.name.strip(), body.note)
+        named = closed is not None and not closed["auto"]
+        return {"session": session,
+                "closed": {"id": closed["id"], "name": closed["name"]} if named else None}
 
     @app.post("/sessions/stop")
-    async def stop_session(request: Request):
+    async def stop_session(request: Request, body: SessionStopBody | None = None):
         # An automatic session is not something the caller started, so it is not theirs to
         # stop: it belongs to the daemon run and closes with it. Reporting "no session is
         # running" keeps `session start` / `session stop` a matched pair.
@@ -1789,8 +1807,14 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Reopened under the same lock hold, so the automatic session abuts the named
             # run and the retention floor keeps protecting everything after it.
             reopen = auto_session_name() if request.app.state.config.storage.auto_session else None
-            session = await store.stop_session(reopen_auto=reopen)
+            wanted = body.id if body is not None else None
+            session = await store.stop_session(reopen_auto=reopen, only_id=wanted)
             if session is None:
+                active = store.active_session()
+                if wanted is not None and active is not None and not active["auto"]:
+                    return _bad_request(
+                        f"session {wanted} is not running; session {active['id']} "
+                        f"({_excerpt(active['name'])}) is, and was left running")
                 return _bad_request("no session is running")
         return {"session": session}
 

@@ -162,6 +162,12 @@ test("a port chip shows alias, short port name and drops; description, by-id and
   assert.equal(env.byId("ports").children[1].dataset.tip,
     "@9600\ndevice present but the open failed (busy, or permissions)");
 
+  status.ports[1].disconnect_detail = "[Errno 13] Permission denied";
+  await refreshStatus();
+  assert.equal(env.byId("ports").children[1].dataset.tip,
+    `@9600\ndevice present but the open failed (busy, or permissions)\n${iso("[Errno 13] Permission denied")}`,
+    "the detail alone repaints the chip too");
+
   status.ports[1].disconnect_reason = "connecting";
   await refreshStatus();
   assert.equal(env.byId("ports").children[1].dataset.tip,

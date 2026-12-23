@@ -406,7 +406,7 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
   // every 5 s poll; compare what the chips actually display first (mirrors setKnownPorts).
   const sig = JSON.stringify([known, writeErrors, writerDead,
     ports.map((p) => [p.alias, p.device, p.resolved_device, p.description, p.baud,
-                      !!p.connected, !!p.held, p.disconnect_reason || "",
+                      !!p.connected, !!p.held, p.disconnect_reason || "", p.disconnect_detail || "",
                       p.rx_dropped || 0, p.write_failures || 0,
                       p.last_write_error || "", p.target || ""])]);
   if (sig === portsSig) return;
@@ -436,6 +436,9 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
       : [`waiting for ${userText(pt.device)}`])
       .concat(`@${pt.baud}`, pt.connected ? null
         : (DISCONNECT_WHY[pt.disconnect_reason] || pt.disconnect_reason))
+      // The OS's own words for a failed open; the other reasons say it all themselves.
+      .concat(!pt.connected && pt.disconnect_reason === "open_failed" && pt.disconnect_detail
+        ? userText(pt.disconnect_detail) : null)
       // What the board itself says it is (OK monitor), which is the half of the identity the
       // alias cannot tell you: the alias stays put when the probe is moved to another board.
       // Silent when it has not answered - most ports never do, and the chip's missing target

@@ -466,17 +466,20 @@ class SerialPort:
 
         self.connected = False
         # Closed on request (POST /ports/{alias}/disconnect) and not retrying; the attachment
-        # stays so reconnect resumes it with the same parameters. Memory only: a restart
-        # attaches every configured port afresh.
+        # stays so reconnect resumes it with the same parameters. Memory only: `mcu daemon
+        # restart` carries it to the next daemon, a stop and start does not.
         self.held = False
         # Why the port is down (SPEC 3.4), null while connected. Loop-side only: the reader
         # thread passes its reason through _post like every other state change it observes.
         # "connecting" until the first open attempt resolves: null is reserved for a
         # connected port, and the attach response is built before that attempt.
         self.disconnect_reason: str | None = "connecting"
+        self.disconnect_detail: str | None = None   # the failure's own text, beside the reason
         self.description: str | None = None   # pyserial's description of the port last landed on
         self.lines_rx = 0
         self.lines_tx = 0
+        self.rx_bytes = 0            # every byte read, a line's end or not
+        self.answered = False        # a well-formed monitor response has arrived this daemon run
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
         self.plot_undecodable = 0    # `!p`, `!pd`, `!ps` lines that did not decode (still stored)
@@ -516,11 +519,21 @@ class SerialPort:
         self._thread.start()
 
     async def hold(self) -> None:
-        self.held = True
-        self.disconnect_reason = "manual"
+        self._mark_held()
         # Filed here: the reader's own disconnect row is withheld once the stop event is set.
         self._spawn_sys(f"port {self.alias} disconnected on request; reconnect to resume")
         await self.stop("disconnect")
+
+    def _mark_held(self) -> None:
+        self.held = True
+        self.disconnect_reason = "manual"
+        self.disconnect_detail = None
+
+    def start_held(self) -> None:
+        """In place of start(): attached but never opened, as hold() leaves a port."""
+        self._mark_held()
+        self._spawn_sys(f"port {self.alias} attached, still disconnected on request; "
+                        "reconnect to resume")
 
     async def stop(self, cause: str = "detach") -> None:
         """Stop the reader and consumer; `cause` names the stop in the dropped-lines row."""
@@ -699,7 +712,7 @@ class SerialPort:
                 # port read exactly like one still retrying, and it never retried again.
                 msg = f"device lookup failed: {exc}"
             if dev is None:
-                self._post(self._on_error, msg, True, "no_device")
+                self._post(self._on_error, msg, True, "no_device", msg)
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -711,7 +724,8 @@ class SerialPort:
                 # board that went away between the resolve and the open, and only this
                 # moment can tell them apart.
                 reason = "open_failed" if self._device_present() else "no_device"
-                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason)
+                self._post(self._on_error, f"open {dev} failed: {exc}", True, reason,
+                           str(exc))
                 backoff = self._retry_wait(backoff)
                 if backoff is None:
                     break
@@ -750,7 +764,8 @@ class SerialPort:
                         if buf:
                             self._post(self._on_bytes, ts, bytes(buf))
             except Exception as exc:
-                self._post(self._on_error, f"read error: {exc}", False, "read_error")
+                self._post(self._on_error, f"read error: {exc}", False, "read_error",
+                           str(exc))
             finally:
                 # Under the write lock, so a write blocked inside the driver finishes before
                 # the handle goes away (see _write_bytes). cancel_write first, where the
@@ -888,6 +903,7 @@ class SerialPort:
         self._connected_at = time.monotonic()
         self._plot_bad_at.clear()
         self.disconnect_reason = None
+        self.disconnect_detail = None
         self.resolved_device = short or dev
         self.description = description
         # Report the retries as one number on the way back up. The individual attempts were
@@ -977,7 +993,8 @@ class SerialPort:
                 pend.future.set_exception(exc)
         self._pending.clear()
 
-    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None) -> None:
+    def _on_error(self, msg: str, attempt: bool = False, reason: str | None = None,
+                  detail: str | None = None) -> None:
         """Record a port failure once per distinct reason per disconnected episode.
 
         `attempt` marks a failed (re)connect attempt, which is what repeats: those are
@@ -988,9 +1005,11 @@ class SerialPort:
         latched: the next attempt's reason replaces it, so a link that dropped and is now
         unplugged reads `no_device` within one retry interval. A held port keeps `manual`,
         which a callback still in flight when hold() ran would otherwise overwrite.
+        `detail` is the failure's own text and is replaced with it.
         """
         if reason is not None and not self.held:
             self.disconnect_reason = reason
+            self.disconnect_detail = detail
         if attempt:
             self._open_failures += 1
         if msg in self._err_seen or len(self._err_seen) >= MAX_ERR_NOTICES:
@@ -1003,6 +1022,7 @@ class SerialPort:
         self._spawn_sys(f"port {self.alias}: {msg}")
 
     def _on_bytes(self, ts: float, data: bytes) -> None:
+        self.rx_bytes += len(data)
         if self._rx_discarding is not None:
             # The rest of a line whose head the cap dropped: counted then, never stored.
             self.discarded_at = time.monotonic()
@@ -1193,6 +1213,7 @@ class SerialPort:
             seq = _response_seq(line)
             with contextlib.suppress(p.ProtocolError):
                 resp = p.parse_response(line)
+                self.answered = True
         elif cls is p.LineClass.EVENT:
             chan = "event"
             # Dispatch on the whole first token, not a prefix: `startswith("!can")` also
@@ -1520,6 +1541,7 @@ class SerialPort:
             # returns; sent_ts is replaced by when the write actually began.
             pend = _Pending(seq, fut, time.time())
             self._pending[seq] = pend
+            lines_before, bytes_before = self._rx_in, self.rx_bytes
             try:
                 pend.sent_ts = await self._loop.run_in_executor(
                     _write_pool, self._write_bytes, payload
@@ -1555,6 +1577,11 @@ class SerialPort:
                     "seq": seq,
                     "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
                     "line_id": None,
+                    # What the port did instead, which tells dead wiring from a wrong baud
+                    # rate from firmware with no monitor in it.
+                    "rx_lines": self._rx_in - lines_before,
+                    "rx_bytes": self.rx_bytes - bytes_before,
+                    "ever_answered": self.answered,
                 }
             except BaseException:
                 # Same cleanup for the non-timeout exits. CancelledError (client
@@ -1607,6 +1634,7 @@ class SerialPort:
             "baud": self.baud,
             # Line ending this port appends when a request does not name one.
             "eol": self.eol,
+            "identify": self.identify,
             "connected": self.connected,
             "held": self.held,
             # Why it is down, null while connected: connecting (no open attempt has
@@ -1614,6 +1642,8 @@ class SerialPort:
             # not on the host), open_failed (present but the open raised), read_error (the
             # link dropped mid-session).
             "disconnect_reason": None if self.connected else self.disconnect_reason,
+            # The OS's or pyserial's own words for it, null when there are none.
+            "disconnect_detail": None if self.connected else self.disconnect_detail,
             # The port it landed on (a by-id path resolved to its /dev/ttyACM*), and pyserial's
             # description of it; both None until the first connect, kept across a disconnect.
             "resolved_device": self.resolved_device,
@@ -1635,6 +1665,9 @@ class SerialPort:
             "plot_name_refused": self.plot_name_refused,
             "plot_undecodable": self.plot_undecodable,
         }
+
+
+_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
 
 
 class PortManager:
@@ -1666,9 +1699,10 @@ class PortManager:
         # logged, not delivered). The last write error rides along too (SPEC 3.4 keeps it on
         # record after the streak). The ad-hoc name set rides along: its cap is per port for
         # the daemon run (SPEC 2.5). Carried as (lines_rx, lines_tx, rx_dropped, seq, health,
-        # rx_replaced, plot_name_refused, plot_names, plot_undecodable).
+        # rx_replaced, plot_name_refused, plot_names, plot_undecodable, what answered as a
+        # monitor).
         self._carried: dict[
-            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int]
+            str, tuple[int, int, int, int, _WriteHealth, int, int, set[str], int, _Binding | None]
         ] = {}
         # Ports being detached: out of _ports, their final counters not yet in _carried.
         self._stopping: dict[str, SerialPort] = {}
@@ -1689,8 +1723,12 @@ class PortManager:
         identify: bool = True,
         eol: str = p.DEFAULT_EOL,
         replaces: SerialPort | None = None,
+        held: bool = False,
     ) -> SerialPort:
         """Attach `alias`, replacing any port already under it.
+
+        `held` registers it as hold() would leave it, without opening the device even once:
+        a port lent to a flasher must not be touched when a restart brings it back.
 
         `replaces` is for reconnect: the port the caller read under `alias`. A detach, a
         re-attach or a disconnect that lands during the prime raises PortError rather
@@ -1749,10 +1787,15 @@ class PortManager:
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
-                 port.plot_undecodable) = carried
+                 port.plot_undecodable, answered) = carried
+                # The alias may name another board now, which has answered nothing yet.
+                port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
             port.ledger = self._ledgers.setdefault(alias, port.ledger)
-            port.start()
+            if held:
+                port.start_held()
+            else:
+                port.start()
             self._ports[alias] = port
             return port
 
@@ -1788,6 +1831,7 @@ class PortManager:
                 port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, port._write_health,
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
                 port.plot_undecodable,
+                (port.device, port.serial_number) if port.answered else None,
             )
             del self._stopping[alias]
             self._ledgers[alias] = port.ledger   # an eviction can have dropped it meanwhile

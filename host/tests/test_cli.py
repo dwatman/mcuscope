@@ -1236,12 +1236,11 @@ def test_attach_says_so_when_the_port_is_not_connected(stack: Stack) -> None:
     """Attaching a device that is not there is a supported flow (presence-gated reconnect)
     and stays exit 0, but the line used to read exactly like a live connection, so a typo
     in a device path looked like success."""
-    from tests.support import free_port
+    from tests.support import UNOPENABLE
 
-    device = f"socket://127.0.0.1:{free_port()}"     # nothing is listening
-    att = run_mcu(stack, "attach", device, "--alias", "ghost")
+    att = run_mcu(stack, "attach", UNOPENABLE, "--alias", "ghost")
     assert att.returncode == 0
-    assert "connecting" in att.stdout, att.stdout
+    assert ", not open: " in att.stdout and "keeps retrying" in att.stdout, att.stdout
     run_mcu(stack, "detach", "ghost")
 
 
