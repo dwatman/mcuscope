@@ -2241,6 +2241,9 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - The chip's x, resuming a chart or the lanes on its own, a time base change, or picking a window button drops the zoom without resuming anything else, so the window can be changed while everything stays frozen.
     - The range is held in the units of the time base it was dragged in.
   - Streams may have very different sample rates, and every point carries its own timestamp, so per-stream charts are the default organization, not a correctness requirement.
+  - Live charts and lanes are drawn up to five times a second.
+    In a window so wide that new samples take longer than that to move the picture by a pixel, they are drawn when they do, at least once a second; the chips' and the lanes' readouts stay current, and a change the user makes is drawn at once.
+    A chart scrolled out of sight is drawn when it comes back.
   - Open charts share the height the plots column leaves empty: 150 px each at least, 420 px at most. Past that the column scrolls.
   - Within each chart: channel chips (auto-discovered from incoming events and `/plot/channels`) showing the name, the value and the unit, selectable time window (5 s, 30 s, 5 min, 1 h, the session).
     - A chip's value is the one under the chart's cursor while it has one, else the newest drawn; uPlot's own legend is off.

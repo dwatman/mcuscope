@@ -6,7 +6,8 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, windowSecs, zoomFor,
-         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
+         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H,
+         redrawHold, thinSteps } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
 import { digitalIngest, digitalLanes, historyTag, laneKey, paintHistoryTag, setDigitalCursorAt, refreshDigitalReadouts,
@@ -91,7 +92,6 @@ function chartKey(port, sid) { return port + "|" + (sid === null ? "adhoc" : "s"
 // for all of them: a chart with no width is skipped by the redraw loop entirely, so a shared
 // stamp advanced while it was collapsed and it kept the old palette after expanding, until
 // some unrelated rebuild happened to come along.
-let stepPath = null;            // shared uPlot stepped-path builder (lazy: needs uPlot loaded)
 
 // -- client-side decode (mirror of protocol.py plot helpers) --
 // Plot value / scale grammar (SPEC 2.5); mirrors protocol.parse_plot_value. The exponent
@@ -488,7 +488,7 @@ function ensureChart(key, port, sid) {
     key, port, sid, xsHost: [], xsTick: [], ids: [], lastHost: null, lastTick: null, prevTick: null,
     names: [], ys: new Map(), unit: new Map(), show: new Map(), isInt: new Map(),
     window: panelWindow(key), paused: false, frozen: null, frozenMaxId: null,
-    collapsed: false, uplot: null, dirty: false, theme: null, history: newHistory(),
+    collapsed: false, uplot: null, dirty: false, fed: false, drawnAt: -Infinity, away: false, theme: null, history: newHistory(),
   };
   buildChartDom(chart);
   charts.set(key, chart);
@@ -668,7 +668,7 @@ function addSample(chart, points, x, def) {
   // The single-trace y axis reads its unit label at build, and the redraw loop's rebuild
   // test does not look at units.
   if (unitChanged && chart.uplot && shownCount(chart) === 1) buildUplot(chart);
-  if (!chart.paused) chart.dirty = true;   // paused charts freeze; live data still buffers
+  if (!chart.paused) chart.fed = true;   // paused charts freeze; live data still buffers
 }
 
 // One point with every channel null just past the newest sample, which uPlot draws as a gap:
@@ -784,7 +784,9 @@ function buildChartDom(chart) {
   body.append(chans, canvas);
   el.append(head, body);
   $("plotCharts").appendChild(el);
-  chart.el = el; chart.bodyEl = body; chart.chansEl = chans; chart.canvasEl = canvas;
+  chart.el = el; el.__chart = chart;
+  if (inView) inView.observe(el);
+  chart.bodyEl = body; chart.chansEl = chans; chart.canvasEl = canvas;
 }
 
 // The legend was a <label> wrapping a display:none checkbox plus a click-handled <span> swatch:
@@ -886,6 +888,20 @@ function paintChanValues(chart) {
     const text = fmtPlotVal(drawnValue(chart, i, v), chart.isInt.get(name));
     if (el.textContent !== text) el.textContent = text;
   });
+}
+
+// The same readouts between two redraws of a wide window, which would hold them for up to a second.
+const NEWEST_LOOKBACK = 1000;   // samples; a name silent for longer keeps the value it shows
+function paintNewestValues(chart) {
+  if (cursorIdx(chart.uplot) !== null) return;   // the value under the cursor stands
+  for (const [name, el] of chart.valEls) {
+    const ys = chart.ys.get(name) || [];
+    let j = ys.length - 1;
+    for (const end = Math.max(-1, j - NEWEST_LOOKBACK); j > end && ys[j] == null;) j--;
+    if (j < 0 || ys[j] == null) continue;
+    const text = fmtPlotVal(ys[j], chart.isInt.get(name));
+    if (el.textContent !== text) el.textContent = text;
+  }
 }
 
 // The data index under a chart's cursor, null while the cursor is off the chart, or -1 where it is
@@ -1106,6 +1122,15 @@ function yAxisSize(u, values, axisIdx, cycleNum) {
   return Math.max(Y_AXIS_MIN_PX, Math.ceil(axis.ticks.size + axis.gap + labels));
 }
 
+// uPlot's own stepped builder adds every sample to the path, and a path of thousands of segments
+// inside a few hundred columns is most of what a live chart costs.
+function steppedPath(u, seriesIdx, i0, i1) {
+  return uPlot.orient(u, seriesIdx, (series, xs, ys, sx, sy, toX, toY, left, top, w, h) => ({
+    stroke: thinSteps(new Path2D(), xs, ys, i0, i1, (x) => toX(x, sx, w, left), (y) => toY(y, sy, h, top)),
+    fill: null, clip: null, band: null, gaps: null, flags: 1,   // as uPlot.paths.stepped returns, with nothing filled
+  }));
+}
+
 function buildUplot(chart) {
   if (chart.uplot) { chart.uplot.destroy(); chart.uplot = null; }
   const w = chart.canvasEl.clientWidth;
@@ -1116,8 +1141,7 @@ function buildUplot(chart) {
   // the others. The y axis is therefore ambiguous and left undrawn; the channel chips carry
   // the real values with units.
   // Stepped paths: hold each value constant until the next sample (no linear interpolation
-  // between points), which reads truer for slow/irregular signals.
-  if (!stepPath) stepPath = uPlot.paths.stepped({ align: 1 });
+  // between points), which reads truer for slow/irregular signals (steppedPath).
   const series = [{}];
   const scales = { x: { time: false, range: xRangeFor(chart) } };
   chart.names.forEach((name, i) => {
@@ -1131,7 +1155,7 @@ function buildUplot(chart) {
       width: 1.5,
       spanGaps: false,
       scale: skey,
-      paths: stepPath,
+      paths: steppedPath,
       value: (u, v) => fmtPlotVal(v, chart.isInt.get(name)),
     });
   });
@@ -1365,7 +1389,20 @@ function measureCharts() {
   return sized;
 }
 
-// Repaint each chart's visible window. Paused charts are not skipped: they still honour
+// A chart scrolled out of sight is built, sized and fed, but not drawn; what it missed is drawn
+// when it comes back.
+const inView = typeof IntersectionObserver !== "function" ? null : new IntersectionObserver((entries) => {
+  let due = false;
+  for (const e of entries) {
+    const chart = e.target.__chart;
+    chart.away = !e.isIntersecting;
+    due = due || (!chart.away && (chart.dirty || chart.fed));
+  }
+  if (due && plotsShown()) requestAnimationFrame(redrawTick);
+}, { rootMargin: "100px" });
+
+// Repaint each chart's visible window. `dirty` is a change to draw now; `fed` is new samples only,
+// which wait until they move the picture by a pixel (redrawHold). Paused charts are not skipped: they still honour
 // user actions (window, x-axis, pause/resume) via the dirty flag, but currentData clamps
 // them to the frozen slice so no new samples appear until resumed. Returns whether any
 // chart actually changed, so the caller can skip re-projecting the shared cursor when idle.
@@ -1384,9 +1421,15 @@ function redrawPlots() {
       chart.uplot.setSize({ width: w, height: chartH });
       chart.dirty = changed = true;
     }
-    if (chart.dirty) {
+    if (chart.away) continue;
+    const now = performance.now();
+    const held = !chart.dirty && !chart.paused
+      && now - chart.drawnAt < redrawHold(chartSpan(chart), w * (globalThis.devicePixelRatio || 1));
+    if (chart.fed && held) paintNewestValues(chart);
+    else if (chart.dirty || chart.fed) {
       chart.uplot.setData(currentData(chart, w));
-      chart.dirty = false;
+      chart.dirty = chart.fed = false;
+      chart.drawnAt = now;
       changed = true;
       paintChanValues(chart);
     }
@@ -1715,7 +1758,8 @@ export function clearAllCharts() {
     for (const chart of charts.values()) {
       if (chart.uplot) chart.uplot.destroy();
       if (chart.winEl) dropWindowButtons(chart.winEl);
-      if (chart.el) chart.el.remove();
+      if (inView) inView.unobserve(chart.el);
+      chart.el.remove();
     }
     charts.clear();
     clearMarkers();

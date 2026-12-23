@@ -13,6 +13,17 @@ Checked in Chromium after the fixes:
 - Terminal: 16 random sequences of 30 rounds (filters, pauses, jumps, scrolls, cuts), every pane compared with the capture. One in about eight found a pane left blank by a scroll in the frame of its own move; fixed, and the same sequence then passed.
 - A pattern that hangs a match: the tab hung once, and the next load came up with it switched off.
 
+- Speed, main thread time per second, the same live stream before and after: 4 charts of 4 channels at 100 Hz in a 5 minute window 211 to 54 ms; 8 such charts with 4 lanes each at 30 s 254 to 122 ms.
+  A thinned trace first drew a slanted line where a flat stretch met a busy pixel column; a test that compares its pixels with the whole path's found it.
+
+A fresh review of the fixes found five more faults, all fixed:
+
+- A link that dropped during the first load left the charts without their history for the life of the page.
+- Another open tab with a regex erased the note a hung tab had left.
+- The zoom chip's focus ring was cut off, and at a few sidebar widths the chip itself.
+- The error strip scrolled earlier than SPEC says.
+- Six guards had no test.
+
 What was least certain: whether the note a hung pattern leaves survives a killed tab. It does, tried with a real profile.
 What had not been thought of: the checker counted a gap divider as a line, as the footer did. A divider is not a line, so both changed.
 

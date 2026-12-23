@@ -120,6 +120,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
   - A pane with a filter loads up to 200 matching lines of its own when it opens, so it no longer starts nearly empty beside a busy board.
   - A pane's export leaves them out while they are hidden, and the export dialog says so.
 - **Upgrade:** opening a capture from an older version builds one more index, once.
+- Web UI: live charts take half to a quarter of the browser's time they did, most in a window of a few minutes or with many channels.
 - Web UI: copying lines from a pane gives one line per row, as `mcu lines` prints it.
 - Web UI: charts grow to use the free height of the plots column, up to 420 px each.
 - Web UI: a pane's regex box takes the free space of its row.

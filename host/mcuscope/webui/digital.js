@@ -5,7 +5,7 @@ import { buildWindowButtons, colorFor, exitZoom, isHidden, leaveZoom, openColorP
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
          fmtTime, hostBetween, hostEpochAt, hostTsAt, onPlainClick, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
          clearHostClock, clearTickClocks, windowFor, windowSecs, zoomFor,
-         TIME_AXIS_LABELS } from "./timewindow.js";
+         redrawHold, TIME_AXIS_LABELS } from "./timewindow.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
 import { fillHistory, historyFloorId, historyNote, historyView, hostOfTick, laneView, newHistory, viewIds } from "./plothistory.js";
 import { drawMarkerLines, heldMarkers, lineNear, markerLines, paintTag, placeMarker } from "./markers.js";
@@ -109,7 +109,7 @@ function digitalIngest(port, points, x, stream) {
     // drag the segment forward and render it as a narrow right-shifted sliver).
     if (!lane.vs.length || lane.vs[lane.vs.length - 1] !== val) pushVertex(lane, x.host, c.x, val);
     if (!digitalPaused) {   // paused: freeze the readout with the frozen window
-      lane.dirty = true;
+      lane.fed = true;
       // The gutter readout is written by redrawDigital (5 Hz, hidden lanes skipped), not per
       // decoded point: this path runs per sample and the text usually does not change at all.
       lane.pendingVal = val;
@@ -302,7 +302,7 @@ function addDigitalLane(port, name, ch) {
   const lane = {
     key: laneKey(port, name), port, name, kind: ch.kind, group: isBit ? ch.name : null,
     labels: ch.labels || null, color: colorFor(name), show: true,
-    xsHost: [], xsTick: [], vs: [], frozen: null, dirty: true, _sizedirty: false,
+    xsHost: [], xsTick: [], vs: [], frozen: null, dirty: true, fed: false, _sizedirty: false,
   };
   // A lane born after the freeze holds nothing the freeze covers: an empty snapshot keeps it
   // blank while paused, instead of leaking its (all post-freeze) ring into the frozen view.
@@ -642,6 +642,9 @@ function exportDigital() {
   });
 }
 
+// When the lanes last drew: they share one right edge, so they move together (redrawHold).
+let lanesDrawnAt = 0;
+
 // Repaint dirty lanes on the shared PLOT_REDRAW_MS timer. A backing-store size mismatch
 // (any width change: window/sidebar drag, popout, view switch) forces a redraw too, so the
 // lanes track resizes without wiring every resize path. Returns whether any lane repainted,
@@ -677,13 +680,16 @@ function redrawDigital() {
     }
     return axis;
   };
+  const now = performance.now();
+  const hold = !digitalPaused
+    && now - lanesDrawnAt < redrawHold(winSec, dpr * Math.max(1, ...lanes.map(([, cw]) => cw)));
   for (const [lane, cw] of lanes) {
     if (cw <= 0) continue;   // panel hidden; leave the lane dirty for when it is shown
     const sizeChanged = lane.canvas.width !== Math.round(cw * dpr);
     // The edge and the theme are keyed per lane: a lane whose stream went quiet gets no dirty
     // flag, yet draws against the edge a sibling stream moves, in the theme's grid colour.
-    const repaint = lane.dirty || lane._sizedirty || sizeChanged
-      || lane.drawnEdge !== xmax || lane.theme !== themeNow;
+    const repaint = lane.dirty || lane._sizedirty || sizeChanged || lane.theme !== themeNow
+      || (!hold && (lane.fed || lane.drawnEdge !== xmax));
     // The live value must not overwrite the value under the cursor. This write ran above the
     // dirty check, so every idle tick clobbered a cursor readout with the live edge - and
     // redrawTick re-applies the cursor only when something moved, so the wrong number stayed
@@ -694,7 +700,8 @@ function redrawDigital() {
     }
     if (!repaint) continue;
     drawDigitalLane(lane, winSec, xmax, cw, xmax === null ? null : axisFor(cw));
-    lane.dirty = false;
+    lane.dirty = lane.fed = false;
+    lanesDrawnAt = now;
     lane.drawnEdge = xmax;
     lane.theme = themeNow;
     // Cleared here, not by the caller: redrawDigital skips a lane with no width, and
