@@ -69,3 +69,29 @@ test("a field, a modifier, an open dialog or a handled key keeps its keys", () =
   }
   assert.equal(clicks, 0);
 });
+
+test("Space for a button that went away under the keyboard does not pause all", () => {
+  const button = (over) => Object.assign(new FakeEl("button"), { isConnected: true }, over);
+  const onIt = (el, by = 0) => {
+    document.emit("focusin", { target: el });
+    if (by) document.emit("click", { detail: by });
+  };
+  const lost = { "hidden": { hidden: true }, "disabled": { disabled: true }, "rebuilt": { isConnected: false },
+                 "hidden with its strip": { checkVisibility: () => false } };
+  for (const [how, over] of Object.entries(lost)) {
+    clicks = 0;
+    onIt(button(over));
+    assert.equal(press(" "), true, how);
+    assert.equal(clicks, 0, `${how}: the press was that button's`);
+    press(" ");
+    assert.equal(clicks, 1, `${how}: and only that one press`);
+  }
+  for (const [why, el, by] of [["still there, and left", button({ checkVisibility: () => true }), 0],
+                               ["pressed with the mouse", button({ hidden: true }), 1],
+                               ["a field, not a button", new FakeEl("input"), 0]]) {
+    clicks = 0;
+    onIt(el, by);
+    press(" ");
+    assert.equal(clicks, 1, why);
+  }
+});

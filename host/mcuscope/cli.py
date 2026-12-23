@@ -517,7 +517,9 @@ def attach(
         if was != now:
             err(f"note: {body['alias']} was attached to {was}; it now names {now}")
     if save:
-        _save_port(client, body)
+        for other in _save_port(client, body):
+            err(f"note: {other} is saved for the same device; the daemon no longer attaches it "
+                "at start")
     port = _await_open(client, _field(res, "port"))
     if s.json_out:
         out_json({**res, "port": port, "saved": save})
@@ -608,9 +610,31 @@ def _unsaved_note(client: Client, body: dict[str, Any]) -> str:
             "which the next daemon start attaches (--save replaces it)")
 
 
-def _save_port(client: Client, body: dict[str, Any]) -> None:
-    """Write an attached port into the saved list, in its place when the alias is there."""
+def _device_key(entry: dict[str, Any], devices: list[Any]) -> str | None:
+    """The device a saved `entry` names, by-id link and serial number looked up in /devices."""
+    sn, dev = entry.get("serial_number"), entry.get("device")
+    if dev and re.fullmatch(r"(\\\\\.\\)?com\d+", dev, re.IGNORECASE):
+        dev = dev.upper().removeprefix("\\\\.\\")    # as the daemon compares them
+    for d in devices:
+        if isinstance(d, dict) and d.get("device") and (
+                d.get("serial_number") == sn if sn
+                else dev is not None and dev in (d["device"], d.get("by_id"))):
+            return d["device"]
+    return f"serial {sn}" if sn else dev
+
+
+def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
+    """Write an attached port into the saved list, in its place when the alias is there.
+
+    Another saved alias of the same device is set not to attach at start, where the daemon takes
+    the first and refuses the rest; those aliases are returned.
+    """
     entry = _saved_form(body)
+    listed = client.probe("GET", "/devices")
+    devices = listed.get("devices") if isinstance(listed, dict) else None
+    devices = devices if isinstance(devices, list) else []
+    key = _device_key(entry, devices)
+    twins: list[str] = []
     status, answer = 0, None
     for _attempt in range(3):
         status, config, _ = client.probe_status("GET", "/config")
@@ -620,6 +644,11 @@ def _save_port(client: Client, body: dict[str, Any]) -> None:
         ports = _saved_ports(config)
         at = next((i for i, pt in enumerate(ports) if pt["alias"] == entry["alias"]), len(ports))
         ports[at:at + 1] = [entry]
+        # Two connections to one URL are allowed.
+        twins = [] if "://" in (key or "") else [
+            pt["alias"] for pt in ports if pt is not entry and pt["autoconnect"]
+            and _device_key(pt, devices) == key]
+        ports = [{**pt, "autoconnect": False} if pt["alias"] in twins else pt for pt in ports]
         status, answer, _ = client.probe_status(
             "PUT", "/config/ports", timeout=10.0,
             body={"revision": config.get("revision"), "ports": ports})
@@ -629,6 +658,7 @@ def _save_port(client: Client, body: dict[str, Any]) -> None:
         why = answer.get("error") if isinstance(answer, dict) else None
         die_daemon(f"attached {entry['alias']}, but not saved to the config: "
                    f"{why or 'the daemon gave no usable answer'}")
+    return twins
 
 
 @app.command()
@@ -644,6 +674,8 @@ def release(
     else:
         print(f"released {alias} ({_port_name(_field(res, 'port'))} is free); "
               f"'mcu reconnect {alias}' takes it back")
+        if also := res.get("also_released"):
+            print(f"also released, as another name of the same device: {', '.join(also)}")
 
 
 @app.command()
@@ -3923,7 +3955,8 @@ HEALTH
                                   without it the port is gone after a stop, though not after
                                   `mcu daemon restart`. --no-identify skips the ping sent on
                                   connect (--identify is the default), for firmware that is
-                                  not the monitor
+                                  not the monitor. Another saved alias of the same device
+                                  stops attaching at start (a note on stderr names it)
   mcu attach --serial 0672FF3 --alias board
                                   by USB serial number (4th column of `mcu devices`),
                                   re-resolved on every open; a device or --serial, not both
@@ -3931,7 +3964,9 @@ HEALTH
   mcu release board               close the port so a flasher on the same UART can use it
                                   (any other program gets "busy" while it is attached);
                                   then `mcu reconnect board` opens it again and says whether
-                                  it did, as attach does (it also skips a retry wait)
+                                  it did, as attach does (it also skips a retry wait).
+                                  Another alias waiting for the same device is released too
+                                  ("also_released"), and stays so until its own reconnect
 
 THE CORE LOOP (send, wait, query)
   mcu cmd "i2c rd 48 2"           send a monitor command, print its data ("ok" when it has

@@ -653,6 +653,7 @@ Value rules the loader enforces:
   `db_path = ":memory:"` is SQLite's in-memory database: nothing is kept past exit.
 
 Ports attached/detached at runtime via `POST /ports` / `DELETE /ports/{alias}` remain ephemeral; persistence is explicit, via the config endpoints below (the UI's attach dialog offers "Reconnect automatically when MCUscope starts", and `mcu attach` a `--save`, that simply also updates the saved ports list).
+Both turn `autoconnect` off on every other saved alias of the same device (by-id links and serial numbers looked up in `GET /devices`, URLs not compared), since the start attaches the first of two and refuses the rest.
 `mcu daemon restart` restores them, as it restores `--sim`: it reads the attached ports before the stop and attaches after the start those the config did not (section 4).
 A port whose device the config now attaches under another alias counts as attached by the config; one whose entry was removed from the config is attached again until it is detached.
 A crash, a reboot, or `stop` then `start` still loses them.
@@ -858,8 +859,9 @@ Returns `{"port": {...}}` like attach; 400 for an unknown alias, and 400 when th
 `POST /ports/{alias}/disconnect` : Close the port and stop retrying, keeping the attachment: its status reads `connected: false, held: true`, and `reconnect` resumes it with the same parameters.
 Held is in memory only: a daemon started afresh opens every configured port.
 `mcu daemon restart` keeps it, passing the held ports to the new daemon in `MCUSCOPED_HELD_PORTS` (JSON: `aliases`; `names`, their devices and serial numbers; `open`, aliases that shared one of those and were not held) so that a configured one is not opened either, under its old alias or a new one.
-One `sys` row records the disconnect.
-Returns `{"port": {...}}`; 400 for an unknown alias.
+Another alias of the same device (compared as `POST /ports` does) that is waiting for it to come free is released with it, or it would take the device from the program it is lent to; `also_released` names those.
+One `sys` row records the disconnect of each.
+Returns `{"port": {...}, "also_released": [...]}`; 400 for an unknown alias.
 
 `GET /devices` : Enumerate candidate serial devices on the host via pyserial `list_ports`: `{"devices": [{"device": "/dev/ttyACM0" | "COM7", "by_id": "/dev/serial/by-id/..." | null, "description": "...", "vid_pid": "0483:374B" | null, "serial_number": "066BFF3..." | null}]}`.
 Feeds the UI attach dialog and future CLI completion.
@@ -1037,7 +1039,8 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines. With `since_id` inside the session, the lines straight after that id are what is checked instead, and only where the window's other bounds take them in.
   - A disconnect: a port that was not open for part of the window, since what the board sent then was never seen. A release, a re-attach or a detach inside the window counts like an unplugged board, and so does a daemon that was not running.
     - The text gives how long, or says that the port was not back when the window ended. There is one text per port.
-    - A port already down when the window opened counts from there, one attached a moment earlier and not open yet included. In a stored window a port that was detached, or not opened yet in that daemon run, does not: its part begins when it opens.
+    - A port already down when the window opened counts from there, one attached a moment earlier and not open yet included. In a stored window a port that was detached, or not attached yet in that daemon run, does not: its part begins when it opens. One attached before the window and still not open then does, a released one that `mcu daemon restart` brought back included, for as long as that daemon runs; only its memory holds that.
+    - A window over the whole capture begins at the oldest stored line, so a disconnect from before a purge is not in it.
     - Without a named port, one that was down throughout is left out, unless no port was up. Named, it counts.
     - Live, the ports' own record is used. A stored window reads the sys rows (2.2, `daemon start`, `daemon stop`), and that record for what no row says yet. Where trimming took the rows from before a daemon restart in the window, the port is taken to have been open. One case is missed: a purge of only the rows that show it (`purge --session`, an id range), on a port that then sent nothing until the restart.
     - `chan` `cmd` and `sys` are exempt here too.
@@ -1415,7 +1418,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 |---|---|
 | `mcu status` | Daemon + port health, with the capture's size on disk (`db_size_bytes`; under a size cap also `db_content_bytes` of `db_max_bytes`) and the web UI address; beside the size cap's `trimmed=` it shows, each only when non-zero or set, `expired=` (`lines_expired`), `LINES NOT SAVED: write_errors=N since the daemon started; the last: <write_error_detail>`, one `config warning: ...` line per `config_warnings` entry, `CAPTURE STOPPED: <capture_error>; restart the daemon` (`then restart` when the cause says to move the WAL aside first), `CAPTURE BLOCKED: ... since <db_locked_since>`, and per port `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=` and `resets=`, then what a connected port with no new lines is doing: `N bytes received with no line ending: <text>` (`(wrong baud rate?)` in place of text that is not readable), `nothing received`, `silent 10m` from 10 s on (as `mcu ports` does) |
 | `mcu ports` / `mcu attach (DEV \| --serial SN) [--baud N] [--alias A] [--eol none\|lf\|crlf] [--no-identify] [--save]` / `mcu detach A` | Port management; `attach` waits up to 1 s for the first open and prints its result, exit `0` either way, since attaching a board that has no power yet is supported: `attached A -> DEV (connected)`, or `attached A -> DEV, not open: <OS error>; MCUscope keeps retrying` with a hint for a permission error or a busy port (`--json`: `port.connected`, `port.disconnect_reason`, `port.disconnect_detail`, `saved`); `--no-identify` skips the connect-time ping; `--save` also writes the port to the config, replacing a saved entry of that alias, and exits `1` when that fails, the port staying attached; without it a note on stderr says what the next daemon start does; `--eol` sets what the port appends to outgoing lines (default `lf`); `--serial SN` attaches by USB serial number (3.3), re-resolved on every open so a replug under another name still attaches; a device and `--serial` together, or neither, is a usage error; re-pointing an existing alias at another target prints `note: <alias> was attached to <old>; it now names <new>` on stderr, a serial binding written `serial <SN>`; `detach` refuses an alias containing `/`; `mcu ports` shows `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=` and `resets=` per port when non-zero |
-| `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
+| `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back; a waiting alias of the same device is released with it and named (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
 | `mcu cmd "i2c rd 48 2" [--timeout MS] [--retry-ms MS] [--eol E]` | Send monitor command, print response data (`ok` when it has none; ERR to stderr); no response is exit `2` with `timeout: no response to '<cmd>' [on port P] within N ms; <what the port did>; raise --timeout, or check the port with 'mcu status'`, where the middle is `the port sent nothing meanwhile`, `it sent N bytes with no line ending (wrong baud rate?)` or `it sent N other lines`, the last followed, when `ever_answered` is false, by `, but has not answered as a monitor since the daemon started; for a plain console use 'mcu send'`; `--retry-ms` retries `ERR 6 busy` until the deadline |
 | `mcu send "raw text" [--eol E]` | Raw line, no seq, no response wait (a monitor ignores it); `--eol none` appends nothing, for a bare control character; a text starting with `-` is sent as it is, and a lone `-` is refused (it is not stdin); `--json` prints `{"ok", "line_id"}`, the stored tx row to read on from with `--since-id` |
 | `mcu break [--ms N]` | Serial break, 1..2000 ms (default 250) |
@@ -1864,6 +1867,7 @@ Three keys work from anywhere but a text box, a select or an open dialog, and ne
 - `/` puts the caret in a pane's regex box: the pane holding the focus, else the last one.
 - `:` puts it in the command box.
 - Space presses pause-all, only while nothing has the focus: on a focused button it is that button's key, and in a scrollback it pages.
+  Where the button the keyboard was on has just gone away, the next Space is taken as meant for it and does nothing.
 
 Panels:
 
@@ -1950,7 +1954,7 @@ Panels:
   - **Jumps** show the capture around one line, however old, in place of a pane's own lines.
     - `show around`, a button on the line under the pointer, is offered in a pane whose regex or channel filter leaves lines out.
       It takes those two filters off and shows the line among its neighbours. The port and DATA filters stay.
-    - The toolbar's `go to` box takes every pane to one moment, each under its own filters.
+    - The toolbar's `go to` box takes every pane to one moment, each under its own filters; one that `show around` took off comes back.
       It reads a host time as `mcu lines --from` does (`14:05`, `14:05:30.250`, or with a date, `2026-01-31 14:05`), or `#1234` for a line id, in every time base.
       A time with no date is the latest one that is not in the future. The box is left holding the date and time landed on, and is marked when its text is neither form.
     - A jump lands on the line asked for, or on the first one after it that the pane's filters let through (the last one, where none follows), highlights it and puts it mid-pane.
@@ -1977,6 +1981,7 @@ Panels:
     - Under MCU tick a line with no tick of its own shows `~` and an estimate.
       - The estimate is the tick of the nearest earlier line from the same port that carries one, plus the host-time gap in ms.
       - With no such line loaded it shows `~-`.
+      - A paused pane whose filters leave lines out looks ticks up in the capture for the lines it holds, within 500 lines of each stretch of 5 s and of the line after a `sys` row, so a pane without its data lines has estimates too. After 40 stretches in a row with none, the port is taken to send no ticks.
       - A paused pane's estimates read the anchors as they stood at the pause, plus those its history pages bring, so a long pause does not turn them into `~-`; a hover on such a line puts the chart cursor at the same estimate.
       - A line drawn before the first ticked line after clear-all set the tick zero is redrawn against it.
     - A marker from the host (`mcu mark`, the web UI's Marker, dir `-`) shows its text as typed and carries no tick, even when the text reads `!m @N`: only the target's lines are parsed as `!m` (2.5).

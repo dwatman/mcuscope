@@ -924,6 +924,16 @@ function attachBody() {
   return body;
 }
 
+// The port as the daemon has it now, or as the last poll had it.
+async function portNow(alias) {
+  let ports = polled;
+  try {
+    const now = await api("GET", "/ports");
+    if (now && Array.isArray(now.ports)) ports = now.ports;
+  } catch { /* the attach that follows reports it */ }
+  return ports.find((p) => p.alias === alias);
+}
+
 async function submitAttach() {
   if ($("dlgAttach").disabled || devicesLoading) return;   // one attach in flight, or no list yet
   const body = attachBody();
@@ -939,13 +949,16 @@ async function submitAttach() {
   const save = auto || !!(editing && editing.saved);   // unticking it is a change to write too
   // Attaching again closes the port and opens it, so not for a tick in the other box alone.
   const unchanged = !!editing && JSON.stringify(body) === editing.before;
-  // Released, perhaps since the dialog opened: not opened under a flasher.
-  if (editing && (polled.find((p) => p.alias === alias) || editing.pt).held) body.held = true;
+  const edited = editing && editing.pt;
   const gen = attachGen;
   const btn = $("dlgAttach");
   btn.disabled = true;
   try {
-    if (!unchanged) await api("POST", "/ports", body);
+    if (!unchanged) {
+      // Released, perhaps since the dialog opened or since the last poll: not opened under a flasher.
+      if (edited && (await portNow(alias) || edited).held) body.held = true;
+      await api("POST", "/ports", body);
+    }
     // best-effort, see settings.js; the same values the attach used, or the saved port comes
     // back on the next daemon start with a different eol from the one just chosen.
     if (save) saveAttachedPortToConfig(alias, device, baud, eol, serialNumber, identify, auto);
