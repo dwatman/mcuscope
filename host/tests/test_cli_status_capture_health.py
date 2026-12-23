@@ -93,3 +93,9 @@ def test_a_move_aside_cause_says_then_restart(monkeypatch, capsys) -> None:
     cause = f"x; move /d-wal and /d-shm {cli.MOVE_ASIDE}"
     rc, out, _ = _status(monkeypatch, capsys, capture_error=cause)
     assert f"{cause}; then restart the daemon (mcu daemon restart)" in out
+
+
+def test_a_capture_that_cannot_be_read_says_so(monkeypatch, capsys) -> None:
+    # Its size reads 0 and its session null then, which is what an empty capture shows.
+    rc, out, _ = _status(monkeypatch, capsys, db_read_error="disk I/O error")
+    assert "  CAPTURE UNREADABLE: disk I/O error" in out
