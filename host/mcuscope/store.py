@@ -3684,6 +3684,8 @@ class Store:
             stat = summary.get((port, name))
             if stat is None:
                 summary[(port, name)] = _PlotStat(sid, value, tick_ms, ts, line_id, 1)
+                if self._plot_lock.locked():
+                    continue   # a rebuild's scan adds the older points and applies the cap
                 if (port, name) in self._plot_evicted:
                     self._plot_dirty = True   # its older points are uncounted
                 if self._plot_counts is None:
@@ -3803,7 +3805,8 @@ class Store:
         Everything with id <= `high` is committed when the scan is launched, and the writer
         keeps folding newer lines into a fresh dict meanwhile; the two are disjoint by id,
         so the merge is exact. A delete during the scan re-dirties the summary, and the
-        next read scans again: at most one chunk stale, never rebuilt in a loop.
+        next read scans again: at most one chunk stale, never rebuilt in a loop. A new name
+        does not, evicted before or not: the merge gives it its older points.
         """
         async with self._plot_lock:
             if not self._plot_dirty:
@@ -3822,7 +3825,8 @@ class Store:
                 if base is not None:
                     stat.count += base.count
                 scanned[key] = stat
-            self._plot_evicted.update(_keep_recent_names(scanned))
+            # Every key left is counted in full, so only what this drops is evicted now.
+            self._plot_evicted = set(_keep_recent_names(scanned))
             self._plot_summary = scanned
             self._plot_counts = None
 

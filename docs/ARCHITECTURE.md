@@ -33,6 +33,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `/plot/channels` is served from a per-(port, name) summary the writer maintains after each committed batch, not from a GROUP BY over `plot_points`.
     A delete subtracts its points from the summary; a start, a delete that takes a channel's newest sample while older ones remain, or a delete while a rebuild is in flight marks it dirty.
     The next read then rebuilds it from SQL off the loop (`_scan_plot_summary`), merging what the writer landed during the scan.
+    The names-per-port cap is not applied to those lines before the merge, or a name dropped then would lose the points counted so far.
     The plain GROUP BY form lives only in the tests, as their oracle (`test_store_plot_summary.query_plot_channels`).
   - Schema: `lines`, `can_frames` and `sessions` (SPEC 3.5) plus `plot_points` (SPEC 9.2).
     Later columns arrive through `_MIGRATIONS`, since `CREATE TABLE IF NOT EXISTS` cannot alter an existing table.
