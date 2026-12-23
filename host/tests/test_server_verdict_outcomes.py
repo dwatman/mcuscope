@@ -44,7 +44,7 @@ def test_a_wait_whose_send_is_answered_ok_still_waits(stack: Stack) -> None:
 
 
 def test_a_wait_whose_send_times_out_ends_as_send_failed(stack: Stack, monkeypatch) -> None:
-    async def unanswered(self, cmd, timeout_ms, eol=None):
+    async def unanswered(self, cmd, timeout_ms, eol=None, locked=None):
         return {"status": "timeout", "seq": 1, "line_id": None, "latency_ms": None}
 
     monkeypatch.setattr(SerialPort, "send_command", unanswered)

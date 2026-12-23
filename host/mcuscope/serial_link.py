@@ -1724,13 +1724,17 @@ class SerialPort:
         await self._store_sys(f"port {self.alias}: break {ms} ms")
 
     async def send_command(
-        self, cmd_text: str, timeout_ms: int, eol: str | None = None
+        self, cmd_text: str, timeout_ms: int, eol: str | None = None,
+        locked: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Assign a seq, send, and await the matching response or timeout (SPEC /cmd).
 
         `eol` overrides the port's line ending for this command only; None is the default.
+        `locked` is called once no other command is ahead and this one goes out.
         """
         async with self._cmd_lock:
+            if locked is not None:
+                locked()
             self._seq = p.next_seq(self._seq)
             seq = self._seq
             try:

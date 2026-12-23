@@ -2180,11 +2180,13 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
+        quiet = _quiet()
         try:
-            return await _until_stopped(
-                _store(request), port.send_command(body.cmd, body.timeout_ms, body.eol),
+            return await _while_client(request, quiet, _until_stopped(
+                _store(request),
+                _send_cmd(port, body.cmd, body.timeout_ms, body.eol, quiet),
                 _CMD_SHUTDOWN_MSG,
-            )
+            ))
         except PortError as exc:
             return _bad_request(str(exc))
         except CaptureStopped:
@@ -2572,24 +2574,11 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.post("/wait")
     async def wait(request: Request, body: WaitBody):
-        # 400, not 408 or 500: the fault is the submitted pattern, and the CLI must map it
-        # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
-        # and conflating a killed pattern with a real timeout would corrupt scripted flows.
-        try:
-            return await _do_wait(request, body)
-        except MatchBudgetExceeded as exc:
-            return _bad_request(str(exc))
-        except CaptureStopped:
-            return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+        return await _judge(request, body, _do_wait)
 
     @app.post("/assert")
     async def assert_(request: Request, body: AssertBody):
-        try:
-            return await _do_assert(request, body)
-        except MatchBudgetExceeded as exc:
-            return _bad_request(str(exc))
-        except CaptureStopped:
-            return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+        return await _judge(request, body, _do_assert)
 
     @app.post("/marker")
     async def marker(request: Request, body: MarkerBody):
@@ -2885,17 +2874,86 @@ async def _until_stopped(store: Store, aw: Awaitable[Any], msg: str) -> Any:
         await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop.cancel()
-        if not work.done():
-            work.cancel()
-            with suppress(asyncio.CancelledError):
-                await work
-        elif not work.cancelled():
-            # Retrieved on every exit: when the caller was cancelled in the tick `work`
-            # failed, nothing else reads it and asyncio logs it as never retrieved.
-            work.exception()
+        await _end_work(work)
     if work.cancelled():
         raise CaptureStopped(msg)
     return work.result()
+
+
+async def _end_work(work: asyncio.Future) -> None:
+    """Cancel `work` if it still runs, and wait until it has cleaned up."""
+    if not work.done():
+        work.cancel()
+        await asyncio.wait({work})
+    if not work.cancelled():
+        # Retrieved on every exit: when the caller was cancelled in the tick `work`
+        # failed, nothing else reads it and asyncio logs it as never retrieved.
+        work.exception()
+
+
+def _quiet() -> asyncio.Event:
+    """Clear while a request has a line of its own on the wire (see _while_client)."""
+    quiet = asyncio.Event()
+    quiet.set()
+    return quiet
+
+
+async def _while_client(request: Request, quiet: asyncio.Event, aw: Awaitable[Any]) -> Any:
+    """Await `aw`, cancelling it once the client has left: uvicorn does not, and a request
+    nobody waits for would go on writing to the board and holding its subscriber slot.
+
+    Not while `quiet` is clear: a write cut off would leave a line on the wire with no tx row,
+    and a command cut off would let the next one overlap its answer.
+    """
+    work = asyncio.ensure_future(aw)
+    gone = asyncio.ensure_future(_client_left(request))
+    try:
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            await quiet.wait()   # set again however the send ends
+    finally:
+        gone.cancel()
+        await _end_work(work)
+    return _client_gone() if work.cancelled() else work.result()
+
+
+async def _send_cmd(
+    port: SerialPort, cmd: str, timeout_ms: int, eol: str | None, quiet: asyncio.Event
+) -> dict[str, Any]:
+    """send_command, with `quiet` clear from when it goes out until it is over."""
+    try:
+        return await port.send_command(cmd, timeout_ms, eol, locked=quiet.clear)
+    finally:
+        quiet.set()
+
+
+async def _send_raw(
+    port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event, log: bool = True
+) -> dict[str, Any] | None:
+    """send_raw, with `quiet` clear throughout: it waits for nothing longer than a write."""
+    quiet.clear()
+    try:
+        return await port.send_raw(line, eol, log=log)
+    finally:
+        quiet.set()
+
+
+async def _judge(
+    request: Request, body: WaitBody | AssertBody, handler: Callable[..., Awaitable[Any]]
+) -> Any:
+    """Run /wait or /assert. The watch is closed here, however the handler ends."""
+    watch = CaptureWatch(_store(request), chan=body.chan, ports=_ports(request))
+    try:
+        return await _while_client(request, watch.quiet, handler(request, body, watch))
+    except MatchBudgetExceeded as exc:
+        # 400, not 408 or 500: the fault is the submitted pattern, and the CLI must map it
+        # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
+        # and conflating a killed pattern with a real timeout would corrupt scripted flows.
+        return _bad_request(str(exc))
+    except CaptureStopped:
+        return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+    finally:
+        watch.close()
 
 
 class CaptureStopped(Exception):
@@ -2938,9 +2996,12 @@ class CaptureWatch:
         port: str | None = None,
         chan: str | None = None,
         maxsize: int = 2000,
+        ports: PortManager | None = None,
     ) -> None:
         self._store = store
-        self._port = port
+        self._ports = ports
+        self.quiet = _quiet()
+        self.port = port
         self._rows = _verdict_rows(chan)
         self._maxsize = maxsize   # only the drop-accounting tests pass a small one
         self._q: asyncio.Queue[dict[str, Any]] | None = None
@@ -2954,7 +3015,7 @@ class CaptureWatch:
         # line committed between the two calls is still delivered. The other order could
         # enqueue a row and then read a max_id that already covers it, dropping a real match.
         self._start_id = self._store.max_id()
-        self._q = self._store.subscribe(self._port, maxsize=self._maxsize, own_rows=False)
+        self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
 
     async def open_after(
         self, since_id: int, search: Callable[[dict[str, Any]], Awaitable[bool]]
@@ -2967,7 +3028,7 @@ class CaptureWatch:
         added. With next_batch's rows that is every candidate above `since_id`, once each.
         """
         async def done(id_from: int, id_to: int) -> bool:
-            scope = {"port": self._port, **self._rows, "id_from": id_from, "id_to": id_to}
+            scope = {"port": self.port, **self._rows, "id_from": id_from, "id_to": id_to}
             return id_from <= id_to and await self.until_stopped(search(scope))
 
         top = self._store.max_id()
@@ -3060,7 +3121,7 @@ class _SendTally:
 
 async def _repeat_send(
     ports: PortManager, alias: str, line: str, period_s: float, tally: _SendTally,
-    eol: str | None = None,
+    eol: str | None, quiet: asyncio.Event,
 ) -> None:
     """Write `line` now, then every `period_s`, until cancelled.
 
@@ -3082,7 +3143,7 @@ async def _repeat_send(
         try:
             if port is None:   # detached mid-wait
                 raise PortError(f"no such port: {alias}")
-            await port.send_raw(line, eol, log=tally.sends == 0)
+            await _send_raw(port, line, eol, quiet, log=tally.sends == 0)
         except Exception as exc:
             # Not PortError alone: send_raw reaches store.add_line, whose StoreError is a
             # plain RuntimeError. A write that fails is this tick's failure, not the loop's
@@ -3140,17 +3201,16 @@ async def _stored_match(
     return found[0] if found else None
 
 
-async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
+async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any:
     store = _store(request)
     ports = _ports(request)
     loop = asyncio.get_running_loop()
 
     port_obj = None
-    port_filter = None
     if body.port is not None or body.send is not None:
         try:
             port_obj = _resolve_port(ports, body.port)
-            port_filter = port_obj.alias
+            watch.port = port_obj.alias
         except PortError as exc:
             return _bad_request(str(exc))
 
@@ -3171,7 +3231,6 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
     if bad is not None:
         return bad
 
-    watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     started = loop.time()
     trimmed = False
     try:
@@ -3191,14 +3250,9 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
         else:
             trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
-        watch.close()
         raise
     except StoreError as exc:
-        watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
-    except BaseException:
-        watch.close()
-        raise
     repeater: asyncio.Task | None = None
     tally = _SendTally()
     try:
@@ -3217,17 +3271,17 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                 repeater = asyncio.create_task(
                     _repeat_send(
                         ports, port_obj.alias, body.send, body.repeat_ms / 1000.0, tally,
-                        body.eol,
+                        body.eol, watch.quiet,
                     )
                 )
             else:
                 try:
                     if body.send_mode == "raw":
-                        await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
+                        await watch.until_stopped(
+                            _send_raw(port_obj, body.send, body.eol, watch.quiet))
                     else:
-                        cmd_result = await watch.until_stopped(
-                            port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                        )
+                        cmd_result = await watch.until_stopped(_send_cmd(
+                            port_obj, body.send, body.timeout_ms, body.eol, watch.quiet))
                 except PortError as exc:
                     return _bad_request(str(exc))
                 tally.sends = 1
@@ -3282,18 +3336,15 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
             "send_failures": tally.failures,
         }
     finally:
-        # Consumed on every exit, the exceptional ones included (class 39): a client
-        # disconnect cancels this handler, and a repeater left running would keep writing
-        # to the port long after the response it belonged to.
-        try:
-            if repeater is not None:
-                repeater.cancel()
-                # A repeater that died of anything but cancellation must not re-raise over
-                # the response this handler already built, nor skip the close below.
-                with suppress(Exception, asyncio.CancelledError):
-                    await repeater
-        finally:
-            watch.close()
+        # Consumed on every exit, the exceptional ones included (class 39): _while_client
+        # cancels this handler when its client leaves, and a repeater left running would keep
+        # writing to the port long after the response it belonged to.
+        if repeater is not None:
+            repeater.cancel()
+            # A repeater that died of anything but cancellation must not re-raise over
+            # the response this handler already built.
+            with suppress(Exception, asyncio.CancelledError):
+                await repeater
 
 
 # Session export and bundle builds run on their own pool, never the default executor: a few
@@ -3617,7 +3668,7 @@ async def _compile_patterns(patterns: list[str]) -> tuple[list[Any] | None, str]
     return out, ""
 
 
-async def _do_assert(request: Request, body: AssertBody) -> Any:
+async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) -> Any:
     """Judge a capture window against expected and forbidden patterns (SPEC 3.4).
 
     Two modes, one verdict shape. With `timeout_ms = 0` the assertion is retrospective:
@@ -3803,10 +3854,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     if body.port is not None or body.send is not None:
         try:
             port_obj = _resolve_port(ports, body.port)
-            port_filter = port_obj.alias
+            port_filter = watch.port = port_obj.alias
         except PortError as exc:
             return _bad_request(str(exc))
-    watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
     lost_before = ports.rx_dropped_before(port_filter)
     cuts_before = ports.cuts(port_filter, before=True)
@@ -3862,14 +3912,11 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             stored_uncut = stored_gaps if not body.expect_reset else await _stored_gaps(
                 request, body, win, from_board, skip_cut=True)
             if any(h is not None for h in forbid_hits):
-                watch.close()
                 return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps,
                                resets=reset_count(), down=down_now())
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
-        watch.close()
         raise
     except StoreError as exc:
-        watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
     except BaseException:
         watch.close()
@@ -3899,11 +3946,11 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         if body.send is not None and port_obj is not None:
             try:
                 if body.send_mode == "raw":
-                    await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
+                    await watch.until_stopped(
+                        _send_raw(port_obj, body.send, body.eol, watch.quiet))
                 else:
-                    cmd_result = await watch.until_stopped(
-                        port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                    )
+                    cmd_result = await watch.until_stopped(_send_cmd(
+                        port_obj, body.send, body.timeout_ms, body.eol, watch.quiet))
             except PortDropped as exc:
                 if not from_board:    # rows of the host's own say nothing of what came of it
                     return _bad_request(str(exc))

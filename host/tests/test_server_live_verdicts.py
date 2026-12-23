@@ -417,7 +417,7 @@ def test_wait_with_send_still_matches_when_the_send_used_the_whole_window(
     stack = make_stack()
     port = stack.app.state.ports._ports[stack.alias]
 
-    async def answered_at_the_deadline(cmd, timeout_ms, eol=None):
+    async def answered_at_the_deadline(cmd, timeout_ms, eol=None, locked=None):
         await asyncio.sleep(timeout_ms / 1000.0)
         return {"status": "ok", "seq": 0, "data": "", "latency_ms": float(timeout_ms),
                 "line_id": None}
@@ -452,7 +452,7 @@ def test_assert_with_send_still_judges_lines_the_send_used_the_whole_window_for(
 
     # Answered just as the window ends: a send that times out now fails the assert outright
     # (SPEC 3.4), so the window-consuming send has to be one that succeeds.
-    async def answered_at_the_deadline(cmd, timeout_ms, eol=None):
+    async def answered_at_the_deadline(cmd, timeout_ms, eol=None, locked=None):
         await asyncio.sleep(timeout_ms / 1000.0)
         return {"status": "ok", "seq": 0, "data": "", "latency_ms": float(timeout_ms),
                 "line_id": None}

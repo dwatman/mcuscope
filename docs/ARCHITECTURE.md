@@ -92,6 +92,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Implements every SPEC 3.4 endpoint plus `/ws`; exceptions become an `{"error": msg}` envelope.
   - `_VersionHeader`, the outermost middleware, stamps `X-Mcuscope-Version` on every response and WebSocket accept; an unhandled error's 500 is sent outside all middleware, so `_unhandled_error` adds that header and the framing denial itself.
   - Every int, float and bool query or path parameter is a `Url*` type, whose grammar runs on the raw text before pydantic's lax parse; a new one takes one too, as `Annotated[UrlUInt, Query(...)]` (FastAPI drops the validator from `x: UrlUInt = Query(...)`), which a route-walk test enforces.
+  - `/wait`, `/assert` and `/cmd` run under `_while_client`, since uvicorn cancels no handler when its client goes; `_judge` closes the watch of the first two however they end.
+    A half-closed connection cannot be told from a closed one: uvicorn closes it at the EOF.
   - `/ws` frames are arrays of rows, and an empty one is the idle keepalive (`WS_KEEPALIVE_S`) that makes a vanished client surface as a failing write rather than a queue held until the next row.
 - **`lockfile.py`** - the single-writer guard on a capture (SPEC 3.2): an OS lock (`fcntl.flock` / `msvcrt.locking`) on `<db_path>.lock`, taken by `mcuscoped` before anything opens the database.
   - A lock rather than a pid file, so a crashed daemon leaves nothing stranded.
