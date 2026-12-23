@@ -41,10 +41,11 @@ from .disconnects import Disconnect
 from .render import DATA_TOKENS, without_sgr
 
 # An event row whose first token is not a plot or CAN data token (render.is_data_row is the
-# same rule in Python).
+# same rule in Python). Token by token, because SQLite's substr() ends at a NUL: a line
+# `!p\0 1 a=1`, which is noise, would pass for `!p`.
 NOT_DATA_SQL = (
-    "chan = 'event' AND substr(raw, 1, instr(raw || ' ', ' ') - 1) NOT IN ("
-    + ",".join(f"'{t}'" for t in DATA_TOKENS) + ")"
+    "chan = 'event' AND NOT ("
+    + " OR ".join(f"raw = '{t}' OR raw GLOB '{t} *'" for t in DATA_TOKENS) + ")"
 )
 
 SCHEMA = """
@@ -89,7 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_lines_host ON lines(id) WHERE dir <> 'rx';
 -- `data=0` read seeks them here instead of walking every sample. `port` is carried so a
 -- port filter is answered from the index. The WHERE is NOT_DATA_SQL, filled in below: a
 -- query uses a partial index only when it repeats that text.
-CREATE INDEX IF NOT EXISTS idx_lines_plain_event ON lines(id, port) WHERE {NOT_DATA_SQL};
+CREATE INDEX IF NOT EXISTS idx_lines_text_event ON lines(id, port) WHERE {NOT_DATA_SQL};
+-- The same with another WHERE, which IF NOT EXISTS would have kept under one name.
+DROP INDEX IF EXISTS idx_lines_plain_event;
 
 CREATE TABLE IF NOT EXISTS can_frames(
   line_id INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
@@ -2921,7 +2924,7 @@ class Store:
                 index = _lines_index(port_value, [chan])
             elif chan == "event":   # only `per_chan`; the text that makes the index usable
                 terms.insert(0, NOT_DATA_SQL)
-                index = " INDEXED BY idx_lines_plain_event"
+                index = " INDEXED BY idx_lines_text_event"
             elif chan is not None:
                 terms.insert(0, "chan = ?")
                 args.insert(0, chan)

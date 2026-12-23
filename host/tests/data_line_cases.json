@@ -19,7 +19,12 @@
     "!e plot 3 badarg def": false,
     "!boot v1.2": false,
     "!": false,
-    " !p v=1": false
+    " !p v=1": false,
+    "!p\u0000 100 a=1": false,
+    "!p\u0000": false,
+    "!can\u0000 1 - 1 00": false,
+    "!p \u0000": true,
+    "!p*x": false
   },
   "other_channels": ["debug", "cmd", "resp", "marker", "sys"]
 }

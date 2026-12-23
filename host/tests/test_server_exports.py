@@ -217,7 +217,10 @@ class _SlowCopy:
 
             def crawl() -> int:
                 if conn.in_transaction:   # the INSERTs, not the schema or the ATTACH
-                    self.started.set()
+                    # Under way once a page is written: a file removed before that fails the
+                    # write itself, whatever stops the copy.
+                    if os.path.exists(dest_path + "-journal"):
+                        self.started.set()
                     time.sleep(0.05)
                 return job.handler() if job.handler is not None else 0
 

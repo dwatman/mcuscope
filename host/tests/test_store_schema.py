@@ -423,3 +423,24 @@ def test_plot_points_has_line_id_index(tmp_path) -> None:
         assert "idx_plot_line" in idx
     finally:
         conn.close()
+
+
+async def test_a_capture_with_the_old_text_index_gets_the_new_one(tmp_path) -> None:
+    # An index is kept by name whatever its WHERE says, so the rule it is built on can only
+    # change along with the name.
+    path = str(tmp_path / "c.db")
+    store = Store(path)
+    await store.start()
+    await store.stop()
+    old = sqlite3.connect(path)
+    old.executescript("DROP INDEX idx_lines_text_event; CREATE INDEX idx_lines_plain_event ON "
+                      "lines(id, port) WHERE chan = 'event' AND substr(raw, 1, 2) <> '!p'")
+    old.close()
+    store = Store(path)
+    await store.start()
+    try:
+        names = {r[0] for r in store._conn.execute("SELECT name FROM sqlite_master "
+                                                   "WHERE type = 'index' AND tbl_name = 'lines'")}
+        assert "idx_lines_text_event" in names and "idx_lines_plain_event" not in names
+    finally:
+        await store.stop()

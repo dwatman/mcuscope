@@ -1230,7 +1230,7 @@ CREATE INDEX idx_lines_chan_id ON lines(chan, id);   -- id, not ts: /lines order
 CREATE INDEX idx_lines_port_id ON lines(port, id);   -- /lines?port=, and the per-port counts
 CREATE INDEX idx_lines_port_chan_id ON lines(port, chan, id);   -- port with chan
 CREATE INDEX idx_lines_host ON lines(id) WHERE dir <> 'rx';     -- a verdict's rx-only count
-CREATE INDEX idx_lines_plain_event ON lines(id, port)           -- /lines?data=0: the few event
+CREATE INDEX idx_lines_text_event ON lines(id, port)           -- /lines?data=0: the few event
   WHERE chan = 'event' AND <first token is not a data token>;   -- rows that are not samples
 
 CREATE TABLE sessions(
