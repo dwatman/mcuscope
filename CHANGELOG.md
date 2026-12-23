@@ -7,6 +7,10 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+Entries marked **Upgrade:** change behaviour a script may rely on.
+
 ### Added
 
 - `mcu ai-guide` opens with three worked recipes: after flashing, a board that sometimes crashes, and a quiet view of a noisy board. The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
@@ -53,7 +57,6 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: charts and digital lanes can show the last hour or the whole session, filled from the capture. A 5-minute window is filled after a reload too.
 - `GET /plot/history` reads a long window of one port's channels as whole samples, reduced per bucket of time without losing a spike.
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
-
 - `mcu assert --expect-reset` accepts the one disconnect of a planned reset, for a board whose own USB is the serial port: it must begin in the window and be over within 10 s (`expect_reset` on `/assert`). `disconnects` in the answer lists when a port was not open.
   It has been tested with a simulated port, and not yet with a real board on its own USB.
 
@@ -999,7 +1002,8 @@ First public release.
 - Hardware-free simulator (`mcu-sim`, or in-process via `mcuscoped --sim --open`): fake I2C, SPI, GPIO, ADC and a CAN heartbeat, so the full stack runs and is tested with no board attached.
 - Cross-platform: Linux and Windows 10/11, `COMx`, `/dev/tty*` and `socket://host:port` device strings.
 
-[Unreleased]: https://github.com/dwatman/mcuscope/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dwatman/mcuscope/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/dwatman/mcuscope/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dwatman/mcuscope/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/dwatman/mcuscope/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dwatman/mcuscope/compare/v0.2.0...v0.3.0
