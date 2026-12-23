@@ -63,7 +63,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.
 - Firmware: the `!e plot`, `!e can bus` and `cut=<n>` notices are no longer lost when the TX buffer is full, and a command response over 245 bytes answers `ERR 8` at every sequence number instead of only at large ones.
-- Firmware: a build that uses `monitor_plot` but not `monitor_mark` or `monitor_eventf` is about 0.9 KB smaller.
+- Firmware: the monitor takes less flash: on a Cortex-M4 at `-Os`, 4.8 KB with commands only and 7.6 KB with plots and markers, 1.0 KB less than 0.5.0.
 - Docs: corrected examples in the integration guide: two CAN interrupts sharing a ring, counting lost CAN frames, `i2c scan` on a stuck bus, a safe `uart_write`, and FDCAN on G0 and H7.
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
