@@ -55,7 +55,7 @@ static uint8_t  g_txdrop_shift;    // doublings in force
 // so after the first period the monitor's other lines are refused (and counted) to let the
 // ring drain. A burst is over before that and costs no line.
 #define MON_REPLY_YIELD_MS    50u    // held this long: refuse the other lines
-#define MON_REPLY_HOLD_MS     250u   // held this long: drop it, well inside the host's 1 s
+#define MON_REPLY_HOLD_MS     250u   // held this long: drop it (the host waits 1 s)
 #define MON_REPLY_YIELD_POLLS 100u   // the same on a clockless port, in monitor_poll calls
 #define MON_REPLY_HOLD_POLLS  500u
 static bool     g_reply_held;

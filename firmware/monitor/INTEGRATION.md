@@ -157,6 +157,7 @@ It wraps at 2^32; the monitor's timers use unsigned subtraction so the wrap is h
 - `monitor_mark()` emits no `@tick`. The host stamps arrival time instead, and marker text starting with a tick sigil is refused.
 - The 5 s `!pd` rebroadcast falls back to re-emitting every `MON_PLOT_PD_POLLS` calls to `monitor_poll()`, which is a poll count and not a period.
 - The least time between two `!e txdrop` notices, and the quiet time that ends an episode of cut events, are 2000 calls to `monitor_poll()` instead of 1 s.
+- A refused reply is held for 500 calls to `monitor_poll()` instead of 250 ms, and no command is read meanwhile: at one poll every 10 ms that is 5 s.
 - `info` reports `up=0`.
 
 Wire up a tick unless you truly have none, and then set `.tick_ms = NULL`.
@@ -218,9 +219,10 @@ int main(void) {
 
 If `main` is C++ and `monitor_port.c` is C, declare it as `extern "C" void monitor_port_init(void);`.
 
-`monitor_poll()` does four things per call:
+`monitor_poll()` does five things per call:
 
 - announces lines dropped since the last notice (`!e txdrop <n>`), once that fits;
+- retries a command's reply that `uart_write` refused;
 - drains some RX and dispatches at most one command;
 - drains the CAN RX queue into `!can` events (up to 64 frames per poll);
 - rebroadcasts any active plot definitions when 5 s have elapsed.

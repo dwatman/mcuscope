@@ -2154,15 +2154,37 @@ static void test_held_reply(void) {
 	run();
 	check("init forgets a held reply", fake_tx(), "");
 
+	// Also one that is already keeping other lines back: those go out again.
+	reset_all();
+	fake_set_tick(0);
+	fake_tx_set_reject(true);
+	fake_feed(">7 ping\n");
+	run();
+	fake_set_tick(50);
+	monitor_poll();
+	reset_all();
+	monitor_eventf("x");
+	check("init ends the refusal of other lines", fake_tx(), "!x\n");
+
 	// No clock: the same in polls, 100 and 500.
 	reset_all();
 	monitor_init(&g_port_noclock);
 	fake_tx_set_reject(true);
 	fake_feed(">8 ping\n");
-	polls(1 + 499);
-	check_int("clockless still held", (long)monitor_tx_dropped(), 0);
+	polls(1 + 99);
+	fake_tx_set_room(3);   // takes "!x\n" only
+	fake_tx_set_reject(false);
+	monitor_eventf("x");
+	check("clockless samples go out in a short hold", fake_tx(), "!x\n");
+	fake_tx_set_room(3);
 	monitor_poll();
-	check_int("clockless dropped", (long)monitor_tx_dropped(), 1);
+	monitor_eventf("x");
+	check("clockless, then make way", fake_tx(), "!x\n");
+	fake_tx_set_reject(true);
+	polls(399);
+	check_int("clockless still held", (long)monitor_tx_dropped(), 1);
+	monitor_poll();
+	check_int("clockless dropped", (long)monitor_tx_dropped(), 2);
 	reset_all();
 }
 
