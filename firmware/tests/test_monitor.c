@@ -25,6 +25,7 @@ void     fake_tx_reset(void);
 void     fake_feed(const char *s);
 void     fake_feed_raw(const void *p, size_t n);
 void     fake_tx_set_reject(bool reject);
+void     fake_tx_set_room(size_t room);
 void     fake_i2c_set_all_ack(bool all_ack);
 void     fake_i2c_set_short_read(bool short_read);
 void     fake_spi_set_mode(int mode);
@@ -39,7 +40,8 @@ const mon_can_frame_t *fake_can_last_tx(void);
 void     fake_i2c_set_probe_error(uint8_t addr, int code);
 const uint8_t *fake_i2c_last_wr(size_t *len);
 size_t   fake_uart_read_over(uint8_t *buf, size_t max);
-void     fake_uart_read_over_config(bool huge);
+void     fake_uart_read_over_config(void);
+size_t   fake_uart_read_error(uint8_t *buf, size_t max);
 
 // fake_can_stat_set_mode: a shim that answers 0 having left *state NULL, or a state
 // string longer than the wire allows.
@@ -65,6 +67,14 @@ static const monitor_port_t g_port_noclock = {
 // A port whose uart_read reports more bytes than it copied.
 static const monitor_port_t g_port_overread = {
 	.uart_read  = fake_uart_read_over,
+	.uart_write = fake_uart_write,
+	.tick_ms    = fake_tick_ms,
+	.name       = "testmon",
+};
+
+// A port whose uart_read answers -1 and copies nothing.
+static const monitor_port_t g_port_rxerror = {
+	.uart_read  = fake_uart_read_error,
 	.uart_write = fake_uart_write,
 	.tick_ms    = fake_tick_ms,
 	.name       = "testmon",
@@ -1083,8 +1093,8 @@ static void test_registry_limits(void) {
 	// "sensor" was already registered once in main(); registering it again must fail.
 	check_int("duplicate name rejected", monitor_register("sensor", h_sensor), 0);
 
-	// MON_REG_SLOTS is 8; main() already registered five. Fill the rest.
-	static const char *names[] = {"e1", "e2", "e3"};
+	// MON_REG_SLOTS is 8; main() already registered six. Fill the rest.
+	static const char *names[] = {"e1", "e2"};
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
 		check_int(names[i], monitor_register(names[i], h_extra), 1);
 	}
@@ -1121,6 +1131,10 @@ static void test_bad_bytes(void) {
 
 	// Bad byte with no parseable seq: stay silent, like other unaddressable garbage.
 	expect_cmd("non-ascii no seq silent", ">x pi\x80ng\n", "");
+
+	// Spaces before the seq do not hide it, here or in a line that is accepted.
+	expect_cmd("spaces before the seq", ">  3 ping\n", "<3 OK monitor 1 testmon\n");
+	expect_cmd("spaces before the seq, bad line", ">  4 ping\x80\n", "<4 ERR 2 badarg\n");
 }
 
 // --- CAN drain: dlc>8 clamp must not read past the 8-byte data array ----------------
@@ -1387,16 +1401,18 @@ static void test_payload_wire_clamp(void) {
 }
 
 static void test_ok_overflow(void) {
-	// "<1 OK " is 6 chars; a 249-char payload makes exactly 255 content bytes: fits.
+	// "<65535 OK " is 10 chars; MON_OK_PAYLOAD_MAX more make exactly 255 content bytes: fits.
 	char want[300];
-	int n = snprintf(want, sizeof want, "<1 OK ");
-	memset(want + n, 'x', 249);
-	want[n + 249] = '\n';
-	want[n + 250] = '\0';
-	expect_cmd("ok payload exactly fits", ">1 longresp 249\n", want);
+	int n = snprintf(want, sizeof want, "<65535 OK ");
+	memset(want + n, 'x', MON_OK_PAYLOAD_MAX);
+	want[n + MON_OK_PAYLOAD_MAX] = '\n';
+	want[n + MON_OK_PAYLOAD_MAX + 1] = '\0';
+	expect_cmd("ok payload exactly fits", ">65535 longresp 245\n", want);
 
-	// One more char would make a 256-content-byte line: overflow, not a chopped OK.
-	expect_cmd("ok payload overflow", ">2 longresp 250\n", "<2 ERR 8 overflow\n");
+	// One more char is an overflow, not a chopped OK, and at every seq: a payload that is
+	// sent at seq 1 and refused at seq 65535 would fail now and then.
+	expect_cmd("ok payload overflow", ">65535 longresp 246\n", "<65535 ERR 8 overflow\n");
+	expect_cmd("ok payload overflow at seq 1", ">1 longresp 246\n", "<1 ERR 8 overflow\n");
 }
 
 // --- plot registration guards: name length and !pd line length -----------------------
@@ -1746,8 +1762,8 @@ static int h_errcode(int argc, char **argv, char *resp, size_t resp_max) {
 }
 
 static void test_unterminated_ok_payload(void) {
-	// The payload fills all 256 bytes of g_resp with no NUL. emit_ok bounds its read at the
-	// buffer size, so the line is over-long and answers ERR 8 - never a walk into g_out and
+	// The payload fills all 256 bytes of g_resp with no NUL. emit_ok bounds its read inside
+	// the buffer, so the line is over-long and answers ERR 8 - never a walk into g_out and
 	// whatever .bss follows it (visible only under `make asan` before the bound was added).
 	expect_cmd("unterminated payload bounded", ">1 fullresp\n", "<1 ERR 8 overflow\n");
 }
@@ -1911,13 +1927,13 @@ static void test_can_id_mask(void) {
 
 // --- uart_read that over-reports: the clamp bounds what the parser consumes -------------
 
-static void check_overread(const char *label, bool huge) {
+static void test_uart_read_overreport(void) {
 	// The shim fills all 64 staging bytes with eight-byte command lines and then claims to
 	// have written more. Exactly 8 responses proves the monitor consumed 64 bytes and no
 	// more; unclamped it walks off a 64-byte static into adjacent .bss.
 	fake_reset();
 	fake_can_reset();
-	fake_uart_read_over_config(huge);
+	fake_uart_read_over_config();
 	monitor_init(&g_port_overread);
 	run();
 	char want[256];
@@ -1925,13 +1941,139 @@ static void check_overread(const char *label, bool huge) {
 	for (int i = 0; i < 7; i++) {
 		n += snprintf(want + n, sizeof want - (size_t)n, "<2 OK monitor 1 testmon\n");
 	}
-	check(label, fake_tx(), want);
+	check("uart_read over-report clamped", fake_tx(), want);   // returns max + 8
+	reset_all();   // put the normal port back
 }
 
-static void test_uart_read_overreport(void) {
-	check_overread("uart_read over-report clamped", false);      // returns max + 8
-	check_overread("uart_read SIZE_MAX clamped", true);          // -1 seen as SIZE_MAX
-	reset_all();   // put the normal port back
+// A driver error (-1) copied nothing. Read as a full buffer, it would hand the bytes of the
+// previous read to the parser again, and run that command at every poll.
+static void test_uart_read_error(void) {
+	reset_all();
+	fake_feed(">1 ping\n>2 ping\n>3 ping\n>4 ping\n>5 ping\n>6 ping\n>7 ping\n>8 ping\n");
+	run();
+	fake_tx_reset();
+	monitor_init(&g_port_rxerror);
+	run();
+	check("uart_read -1 replays nothing", fake_tx(), "");
+	reset_all();
+}
+
+// --- lines the monitor retries when the port refuses them ------------------------------
+
+static void test_refused_definition(void) {
+	const uint8_t v = 7;
+	mon_plot_def_t a = {.sid = '1', .body = "a:u1"};
+	mon_plot_def_t b = {.sid = '2', .body = "b:u1"};
+
+	// Refused at registration: sent as soon as it fits, not 5 s later, and not a lost line.
+	reset_all();
+	fake_set_tick(0);
+	fake_tx_set_reject(true);
+	monitor_plot(&a, 0, &v, 1);
+	check_int("refused !pd not counted while pending", (long)monitor_tx_dropped(), 1);   // the !ps
+	fake_tx_set_reject(false);
+	fake_set_tick(1);
+	monitor_plot(&a, 1, &v, 1);
+	check("refused !pd goes ahead of the next sample", fake_tx(), "!pd 1 a:u1\n!ps 1 1 07\n");
+	fake_tx_reset();
+	run();
+	check("refused !pd sent once", fake_tx(), "!e txdrop 1\n");
+
+	// Two streams fall due in one poll and the ring takes one line (11 bytes) at a time:
+	// both definitions still arrive.
+	reset_all();
+	fake_set_tick(0);
+	monitor_plot(&a, 0, &v, 1);
+	monitor_plot(&b, 0, &v, 1);
+	fake_tx_reset();
+	fake_set_tick(5000);
+	fake_tx_set_room(11);
+	monitor_poll();
+	check("two due, room for one", fake_tx(), "!pd 1 a:u1\n");
+	fake_tx_set_room(11);
+	monitor_poll();
+	check("the second follows", fake_tx(), "!pd 1 a:u1\n!pd 2 b:u1\n");
+	check_int("neither counted", (long)monitor_tx_dropped(), 0);
+
+	// Still unsent when the next falls due: that one is lost, and counted once.
+	fake_set_tick(10000);
+	fake_tx_set_reject(true);
+	run();
+	fake_set_tick(15000);
+	run();
+	check_int("a period unsent counts one per stream", (long)monitor_tx_dropped(), 2);
+	reset_all();
+
+	// The same on a port with no clock.
+	monitor_init(&g_port_noclock);
+	fake_tx_set_reject(true);
+	monitor_plot(&a, 0, &v, 1);
+	fake_tx_set_reject(false);
+	monitor_poll();
+	check("clockless refused !pd retried", fake_tx(), "!e txdrop 1\n!pd 1 a:u1\n");
+	reset_all();
+}
+
+static void test_refused_notices(void) {
+	const uint8_t v = 7;
+	mon_plot_def_t bad = {.sid = '1', .body = "a:zz"};
+
+	// A once-only notice is spent only when it was sent.
+	reset_all();
+	fake_tx_set_reject(true);
+	monitor_plot(&bad, 0, &v, 1);
+	monitor_plot(&bad, 0, &v, 1);
+	check_int("refused plot notice counted once", (long)monitor_tx_dropped(), 1);
+	fake_tx_set_reject(false);
+	monitor_plot(&bad, 0, &v, 1);
+	monitor_plot(&bad, 0, &v, 1);
+	check("refused plot notice sent later, once", fake_tx(), "!e plot 1 badarg def\n");
+
+	reset_all();
+	fake_tx_set_reject(true);
+	push_frame_bus(5, 0x100, 1);
+	push_frame_bus(5, 0x100, 1);
+	monitor_poll();
+	fake_tx_set_reject(false);
+	push_frame_bus(5, 0x100, 2);
+	push_frame_bus(5, 0x100, 3);
+	monitor_poll();
+	check("refused bus notice sent later, once", fake_tx(), "!e txdrop 1\n!e can bus 5 dropped\n");
+
+	// The count that closes an episode of cut events waits for room.
+	reset_all();
+	fake_set_tick(0);
+	long_event("q");
+	long_event("q");
+	fake_tx_reset();
+	fake_set_tick(1000);
+	fake_tx_set_reject(true);
+	run();
+	fake_tx_set_reject(false);
+	run();
+	check("refused cut count sent later, once", fake_tx(), "!e event q overflow cut=2\n");
+	check_int("and is not a lost line", (long)monitor_tx_dropped(), 0);
+
+	// A cut of another type takes the episode's place, so its count is a lost line.
+	reset_all();
+	long_event("q");
+	fake_tx_set_reject(true);
+	long_event("r");   // refused: q's count, the cut line, r's own notice
+	check_int("replaced episode counted", (long)monitor_tx_dropped(), 3);
+	reset_all();
+}
+
+// --- monitor_init(NULL) from a handler stops the monitor ---------------------------------
+
+static int h_stop(int argc, char **argv, char *resp, size_t resp_max) {
+	(void)argc; (void)argv; (void)resp; (void)resp_max;
+	monitor_init(NULL);
+	return 0;
+}
+
+static void test_stop_from_handler(void) {
+	expect_cmd("monitor_init(NULL) in a handler", ">1 stop\n", "");
+	reset_all();
 }
 
 // --- clockless port: markers and the !pd rebroadcast both degrade, neither breaks -------
@@ -2024,6 +2166,7 @@ int main(void) {
 	monitor_register("fullresp", h_fullresp);
 	monitor_register("errcode", h_errcode);
 	monitor_register("wait", h_wait);
+	monitor_register("stop", h_stop);
 
 	test_basic();
 	test_i2c();
@@ -2072,6 +2215,10 @@ int main(void) {
 	test_can_partial_fill();
 	test_can_id_mask();
 	test_uart_read_overreport();
+	test_uart_read_error();
+	test_refused_definition();
+	test_refused_notices();
+	test_stop_from_handler();
 	test_clockless_port();
 	test_plot_name_uniqueness();
 	test_plot_unit_charset();
