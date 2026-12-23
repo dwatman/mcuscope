@@ -181,3 +181,57 @@ def test_purge_dry_run_keeps_the_id_range_when_there_is_one(monkeypatch, capsys)
         "purge", "--before-days", "1", "--dry-run",
     )
     assert rc == 0 and out.strip() == "would delete 3 lines (ids 1-9)"
+
+
+# -- an empty value: an unset shell variable -------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [
+    ["assert", "--session", "", "--forbid", "x"], ["lines", "--session", ""],
+    ["log", "export", "--session", ""], ["can", "dump", "--session", ""],
+    ["can", "ids", "--session", ""], ["plot", "export", "--session", ""],
+    ["purge", "--session", "", "--dry-run"],
+    ["assert", "--expect", ""], ["assert", "--forbid", "x", "--forbid", ""],
+    ["wait", "--match", ""], ["can", "dump", "--id", ""], ["attach", "/dev/x", "--alias", ""],
+    ["lines", "--from", ""], ["lines", "--to", ""],
+])
+def test_an_empty_value_is_refused_not_dropped(monkeypatch, capsys, argv) -> None:
+    """`--session "$RUN"` with RUN unset judged the whole capture and passed."""
+    handler, calls = _recorder()
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, handler, *argv)
+    assert rc == 1, out + err
+    assert calls == []
+
+
+@pytest.mark.parametrize("argv", [["wait", "--match", "x"], ["assert", "--forbid", "x"]])
+def test_raw_without_send_is_refused_as_eol_is(monkeypatch, capsys, argv) -> None:
+    handler, calls = _recorder()
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, *argv, "--raw")
+    assert rc == 1 and "--raw applies to --send" in err
+    assert calls == []
+
+
+@pytest.mark.parametrize("command", ["detach", "release", "reconnect"])
+@pytest.mark.parametrize("alias", ["", ".", ".."])
+def test_an_alias_that_is_no_path_segment_is_refused(monkeypatch, capsys, command, alias) -> None:
+    handler, calls = _recorder()
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, command, alias)
+    assert rc == 1 and "invalid alias" in err
+    assert calls == []
+
+
+@pytest.mark.parametrize("command", ["detach", "release", "reconnect"])
+def test_an_unknown_port_option_stops_a_port_command(monkeypatch, capsys, command) -> None:
+    handler, calls = _recorder({"ports": [{"alias": "sim"}], "stored": []})
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, "-p", "nosuch", command, "sim")
+    assert rc == 1 and "no such port: nosuch" in err
+    assert calls == [("GET", "/ports", {})]
+
+
+def test_can_filter_names_its_arguments_and_sends_them(monkeypatch, capsys) -> None:
+    rc = cli.main(["can", "filter", "--help"])
+    assert rc == 0 and "ID MASK" in capsys.readouterr().out
+    handler, calls = _recorder({"status": "ok", "data": ""})
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, "can", "filter", "100", "700")
+    assert rc == 0, err
+    assert calls[0][2]["cmd"] == "can filter 100 700"

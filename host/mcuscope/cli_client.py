@@ -9,6 +9,7 @@ running". Commands and follow loops live in cli.py.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
+from urllib.parse import urlsplit
 
 from . import __version__
 from .cli_output import AtomicOut, daemon_error_kind, die, die_daemon, err
@@ -42,6 +44,9 @@ VERSION_HEADER = "X-Mcuscope-Version"
 # The id `mcu daemon start` hands its child, echoed on every response (SPEC 3.4).
 START_ID_HEADER = "X-Mcuscope-Start-Id"
 
+# probe_status's status for a peer that accepted the connection and never answered.
+HUNG = -1
+
 # The start of the daemon's shutdown answer (server._SHUTDOWN_MSG), the one 503 that is exit 3.
 SHUTDOWN_PREFIX = "daemon is shutting down"
 
@@ -62,6 +67,22 @@ class Settings:
         if self.token:
             return {"Authorization": f"Bearer {self.token}"}
         return {}
+
+
+def bypasses_proxy(url: str) -> bool:
+    """True for a loopback url, which goes to the daemon whatever proxy the environment
+    names. A proxy cannot reach this machine's loopback, so honouring HTTP_PROXY without a
+    matching NO_PROXY read a running daemon as absent."""
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 # A wildcard bind is reached on loopback.
@@ -254,7 +275,25 @@ class Client:
         def check(response: httpx.Response) -> None:
             check_daemon_version(self.s.url, response.headers)
 
-        return httpx.Client(transport=self._transport, event_hooks={"response": [check]})
+        verify: Any = None
+        if self.s.url[:7].lower() == "http://":
+            # Loading the CA bundle costs about 5 ms per client and fails on a stale
+            # SSL_CERT_FILE, for a url that needs no certificate. This context trusts none,
+            # so a TLS connection made with it by mistake fails.
+            import ssl
+
+            verify = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        try:
+            # create_ssl_context reads SSL_CERT_FILE itself, which trust_env=False turns off.
+            return httpx.Client(
+                transport=self._transport, event_hooks={"response": [check]},
+                verify=verify if verify is not None else httpx.create_ssl_context(),
+                trust_env=not bypasses_proxy(self.s.url))
+        except (ImportError, OSError, ValueError) as exc:
+            # A SOCKS proxy without its package, an unreadable SSL_CERT_FILE, a malformed
+            # proxy url: the environment's fault, and no daemon was asked.
+            die(f"cannot connect to {self.s.url}: {exc} (check the proxy variables and "
+                "SSL_CERT_FILE)", 1)
 
     def request(
         self, method: str, path: str, timeout: float = 30.0, **kw: Any,
@@ -284,7 +323,7 @@ class Client:
         self, method: str, path: str, timeout: float = 2.0, body: Any = None,
     ) -> tuple[int, Any, Mapping[str, str]]:
         """`probe` with the HTTP status and headers beside the body: (0, None, {}) when
-        nothing answered."""
+        nothing answered, (HUNG, None, {}) when something accepted and never answered."""
         import httpx
 
         try:
@@ -297,6 +336,10 @@ class Client:
                     json=body,
                 )
                 return r.status_code, r.json(), r.headers
+        except httpx.ConnectTimeout:
+            return 0, None, {}
+        except httpx.TimeoutException:
+            return HUNG, None, {}
         except (httpx.InvalidURL, httpx.HTTPError, json.JSONDecodeError, ValueError):
             return 0, None, {}
 

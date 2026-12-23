@@ -199,3 +199,36 @@ def test_the_quiet_view_against_a_real_daemon(stack: Stack, capsys) -> None:
     # The daemon's own rows (session starts and notices) belong to every -p read.
     board = [ln for ln in out.splitlines() if not re.search(r" (sys|marker)\| ", ln)]
     assert _texts("\n".join(board)) == QUIET_TEXT, out
+
+
+def test_a_definition_stored_while_the_follow_starts_is_learned(monkeypatch, capsys) -> None:
+    """Primed before the socket opened, the follow's decoder missed a `!pd` that only the
+    snapshot covered, and labelled every later sample with the old names."""
+    old, new = "!pd 0 old:u1", "!pd 0 new:u1"
+    rows = [_row(1, old), _row(2, "!ps 0 1 01")]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        q = request.url.params
+        if request.url.path == "/ports":
+            return httpx.Response(200, json={"ports": [{"alias": "b"}], "stored": []})
+        if "match" in q and len(rows) == 2 and connected:
+            pytest.fail("the snapshot was not taken first")
+        if "match" not in q and connected and len(rows) == 2:
+            rows.extend([_row(3, new), _row(4, "!ps 0 2 02")])
+        got = [r for r in rows if r["id"] <= int(q.get("id_to", 99))
+               and r["id"] > int(q.get("since_id", 0))
+               and ("match" not in q or r["raw"].startswith("!pd"))]
+        got = got if q.get("order") == "asc" else got[::-1]
+        return httpx.Response(200, json={"lines": got[: int(q["limit"])], "truncated": False})
+
+    connected = []
+
+    def connect(url, **kw):
+        connected.append(1)
+        return ScriptedWS([json.dumps([_row(5, "!ps 0 3 03")])])
+
+    canned(monkeypatch, handler)
+    monkeypatch.setattr(websockets, "connect", connect)
+    cli.main(["tail", "-f", "--decode", *UNREACHABLE])
+    samples = [line for line in capsys.readouterr().out.splitlines() if "s0 " in line]
+    assert [s.split("s0 ")[1] for s in samples] == ["old=1", "new=2", "new=3"]

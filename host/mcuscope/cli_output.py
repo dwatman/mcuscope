@@ -23,7 +23,6 @@ import typing
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-import click
 import typer
 
 from . import protocol as p
@@ -889,12 +888,11 @@ def note_truncated(
 
 
 # Typer vendors its own copy of click (`typer._click`), so a control-flow exception raised
-# from inside a typer command is NOT the class of the same name in the installed `click`.
-# Catching only one of the two lets the other escape to typer's rich exception hook, which
-# answers "n" at a confirmation prompt with a traceback. Both are always caught together.
-ABORT_EXCEPTIONS = tuple({click.exceptions.Abort, typer.Abort})
-EXIT_EXCEPTIONS = tuple({click.exceptions.Exit, typer.Exit})
-USAGE_ERRORS = tuple({click.exceptions.UsageError, typer._click.exceptions.UsageError})
+# from inside a typer command is NOT the class of the same name in the installed `click`,
+# which nothing here raises and which costs a noticeable part of the startup to import.
+ABORT_EXCEPTIONS = (typer.Abort,)
+EXIT_EXCEPTIONS = (typer.Exit,)
+USAGE_ERRORS = (typer._click.exceptions.UsageError,)
 
 
 def confirm_or_exit(question: str) -> None:

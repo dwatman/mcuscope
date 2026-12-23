@@ -53,7 +53,7 @@ def spawn(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.Client, "probe", lambda self, m, path: {"ports": []})
     monkeypatch.delenv("MCUSCOPED_CONFIG", raising=False)
 
-    def status_body(s, timeout=2.0):
+    def status_body(s, timeout=2.0, **kw):
         log["probes"].append(1)
         if _Daemon.spawned:
             return {"version": "0", "uptime_s": 0.0, "ports": [], "pid": 4242}
@@ -239,7 +239,7 @@ def test_a_failed_windows_open_falls_back_to_no_log(fake_win, monkeypatch, capsy
     _, result = fake_win
     result["handle"] = wintypes.HANDLE(-1).value
     monkeypatch.setenv("MCUSCOPE_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(cli, "_status_or_refusal", lambda s, timeout=2.0: (None, None, None))
     spawned: list[object] = []
 
@@ -467,7 +467,7 @@ def test_daemon_start_refuses_when_another_daemon_serves_the_url(
 
     calls = {"n": 0}
 
-    def status(s, timeout=2.0):
+    def status(s, timeout=2.0, **kw):
         calls["n"] += 1
         # Nothing is running when the start begins; then the winner answers.
         if calls["n"] == 1:
@@ -559,3 +559,67 @@ def test_a_stray_service_answering_403_is_still_not_mcuscoped(monkeypatch, capsy
     err = capsys.readouterr().err
     assert rc == 3, err
     assert "refused the request" not in err
+
+
+# -- a daemon that hangs, an address that cannot be served, an exposed bind --------------------
+
+
+@pytest.mark.parametrize("argv", [["status"], ["start"], ["restart"]])
+def test_a_hung_daemon_is_not_reported_as_absent(monkeypatch, tmp_path, capsys, argv) -> None:
+    """It said "not running; start it", and that start failed on the capture lock."""
+    def hang(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _Daemon)
+    monkeypatch.setattr(_Daemon, "spawned", [])
+    canned(monkeypatch, hang)
+    monkeypatch.setattr(cli_daemonctl, "_pid_file", lambda s: str(tmp_path / "d.pid"))
+    (tmp_path / "d.pid").write_text(str(os.getpid()), encoding="utf-8")
+    rc = cli.main(["daemon", *argv, *UNREACHABLE])
+    err = capsys.readouterr().err
+    assert rc == 1 and "stopped answering" in err, err
+    assert f"pid {os.getpid()}" in err
+    assert _Daemon.spawned == []
+
+
+def test_a_refused_connection_is_still_not_running(monkeypatch, capsys) -> None:
+    """Positive control, a connect timeout included."""
+    for exc in (httpx.ConnectError, httpx.ConnectTimeout):
+        def refuse(request: httpx.Request, exc=exc) -> httpx.Response:
+            raise exc("no", request=request)
+
+        canned(monkeypatch, refuse)
+        assert cli.main(["daemon", "status", *UNREACHABLE]) == 3
+        assert "not running" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("url", [
+    "127.0.0.1:18104", "http://127.0.0.1", "https://127.0.0.1:1", "http://127.0.0.1:1/x",
+    "http://127.0.0.1:1?a=b",
+])
+def test_start_refuses_an_address_it_could_not_find_again(spawn, capsys, url) -> None:
+    """The daemon came up on 127.0.0.1:8558 and was stopped again after the timeout."""
+    assert cli.main(["--url", url, "daemon", "start"]) == 3
+    assert "http://HOST:PORT" in capsys.readouterr().err
+    assert _Daemon.spawned == []
+
+
+def test_a_garbled_pid_file_is_not_said_to_name_a_process(spawn, capsys) -> None:
+    spawn["pid_path"].write_text("garbage", encoding="utf-8")
+    assert cli.main(["--url", DEAD, "daemon", "start"]) == 0
+    assert "is unreadable or corrupt" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("host", "token", "said"), [
+    ("192.0.2.1", None, "UNAUTHENTICATED"), ("192.0.2.1", "short", "shorter than 16"),
+    ("192.0.2.1", "x" * 16, None), ("127.0.0.1", None, None),
+])
+def test_start_warns_about_an_exposed_bind(spawn, monkeypatch, capsys, host, token, said) -> None:
+    """The daemon warns on its stdout, which `daemon start` discards."""
+    monkeypatch.delenv("MCUSCOPE_TOKEN", raising=False)
+    monkeypatch.delenv("MCUSCOPED_TOKEN", raising=False)
+    if token:
+        monkeypatch.setenv("MCUSCOPED_TOKEN", token)
+    assert cli.main(["--url", f"http://{host}:1", "daemon", "start"]) == 0
+    err = capsys.readouterr().err
+    assert (said in err) if said else ("WARNING" not in err), err

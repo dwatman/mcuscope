@@ -31,6 +31,7 @@ from .cli_client import (
     DEFAULT_URL,
     Client,
     Settings,
+    bypasses_proxy,
     check_daemon_version,
     die_bad_url,
     resolve_url,
@@ -57,6 +58,7 @@ from .cli_daemonctl import (
     _stop_running_daemon,
     _write_pid_record,
     port_restore_line,
+    require_bindable,
 )
 from .cli_group import McuGroup
 from .cli_output import (
@@ -118,6 +120,23 @@ def settings_of(ctx: typer.Context) -> Settings:
     return ctx.obj
 
 
+# -- option helpers -------------------------------------------------------------------
+
+def refuse_empty(value: Any) -> Any:
+    """Click callback: an option given an empty text, or a list holding one, is bad usage.
+
+    It is an unset shell variable (`--session "$RUN"`). Read as "not given" it widened a
+    verdict to the whole capture; as a pattern it matches every line.
+    """
+    if value == "" or (isinstance(value, (list, tuple)) and "" in value):
+        raise typer.BadParameter("the value is empty (an unset variable?)")
+    return value
+
+
+def session_option(help_text: str = "Scope to a session name/id.") -> Any:
+    return typer.Option(None, "--session", help=help_text, callback=refuse_empty)
+
+
 # -- app + global options -------------------------------------------------------------
 
 app = typer.Typer(
@@ -160,11 +179,17 @@ def _global(
 ) -> None:
     resolved_token = token or os.environ.get("MCUSCOPE_TOKEN") or None
     set_json_mode(json_out)
-    if resolved_token is not None and not resolved_token.isascii():
+    if resolved_token is not None and not (
+        resolved_token.isascii() and resolved_token.isprintable()
+        and resolved_token == resolved_token.strip()
+    ):
         # An HTTP header value is ASCII (SPEC 3.4's token is), and httpx refuses anything
         # else with a UnicodeEncodeError from deep inside its header encoding - a traceback
-        # and a crash log where the user's mistake is right here on the command line.
-        die("token must be ASCII (--token, or MCUSCOPE_TOKEN)", 1)
+        # and a crash log where the user's mistake is right here on the command line. A
+        # control character (the CR of a CRLF env file) failed in the transport instead,
+        # which read as "daemon unreachable".
+        die("token must be ASCII with no line ending, control character or outer space "
+            "(--token, or MCUSCOPE_TOKEN)", 1)
     if port == "":
         # The daemon reads port "" as its own rows (SPEC 3.5), so reads that drop an empty
         # value and bodies that forward it would disagree; refuse it here for every command.
@@ -186,7 +211,7 @@ _LOCAL_COMMANDS = {"ai-guide", "config"}
 # Daemon commands that read nothing from -p: an unknown one is refused here, since nothing
 # downstream would (SPEC 4). Every other command sends -p and the daemon refuses it.
 _PORT_UNUSED = {"status", "ports", "devices", "plotjuggler", "pj", "attach", "detach",
-                "session"}
+                "release", "reconnect", "session"}
 _PORT_CHECK_DUE = "mcu.port_check_due"
 
 
@@ -465,6 +490,7 @@ def attach(
     alias: str | None = typer.Option(
         None, "--alias",
         help="Name for this port (default: the device's basename, or 'board' for a URL).",
+        callback=refuse_empty,
     ),
     eol: str = typer.Option(
         "lf", "--eol", callback=eol_option, metavar="none|lf|crlf",
@@ -700,6 +726,9 @@ def _alias_path(alias: str) -> str:
     if "/" in alias:
         # The daemon decodes %2F back to a path separator, so no route could receive it.
         die(f"invalid alias {alias!r}: an alias cannot contain '/'", 1)
+    if alias in ("", ".", ".."):
+        # Not a segment: the url then names another route.
+        die(f"invalid alias {alias!r}: name a port alias from 'mcu ports'", 1)
     # Quoted: `board?x` or `board#1` otherwise named `board`.
     return urllib.parse.quote(alias, safe="")
 
@@ -754,7 +783,7 @@ def retrospective_timeout_option(value: int | None) -> int | None:
 RETRY_OPTION = typer.Option(
     0, "--retry-ms", min=0,
     help="Keep retrying an `ERR 6 busy` answer until this much time has passed "
-         "(each attempt still waits its own --timeout).",
+         "(each attempt still waits for its own response).",
 )
 
 
@@ -881,7 +910,7 @@ def _lines_params(
         params["match"] = match
     if since_id is not None:
         params["since_id"] = since_id
-    if session:
+    if session is not None:
         params["session"] = session
     if since_ts is not None:
         params["since_ts"] = since_ts
@@ -966,16 +995,19 @@ def _fetch_newest(
 
     Pages walk `id_to` downwards, so every filter applies unchanged to each page. The
     result has the endpoint's shape (`key` newest first, `truncated`), with `truncated`
-    meaning rows exist beyond the `limit` asked for, not beyond one page.
+    meaning rows exist beyond the `limit` asked for, not beyond one page. `next_since_id` is
+    the first page's (None from /lines, which has none): what a follow resumes from.
     """
     rows: list[dict[str, Any]] = []
     params = dict(params)
+    mark: Any = None
     while True:
         # Always at least one request: `limit=0` is the "no backfill" probe, and its
         # `truncated` flag is the whole answer (SPEC 4).
         params["limit"] = min(LINES_PAGE, limit - len(rows))
         body = _get_rows(s, path, params)
         page = _list_field(body, key)
+        mark = body.get("next_since_id") if mark is None else mark
         truncated = bool(body.get("truncated"))
         if "id_to" in params and _newest_id(page, id_key) > params["id_to"]:
             break   # a daemon ignoring `id_to` answers the same page again, for ever
@@ -986,7 +1018,7 @@ def _fetch_newest(
         if not isinstance(oldest, int) or oldest <= 1:
             break
         params["id_to"] = oldest - 1
-    return {key: rows, "truncated": truncated}
+    return {key: rows, "truncated": truncated, "next_since_id": mark}
 
 
 def _pin_ceiling(s: Settings, params: dict[str, Any]) -> dict[str, Any]:
@@ -1071,7 +1103,6 @@ def _absolute_window(
     # an inverted window: `since_ts` is strict, so hi == lo selects nothing.
     return lo, max(hi, lo)
 
-
 # The daemon's `last_ms` ceiling slack (store.WINDOW_TS_SLACK_S), duplicated like MAX_TIMEOUT_MS.
 WINDOW_TS_SLACK_S = 10.0
 # Widest `--last-ms`, mirroring server.MAX_MS; duplicated like MAX_TIMEOUT_MS. Bounded here
@@ -1086,8 +1117,12 @@ def _clock_bounds(
     from_: str | None, to: str | None,
 ) -> tuple[float | None, float | None]:
     """--from as `since_ts` and --to as `until_ts`, both applied by the daemon itself."""
-    since_ts = parse_clock(from_) if from_ else None
-    until_ts = parse_clock(to) if to else None
+    since_ts = parse_clock(from_) if from_ is not None else None
+    until_ts = parse_clock(to) if to is not None else None
+    if to is not None and re.search(r"\.[0-9]{3}$", to):
+        # Rows print their time cut to the millisecond, so a time copied from one means the
+        # whole of that millisecond: as an exact bound it left out the very row it names.
+        until_ts = math.nextafter(until_ts + 0.001, -math.inf)
     if since_ts is not None and until_ts is not None and since_ts > until_ts:
         # Refused here as well as in the daemon: silent emptiness reads as "nothing
         # happened", and backwards bounds are a mistake (an overnight window needs the
@@ -1103,7 +1138,7 @@ def _make_decoder(
     """A primed LineDecoder for --decode, or None when decoding is off.
 
     Primed with the newest definition per port and sid as of `id_to` (the window's first
-    row, or the newest row for a live tail), so a run recorded before a reflash decodes
+    row), so a run recorded before a reflash decodes
     against the firmware that produced it, and a window shorter than the 5 s !pd rebroadcast
     still decodes at all. Anything redeclared inside the window is learned as it streams
     past, which is why rows must be fed oldest first. No session bound: a definition declared
@@ -1113,7 +1148,13 @@ def _make_decoder(
         return None
     wanted = [n for n in names.split(",") if n] if names else None
     dec = LineDecoder(names=wanted, changes=changes, bands=bands)
-    if id_to is None:   # live (tail): as of the newest row
+    _prime(s, dec, id_to)
+    return dec
+
+
+def _prime(s: Settings, dec: LineDecoder, id_to: int | None) -> None:
+    """Teach `dec` the newest definition per port and sid as of `id_to` (None: the newest row)."""
+    if id_to is None:
         newest = _list_field(Client(s).get("/lines", params={"limit": 1}), "lines")
         id_to = newest[0]["id"] if newest else None
     # Bounded the way the daemon bounds its own priming (serial_link.PLOT_DEF_LOOKBACK):
@@ -1125,7 +1166,6 @@ def _make_decoder(
     rows = [r for page in _iter_pages_asc(s, params) for r in page if isinstance(r, dict)]
     for r in reversed(rows):   # newest first: prime keeps the first seen per port and sid
         dec.prime([r["raw"]], r.get("port"))
-    return dec
 
 
 def _decode_pages(
@@ -1234,6 +1274,7 @@ def _stream_boards(s: Settings) -> set[str]:
     return {n for n in names if isinstance(n, str)} - {""}
 
 
+SESSION_OPTION = session_option()
 _CHANNELS = "debug, event, cmd, resp, sys or marker"
 CHAN_OPTION = typer.Option(
     [], "--chan", help=f"Only this channel: {_CHANNELS}. Repeatable."
@@ -1365,7 +1406,7 @@ def lines(
         help="The next --limit rows above this id, oldest first from the daemon; a "
              "truncated answer means call again from the newest id returned.",
     ),
-    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+    session: str | None = SESSION_OPTION,
     decode: bool = DECODE_OPTION,
     changes: bool = CHANGES_OPTION,
     names: list[str] = NAMES_OPTION,
@@ -1444,7 +1485,11 @@ def tail(
     s = settings_of(ctx)
     chan = [c for c in chan if c]   # as _lines_params: the follow and its notes read it too
     wanted = joined(names)
-    dec = _make_decoder(s, decode, changes, wanted, bands=deadbands(deadband, changes))
+    bands = deadbands(deadband, changes)
+    dec = None
+    if decode or changes or wanted:
+        dec = LineDecoder(names=wanted.split(",") if wanted else None, changes=changes,
+                          bands=bands)
     if not follow:
         _tail_snapshot(s, chan, match, n, dec, final=True, no_data=no_data, wanted=wanted)
         return
@@ -1456,13 +1501,18 @@ def tail(
     # ever saw what arrived after it connected. With the socket already open those lines
     # are staged in memory while the snapshot prints, then replayed after it and deduped
     # by row id - the order the web UI's backfill uses, for the same reason.
-    _follow_ws(
-        s, chan, match, dec=dec, boards=boards, data=not no_data,
-        backfill=lambda: _tail_snapshot(
+    def backfill() -> int:
+        watermark = _tail_snapshot(
             s, chan, match, n, dec, bool(boards and len(boards) > 1),
             no_data=no_data, wanted=wanted,
-        ),
-    )
+        )
+        if dec is not None:
+            # As of the snapshot's end, where the follow takes over: primed before the
+            # snapshot, a definition stored in between was known to neither.
+            _prime(s, dec, watermark or None)
+        return watermark
+
+    _follow_ws(s, chan, match, dec=dec, boards=boards, data=not no_data, backfill=backfill)
 
 
 def _tail_snapshot(
@@ -1643,6 +1693,15 @@ def _accepts_tcp(url: str) -> bool:
         return False
 
 
+def _die_if_refused(s: Settings) -> None:
+    """Exit 1 with the reason a plain GET /status is refused for, if it answers with one."""
+    status, body, headers = Client(s).probe_status("GET", "/status")
+    if headers:
+        check_daemon_version(s.url, headers)
+    if status >= 400 and isinstance(body, dict) and body.get("error"):
+        die_daemon(f"stream refused by daemon: {body['error']}")
+
+
 def _follow_ws(
     s: Settings, chan: list[str], match: str | None,
     backfill: Callable[[], int] | None = None, dec: LineDecoder | None = None,
@@ -1664,9 +1723,12 @@ def _follow_ws(
         parsed.port   # noqa: B018 - evaluated for its ValueError
         if not parsed.hostname:
             raise ValueError("no host")
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError("not an http:// or https:// url")
     except ValueError as exc:
         die_bad_url(s.url, exc)
-    ws_url = s.url.replace("http", "ws", 1) + "/ws"
+    # By the parsed scheme, which is lower case where the url's own need not be.
+    ws_url = ("wss" if parsed.scheme == "https" else "ws") + s.url[len(parsed.scheme):] + "/ws"
     if s.port:
         # Quoted, or `-p 'sim&chan=sys'` followed port `sim` with every channel.
         ws_url += f"?port={urllib.parse.quote(s.port, safe='')}"
@@ -1755,7 +1817,8 @@ def _follow_ws(
             # the library's 1 MiB default, which closed a healthy follow as exit 3. A cap
             # with headroom, not None: no limit buffers whatever a wrong service sends.
             async with websockets.connect(
-                ws_url, additional_headers=headers or None, max_size=16 * 1024 * 1024
+                ws_url, additional_headers=headers or None, max_size=16 * 1024 * 1024,
+                proxy=None if bypasses_proxy(s.url) else True,
             ) as ws:
                 check_daemon_version(s.url, ws.response.headers)
                 pending = None
@@ -1812,15 +1875,25 @@ def _follow_ws(
                 # and /assert. The close carries no reason, so the CLI names the cap.
                 die_daemon("error: too many subscribers (the daemon's subscriber cap is reached); "
                            "try again later")
+            if exc.rcvd is None and exc.sent is not None and exc.sent.code == 1011:
+                # The library's own keepalive gave up: the peer is there and silent.
+                die_daemon(f"the daemon at {s.url} stopped answering during the follow")
             die("stream closed by daemon", 3)
         except websockets.exceptions.InvalidStatus as exc:
             # Something answered the upgrade, so the daemon is reachable: 1, as the same
             # refusal is over REST. A gateway's 502/504 says nothing answered behind it (3).
             status = exc.response.status_code
+            if status not in (502, 504):
+                # The same request over REST says why (a token, a wrong server); the
+                # handshake carries only the code.
+                _die_if_refused(s)
             die(f"websocket refused by daemon: HTTP {status}", 3 if status in (502, 504) else 1,
                 None if status in (502, 504) else "daemon_error")
         except websockets.exceptions.WebSocketException as exc:
+            _die_if_refused(s)   # as above: names a server that is not mcuscoped
             die(f"websocket error: {exc}", 3)
+        except ImportError as exc:     # a SOCKS proxy without its package
+            die(f"cannot connect to {s.url}: {exc}", 1)
         except (json.JSONDecodeError, ValueError) as exc:
             # Same widening as the per-frame guard above: a frame that cannot even be
             # decoded to text is a malformed frame, not a traceback.
@@ -1839,7 +1912,8 @@ def _follow_ws(
 @app.command()
 def wait(
     ctx: typer.Context,
-    match: str = typer.Option(..., "--match", help="Regex to match against raw lines."),
+    match: str = typer.Option(..., "--match", help="Regex to match against raw lines.",
+                              callback=refuse_empty),
     timeout: int = typer.Option(
         2000, "--timeout", help="Timeout in ms.", callback=live_timeout_option
     ),
@@ -1869,6 +1943,8 @@ def wait(
     # An eol the path never reads is bad usage, and the CLI otherwise dropped it silently.
     if eol is not None and send_cmd is None:
         die("error: --eol applies to --send; give --send too", 1)
+    if raw and send_cmd is None:
+        die("error: --raw applies to --send; give --send too", 1)
     _refuse_since_id_send(since_id, send_cmd)
     body: dict[str, Any] = {"port": s.port, "match": match, "timeout_ms": timeout, "chan": chan}
     if since_id is not None:
@@ -1950,10 +2026,12 @@ def _down_state(client: Client, s: Settings) -> str:
 def assert_(
     ctx: typer.Context,
     expect: list[str] = typer.Option(  # noqa: B008 - typer option factory
-        [], "--expect", help="Regex that MUST match at least once. Repeatable."
+        [], "--expect", help="Regex that MUST match at least once. Repeatable.",
+        callback=refuse_empty,
     ),
     forbid: list[str] = typer.Option(  # noqa: B008 - typer option factory
-        [], "--forbid", help="Regex that must NEVER match. Repeatable."
+        [], "--forbid", help="Regex that must NEVER match. Repeatable.",
+        callback=refuse_empty,
     ),
     timeout: int = typer.Option(
         0, "--timeout", help="Live window in ms. Omit to judge already-captured lines.",
@@ -1963,7 +2041,7 @@ def assert_(
         0, "--min-window", min=0, max=MAX_TIMEOUT_MS,
         help="Keep a live window open at least this long (ms) even once --expect is met.",
     ),
-    session: str | None = typer.Option(None, "--session", help="Judge a stored session."),
+    session: str | None = session_option("Judge a stored session."),  # noqa: B008
     # min 1, not 0: the daemon refuses a zero retrospective window, which would pass every --forbid.
     last_ms: int | None = typer.Option(
         None, "--last-ms", min=1, max=MAX_WINDOW_MS, help="Judge the last N ms."
@@ -2019,6 +2097,8 @@ def assert_(
     # An eol the path never reads is bad usage, and the CLI otherwise dropped it silently.
     if eol is not None and send_cmd is None:
         die("error: --eol applies to --send; give --send too", 1)
+    if raw and send_cmd is None:
+        die("error: --raw applies to --send; give --send too", 1)
     _refuse_since_id_send(since_id, send_cmd)
     body: dict[str, Any] = {
         "expect": list(expect), "forbid": list(forbid),
@@ -2174,6 +2254,9 @@ def session_stop(
               f"(lines {sess['start_id']}-{sess['end_id']})")
 
 
+SESSIONS_MAX = 1000   # the /sessions cap (store.list_sessions)
+
+
 @session_app.command("list")
 def session_list(
     ctx: typer.Context,
@@ -2181,11 +2264,15 @@ def session_list(
 ) -> None:
     """List recent sessions, newest first."""
     s = settings_of(ctx)
-    body = Client(s).get("/sessions", params={"limit": limit})
-    if s.json_out:
-        out_json(body)
-        return
+    # One more than asked for says whether the list was cut; the daemon's own cap is 1000.
+    asked = min(limit + 1, SESSIONS_MAX) if limit else 0
+    body = Client(s).get("/sessions", params={"limit": asked})
     sessions = _list_field(body, "sessions")
+    cut = bool(limit) and (len(sessions) > limit or len(sessions) >= SESSIONS_MAX)
+    sessions = sessions[:limit]
+    if s.json_out:
+        out_json({**body, "sessions": sessions, "truncated": cut})
+        return
     if not sessions:
         print("--limit 0 lists no sessions" if limit == 0 else "no sessions recorded")
         return
@@ -2199,6 +2286,10 @@ def session_list(
             f"{sess['id']:<5} {sess['name']:<26} {fmt_datetime(sess['started_ts'])} "
             f"{kind:<6} {state:<8} {sess['lines']} lines{trimmed}{note}"
         )
+    if cut:
+        err(f"note: {len(sessions)} sessions listed, the newest; older ones "
+            + ("exist (raise --limit)" if len(sessions) < SESSIONS_MAX - 1 else
+               "may exist, reachable by name or id"))
 
 
 @session_app.command("export")
@@ -2302,7 +2393,7 @@ def _ids_clause(preview: dict[str, Any]) -> str:
 @app.command()
 def purge(
     ctx: typer.Context,
-    session: str | None = typer.Option(None, "--session", help="Delete a session's lines."),
+    session: str | None = session_option("Delete a session's lines."),  # noqa: B008
     before_days: float | None = typer.Option(
         None, "--before-days", help="Delete lines older than N days.", callback=finite_option
     ),
@@ -2496,7 +2587,7 @@ def log_export(
     limit: int = typer.Option(
         0, "-n", "--limit", min=0, help="Newest N matching rows; 0 (default) means every row."
     ),
-    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+    session: str | None = SESSION_OPTION,
     out_file: str | None = OUT_OPTION,
     csv: bool = typer.Option(False, "--csv", help="Export as CSV instead of text."),
     decode: bool = DECODE_OPTION,
@@ -2687,16 +2778,22 @@ def can_stat(ctx: typer.Context, bus: int = BUS_OPTION) -> None:
     "filter",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
 )
-def can_filter(ctx: typer.Context, bus: int = BUS_OPTION) -> None:
+def can_filter(
+    ctx: typer.Context,
+    what: list[str] = typer.Argument(  # noqa: B008 - typer option factory
+        None, metavar="all | ID MASK", help="all, or a hex id and mask."
+    ),
+    bus: int = BUS_OPTION,
+) -> None:
     """Set the CAN receive filter (e.g. `can filter all`, `can filter 100 700`)."""
-    _run_cmd(ctx, " ".join([p.format_can_family(bus), "filter", *ctx.args]))
+    _run_cmd(ctx, " ".join([p.format_can_family(bus), "filter", *(what or [])]))
 
 
 @can_app.command("dump")
 def can_dump(
     ctx: typer.Context,
     can_id: list[str] = typer.Option(  # noqa: B008 - typer option factory
-        [], "-i", "--id", help="Only this CAN id (hex). Repeatable."
+        [], "-i", "--id", help="Only this CAN id (hex). Repeatable.", callback=refuse_empty,
     ),
     bus: int | None = typer.Option(
         None, "--bus", min=p.CAN_BUS_MIN, max=p.CAN_BUS_MAX, help="Only this bus."
@@ -2704,7 +2801,7 @@ def can_dump(
     last_ms: int | None = LAST_MS_OPTION,
     from_: str | None = FROM_OPTION,
     to: str | None = TO_OPTION,
-    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+    session: str | None = SESSION_OPTION,
     n: int = typer.Option(20, "-n", min=0, help="Number of newest frames to show."),
     follow: bool = typer.Option(False, "-f", "--follow", help="Follow live."),
     out_file: str | None = typer.Option(
@@ -2753,6 +2850,8 @@ def can_dump(
         elif out_file:
             print(f"wrote {frames_written} frames to {out_file}")
         return
+    # Read before the frames, so a capture replaced in between is noticed by the follow.
+    capture = _capture_token(client) if follow else None
     body = _fetch_newest(s, "/can/frames", "frames", "line_id", params, n)
     frames = list(reversed(body["frames"]))
     for fr in frames:
@@ -2762,7 +2861,9 @@ def can_dump(
         note_truncated({"lines": frames, "truncated": body["truncated"]}, n, opt="-n",
                        fallback="use --csv for every frame")
     if follow:
-        _dump_follow(client, s, ",".join(can_id) or None, bus, session)
+        mark = body["next_since_id"]
+        since = mark if isinstance(mark, int) else _newest_id(body["frames"], "line_id")
+        _dump_follow(client, s, ",".join(can_id) or None, bus, session, since, capture)
 
 
 @can_app.command("ids")
@@ -2774,7 +2875,7 @@ def can_ids(
     last_ms: int | None = LAST_MS_OPTION,
     from_: str | None = FROM_OPTION,
     to: str | None = TO_OPTION,
-    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+    session: str | None = SESSION_OPTION,
 ) -> None:
     """List every CAN id seen: how many frames, how often, and when last.
 
@@ -2810,7 +2911,7 @@ def _can_params(
     params: dict[str, Any] = {}
     if s.port:
         params["port"] = s.port
-    if session:
+    if session is not None:
         params["session"] = session   # an ended session's follow then prints nothing new
     if can_id:
         params["id"] = can_id
@@ -2835,21 +2936,17 @@ def _capture_token(client: Client) -> str | None:
 
 def _dump_follow(
     client: Client, s: Settings, can_id: str | None, bus: int | None = None,
-    session: str | None = None,
+    session: str | None = None, since: int = 0, capture: str | None = None,
 ) -> None:
+    """Print frames past line `since`, the last one the backfill covered, until Ctrl-C.
+
+    `capture` is the id space `since` belongs to (SPEC 3.4). A purge, a recreated DB or a
+    restored backup mints a new one and restarts ids low, so a watermark held across the
+    change matches nothing ever again and the follow goes silent for good.
+    """
     if output_failed():
         raise typer.Exit(1)   # stdout closed at start: nothing could ever be delivered
-    since = 0
     params = {"limit": 1000, **_can_params(s, can_id, bus, session)}
-    # prime `since` with the newest frame so we only print new ones
-    body = client.get("/can/frames", params={**params, "limit": 1})
-    seen = _list_field(body, "frames")
-    if seen:
-        since = seen[0]["line_id"]
-    # The id space `since` belongs to (SPEC 3.4). A purge, a recreated DB or a restored
-    # backup mints a new one and restarts ids low, so a watermark held across the change
-    # matches nothing ever again and the follow goes silent for good.
-    capture = _capture_token(client)
     # Two counters, because a poll and a frame are different items and only one of them
     # is evidence about the daemon. Sharing one made a poll that answered 200 with
     # undecodable frames count towards "the daemon is gone": 149 such frames then turned
@@ -3134,7 +3231,7 @@ def plot_export(
     last_ms: int | None = LAST_MS_OPTION,
     from_: str | None = FROM_OPTION,
     to: str | None = TO_OPTION,
-    session: str | None = typer.Option(None, "--session", help="Scope to a session name/id."),
+    session: str | None = SESSION_OPTION,
     wide: bool = typer.Option(False, "--wide", help="One sample per row (shared stream)."),
     out_file: str | None = OUT_OPTION,
     decode: bool = typer.Option(
@@ -3317,12 +3414,14 @@ def _start_daemon(
         # global options were resolved from: `start --config X` binds X's [server].
         url, url_from, bind_host = resolve_url(None, config, strict=True)
         s = dataclasses.replace(s, url=url, url_from=url_from, bind_host=bind_host)
-    running = _status_body(s, timeout=1.0)
+    running = _status_body(s, timeout=5.0, refuse_hung=True)
     if running is not None:
         if open_running:
             _open_running(s, running, config, sim)
             return
         die_daemon("daemon already running")
+    if s.url_from in ("flag", "env"):
+        require_bindable(s)
     # Before the spawn: resolving it creates the data directory and can fail, and doing
     # that afterwards left a running daemon behind a traceback.
     pid_path = _pid_file(s)
@@ -3380,6 +3479,14 @@ def _start_daemon(
                 err_fh.close()      # the child holds its own handle
         _await_spawned(s, proc, start_id, pid_path, err_path, err_start, wait_s, open_ui,
                        restore)
+        from .config import exposure_warning
+
+        # The daemon warns on its stdout, which this start discarded.
+        exposed = exposure_warning(
+            s.bind_host or _host_port(s)[0],
+            s.token or os.environ.get("MCUSCOPED_TOKEN", "").strip() or None)
+        if exposed:
+            err(exposed)
         if s.url_from == "config" and config and resolve_url(None)[0] != s.url:
             # Later commands read the default config (or MCUSCOPED_CONFIG), not this one.
             err(f"note: this daemon serves {s.url}, which later commands reach with --url "
@@ -3407,8 +3514,11 @@ def _await_spawned(
             # The record names a live process: another daemon for this host:port claimed
             # it, and taking it leaves that one addressed by nothing (pidfile's rule). The
             # readiness check below decides whether this spawn was the redundant one.
-            err(f"warning: {pid_path} names another process; replaced only if this start's "
-                "daemon answers")
+            from .pidfile import read_pid_record
+
+            what = "names another process" if read_pid_record(pid_path) is not None \
+                else "is unreadable or corrupt"
+            err(f"warning: {pid_path} {what}; replaced only if this start's daemon answers")
     except OSError as exc:
         # The daemon was already spawned above, so this must not become a traceback: that
         # would break the SPEC 4 exit-code contract *and* leave a running daemon behind.
@@ -3543,7 +3653,7 @@ def daemon_restart(
         die("--open cannot be combined with --json", 1)   # before anything is stopped
     from .config import default_config_path
 
-    body = _status_body(s, timeout=1.0)
+    body = _status_body(s, timeout=5.0, refuse_hung=True)
     # Same daemon again: its config file and sim port are carried unless overridden, or a
     # restart after `start -c x --sim` came back on the default capture with no sim port.
     # Not the default path, which a daemon started without one reports: forwarding it would
@@ -3609,7 +3719,8 @@ def _stop_daemon(s: Settings, restarting: bool = False) -> None:
             # there: a daemon still starting up. Removing the record of a live daemon is
             # how one becomes unstoppable, so keep it and report what was found.
             die_daemon(f"no usable /status from {s.url}, but pid {pid} is still running; "
-                       f"left its record {pid_path} in place")
+                       f"left its record {pid_path} in place. If it does not recover, end that "
+                       "process")
         if not remove_record_if(pid_path, pid, note_prefix="warning: "):
             die_daemon(f"no daemon responding at {s.url}; the stale pid file {pid_path} (was pid "
                        f"{pid}) changed or could not be moved, so it was left as it is")
@@ -3621,7 +3732,9 @@ def _stop_daemon(s: Settings, restarting: bool = False) -> None:
 def daemon_status(ctx: typer.Context) -> None:
     """Report whether the daemon is reachable."""
     s = settings_of(ctx)
-    body = _status_body(s)   # anything that is not mcuscoped counts as not running (exit 3)
+    # Anything that is not mcuscoped counts as not running (exit 3), except a peer that
+    # accepts and never answers: starting another daemon would not help there.
+    body = _status_body(s, timeout=5.0, refuse_hung=True)
     if body is None:
         code = decided(3)
         if s.json_out:
@@ -3787,10 +3900,14 @@ PITFALLS (read before writing your own commands)
   - A JSONL stream cut short (tail -n, can dump -n, log export --limit) says so only on
     stderr ("note: results truncated at N rows"); `lines --json` has "truncated". Text
     `tail` prints no such note: it shows the last N, as asked.
-  - mark and send take a text starting with '-' as it is (mcu mark "-pwm duty 50");
-    elsewhere put `--` before a positional argument that starts with '-'.
+  - mark and send take a text starting with '-' as it is (mcu mark "-pwm duty 50"), except
+    one that reads as a global option (--json, --version, --help, -pNAME); there, and
+    elsewhere, put `--` before a positional argument that starts with '-'.
   - Prompts (purge, session delete --data) are refused unless stdin is a terminal, before
     any count is shown: pass -y, or see the count first with `purge --dry-run`.
+  - An empty value (`--session "$RUN"` with RUN unset) is refused for --session, --from,
+    --to, --expect, --forbid, `wait --match`, `can dump --id` and `attach --alias` (exit 1);
+    an empty --chan, --names or `lines --match` counts as not given.
   - Numbers are ASCII decimal: other scripts' digits, `_` and `+` are refused (exit 1).
   - Text output shows line boundaries inside a line (\\x0b, \\u2028) escaped everywhere,
     so one row stays one line; on a terminal other control bytes too (\\x1b, \\x07),
@@ -3928,7 +4045,8 @@ THE CORE LOOP (send, wait, query)
   mcu wait --send "can tx 300 AABB" --match "301 AABB"   send then wait for the reply
                                   (an ERR or unanswered send: "send_failed", exit 1)
   --raw                           with wait/assert --send: write the line verbatim instead
-                                  of as a monitor command (no seq, no response matching)
+                                  of as a monitor command (no seq, no response matching);
+                                  refused without --send, as --eol is
   mcu wait --send "" --repeat-ms 50 --match "=>" --timeout 30000
       resend the line every 50 ms until it matches, to catch a bootloader's autoboot window
       start it BEFORE powering the target: writes to a disconnected port are counted, not fatal
@@ -3983,17 +4101,23 @@ READING THE CAPTURE (lines, tail and log export)
                     "s0 state=CHARGING vbat=25.54V io=robot|relay|bat" (enum labels, bit-lane
                     names, units resolved; the !pd rows themselves are hidden)
     --changes       print a stream's sample only when a rendered field changed (implies --decode)
-    --names a,b     render only these fields or lanes (implies --decode); a name no
+    --names a,b     render only these fields (implies --decode); a lane name selects its
+                    whole group, so --changes then prints for the other lanes too; a name no
                     sample in the window carries is warned about on stderr
     --deadband vbus=1,imot=2   with --changes: a numeric move of V or less, counted from
                     the last value printed, is no change; a name that banded no rendered
                     number is warned about on stderr
-  mcu log export --session run-3 --decode --changes      the whole run as state transitions
+                    Values show 6 significant digits, and --changes compares them as shown;
+                    `mcu plot export` has them in full
+  mcu log export --session run-3 --no-data --names state --changes
+                                  the whole run's text and state changes
   mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
                                   the quiet view: firmware text plus state changes
                                   (--limit counts the samples read, so raise it)
   mcu lines --from 19:53:35 --to 19:54:00 --decode --names state,vbat
-  mcu tail -f --decode --changes                         live, only when something changes
+  mcu tail -f --no-data --names state --changes          the same, live. Without --names an
+                                  analog value prints at nearly every sample, and without
+                                  --no-data so does every CAN frame
   mcu lines --match "^!e"         firmware error notices: "!e plot 3 badarg def" means the
                                   monitor rejected plot stream 3; the stream never appears.
                                   "!e event p overflow": !p lines over 255 bytes are being
@@ -4180,9 +4304,9 @@ def ai_guide(ctx: typer.Context) -> None:
 # -- entry point ----------------------------------------------------------------------
 
 
-def _split_global_opts(argv: list[str]) -> tuple[list[str], list[str]]:
-    """cli_argv.split_global_opts bound to this module's `app`."""
-    return cli_argv.split_global_opts(app, argv)
+def _split_global_opts(argv: list[str], root: Any = None) -> tuple[list[str], list[str]]:
+    """cli_argv.split_global_opts bound to this module's `app`, or its built tree `root`."""
+    return cli_argv.split_global_opts(root or app, argv)
 
 
 def _is_broken_pipe_exit(exc: BaseException) -> bool:
@@ -4270,14 +4394,16 @@ def _dispatch(argv: list[str] | None = None) -> int:
     try:
         # Inside the try: hoisting can itself reject the command line (a global option
         # with no value), and that exit has to land on the contract like any other.
-        head, rest = _split_global_opts(argv)
+        # The command tree is built once, for the hoisting and the run: about 13 ms each time.
+        root = typer.main.get_command(app) if isinstance(app, typer.Typer) else app
+        head, rest = _split_global_opts(argv, root)
         if cli_argv.wants_json(head):
             # Set the mode here, not only in the group callback: an eager option
             # (--version) and every error raised before the callback runs (a bad global
             # option, an unknown command) still owe --json its one object.
             set_json_mode(True)
         argv = head + rest
-        rv = app(args=argv, standalone_mode=False)
+        rv = root(args=argv, standalone_mode=False)
         # click returns a command's Exit code here rather than raising it, so both this
         # and the arm below go through _mapped_exit.
         return _mapped_exit(rv if isinstance(rv, int) else 0)
@@ -4334,7 +4460,16 @@ def _dispatch(argv: list[str] | None = None) -> int:
 
 def console_entry() -> int:
     """Console-script entry: repaired std streams plus a crash-file backstop."""
-    return _stdio.console_entry(main, "mcu", reports_closed_stdout=True)
+    import gc
+
+    # A run allocates about 40k objects it keeps to the end, so collecting them finds
+    # nothing: fewer collections while it runs (a long follow still collects), and none of
+    # the interpreter's own at exit.
+    gc.set_threshold(50_000, 20, 100)
+    try:
+        return _stdio.console_entry(main, "mcu", reports_closed_stdout=True)
+    finally:
+        gc.freeze()
 
 
 if __name__ == "__main__":

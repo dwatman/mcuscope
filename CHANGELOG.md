@@ -60,6 +60,18 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- `mcu can dump -f` did not show the frames that arrived between its first rows and the follow, and said nothing.
+- **Upgrade:** an empty value for `--session`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id` or `attach --alias` is refused, exit 1. `mcu assert --session "$RUN"` with `RUN` unset judged the whole capture, and `--expect ""` always passed.
+- With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, `mcu` sent its requests to the daemon on this machine through the proxy, and reported the daemon as not running. A daemon on `127.0.0.1` or `localhost` is now reached directly.
+- A stale `SSL_CERT_FILE` crashed every `mcu` command, though the daemon's address is plain `http://`.
+- A hung daemon was "not running" to `mcu daemon status`, `start` and `restart`; they now say that it stopped answering and name its pid, exit 1. `mcu tail -f` on one is exit 1 too, not 3.
+- `mcu daemon start` with an address such as `--url 127.0.0.1:8560` (no `http://`) started the daemon on another port, waited 20 s and stopped it; the address is now refused.
+- `mcu daemon start` never showed the warning about a daemon open to the network without a token.
+- `mcu tail -f --decode` could keep naming fields by an old definition when the firmware sent a new one as the command started.
+- `--to` with a time copied from a printed row left that row out.
+- `mcu tail -f` says why the daemon refused it (a missing token), not only `HTTP 403`; a token with a line ending is a usage error, not "daemon unreachable".
+- `mcu session list` says when `--limit` cut the list (`truncated` under `--json`).
+- **Upgrade:** `--raw` without `--send` is refused on `mcu wait` and `assert`, as `--eol` is; an unknown `-p` is refused by `mcu release` and `reconnect` too.
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
 - `mcu assert --since-id` with `--timeout` could count one board reset twice.
@@ -95,6 +107,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Changed
 
+- `mcu` starts faster: short commands take about a quarter less time.
 - **Upgrade (Linux):** a serial port MCUscope has open is refused to other programs as "busy", as on Windows. Before, both opened it and each lost part of the bytes with no sign of it.
   - A flasher on the same UART (esptool, a UART bootloader) needs `mcu release ALIAS` first and `mcu reconnect ALIAS` after. A debug probe (SWD) is not affected.
   - `echo x > /dev/ttyUSB0` fails while the port is attached; use `mcu send`.

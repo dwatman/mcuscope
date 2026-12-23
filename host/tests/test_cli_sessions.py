@@ -6,10 +6,12 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
 
 from mcuscope import cli
 from tests.support import UNREACHABLE, Stack, make_sessions, paths, recorder, stack_client
+from tests.test_cli import run_mcu_canned
 
 # -- B-9 / B-10: the session export target and path ----------------------------------------
 
@@ -176,3 +178,25 @@ def test_session_list_marks_a_trimmed_session(monkeypatch, capsys) -> None:
     assert rc == 0
     cut, whole = out.splitlines()
     assert cut.endswith("5 lines (trimmed)  n") and whole.endswith("5 lines  n"), out
+
+
+def _sessions_daemon(stored: int):
+    def handler(request: httpx.Request) -> httpx.Response:
+        n = min(int(request.url.params["limit"]), 1000, stored)
+        return httpx.Response(200, json={"active": None, "sessions": [
+            {"id": stored - i, "name": f"s{i}", "note": "", "auto": False, "started_ts": 1.0,
+             "ended_ts": 2.0, "lines": 1} for i in range(n)]})
+    return handler
+
+
+@pytest.mark.parametrize(("stored", "limit", "listed", "cut"), [
+    (3, 3, 3, False), (4, 3, 3, True), (3, 0, 0, False), (1500, 5000, 1000, True),
+])
+def test_a_cut_session_list_says_so(monkeypatch, capsys, stored, limit, listed, cut) -> None:
+    args = ("session", "list", "--limit", str(limit))
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, _sessions_daemon(stored), *args)
+    assert rc == 0 and ("sessions listed" in err) is cut, err
+    assert len(out.splitlines()) == (listed or 1)
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, _sessions_daemon(stored), "--json", *args)
+    body = json.loads(out)
+    assert (len(body["sessions"]), body["truncated"]) == (listed, cut)

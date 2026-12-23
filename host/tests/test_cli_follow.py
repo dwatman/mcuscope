@@ -129,9 +129,8 @@ def _dump_follow_failing_with(monkeypatch, exc_type) -> int:
 
     s = Settings(url="http://127.0.0.1:1", json_out=False, port=None)
     client = Client(s, transport=httpx.MockTransport(handler))
-    monkeypatch.setattr(client, "get", lambda path, **kw: {"frames": []})
     with pytest.raises(typer.Exit) as ei:
-        cli._dump_follow(client, s, None)
+        cli._dump_follow(client, s, None, since=0, capture="c1")
     return ei.value.exit_code
 
 
@@ -513,9 +512,8 @@ def _scripted_dump_follow(monkeypatch, polls: list) -> tuple[list[dict], int]:
 
     s = Settings(url="http://127.0.0.1:1", json_out=False, port=None)
     client = Client(s, transport=httpx.MockTransport(versioned(handler)))
-    monkeypatch.setattr(client, "get", lambda path, **kw: {"frames": []})
     with pytest.raises(typer.Exit) as ei:
-        cli._dump_follow(client, s, None)
+        cli._dump_follow(client, s, None, since=0, capture="c1")
     return asked, ei.value.exit_code
 
 
@@ -582,3 +580,51 @@ def test_a_follow_takes_several_channels(monkeypatch, capsys) -> None:
                {**_row(3), "chan": "sys"}]]
     rc, out, err = _tail_follow(monkeypatch, capsys, frames, "--chan", "debug", "--chan", "sys")
     assert "row 1" in out and "row 3" in out and "row 2" not in out, out + err
+
+
+# -- a follow whose daemon hangs, or refuses the upgrade ----------------------------------
+
+
+def test_a_follow_the_keepalive_gives_up_on_is_exit_1(monkeypatch, capsys) -> None:
+    """The daemon closed nothing: it stopped answering, which SPEC 4 codes 1."""
+    from websockets.frames import Close
+
+    hung = websockets.exceptions.ConnectionClosedError(
+        None, Close(1011, "keepalive ping timeout"), None)
+    monkeypatch.setattr(websockets, "connect", lambda url, **kw: ScriptedWS([hung]))
+    with pytest.raises(typer.Exit) as ei:
+        cli._follow_ws(Settings(url="http://127.0.0.1:1", json_out=False, port=None), [], None)
+    assert ei.value.exit_code == 1
+    assert "stopped answering" in capsys.readouterr().err
+
+
+def test_a_refused_upgrade_gives_the_reason_rest_gives(monkeypatch, capsys) -> None:
+    from websockets.datastructures import Headers
+    from websockets.http11 import Response
+
+    def refuse(url, **kw):
+        raise websockets.exceptions.InvalidStatus(Response(403, "x", Headers(), b""))
+
+    monkeypatch.setattr(websockets, "connect", refuse)
+    canned(monkeypatch, lambda request: httpx.Response(
+        401, json={"error": "missing or invalid access token"}))
+    with pytest.raises(typer.Exit) as ei:
+        cli._follow_ws(Settings(url="http://127.0.0.1:1", json_out=False, port=None), [], None)
+    assert ei.value.exit_code == 1
+    assert "missing or invalid access token" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("url", "ws_url"), [
+    ("HTTP://127.0.0.1:1", "ws://127.0.0.1:1/ws"), ("https://h:1/http", "wss://h:1/http/ws"),
+])
+def test_the_follow_url_is_built_from_the_parsed_scheme(monkeypatch, url, ws_url) -> None:
+    asked = []
+
+    def connect(u, **kw):
+        asked.append(u)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    with pytest.raises(typer.Exit):
+        cli._follow_ws(Settings(url=url, json_out=False, port=None), [], None)
+    assert asked == [ws_url]

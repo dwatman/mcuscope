@@ -1314,7 +1314,7 @@ def _seconds_arg(text: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="mcu_sim",
+        prog="mcu-sim",
         description="Simulated MCU speaking the monitor protocol over TCP or a pty (SPEC 7).",
     )
     parser.add_argument(
