@@ -8,6 +8,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from mcuscope.server import CaptureWatch
 from mcuscope.store import Store
 from tests.support import attach_quiet, on_loop, on_subscribe
 
@@ -95,13 +96,15 @@ def test_a_wait_whose_send_failed_still_counts_the_rows_it_shed(c, monkeypatch) 
     monkeypatch.setattr(Store, "subscribe",
                         lambda self, pf=None, maxsize=4, **kw: subscribe(self, pf, 4, **kw))
 
-    def flood() -> None:
+    reopen = CaptureWatch.reopen
+
+    def flood(self) -> None:      # the window opens at the command's turn, not before it
+        reopen(self)
         for i in range(10):
             c.app.state.store._broadcast({"id": 900_000 + i, "port": "b", "dir": "rx",
                                           "chan": "debug", "raw": f"noise {i}"})
 
-    fed = on_subscribe(monkeypatch, flood)
+    monkeypatch.setattr(CaptureWatch, "reopen", flood)
     out = _post(c, "/wait", port="b", match="never", send="ping", timeout_ms=50)
-    fed.result(5)
     # At least: the call's own command line takes a place in the queue too.
     assert out["status"] == "send_failed" and out["dropped"] >= 6, out

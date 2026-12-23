@@ -1,11 +1,10 @@
-"""Expiry stops at the edges of the protected sessions (SPEC 3.2 `min_sessions`): a sweep that
+"""Expiry by age stops at the edges of the protected sessions (SPEC 3.2 `min_sessions`; the size
+cap does not, see test_store_size_cap.py): a sweep that
 takes a session's first or last line has cut the run it promised to keep."""
 
 from __future__ import annotations
 
 import time
-
-import pytest
 
 from mcuscope.store import Store
 
@@ -18,9 +17,7 @@ async def _expired(store: Store, raw: str) -> int:
     return row["id"]
 
 
-@pytest.mark.parametrize("sweep", ["age", "size"])
-async def test_a_sweep_keeps_a_protected_session_to_its_first_and_last_line(tmp_path,
-                                                                           sweep) -> None:
+async def test_a_sweep_keeps_a_protected_session_to_its_first_and_last_line(tmp_path) -> None:
     store = Store(str(tmp_path / "cap.db"))
     await store.start(retention_days=10, min_sessions=1)
     try:
@@ -35,11 +32,7 @@ async def test_a_sweep_keeps_a_protected_session_to_its_first_and_last_line(tmp_
         # The session's own marker lines, which bound it, carry the current time.
         store._conn.execute("UPDATE lines SET ts = ?", (time.time() - 40 * DAY,))
         store._conn.commit()
-        if sweep == "age":
-            await store._sweep_retention_async()
-        else:
-            while store._delete_oldest_chunk(2, (first, last)):
-                pass
+        await store._sweep_retention_async()
         left = [r[0] for r in store._conn.execute("SELECT id FROM lines ORDER BY id")]
         kept = [i for i in left if i <= last]
         assert kept == list(range(first, last + 1)), left
