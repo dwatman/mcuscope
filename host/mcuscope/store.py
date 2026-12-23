@@ -22,6 +22,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -571,7 +572,8 @@ class _Drain:
     been inserted and have their ids.
 
     Not a write, so it never reaches the database and is never counted as a lost line.
-    `start_session` is what needs it (see `drain_writes`).
+    `start_session` is what needs it (see `drain_writes`). The future's result is the newest
+    id then: no row queued ahead of the barrier is past it, every row behind it is.
     """
 
     future: asyncio.Future
@@ -852,8 +854,62 @@ def read_executor() -> ThreadPoolExecutor:
         return _read_pool
 
 
+SCAN_SLICE_S = 0.02
+
+
+class _ScanTurn:
+    """Scans on match_executor take turns at their rows. Each row is a call into Python and
+    a `regex` search that releases the GIL, so scans side by side spend their time handing
+    the GIL to each other: two took 13 times as long as one, three ran out their budget.
+
+    One scans for SCAN_SLICE_S, then the one waiting longest goes. A holder that has not
+    asked again a slice after its own ended (rows no pattern is run on, an exit that did
+    not release) loses the turn, so nothing can keep it without scanning.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._waiting: collections.deque[object] = collections.deque()
+        self.owner: object | None = None
+        self.until = 0.0     # the end of the owner's slice
+
+    def take(self, me: object, stopped: Callable[[], bool]) -> float:
+        """Called by a scan that is not the owner inside its slice; seconds it waited.
+        Raises InterruptedError once `stopped()` while it waits."""
+        start = now = time.monotonic()
+        with self._cond:
+            if self.owner is me:
+                if not self._waiting:
+                    self.until = now + SCAN_SLICE_S
+                    return 0.0
+                self.owner = None
+            self._waiting.append(me)
+            try:
+                while self._waiting[0] is not me or (
+                        self.owner is not None and now < self.until + SCAN_SLICE_S):
+                    self._cond.wait(SCAN_SLICE_S)
+                    if stopped():
+                        raise InterruptedError("read stopped")
+                    now = time.monotonic()
+            finally:
+                self._waiting.remove(me)
+                self._cond.notify_all()     # the next in line looks again
+            self.owner, self.until = me, now + SCAN_SLICE_S
+            return now - start
+
+    def release(self, me: object) -> None:
+        with self._cond:
+            if self.owner is me:
+                self.owner = None
+                self._cond.notify_all()
+
+
+_scan_turn = _ScanTurn()
+
+
 def _make_regexp(
-    budget_s: float = MATCH_BUDGET_S, stopped: Callable[[], bool] = lambda: False
+    budget_s: float = MATCH_BUDGET_S, stopped: Callable[[], bool] = lambda: False,
+    turn: _ScanTurn | None = None,
 ):
     """A cached-pattern, time-budgeted REGEXP implementation for SQLite (`raw REGEXP ?`).
 
@@ -877,9 +933,13 @@ def _make_regexp(
     need different remedies (see _budget_error).
 
     `stopped` ends the scan between two rows, budget or no budget (see _ReadConn.cut).
+
+    With `turn` the scan takes turns with the others that have it (see _ScanTurn), and the
+    caller calls `release()` however the query ends. Time spent waiting is not the scan's.
     """
     cache: dict[str, regex.Pattern[str]] = {}
     deadline: list[float | None] = [None]
+    me = object()
 
     def regexp(pattern: str, value: str | None) -> bool:
         if value is None:
@@ -890,9 +950,14 @@ def _make_regexp(
         if pat is None:
             pat = compile_user_regex(pattern)
             cache[pattern] = pat
+        now = time.monotonic()
         if deadline[0] is None:
-            deadline[0] = time.monotonic() + budget_s
-        remaining = deadline[0] - time.monotonic()
+            deadline[0] = now + budget_s
+        if turn is not None and (turn.owner is not me or now >= turn.until):
+            waited = turn.take(me, stopped)
+            deadline[0] += waited
+            now += waited
+        remaining = deadline[0] - now
         if remaining <= 0:
             regexp.timed_out = regexp.window_spent = True
             raise TimeoutError("match budget exceeded")
@@ -913,6 +978,7 @@ def _make_regexp(
 
     regexp.timed_out = False
     regexp.window_spent = False
+    regexp.release = (lambda: None) if turn is None else (lambda: turn.release(me))
     return regexp
 
 
@@ -3537,7 +3603,7 @@ class Store:
         # Arm a fresh budget for THIS query. The connection is cached across queries, and
         # the budget has to be per query, not per connection, or a long-lived connection
         # would carry an already-spent deadline into the next request.
-        rx = _make_regexp(stopped=lambda: getattr(conn, "cut", False))
+        rx = _make_regexp(stopped=lambda: getattr(conn, "cut", False), turn=_scan_turn)
         conn.create_function("regexp", 2, rx, deterministic=True)
         try:
             return self._read_lines(rx, conn=conn, **kwargs)
@@ -3548,6 +3614,8 @@ class Store:
             if rx.timed_out:
                 raise _budget_error(rx) from None
             raise
+        finally:
+            rx.release()
 
     async def query_lines_safe(
         self, *, context: int = 0, **kwargs: Any
