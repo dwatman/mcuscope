@@ -1,4 +1,4 @@
-import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, getToken,
+import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, backgroundToken,
          clearPortColors, hooks } from "./state.js";
 import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
@@ -6,7 +6,7 @@ import { raiseHistoryFloor } from "./plothistory.js";
 import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
-         scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
+         scheduleFlush, setLineRate, refillRegexBudget, watchRegex, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
 import { preferSession } from "./exportrange.js";
 
@@ -17,7 +17,7 @@ const BG = [undefined, undefined, { background: true }];
 // Stream (WebSocket) health, tracked independently of the 5s /status poll: a live capture
 // stream can die while /status still answers, so the "live" pills must not keep reading green.
 // When the socket is down/reconnecting we surface a chip and restyle the live pills (body class).
-let streamOnline = false;
+let streamOnline = null;   // null: no handshake has opened or failed yet, so the first failure shows too
 const STREAM_WARN_DEFAULT = "stream reconnecting...";
 
 function setStreamOnline(online) {
@@ -156,7 +156,7 @@ function feedPanes(row) {
       // count it here and never retain the row at all. Queueing the objects to length-
       // count them later was the same unbounded retention, in the branch a VIEW_MAX trim
       // cannot touch (trimming would have corrupted the count).
-      p.pending += 1;
+      if (row.chan !== "gap") p.pending += 1;   // a divider is not a line
       p.pendingDirty = true;
       need = true;
       continue;
@@ -205,6 +205,7 @@ function resetForDbReset() {
   buffer.length = 0;
   state.maxId = 0;
   canFloor = 0; chartFloor = 0;   // ids of the old capture (see dropStaging)
+  unseeded = null;
   state.anchorTs = null;
   state.anchorTick = null;
   tickAnchors.clear();   // their ids name lines of the old capture
@@ -241,10 +242,10 @@ function resetForDbReset() {
   // history row the fetch returns is then dropped by the `row.id <= state.maxId` guard - the
   // re-seed reads as empty and the terminal shows live traffic only.
   const gen = wsGen;
-  armStaging(gen);
+  const st = armStaging(gen);
   runBackfill(gen)
     .catch((e) => { console.error("re-seed backfill failed:", e); })
-    .then(() => drainStaging(gen));
+    .then(() => drainStaging(gen, st));
 }
 
 function handleWsRow(row, canCleared, chartsCleared) {
@@ -267,14 +268,17 @@ function handleWsRow(row, canCleared, chartsCleared) {
 // a divider ahead of `row` in the panes, and a break in every chart and lane, so no trace is
 // drawn held across rows it never saw. The shed rows stay in the capture, and exports read them.
 let pendingGap = 0;
+let gapUnfetched = false;   // the hole is a reconnect backfill that failed, not a shed
 
 function markShed(row, chartsCleared) {
   // A notice staged while the backfill ran can name rows the backfill then fetched: those are
   // no hole, and a hole is at most the ids between the newest row held and this one.
   const n = Math.min(pendingGap, row.id - 1 - state.maxId);
+  const why = gapUnfetched ? "not loaded" : "shed by the live stream";
   pendingGap = 0;
+  gapUnfetched = false;
   if (n <= 0) return;
-  const g = gapRow(row, n, "shed by the live stream");
+  const g = gapRow(row, n, why);
   pushRow(g, chartsCleared);
   breakCharts();
   breakLanes();
@@ -606,10 +610,32 @@ function clearTokens() {
            can: canClearGen(), charts: plotSeedGen() };
 }
 
+// Whether the daemon answers from another capture than the page's. Asked before a reconnect
+// backfill: the stream's own token rides its first frame, which a silent target puts up to a
+// keepalive away, and until then the old watermark would be filled from the new capture's ids.
+async function captureChanged() {
+  if (captureId === null) return false;
+  try {
+    const id = (await api("GET", "/status", ...BG)).capture;
+    return typeof id === "string" && id !== captureId ? id : false;
+  } catch { return false; }   // the backfill's own request says what is wrong
+}
+
 // Fill the gap between what we already have and the live stream. On the first connect state.maxId is 0,
 // so seed the newest 200 rows (recent history, not the oldest ever captured); on a reconnect pull
 // everything captured since the watermark. Rows already in the buffer are deduped by id.
+// The page's first rows from the moment the terminal shows them until the charts and the CAN table
+// have them too, with the clear tokens of their load: a socket replaced in between leaves them for
+// the next backfill, which would else take itself for a reconnect and never load the history.
+let unseeded = null;
+
 async function runBackfill(gen) {
+  if (state.maxId !== 0) {
+    const id = await captureChanged();
+    if (gen !== undefined && gen !== wsGen) return;
+    // The reset runs the new capture's own backfill; a token that came meanwhile already has.
+    if (id) { noteCapture(id); return; }
+  }
   // A fresh page or a post-reset re-seed; on a reconnect the charts already hold this history.
   const since = state.maxId;
   const firstConnect = since === 0;
@@ -623,6 +649,7 @@ async function runBackfill(gen) {
   // A first connect still at watermark 0 under a chart floor follows a discarded first-connect
   // staging area whose clear-all covers this history too: hand the seed a token no clear holds.
   if (firstConnect && chartFloor) clears.charts = -1;
+  let shown = 0;   // see below
   try {
     // Newest rows first, then reversed to oldest-first so the buffer/CAN/plot models seed in
     // capture order. A first connect wants recent history and takes one bounded fetch; a
@@ -641,28 +668,65 @@ async function runBackfill(gen) {
       rows = filled.rows;
       gap = filled.gap;
     }
-    // Definitions first, anchored to this window, so the typed samples below decode. No
+    // A first page shows its lines before the charts' history is asked for: that is a request
+    // per plot channel, seconds with many of them. `shown` is the newest line put in here, so the
+    // loop below gives those to the CAN table and the charts only.
+    let bad = null;
+    if (firstConnect) {
+      for (const row of rows) {
+        if (!row || typeof row.id !== "number" || row.id <= state.maxId) continue;
+        try { pushRow(row, chartsToken !== plotSeedGen() || row.id <= chartFloor); }
+        catch (err) { bad = err; }
+        shown = Math.max(shown, row.id);
+      }
+      for (const p of panes) refresh(p, since);
+      unseeded = { rows, older, can: clears.can, chartsToken, charts: clears.charts };
+    }
+    const seed = unseeded;
+    const oldest = (seed && seed.rows[0]) || rows[0];
+    // Definitions next, anchored to this window, so the typed samples below decode. No
     // rows means nothing to decode, and no reason to run the scan at all. Anchored to the
     // OLDEST row of the whole paged backfill, so the lookback floor still sits below it.
-    if (rows.length && typeof rows[0].id === "number") {
-      await seedPlotDefs(gen, rows[0].id);
+    if (oldest && typeof oldest.id === "number") {
+      await seedPlotDefs(gen, oldest.id);
       if (gen !== undefined && gen !== wsGen) return;   // re-check: the seed above awaited
     }
     // Before the rows below and before `staging` drains, because the seeded samples are the
     // older ones: addSample keeps each chart's x strictly increasing by nudging anything
     // that arrives out of order, so a seed applied afterwards would stack the whole history
     // just past the live edge instead of behind it.
-    const anchor = rows.length ? rows[rows.length - 1] : null;   // newest row: the shared anchor
-    if (firstConnect && anchor && typeof anchor.id === "number") {
-      const canPending = older && typeof rows[0].id === "number" ? fetchCanIds(rows[0].id) : [];
-      await seedPlotHistory(gen, anchor, clears.charts, rows);
+    const anchor = seed && seed.rows.length ? seed.rows[seed.rows.length - 1] : null;   // newest row: the shared anchor
+    if (anchor && typeof anchor.id === "number") {
+      const canPending = seed.older && typeof oldest.id === "number" ? fetchCanIds(oldest.id) : [];
+      await seedPlotHistory(gen, anchor, seed.charts, seed.rows);
       const canIds = await canPending;
       if (gen !== undefined && gen !== wsGen) return;   // re-check: the seeds above awaited
-      if (clears.can === canClearGen()) canSeed(canIds);
+      if (seed.can === canClearGen()) canSeed(canIds);
     }
     // Per row, as the live path is (see onmessage): one malformed row must not abandon the
     // rest of the backfill, which would leave a permanent hole the watermark then hides.
-    let bad = null;
+    const ingest = (from, canToken, plotToken) => {
+      const canCleared = canToken !== canClearGen();
+      const chartsCleared = plotToken !== plotSeedGen();
+      // A clear before the page held any line covers this history, which no id said at the time.
+      if (chartsCleared && from.length) raiseHistoryFloor(from[from.length - 1].id);
+      for (const row of from) {
+        if (!row || typeof row.id !== "number") continue;
+        const chartsHidden = chartsCleared || row.id <= chartFloor;   // floors: see dropStaging
+        try {
+          if (row.id > state.maxId) pushRow(row, chartsHidden);
+          else if (from === rows && !firstConnect) continue;   // the page has it already
+          if (!canCleared && row.id > canFloor) canIngest(row);
+          // The clear gates the plotting, not the decoding: plotIngest's first branch caches the
+          // !pd definitions, which no clear drops (see resetForDbReset) and seedPlotDefs fetches
+          // only from below this window. Skipping them would leave every later !ps on those
+          // streams undecodable until the board announced them again.
+          if (!chartsHidden || isPlotDef(row)) plotIngest(row);
+        } catch (err) { bad = err; }
+      }
+    };
+    if (seed) ingest(seed.rows, seed.can, seed.chartsToken);
+    unseeded = null;
     // The divider goes in ahead of the rows it precedes, in capture order, so the panes show
     // it exactly where the missing lines were. Only the buffer: it is not a captured line, so
     // the CAN table and the charts never see it.
@@ -671,23 +735,7 @@ async function runBackfill(gen) {
     if (gap > 0 && rows.length && typeof rows[0].id === "number") {
       try { pushBuffer(gapRow(rows[0], gap)); breakCharts(); breakLanes(); } catch (err) { bad = err; }
     }
-    const canCleared = clears.can !== canClearGen();
-    const chartsCleared = chartsToken !== plotSeedGen();
-    // A clear before the page held any line covers this history, which no id said at the time.
-    if (chartsCleared && rows.length) raiseHistoryFloor(rows[rows.length - 1].id);
-    for (const row of rows) {
-      if (!row || typeof row.id !== "number" || row.id <= state.maxId) continue;
-      const chartsHidden = chartsCleared || row.id <= chartFloor;   // floors: see dropStaging
-      try {
-        pushRow(row, chartsHidden);
-        if (!canCleared && row.id > canFloor) canIngest(row);
-        // The clear gates the plotting, not the decoding: plotIngest's first branch caches the
-        // !pd definitions, which no clear drops (see resetForDbReset) and seedPlotDefs fetches
-        // only from below this window. Skipping them would leave every later !ps on those
-        // streams undecodable until the board announced them again.
-        if (!chartsHidden || isPlotDef(row)) plotIngest(row);
-      } catch (err) { bad = err; }
-    }
+    if (!firstConnect) ingest(rows, clears.can, chartsToken);
     // Over the live array, not the snapshot: a pane created while the backfill was out is not
     // in it, and its own clear must raise its clearId past these rows too.
     for (const p of panes) {
@@ -700,8 +748,12 @@ async function runBackfill(gen) {
     // live-looking UI with an empty scrollback. Silence made that indistinguishable from
     // a genuinely idle target.
     hooks.reportError("backfill failed: " + e.message);
+    // The strip names no place, and the next live row moves the watermark past what was not
+    // fetched: mark the hole there. markShed cuts the count to the ids actually missing.
+    if (!firstConnect) { pendingGap = Number.MAX_SAFE_INTEGER; gapUnfetched = true; }
+    if (gen === undefined || gen === wsGen) unseeded = null;   // live rows go to the charts from here on, and history cannot go behind them
   }
-  for (const p of panes) refresh(p, since);
+  for (const p of panes) refresh(p, shown || since);
 }
 
 // While a backfill runs after (re)connect, live /ws rows are queued in `staging` rather than
@@ -730,7 +782,7 @@ let wsStableTimer = null;                     // pending "this connection held" 
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const u = new URL(`${proto}://${location.host}/ws`);
-  const token = getToken();
+  const token = backgroundToken();
   if (token) u.searchParams.set("token", token);
   return u.toString();
 }
@@ -759,13 +811,13 @@ function connectWs() {
     // a full backfill and rebuilding every pane.
     wsStableTimer = setTimeout(() => { wsStableTimer = null; wsReconnectDelay = WS_RECONNECT_MIN_MS; },
                                WS_STABLE_MS);
-    armStaging(gen);   // hold live rows until the backfill has merged
+    const st = armStaging(gen);   // hold live rows until the backfill has merged
     // Drain unconditionally: a backfill that rejects must not strand `staging`, or every
     // later frame is queued into it instead of rendered and the UI freezes while still
     // looking live (the rate counter runs before the staging check).
     runBackfill(gen)
       .catch((e) => { console.error("backfill failed:", e); })
-      .then(() => drainStaging(gen));
+      .then(() => drainStaging(gen, st));
   };
   // Each frame carries an ARRAY of rows (SPEC 3.4): the daemon coalesces a burst into one
   // message rather than one frame per line. A bare object is still accepted so a page left
@@ -786,13 +838,15 @@ function connectWs() {
     // single throw out of the decoder escaped onmessage and silently dropped every later
     // row in that frame from the buffer, terminal, CAN table and plots - and recurred on
     // every frame carrying the offending line.
-    for (const row of rows) {
-      // Staging is re-checked per ROW, not once per frame: a capture token is applied
-      // synchronously mid-frame and re-arms staging for its re-seed (resetForDbReset), and
-      // the rows behind it in that same frame belong to that re-seed, not to the live path.
-      if (staging && staging.gen === gen) { stageRow(row); continue; }
-      try { handleWsRow(row); } catch (err) { console.error("row dropped:", err, row); }
-    }
+    watchRegex(() => {
+      for (const row of rows) {
+        // Staging is re-checked per ROW, not once per frame: a capture token is applied
+        // synchronously mid-frame and re-arms staging for its re-seed (resetForDbReset), and
+        // the rows behind it in that same frame belong to that re-seed, not to the live path.
+        if (staging && staging.gen === gen) { stageRow(row); continue; }
+        try { handleWsRow(row); } catch (err) { console.error("row dropped:", err, row); }
+      }
+    });
   };
   sock.onclose = (ev) => {
     if (curSock === sock) curSock = null;
@@ -849,10 +903,12 @@ function stageRow(row) {
 function armStaging(gen) {
   dropStaging();
   pendingGap = 0;   // a shed notice names rows of the socket or capture being replaced
+  gapUnfetched = false;
   staging = { gen, rows: [], at: [], count: 0, lastId: 0, dropped: 0, seen: clearTokens(),
               allNoted: clearAllGen(),
               cut: { panes: new Map(), all: 0, can: 0, charts: 0 },
               floor: { panes: new Map(), all: 0, can: 0, charts: 0 } };
+  return staging;
 }
 
 function noteClears(st) {
@@ -887,6 +943,10 @@ function dropStaging() {
   const st = staging;
   if (!st) return;
   staging = null;
+  // The capture the first page came from, dropped unread with the socket that named it: without it
+  // the next backfill cannot tell another capture from this one (captureChanged).
+  const named = st.rows.find(isCaptureToken);
+  if (captureId === null && named) captureId = named.capture;
   noteClears(st);
   for (const [p, id] of st.floor.panes) p.clearId = Math.max(p.clearId, id);
   canFloor = Math.max(canFloor, st.floor.can);
@@ -918,8 +978,9 @@ function isShedNotice(row) {
 // to a capture that no longer exists, and the wipe is what leaves the watermark on the newest
 // NEW-capture row. The reset also re-arms `staging`, so everything behind the token waits for
 // the re-seed instead of racing it, exactly as on connect.
-function drainStaging(gen) {
-  if (!staging || (gen !== undefined && staging.gen !== gen)) return;   // not ours to drain
+// `own` is the area the caller armed: a reset during its backfill armed another in its place.
+function drainStaging(gen, own = staging) {
+  if (!staging || staging !== own || (gen !== undefined && staging.gen !== gen)) return;   // not ours to drain
   const st = staging;
   noteClears(st);   // a clear after the last staged row covers all of them
   const q = st.rows;
@@ -929,7 +990,7 @@ function drainStaging(gen) {
   let seg = [];
   const flushSegment = () => {
     seg.sort((a, b) => ((q[a] && q[a].id) || 0) - ((q[b] && q[b].id) || 0));
-    for (const i of seg) feedStaged(q[i], st.at[i], st.cut);
+    watchRegex(() => { for (const i of seg) feedStaged(q[i], st.at[i], st.cut); });
     seg = [];
   };
   // A shed notice ends a segment too: it sits ahead of the row after the hole, and a sort

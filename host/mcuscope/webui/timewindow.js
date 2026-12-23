@@ -596,3 +596,53 @@ export function chartHeight(view, content, n, cur) {
   const free = view - (content - n * (cur - CHART_MIN_H));
   return Math.min(CHART_MAX_H, CHART_MIN_H + Math.max(0, Math.floor(free / n)));
 }
+
+// How long a live chart or lane may hold its picture, in ms: the time its window takes to move one
+// of the `px` pixels it is drawn with, at most a second. 0 where that is within a redraw or two of
+// the timer. The 50 keeps a due redraw from waiting for the next tick over a few ms of jitter.
+export function redrawHold(spanSec, px) {
+  const ms = Math.min(1000, (spanSec * 1000) / Math.max(1, px));
+  return ms >= 250 ? ms - 50 : 0;
+}
+
+// A stepped trace (each value held until the next sample) with no more than four points per pixel
+// column: where a column holds many samples only its first, lowest, highest and last level can
+// show. `ys[i]` null lifts the pen, the level before it drawn up to there; a run of one level with no
+// width gets a pixel's, or a burst between two breaks would leave nothing. `px` and `py` give device
+// pixels; `path` takes moveTo and lineTo.
+export function thinSteps(path, xs, ys, from, to, px, py) {
+  let pen = false, col = 0, first = 0, low = 0, high = 0, last = 0;
+  let runX = 0, inked = false;   // where the pen went down, and whether anything is drawn since
+  let drawnTo = 0;   // the column the path has reached: short of `col` along a level that holds
+  const closeColumn = () => {
+    if (!pen || low === high) return;
+    if (drawnTo < col) path.lineTo(col, first);
+    drawnTo = col;
+    inked = true;
+    if (low < Math.min(first, last)) path.lineTo(col, low);
+    if (high > Math.max(first, last)) path.lineTo(col, high);
+    path.lineTo(col, last);
+  };
+  for (let i = from; i <= to; i++) {
+    const x = Math.round(px(xs[i]));
+    if (ys[i] == null) {
+      closeColumn();
+      if (pen && x > drawnTo) path.lineTo(x, last);
+      else if (pen && !inked && drawnTo === runX) path.lineTo(x + 1, last);
+      pen = false;
+      continue;
+    }
+    const y = Math.round(py(ys[i]));
+    if (pen && x === col) {
+      low = Math.min(low, y); high = Math.max(high, y); last = y;
+      continue;
+    }
+    closeColumn();
+    if (!pen) { path.moveTo(x, y); drawnTo = runX = x; inked = false; }
+    else if (y !== last) { path.lineTo(x, last); path.lineTo(x, y); drawnTo = x; inked = true; }
+    pen = true; col = x; first = low = high = last = y;
+  }
+  closeColumn();
+  if (pen) path.lineTo(col, last);
+  return path;
+}

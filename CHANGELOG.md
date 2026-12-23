@@ -118,6 +118,22 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: a paused pane too short to scroll said "scroll to the top for older lines", which nothing could do; it now offers `search older`, as does one already at its top after a filter change.
 - Web UI: a paused pane its filter left empty said "no older lines to load" while the capture could still hold a match; it now offers `search older`.
 - Web UI: in windows about 861 to 911 px wide the command bar pushed the page past the window edge; it now wraps.
+- Web UI: pausing or zooming a chart made its head wrap onto another line, which moved the plot down by up to 56 px, so the second click of a double-click missed it. Nothing moves now.
+- Web UI: after a reconnect whose catch-up request failed, the missing lines left no sign; a divider marks them now.
+- Web UI: a reconnect to a daemon with a new capture kept the old one's lines on screen until the board next sent one.
+- Web UI: a page left open with a wrong token kept repeating it, until its address was locked out.
+- Web UI: "stream down" did not show when the live stream had never connected.
+- Web UI: on a long capture the terminal stayed empty until the plot history had loaded; the lines show first now.
+- Web UI: a paused pane that was at its bottom resumed by itself when the window grew.
+- Web UI: "N new" on a paused pane left out lines, and a pane whose regex was dropped as too slow kept the lines it had already hidden out of view.
+- Web UI: a regex that hangs the page is no longer tried again at each reload; it stays in the box, switched off.
+- Web UI: a marker or a session name with invisible or direction-changing characters could disguise its row in a pane; they are written out as `<U+202E>`.
+- Web UI: a pane with every channel chip off came back with all of them on.
+- Web UI: a paused pane scrolled right after a jump could stay blank until the next scroll.
+- Web UI: a CAN id's period read near 0 when its frames arrived in batches; it is taken from the board's ticks now.
+- Web UI: a chart with a single sample drew a window that ended in the wrong place.
+- Web UI: a long error message pushed the toolbar off the window, and a low or narrow window gave the panels no height.
+- Web UI: easier to read and to use without a mouse: darker chip text in the light theme, Windows high-contrast colours, CAN groups that open from the keyboard, and a screen reader is no longer read every line.
 - Docs: the example plot line lost every negative value that was not whole (`temp=0.-50`); it now prints a scaled integer, `temp=%de-2`.
 - Firmware: the port template did not compile where the guide says to put it, and clashed with your copy in an IDE that builds every `.c` file.
   It is now `port_template/monitor_port.c.txt`, to be copied to `monitor_port.c`, and the guide and the template both call `monitor_port_init()`.
@@ -142,6 +158,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
   - A pane with a filter loads up to 200 matching lines of its own when it opens, so it no longer starts nearly empty beside a busy board.
   - A pane's export leaves them out while they are hidden, and the export dialog says so.
 - **Upgrade:** opening a capture from an older version builds one more index, once.
+- Web UI: live charts take half to a quarter of the browser's time they did, most in a window of a few minutes or with many channels.
 - Web UI: copying lines from a pane gives one line per row, as `mcu lines` prints it.
 - Web UI: charts grow to use the free height of the plots column, up to 420 px each.
 - Web UI: a pane's regex box takes the free space of its row.

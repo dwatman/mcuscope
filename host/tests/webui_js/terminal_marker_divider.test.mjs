@@ -24,3 +24,14 @@ test("the wire prefix and the tick word are stripped from a marker divider", () 
   assert.equal(divider("!m @12"), "marker: @12", "with no text after it the word is the text");
   assert.equal(divider("!m @12\tx"), "marker: @12\tx", "a tab is part of the word");
 });
+
+test("a marker or a sys row cannot be disguised by characters that do not show", async () => {
+  assert.equal(divider("n\u202eevil"), "marker: n<U+202E>evil");
+  const pane = makePane();
+  pane.rows = [makeRow(1, { chan: "sys", raw: "resuming session: a\u200bb" }), makeRow(2, { raw: "plain" })];
+  render(pane);
+  assert.deepEqual([...pane.vlist.children].map((l) => l.children.at(-1).textContent),
+    ["resuming session: a<U+200B>b", "plain"]);
+  const { lineTag } = await import(webuiUrl("markers.js"));
+  assert.equal(lineTag({ marks: [{ row: makeRow(3, { chan: "marker", raw: "x\u202ey" }), est: false }] }), "x<U+202E>y");
+});
