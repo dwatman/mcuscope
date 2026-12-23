@@ -290,12 +290,13 @@ def _capture_size(body: dict) -> str:
     return f" ({fmt_size(size)}{capped})"
 
 
-# A port's loss and alteration counters, shown only when non-zero: (label, /ports field).
+# A port's counters of what went wrong, shown only when non-zero: (label, /ports field).
 _LOSS_FIELDS = (
     ("dropped", "rx_dropped"),             # rx lines shed before storage
     ("rx_replaced", "rx_replaced"),        # rx lines with a byte above 0x7F, stored as U+FFFD
     ("plot_name_refused", "plot_name_refused"),   # !p/!ps lines past the plot name cap
     ("plot_undecodable", "plot_undecodable"),     # plot lines the daemon could not read
+    ("resets", "resets"),                  # times the board's tick went back
 )
 
 
@@ -2050,6 +2051,10 @@ def assert_(
             verdict = "PASS" if res["status"] == "pass" else "FAIL"
             print(f"{verdict}  {res['checked_lines']} lines checked in "
                   f"{fmt_num(res['elapsed_ms'])} ms")
+            if res["status"] == "pass" and res.get("resets"):
+                n = res["resets"]
+                print(f"note: the board's tick went back {n} time{'s' if n != 1 else ''} in the "
+                      "window, so it may have reset (mcu lines --chan sys says when)")
     raise typer.Exit(0 if res["status"] == "pass" else 1)
 
 
@@ -3719,6 +3724,11 @@ HEALTH
                                    per port (stored on chan debug)
     plot_undecodable=              per port: plot lines the daemon could not read, so
                                    they drew nothing (the sys rows say why)
+    resets=                        per port: times the board's tick (!p, !ps, !can, !m @tick)
+                                   went back, which a reset does; a sys row says when:
+                                   "tick went back A -> B (target reset?)". Ticks in units
+                                   other than ms can miss one or invent one, and a boot loop
+                                   that always prints the same tick shows none
   disconnect_reason (--json, and in brackets above):
     connecting    no open attempt has resolved yet; wait one retry interval
     no_device     board powered off or unplugged: fix power/cable
@@ -3888,6 +3898,9 @@ VERDICTS (one pass/fail answer instead of a log to read)
   and --forbid patterns in total. A pattern matches a line as captured or without its
   colour codes, so --forbid '^<err>' also sees a red "<err>" line.
   status (--json): pass (exit 0); fail, empty, incomplete (exit 1); "reason" says why.
+  "resets": times the board's tick went back in the window, so it may have restarted. It
+  never changes the verdict (a PASS in text adds a note); to fail on one, also run
+  mcu assert --chan sys --forbid "target reset" --allow-empty over the window.
 
 SESSIONS (name a run, then query just that run)
   The daemon opens an "auto-<timestamp>" session when it starts and again whenever a

@@ -3630,6 +3630,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     def verdict(
         checked: int, elapsed_ms: float, dropped: int = 0,
         cmd_result: dict[str, Any] | None = None, gaps: list[str] | None = None,
+        resets: int = 0,
     ) -> dict[str, Any]:
         gaps = gaps or []
         ok = all(h is not None for h in expect_hits) and all(h is None for h in forbid_hits)
@@ -3673,6 +3674,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             "dropped": dropped,
             # Holes in the capture itself, which no retry of a stored window fills.
             "gaps": gaps,
+            # Reported and not judged: a reset can be what the window is about.
+            "resets": resets,
             "cmd_result": cmd_result,
         }
 
@@ -3721,7 +3724,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
         started = time.monotonic()
         checked = await judge_stored(scope)
         gaps = await _stored_gaps(request, body, win, from_board)
-        return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps)
+        resets = await store.tick_resets_safe(
+            port=body.port, id_from=id_from, id_to=id_to, floor_ts=floor_ts, ceil_ts=ceil_ts)
+        return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets)
 
     # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
     # the two calls is judged rather than missed.
@@ -3738,15 +3743,25 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
     lost_before = ports.rx_dropped_before(port_filter)
+    resets_before = ports.resets_before(port_filter)
+    stored_resets = 0
     opened = time.monotonic()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
     started = loop.time()
     checked = 0
     stored_gaps: list[str] = []
+
+    def reset_count() -> int:
+        return stored_resets + ports.resets(port_filter) - resets_before
+
     try:
         if body.since_id is None:
             watch.open()
         else:
+            # To the newest line now, and not after the search: the counters have the rest.
+            stored_resets = await store.tick_resets_safe(
+                port=port_filter, id_from=body.since_id + 1, id_to=store.max_id())
+
             async def search(scope: dict[str, Any]) -> bool:
                 nonlocal checked
                 checked += await judge_stored(scope)
@@ -3759,7 +3774,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 None, None, None), from_board)
             if any(h is not None for h in forbid_hits):
                 watch.close()
-                return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps)
+                return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps,
+                               resets=reset_count())
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
         watch.close()
         raise
@@ -3799,7 +3815,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             if cmd_result is not None and cmd_result["status"] != "ok":
                 return verdict(
                     0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result,
-                    live_gaps(),
+                    live_gaps(), reset_count(),
                 )
 
         deadline = started + body.timeout_ms / 1000.0
@@ -3855,7 +3871,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 break
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, [*stored_gaps, *live_gaps()],
+            cmd_result, [*stored_gaps, *live_gaps()], reset_count(),
         )
     finally:
         watch.close()

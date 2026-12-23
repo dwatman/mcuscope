@@ -148,6 +148,7 @@ Where a twelve-hour run, an unattended bench and a fault that fires once in fift
 The daemon continuously fits MCU tick against host arrival time from event lines it already receives, exposing offset and drift, and flags any tick regression as a sys row: "reset detected at 03:41:12 (tick went 88214321 -> 142)".
 Unexpected watchdog resets during overnight runs currently have to be inferred by eye; this makes them a queryable, assertable event (`mcu assert --forbid 'reset detected'`) and lets pre- and post-reset data share one time base.
 Prerequisite for boot checkpoints, and for the reset half of firmware identity.
+The reset half exists since 0.6.0 (SPEC 3.2 "Resets"); the time model does not.
 
 - Effort: medium. Value: high.
 

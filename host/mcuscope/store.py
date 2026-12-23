@@ -292,6 +292,12 @@ _RX_LOSS_GLOBS = (
     RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
 )
 
+# A tick that went back (SPEC 3.2): + "A -> B (target reset?)", and RESET_MORE's text when
+# the row stands for earlier ones too. Written by serial_link, counted by tick_resets.
+RESET_ROW = "port {port}: tick went back "
+RESET_MORE = "; {n} more since the last such row"
+_RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")
+
 # How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
 # stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
 # _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
@@ -2902,6 +2908,29 @@ class Store:
             if count:
                 found[name] = (first_raw, count)
         return found, lo, hi
+
+    def tick_resets(
+        self, *, port: str | None, conn: sqlite3.Connection | None = None, **window: Any,
+    ) -> int:
+        """How many times a tick of `port` (every port when None) went back in a stored
+        window, from the sys rows that say so."""
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        clauses, params = self._window_terms(**window, conn=conn)
+        total = 0
+        for name in [port] if port is not None else self.stored_ports(conn=c):
+            where = " AND ".join(["port = ?", "chan = 'sys'", "raw GLOB ?", *clauses])
+            for (raw,) in c.execute(
+                f"SELECT raw FROM lines{_lines_index(name, ['sys'])} WHERE {where}",
+                [name, RESET_ROW.format(port=name) + "*", *params],
+            ):
+                more = _RESET_MORE_RE.search(raw)
+                total += 1 + (int(more[1]) if more else 0)
+        return total
+
+    async def tick_resets_safe(self, **kwargs: Any) -> int:
+        """tick_resets, off the loop (see _offload)."""
+        return await self._offload(self.tick_resets, **kwargs)
 
     async def rx_loss_safe(
         self, **kwargs: Any
