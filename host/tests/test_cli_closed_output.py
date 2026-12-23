@@ -12,10 +12,9 @@ import os
 import subprocess
 import sys
 
-import httpx
 import pytest
 
-from tests.support import CHILD_TEXT, Stack, child_env
+from tests.support import CHILD_TEXT, Stack, child_env, stack_client
 
 # ROUTES maps a path to [status, body]; a path not listed answers 404.
 # The crash-log dir is pinned twice over: MCUSCOPE_DATA_DIR in the env (which wins, and works
@@ -224,11 +223,13 @@ def test_a_json_can_dump_follow_ends_when_stdout_closes(tmp_path) -> None:
 @pytest.fixture(scope="module")
 def filled():
     st = Stack()
-    with httpx.Client() as c:
-        for i in range(300):
-            c.post(st.base_url + "/marker", json={"text": f"sweep filler {i} " + "x" * 60})
-    yield st
-    st.close()
+    try:
+        with stack_client(st) as c:
+            for i in range(300):
+                c.post("/marker", json={"text": f"sweep filler {i} " + "x" * 60})
+        yield st
+    finally:
+        st.close()   # a daemon left running shares the clocks later tests patch
 
 
 def test_a_json_tail_follow_ends_when_stdout_closes(tmp_path, filled) -> None:
