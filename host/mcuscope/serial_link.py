@@ -41,7 +41,6 @@ from .store import (
     RESET_MORE,
     RESET_ROW,
     RX_CUT,
-    RX_CUT_PLACED,
     RX_DROPPED,
     RX_MORE,
     RX_OVERFLOW,
@@ -496,11 +495,18 @@ class _LossLedger:
 
 
 class _Hole(NamedTuple):
-    """A loss with received lines still ahead of it: its place is known once they are stored."""
+    """A loss, or a change of the link, with received lines still ahead of it: its row is
+    stored after them, and a loss has no known place until then."""
 
-    behind: int        # `_rx_in` at the loss: every line up to there is ahead of it
-    loss: _Loss
-    text: str | None   # its sys row, or None inside an episode already announced
+    behind: int           # `_rx_in` then: every line up to there is ahead of it
+    loss: _Loss | None    # None: the row of a change of the link that lost nothing
+    text: str | None      # its sys row, or None inside an episode already announced
+    ts: float
+    write: list[asyncio.Future] | None = None   # see LinkDown
+
+    @property
+    def is_link(self) -> bool:
+        return self.loss is None or bool(self.loss.cut)
 
 
 @dataclass(eq=False)
@@ -607,6 +613,7 @@ class SerialPort:
         self._rx_out = 0
         self._batch_first: int | None = None
         self._holes: deque[_Hole] = deque()
+        self._link_row_sent = False     # one was, since the consumer last let it queue
         self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
         self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
         self._burst_lost = 0                                 # of them, in rx_dropped so far
@@ -621,9 +628,6 @@ class SerialPort:
         # Disconnects whose unanswered commands wait for the lines received before them:
         # (`_rx_in` then, the commands, what to fail them with). See _fail_dropped.
         self._dropped: deque[tuple[int, list[_Pending], Exception]] = deque()
-        # Link rows waiting likewise, so that they are stored after those lines: (`_rx_in`
-        # then, what sends the row). See _spawn_link_row.
-        self._link_rows: deque[tuple[int, asyncio.Future]] = deque()
         # Kind (a line type, or "0x7F") -> monotonic time of its last undecodable line.
         self._plot_bad_at: dict[str, float] = {}
         self._connected_at = 0.0                   # monotonic, for PLOT_DEF_GRACE_S
@@ -724,6 +728,7 @@ class SerialPort:
 
     async def stop(self, cause: str = "detach") -> None:
         """Stop the reader and consumer; `cause` names the stop in the dropped-lines row."""
+        again = self._stop.is_set()
         self._stop.set()
         behind = False
         was_connected = self.connected
@@ -793,7 +798,6 @@ class SerialPort:
             self._lose(stranded + (1 if partial else 0), text)
         first = self._rx_out
         self._rx_out = self._rx_in      # nothing more will be taken from the queue
-        self._send_link_rows()
         if not behind:                  # else what became of the last burst is not known
             self._burst, self._burst_lost = [], 0
             self._reach_marks(self._rx_in, self._newest_line())
@@ -810,7 +814,7 @@ class SerialPort:
             # Without it the board's lines simply stop, which reads later as a hung board.
             down.away.append([(self._newest_line(), time.time()), None])
             self._spawn_sys(LINK_DETACHED.format(port=self.alias), True, down.write)
-        elif cause == "disconnect":
+        elif cause == "disconnect" and not again:
             # Filed here: the reader's own row is withheld once the stop event is set.
             self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} on request; reconnect to resume",
                             True, down.write)
@@ -1022,6 +1026,7 @@ class SerialPort:
 
     def _spawn_sys(
         self, text: str, stopping: bool = False, write: list[asyncio.Future] | None = None,
+        ts: float | None = None,
     ) -> asyncio.Task | None:
         """Fire-and-forget a sys-row write, keeping a strong task reference.
 
@@ -1030,14 +1035,14 @@ class SerialPort:
 
         `stopping` is for the rows stop() itself files: it has already set the stop event,
         and its _bg_tasks barrier below still bounds and cancels them. `write` is given the
-        store's future for the row once it is queued.
+        store's future for the row once it is queued. `ts` is for a row that waited.
         """
         if self._stop.is_set() and not stopping:
             # Stopping: stop() has (or is about to have) awaited the _bg_tasks barrier;
             # a task spawned after it would die pending at loop close. The reader thread
             # can still post callbacks that land here after the join timeout.
             return None
-        task = self._loop.create_task(self._store_sys(text, write))
+        task = self._loop.create_task(self._store_sys(text, write, ts))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
@@ -1048,31 +1053,15 @@ class SerialPort:
         disconnect that followed it."""
         if self._stop.is_set():
             return
-        if self._rx_out >= self._rx_in and not self._link_rows:
-            self._spawn_sys(text, write=write)
-            return
-        turn = self._loop.create_future()
-        self._link_rows.append((self._rx_in, turn))
-        self._store.hurry()     # nothing follows those lines, so no more are worth a hold
-        task = self._loop.create_task(self._store_sys(text, write, turn))
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._holes.append(_Hole(self._rx_in, None, text, time.time(), write))
+        if self._rx_out < self._rx_in:
+            self._store.hurry()     # nothing follows those lines: no more are worth a hold
+        self._record_losses()
 
-    def _send_link_rows(self) -> bool:
-        """Let the link rows go whose lines are all settled; True if there was one."""
-        sent = False
-        while self._link_rows and self._link_rows[0][0] <= self._rx_out:
-            _, turn = self._link_rows.popleft()
-            if not turn.done():
-                turn.set_result(None)
-            sent = True
-        return sent
-
-    def _spawn_loss(self, text: str, loss: _Loss, stopping: bool = False) -> None:
+    def _spawn_loss(self, text: str, loss: _Loss, stopping: bool = False,
+                    write: list[asyncio.Future] | None = None, ts: float | None = None) -> None:
         """_spawn_sys for a row recording `loss`, which is kept if the row is not stored."""
-        # The row of a line cut off by a disconnect is that disconnect's row too.
-        is_down = loss.cut and self.ledger.downs and text.startswith(RX_CUT.format(port=self.alias))
-        task = self._spawn_sys(text, stopping, self.ledger.downs[-1].write if is_down else None)
+        task = self._spawn_sys(text, stopping, write, ts)
         if task is None:
             self.ledger.add(loss)
         else:
@@ -1084,7 +1073,7 @@ class SerialPort:
         return self._newest
 
     def _lose(self, n: int, text: str, notice: _EpisodeNotice | None = None,
-              cut: int = 0) -> None:
+              cut: int = 0, write: list[asyncio.Future] | None = None) -> None:
         """Account for `n` received lines that will not be stored.
 
         `text` is their sys row; inside an episode `notice` has already announced they are
@@ -1096,66 +1085,66 @@ class SerialPort:
         if notice is not None:
             notice.report(lambda: None)
         now, at = time.time(), self._newest_line()
-        self._holes.append(
-            _Hole(self._rx_in, _Loss(n, now, now, at, at, cut), text if announce else None))
+        self._holes.append(_Hole(
+            self._rx_in, _Loss(n, now, now, at, at, cut), text if announce else None, now, write))
         self._record_losses()
 
-    def _record_losses(self, stopping: bool = False, newest: int | None = None) -> None:
-        """Write the row of each loss whose place is now known, and the closing row of an
-        episode that is over. A stopping port keeps them for stop(), whose rows still land.
+    def _record_losses(self, stopping: bool = False, newest: int | None = None,
+                       draining: bool = False) -> None:
+        """Write the row of each loss and change of the link whose place is now known, in the
+        order they happened, and the closing row of an episode that is over. A stopping port
+        keeps them for stop(), whose rows still land, but for the consumer (`draining`):
+        stop() waits for it, and it stores later lines.
 
         `newest`: what to place them by when lines ahead of them are still being stored."""
-        if self._stop.is_set() and not stopping:
+        if self._stop.is_set() and not (stopping or draining):
             return
+        late = stopping or draining
         while self._holes and self._holes[0].behind <= self._rx_out:
-            _, loss, text = self._holes.popleft()
+            hole = self._holes.popleft()
+            self._link_row_sent |= hole.is_link
+            loss, text = hole.loss, hole.text
+            if loss is None:
+                self._spawn_sys(text, late, hole.write, hole.ts)
+                continue
             loss = replace(loss, last_id=max(
                 loss.last_id, self._newest_line() if newest is None else newest))
             if text is not None:
-                self._spawn_loss(text + loss.where(), loss, stopping)
+                self._spawn_loss(text + loss.where(), loss, late, hole.write, hole.ts)
             else:
                 self.ledger.add(loss)
-        over = self._unstorable is None and not self._holes and not any(
+        over = self._unstorable is None and not self._lost_ahead() and not any(
             n.triggered for n in (self._unterminated, self._oversized, self._queue_overflow))
-        if self.ledger.lost is not None and (over or stopping):
+        if self.ledger.lost is not None and (stopping or over and not self._stop.is_set()):
             loss, self.ledger.lost = self.ledger.lost, None
             self._spawn_loss(
                 f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
                 f"{'s' if loss.n != 1 else ''} between {loss.times()}{loss.where()}",
                 loss, stopping)
 
+    def _lost_ahead(self) -> list[_Loss]:
+        """The losses that still wait for their place."""
+        return [h.loss for h in self._holes if h.loss is not None]
+
     def unrecorded_loss(self) -> list[_Loss]:
         """Lost lines in no committed sys row yet."""
         now, newest = time.time(), self._newest_line()
         open_ = [x for x in (self._unstorable, self._rx_discarding) if x is not None]
         return [*open_, *self.ledger.pending(),
-                *(replace(h.loss, last_ts=now, last_id=newest) for h in self._holes)]
+                *(replace(x, last_ts=now, last_id=newest) for x in self._lost_ahead())]
 
     @property
     def rx_loss_ahead(self) -> int:
         """Lines in `rx_dropped` that were received behind lines not yet stored."""
-        return sum(h.loss.n for h in self._holes)
+        return sum(x.n for x in self._lost_ahead())
 
     @property
     def cuts_ahead(self) -> int:
         """Those of them that are partial lines cut off by a disconnect."""
-        return sum(h.loss.cut for h in self._holes)
-
-    def _announce_cut_now(self) -> None:
-        """The row of a line cut by a disconnect waits for its place (see _Hole), but not past
-        the row of the next connect: it goes out as it stands, and a second row places it."""
-        if self._stop.is_set():
-            return
-        cut = RX_CUT.format(port=self.alias)
-        for i, hole in enumerate(self._holes):
-            if hole.text is not None and hole.text.startswith(cut):
-                self._spawn_loss(hole.text + hole.loss.where(), hole.loss)
-                self._holes[i] = hole._replace(
-                    text=RX_CUT_PLACED.format(port=self.alias))
+        return sum(x.cut for x in self._lost_ahead())
 
     def _on_connect(self, dev: str, short: str | None = None,
                     description: str | None = None) -> None:
-        self._announce_cut_now()
         if self.ledger.is_down and not self._stop.is_set():
             self.ledger.up(self._newest_line())
         self.connected = True
@@ -1218,7 +1207,7 @@ class SerialPort:
         head, self._rx_discarding = self._rx_discarding, None
         if head is None:
             return
-        own_row = self._discard_announced and not self.ledger.rows and not self._holes
+        own_row = self._discard_announced and not self.ledger.rows and not self._lost_ahead()
         if head.last_id > head.first_id + own_row:
             text = f"{RX_DROPPED.format(port=self.alias)}the rest of an unterminated line"
             if self._discard_announced and self._rx_out == self._rx_in:
@@ -1227,7 +1216,7 @@ class SerialPort:
                 self._spawn_loss(text + head.where(), head, self._stop.is_set())
                 return
             self._holes.append(_Hole(
-                self._rx_in, head, text if self._discard_announced else None))
+                self._rx_in, head, text if self._discard_announced else None, time.time()))
             self._record_losses()
 
     def _on_disconnect(self) -> None:
@@ -1243,7 +1232,7 @@ class SerialPort:
             if self.connected and not self._stop.is_set() else None
         if partial:
             self._lose(1, f"{RX_CUT.format(port=self.alias)}a {partial}-byte partial line)",
-                       cut=1)
+                       cut=1, write=write)
         elif self.connected:
             self._spawn_link_row(LINK_DOWN.format(port=self.alias), write)
         self.connected = False
@@ -1440,6 +1429,9 @@ class SerialPort:
     async def _consume_burst(self) -> None:
         """Take the whole burst that is already queued, not one line at a time: the store can
         then commit it as a single batch (see _store_rx_batch)."""
+        while self._link_row_sent:      # its task queues it ahead of the lines that follow
+            self._link_row_sent = False
+            await asyncio.sleep(0)
         queue = self._rx_lines
         # Which received line the batch starts at, counted as `_rx_in` is.
         self._batch_first = self._rx_in - len(queue) + 1
@@ -1447,8 +1439,9 @@ class SerialPort:
         self._burst, self._burst_lost = [], 0
         self._shed_in_pass = False
         take = min(len(queue), RX_BATCH_MAX)
-        if self._link_rows:     # not past the lines a link row waits for
-            take = min(take, max(1, self._link_rows[0][0] - first))
+        ends = next((h.behind for h in self._holes if h.is_link), None)
+        if ends is not None:        # not past the lines a link row waits for
+            take = min(take, max(1, ends - first))
         batch = [queue.popleft() for _ in range(take)]
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
@@ -1462,10 +1455,8 @@ class SerialPort:
         self._rx_out += len(batch)
         self._reach_marks(first, before)
         self._burst, self._burst_lost = [], 0
-        self._record_losses()
+        self._record_losses(draining=True)
         self._fail_dropped()
-        if self._send_link_rows():
-            await asyncio.sleep(0)      # they queue ahead of the next lines
 
     # -- line storage + response matching ---------------------------------------------
 
@@ -1516,7 +1507,7 @@ class SerialPort:
         # Lines still queued behind this batch are a backlog the store cannot see: a commit
         # held for more rows while they wait capped each port at one batch per hold.
         # Nor is a commit worth holding for a link that went down.
-        with (self._store.no_hold() if self._rx_lines or self._link_rows
+        with (self._store.no_hold() if self._rx_lines or any(h.is_link for h in self._holes)
               else contextlib.nullcontext()):
             for i, prep in enumerate(prepared):
                 try:
@@ -1799,12 +1790,10 @@ class SerialPort:
         await learn_stored_plot_defs(self._store, self.alias, self.plot_decoder)
 
     async def _store_sys(self, text: str, write: list[asyncio.Future] | None = None,
-                         turn: asyncio.Future | None = None) -> bool:
-        """Store one sys row, once `turn` has come; False when the store refused it."""
-        line = {"ts": time.time(), "port": self.alias, "dir": "-", "chan": "sys",
-                "seq": None, "raw": text}
-        if turn is not None:
-            await turn
+                         ts: float | None = None) -> bool:
+        """Store one sys row; False when the store refused it."""
+        line = {"ts": time.time() if ts is None else ts, "port": self.alias, "dir": "-",
+                "chan": "sys", "seq": None, "raw": text}
         try:
             if write is None:
                 await self._store.add_line(**line)

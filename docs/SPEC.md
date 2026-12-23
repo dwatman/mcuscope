@@ -77,7 +77,7 @@ A line refused only after a detach, release or reconnect had stopped waiting for
 Any other loss of received lines (over the line cap, unterminated past it, the rx queue full, cut off by a disconnect) writes a sys row at its first occurrence, and when the episode ends with more lost than that row counts, a closing row `port X: dropped N more received lines between A and B (after lines F to L)`.
 Every one of these rows ends its description with where the loss is, `(after lines F to L)` or `(after line F)`: the newest stored line ids when the first line was lost and once the lines received before the last one were stored. The row itself can be written later.
 - A row the store refuses is not lost with it: its count goes into the next closing row, on the next attach of the alias when the port was detached meanwhile. Until then the daemon holds it in memory only.
-- A line cut off by a disconnect whose place is not known by the next connect is announced before that connect's row, and a second row, `port X: dropped the partial line cut off above`, gives the place.
+- The rows for a change of the link (connected, disconnected, a port error) are stored after the lines received before it and before those received after it.
 - An unterminated line that ends only after other rows were stored gets a second row, `port X: dropped the rest of an unterminated line`.
 - A loss row written after a session ended belongs to the rows after it: a session export does not copy it, and a purge or retention that takes those rows takes the record with them.
 The opening words of these rows are fixed, since `/assert` reads them back to judge a stored window (3.4).

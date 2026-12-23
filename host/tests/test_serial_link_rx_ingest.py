@@ -37,7 +37,7 @@ async def _ingest(port: SerialPort, data: bytes) -> None:
     port._rx_lines.clear()
     await port._store_rx_batch(batch)
     port._rx_out += len(batch)
-    port._send_link_rows()
+    port._record_losses()
     await asyncio.gather(*list(port._bg_tasks))
 
 
@@ -520,6 +520,48 @@ async def test_link_rows_are_stored_after_the_lines_received_before_them(
             "port board connected: /dev/x", "held", "PANIC", "port board: read error: gone",
             "port board disconnected", "port board connected: /dev/x", "boot"]
         assert down.row_id == rows[4]["id"]
+
+
+async def test_two_drops_behind_held_lines_are_stored_in_order(tmp_path, monkeypatch) -> None:
+    # Each drop cut a line. Such a row, or the error before it, could overtake the others,
+    # and a stored window then read the port as down when it was up.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        for text in (b"one\npart", b"two\npart"):
+            port._on_bytes(time.time(), text)
+            port._on_error("read error: gone")
+            port._on_disconnect()
+            port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 10)
+        rows, _ = store.query_lines(limit=100, order="asc")
+        up, gone = "port board connected: /dev/x", "port board: read error: gone"
+        cut = "port board disconnected (dropped a 4-byte partial line)"
+        assert [r["raw"].split(" (after")[0] for r in rows] == [
+            up, "held", "one", gone, cut, up, "two", gone, cut, up]
+        assert [d.row_id for d in port.ledger.downs] == [rows[4]["id"], rows[8]["id"]]
+
+
+async def test_link_rows_keep_their_place_while_the_port_stops(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        port._on_bytes(time.time(), b"held\n")
+        await until(lambda: not port._rx_lines)
+        port._on_disconnect()
+        port._on_connect("/dev/y")
+        port._on_bytes(time.time(), b"last\n")
+        await port.hold()
+        await port.hold()           # a second release adds no row
+        rows, _ = store.query_lines(limit=100, order="asc")
+        assert [r["raw"] for r in rows] == [
+            "port board connected: /dev/x", "held", "port board disconnected",
+            "port board connected: /dev/y", "last",
+            "port board disconnected on request; reconnect to resume"]
 
 
 async def test_a_release_row_follows_the_lines_received_before_it(tmp_path, monkeypatch) -> None:

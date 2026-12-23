@@ -308,8 +308,6 @@ RX_DROPPED = "port {port}: dropped "                     # + what, and why
 RX_OVERFLOW = "port {port}: rx queue overflow"
 RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
 RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
-# The second row of such a line, once its place is known.
-RX_CUT_PLACED = RX_DROPPED + "the partial line cut off above"
 # Closes an episode whose later losses the opening row did not count: "dropped N more
 # received lines between A and B".
 RX_MORE = " more received line"
@@ -3280,7 +3278,7 @@ class Store:
                 " ORDER BY id", [name, lo, *globs],
             )
             count, first_raw = 0, ""
-            cut = (RX_CUT.format(port=name), RX_CUT_PLACED.format(port=name))
+            cut = RX_CUT.format(port=name)
             for line_id, ts, raw in rows:
                 if skip_cut and raw.startswith(cut):
                     continue
