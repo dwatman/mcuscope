@@ -340,6 +340,11 @@ function selectionEnds(pane) {
   return ends[0] === ends[1] ? ends.slice(0, 1) : ends;
 }
 
+// What a drawn row shows: its text, and the regex hits marked in it.
+function look(el) {
+  return [el.textContent, ...[...el.querySelectorAll("mark")].map((m) => m.textContent)].join("\0");
+}
+
 // Build the window's rows into the page. A row a selection ends in stays the element it was, or,
 // outside the window, stays in the page unseen (.offview) on the side its line is on.
 function drawWindow(pane, first, last) {
@@ -352,7 +357,7 @@ function drawWindow(pane, first, last) {
     if (at < 0 && el.__row.id >= pane.rows[0].id) continue;
     if (at >= first && at < last) {
       const fresh = els[at - first];
-      if (el.textContent !== fresh.textContent) continue;   // drawn differently now (another time base)
+      if (look(el) !== look(fresh)) continue;   // drawn differently now (another time base or regex)
       el.className = fresh.className;
       el.classList.remove("offview");
       els[at - first] = el;
@@ -1408,8 +1413,8 @@ function createPane(cfg) {
 
 // A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
 // text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
-// selection touches are copied whole, with the lines between that are scrolled out of the page. A selection inside one cell is the user's own few words, and
-// one that reaches rows of two panes has no one order to copy them in: both stay the browser's.
+// selection touches are copied whole, with the lines between that are scrolled out of the page.
+// A selection inside one cell is the user's own few words, and one that reaches rows of two panes has no one order to copy them in: both stay the browser's.
 // Listened for on the document: a drag released over a toolbar or footer still copies the rows, and
 // the browser sends that copy to wherever the selection starts.
 function copyRows(e) {
@@ -1427,26 +1432,31 @@ function copyRows(e) {
   const [pane, els] = picked[0];
   // Select-all, or anything else that runs right across the pane, is more than its rows.
   if (!pane.el.contains(range.startContainer) && !pane.el.contains(range.endContainer)) return;
-  const { rows, cut } = pickedRows(pane, range, els);
-  e.clipboardData.setData("text/plain", (cut ? "(the lines selected before these are no longer in the pane)\n" : "")
-    + rows.map((r) => copyLine(r, pane.tagged) + "\n").join(""));
+  const text = pickedRows(pane, range, els)
+    .map((r) => (r ? copyLine(r, pane.tagged) : "(any lines between these are no longer in the pane)") + "\n");
+  e.clipboardData.setData("text/plain", text.join(""));
   e.preventDefault();
 }
 
 // The pane's rows from the one the range starts in to the one it ends in; an end outside the rows
-// stands for the first or last row drawn that it covers (`els`). `cut`: the first row has been
-// trimmed from the pane since it was selected.
+// stands for the first or last row drawn that it covers (`els`). An end trimmed from the pane since
+// it was selected is still held in the page, so it is given too, with a null for what was between.
 function pickedRows(pane, range, els) {
   const at = (el) => pane.rows.indexOf(el.__row);
   const mine = (el) => el && pane.vlist.contains(el);
   const start = rowOf(range.startContainer), end = rowOf(range.endContainer);
-  let from = mine(start) ? at(start) : Math.min(...els.map(at));
-  const cut = from < 0;
-  if (!cut && mine(start) && !selects(range, start)) from += 1;
-  let to = mine(end) ? at(end) : -1;
-  if (to < 0) to = Math.max(...els.map(at));
-  else if (!selects(range, end)) to -= 1;
-  return { rows: pane.rows.slice(Math.max(from, 0), to + 1), cut };
+  const gone = [...new Set([start, end])]
+    .filter((el) => mine(el) && at(el) < 0 && selects(range, el)).map((el) => el.__row);
+  const left = els.map(at).filter((i) => i >= 0);
+  let from = mine(start) ? at(start) : Math.min(...left);
+  if (from >= 0 && mine(start) && !selects(range, start)) from += 1;
+  let to = mine(end) ? at(end) : Math.max(...left);
+  if (to >= 0 && mine(end) && !selects(range, end)) to -= 1;
+  const rows = to < 0 ? [] : pane.rows.slice(Math.max(from, 0), to + 1);
+  if (!gone.length) return rows;
+  // One line, whole: nothing is missing beside it.
+  if (start === end) return gone;
+  return [gone[0], null, ...gone.slice(1), ...rows];
 }
 
 // Whether the range covers any of `el`'s text. intersectsNode alone also counts a row the drag

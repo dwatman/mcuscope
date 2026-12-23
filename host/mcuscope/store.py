@@ -1348,20 +1348,27 @@ class Store:
             # never complete (a blocking put would hang here forever), and the join gets
             # a timeout for the same reason. Cancelling loses queued writes, but only in
             # a state where they were never going to land anyway.
+            in_hand, gave_up = 0, False
             try:
                 self._queue.put_nowait(None)  # sentinel: flush and exit
             except asyncio.QueueFull:
                 log.error("store writer queue full at shutdown; cancelling writer")
+                # Read before the cancel: a cancelled writer takes the count with it.
+                in_hand, gave_up = self._in_hand, True
                 self._writer_task.cancel()
             done, _pending = await asyncio.wait({self._writer_task}, timeout=timeout)
-            in_hand = 0
             if not done:
-                in_hand = self._in_hand
+                in_hand, gave_up = self._in_hand, True
                 self._writer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._writer_task
             lost = in_hand + self._fail_queued("store stopped")
-            if not done:
+            # Emptying a full queue lets in the callers that were waiting for room in it.
+            await asyncio.sleep(0)
+            while not self._queue.empty():
+                lost += self._fail_queued("store stopped")
+                await asyncio.sleep(0)
+            if gave_up:
                 why = ("is still locked by another process" if self.db_locked_since is not None
                        else "did not take its last writes in time")
                 log.error("capture %s %s; stopping without them: %d row%s not saved",
