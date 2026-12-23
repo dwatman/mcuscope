@@ -147,13 +147,13 @@ async def test_a_number_that_is_an_id_and_another_sessions_name_is_refused(tmp_p
     # The id used to win unsaid, so an assert or a purge of the run named 1 took session 1.
     store = await started_store(tmp_path / "c.db")
     try:
-        gap = await store.start_session("gap")
+        gap = await store.start_session("gap\nrun")
         named = await store.start_session(str(gap["id"]))   # as an older capture can hold it
         with pytest.raises(AmbiguousSession) as exc:
             store.resolve_session(str(gap["id"]))
         assert str(exc.value) == (
-            "session 1 is ambiguous: it is the id of session 1 (gap) and the name of session "
-            "2; give id:1 or id:2")
+            "session 1 is ambiguous: it is the id of session 1 (gap\\x0arun) and the name of "
+            "session 2; give id:1 or id:2")
         assert store.resolve_session("id:1") == store.get_session(gap["id"])
         assert store.resolve_session("id:2") == store.get_session(named["id"])
         assert store.resolve_session("id:3") is None

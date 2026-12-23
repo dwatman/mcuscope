@@ -763,6 +763,7 @@ async def test_lines_queued_when_stop_cancels_a_full_queue_are_followed(
     mgr = PortManager(store, asyncio.get_running_loop())
     try:
         port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await until(lambda: _rows(store, "sys"))    # that it did not open, or it is held below
         await store.drain_writes()
         store._insert_when_unlocked = held
         port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(6)))
