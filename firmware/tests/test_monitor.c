@@ -142,7 +142,7 @@ static void test_basic(void) {
 	fake_set_tick(1234);
 	expect_cmd("ping", ">1 ping\n", "<1 OK monitor 1 testmon\n");
 	fake_set_tick(1234);
-	expect_cmd("info", ">2 info\n", "<2 OK up=1234 can=2\n");
+	expect_cmd("info", ">2 info\n", "<2 OK up=1234 can=2 mon=" MONITOR_VERSION "\n");
 	expect_cmd("badcmd", ">3 frobnicate\n", "<3 ERR 1 badcmd\n");
 	expect_cmd("badcmd-family", ">4 can wobble\n", "<4 ERR 1 badcmd\n");
 	expect_cmd("badarg-argcount", ">5 i2c rd 48\n", "<5 ERR 2 badarg\n");
@@ -1173,6 +1173,21 @@ static void test_tx_drop_counter(void) {
 	run();
 	check("tx resumes after reject", fake_tx(), "<2 OK monitor 1 testmon\n");
 	check_int("tx dropped unchanged", (long)monitor_tx_dropped(), 1);
+
+	// `info` carries the count while it is non-zero, before the port's own tokens.
+	fake_tx_reset();
+	fake_info_set_mode(1);
+	fake_set_tick(1234);
+	fake_feed(">3 info\n");
+	run();
+	check("info reports txdrop", fake_tx(),
+		  "<3 OK up=1234 can=2 mon=" MONITOR_VERSION " txdrop=1 rst=por fw=1.2.3\n");
+	fake_tx_reset();
+	monitor_init(&g_port);
+	fake_feed(">4 info\n");
+	run();
+	check("info drops txdrop after init", fake_tx(),
+		  "<4 OK up=1234 can=2 mon=" MONITOR_VERSION " rst=por fw=1.2.3\n");
 }
 
 // --- emit_ok overflow: an over-long OK payload answers ERR 8, never a truncated OK ---
@@ -1628,7 +1643,7 @@ static void test_info_extra(void) {
 	fake_info_set_mode(1);
 	fake_feed(">1 info\n");
 	run();
-	check("info extra tokens appended", fake_tx(), "<1 OK up=1234 can=2 rst=por fw=1.2.3\n");
+	check("info extra tokens appended", fake_tx(), "<1 OK up=1234 can=2 mon=" MONITOR_VERSION " rst=por fw=1.2.3\n");
 
 	// A shim that memsets every byte it is offered is inside the letter of the old contract
 	// (the signature reads like snprintf's size argument). cmd_info hands it one byte less
@@ -1640,7 +1655,7 @@ static void test_info_extra(void) {
 	fake_feed(">2 info\n");
 	run();
 	char want[128];
-	int n = snprintf(want, sizeof want, "<2 OK up=1234 can=2 ");
+	int n = snprintf(want, sizeof want, "<2 OK up=1234 can=2 mon=" MONITOR_VERSION " ");
 	memset(want + n, 'Z', 63);
 	want[n + 63] = '\n';
 	want[n + 64] = '\0';

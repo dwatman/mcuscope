@@ -182,7 +182,7 @@ Acceptance: full test suite passes.
 ## Phase 4: firmware monitor module
 
 - Implement `monitor.h`, `monitor.c`, `monitor_cmds.c` exactly per SPEC 5.2 to 5.4.
-  Plus `port_template/monitor_port_template.c` with every shim stubbed (returning `MONITOR_ERR_NOSUP`) and TODO comments referencing the owner's UART circular-buffer driver.
+  Plus `port_template/monitor_port.c.txt` with every shim stubbed (returning `MONITOR_ERR_NOSUP`) and TODO comments referencing the owner's UART circular-buffer driver.
   And weak default shims so unimplemented buses degrade to `ERR 7 nosup`.
 - `firmware/tests/`: host-compiled harness (plain makefile, gcc): fake shims backed by arrays, a `feed(line) -> expect(response)` helper.
   Tests mirror the protocol suite: ping, all bus commands, badcmd/badarg/nosup, overflow discard, tokenizer edge cases, registered custom command, event emission draining a fake CAN queue.

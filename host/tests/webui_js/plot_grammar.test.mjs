@@ -30,7 +30,12 @@ test("!pd definitions", () => {
 
 test("!p ad-hoc lines", () => {
   for (const c of cases.adhoc) {
-    assert.equal(parsePlotAdhoc(c.line) !== null, c.valid, `${c.line} -- ${c.why}`);
+    const sample = parsePlotAdhoc(c.line);
+    assert.equal(sample !== null, c.valid, `${c.line} -- ${c.why}`);
+    if (c.values) {
+      assert.deepEqual(sample.points.map(([name]) => name), c.points, `${c.line} -- ${c.why}`);
+      assert.deepEqual(sample.points.map(([, v]) => v), c.values, `${c.line} -- ${c.why}`);
+    }
   }
 });
 

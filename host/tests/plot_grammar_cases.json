@@ -45,6 +45,8 @@
     { "line": "!p 10 a=1", "valid": true, "why": "one point" },
     { "line": "!p 10 a=1 b=-2.5", "valid": true, "why": "several points, one negative" },
     { "line": "!p 0 t=1.2e-05", "valid": true, "why": "scientific notation, which %g emits unprompted" },
+    { "line": "!p 1234 temp=-50e-2 rpm=1200", "valid": true, "points": ["temp", "rpm"], "values": [-0.5, 1200], "why": "the documented printf line, a scaled integer with its exponent, below zero" },
+    { "line": "!p 1234 temp=0.-50 rpm=1200", "valid": false, "why": "what `%d.%02d` prints for -0.50: not a number" },
     { "line": "!p 4294967295 a=1", "valid": true, "why": "the largest tick that fits 32 bits" },
 
     { "line": "!p 10 a=1 a=2", "valid": false, "why": "duplicate names in one line misalign the chart's y array against its shared x array" },
