@@ -278,7 +278,9 @@ def test_a_loss_behind_a_backlog_is_placed_where_its_neighbours_are(c, lost) -> 
     assert _status(c, "s") == "incomplete"
 
 
-def test_a_live_window_opened_over_a_backlog_counts_the_loss_inside_it(c, monkeypatch) -> None:
+def test_a_live_window_opened_over_a_backlog_holds_none_of_it(c, monkeypatch) -> None:
+    """Lines received before the call are not in the window, nor is a loss among them,
+    though they are stored after it opened."""
     port = c.app.state.ports.get("b")
     gate = asyncio.Event()
     real = port._store_rx_batch
@@ -294,13 +296,15 @@ def test_a_live_window_opened_over_a_backlog_counts_the_loss_inside_it(c, monkey
         await asyncio.sleep(0.02)
 
     async def release() -> None:
+        port._on_bytes(time.time(), b"inside\n")
         gate.set()
 
     on_loop(c, feed())
     fed = on_subscribe(monkeypatch, release)
-    body = _assert(c, timeout_ms=300, port="b", forbid=["PANIC"])
+    body = _assert(c, timeout_ms=300, port="b", forbid=["before|after"])
     fed.result(5)
-    assert body["checked_lines"] >= 2 and body["status"] == "incomplete", body
+    assert (body["status"], body["checked_lines"], body["gaps"], body["dropped"]) == (
+        "pass", 1, [], 0), body
 
 
 def test_a_loss_row_the_store_refused_is_written_later(c, monkeypatch) -> None:

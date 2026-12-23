@@ -25,6 +25,36 @@ async def _submit(store: Store, raw: str, plot=None):
     )
 
 
+async def test_a_barrier_says_where_the_rows_queued_before_it_end(tmp_path, monkeypatch) -> None:
+    """Exactly, whatever the writer adds or refuses on the way: the lock notice takes an id
+    in the first batch, and a refused row spends none."""
+    store = await started_store(tmp_path / "bar.db")
+    lock = sqlite3.connect(tmp_path / "bar.db", timeout=5, isolation_level=None)
+    try:
+        assert (await store.barrier()) == store.max_id()
+        lock.execute("BEGIN IMMEDIATE")
+        first = await _submit(store, "in hand")
+        while store.db_locked_since is None:
+            await asyncio.sleep(0.005)
+        bad = store.submit_line_nowait(
+            ts=T0_FIXED, port="b", dir="rx", chan="no such channel", seq=None, raw="refused")
+        before = await _submit(store, "before")
+        barrier = store.barrier()
+        after = await _submit(store, "after")
+        assert not barrier.done()
+        lock.rollback()
+        newest = await barrier
+        with pytest.raises(sqlite3.IntegrityError):
+            await bad
+        ids = [(await f)["id"] for f in (first, before, after)]
+        assert ids[1] <= newest < ids[2] and ids[1] == ids[0] + 2, (ids, newest)
+        monkeypatch.setattr(store._queue, "full", lambda: True)
+        assert store.barrier() is None
+    finally:
+        lock.close()
+        await store.stop()
+
+
 async def test_a_writer_that_dies_fails_what_is_still_queued(
     tmp_path, monkeypatch, caplog
 ) -> None:

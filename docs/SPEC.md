@@ -983,11 +983,12 @@ While the capture has failed (status `capture_error` set), a read that reaches t
 `POST /wait {port, match, timeout_ms=2000, send=null, eol=null, chan=null, since="now", since_id=null, repeat_ms=null}` : The key AI primitive.
 Optionally send `send` first: if `send` looks like a monitor command (client sets `send_mode`: `"cmd"` or `"raw"`, default `"cmd"`), route it through the seq machinery.
 Then block until a line matching regex `match` (optionally restricted to channel `chan`) arrives with `lines.id` greater than the position captured at call start (or than `since_id`), or timeout.
+Without `since_id` the window holds what was received from the call on: a line the port had received before it, or a row the host had written, is not a candidate even when the capture stores it after the call (a commit can wait 100 ms, a locked capture longer). With `since_id` every line after that id is one, whenever it was received.
 Only rows the target sent (`dir` `rx`) are candidates unless `chan` names a channel, whose rows are then candidates whoever wrote them (`cmd` for the host's tx rows).
 The host's own rows (tx rows, and the `-` rows: markers the host wrote and sys notices) describe the stimulus, not the response: the call's own `send` is stored inside its window, and a pattern that also matches the command text would otherwise match the command itself.
 The same rule decides what `/assert` judges and counts, live and retrospective.
 Returns `{"status": "match" | "timeout" | "send_failed", "line": {...} | null, "waited_ms": ..., "cmd_result": {...} | null, "dropped": n, "trimmed": bool, "sends": n, "send_failures": m}`.
-A `cmd`-mode `send` that waited behind another client's command (see `/cmd`) starts the window when it gets its turn, so `timeout_ms` counts from there (same for `timeout_ms` and `min_window_ms` on a live `/assert`); refused as busy, it is the same 400 and nothing was sent.
+A `cmd`-mode `send` that waited behind another client's command (see `/cmd`) starts the window when it gets its turn, so `timeout_ms` counts from there and what was received while it waited is no candidate (same for `timeout_ms` and `min_window_ms` on a live `/assert`); refused as busy, it is the same 400 and nothing was sent.
 A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_failed`, `line` null and the answer in `cmd_result`: the stimulus never happened, so a match would answer a question nobody asked.
 `sends` and `send_failures` are always present: writes that succeeded, and writes that failed, on this call's send path (0 and 0 when nothing was sent).
 `eol` and `send_mode` apply to `send`; either given without it is a 400 (`eol applies to send; set send too`, `send_mode applies to send; set send too`) rather than a setting silently unused (same on `/assert`).
@@ -1019,6 +1020,7 @@ Closing only the sending half of the connection counts as disconnecting.
   The scan happens off the loop, so the capture keeps broadcasting during it, and a burst past the subscriber queue drops the oldest, which can be the very line being waited for.
   A non-zero `dropped` means the window has holes: a `timeout`, or a `forbid` that did not match, has not been judged over what it claims to cover, and the caller should retry rather than treat it as a negative result.
   `/wait` judges what had been received by its timeout, as a live `/assert` does (see its `gaps`), and counts the lines not stored within 500 ms of it in `dropped`.
+  A row stored while its port still held lines received before the window opened cannot be placed yet; one still in that state when the call answers is counted in `dropped` as well (both endpoints).
   A scan still running 1 s past the window's end is abandoned and its rows are counted in `dropped` too, so a call answers near its own deadline however busy the matcher is.
 
 `POST /assert {port, expect=[], forbid=[], timeout_ms=0, min_window_ms=0, send=null, send_mode="cmd", chan=null, session=null, last_ms=null, since_id=null, allow_empty=false, allow_dropped=false, expect_reset=false}` : One pass/fail verdict over a capture window.
@@ -1031,6 +1033,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   With `timeout_ms = 0` the assertion is **retrospective**: already-stored lines are judged, scoped by `session` (an unknown name is an error here, not an empty scope that would vacuously satisfy every `forbid`), `last_ms`, `port` and `chan`.
   Each pattern becomes one bounded `raw REGEXP ?` query that stops at its first hit, so cost scales with the pattern count, not the window size.
   With `timeout_ms > 0` it is **live**: the window opens at call time, optionally sends `send` first, and judges rows as they are stored.
+  As on `/wait`, what was received before the window opened is not judged or counted, and a loss among those lines is not one of its `gaps`.
 
   The mode selectors are exclusive, and a field belonging to the other mode is a `400` rather than being ignored: `session` and `last_ms` require `timeout_ms = 0`, `send` and `min_window_ms` require `timeout_ms > 0`.
   `since_id` (as on `/wait`) goes with either: it narrows a retrospective scope to the lines after that one, and a live window then judges those stored lines before the live ones. `min_window_ms` still counts from the call.
@@ -1053,7 +1056,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
     Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
     A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
     A stored verdict covers what had been stored or lost when the call was made: a line still queued then is in neither.
-    A live one that ends by the clock covers what had been received by then: it waits up to 500 ms for the lines still on their way to the capture, and a line received later is not judged. Lines not stored in that time (`port X: N lines received in the window not stored in time to be judged (<why>)`) are in `gaps`.
+    A live one covers what was received from when it opened (without `since_id`), and one that ends by the clock what had been received by then: it waits up to 500 ms for the lines still on their way to the capture, and a line received later is not judged. Lines not stored in that time (`port X: N lines received in the window not stored in time to be judged (<why>)`) are in `gaps`.
     One that ends at its last `expect` covers what was stored then.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
   - A `session` whose first line is gone: retention, the size cap or a purge took its oldest lines. With `since_id` inside the session, the lines straight after that id are what is checked instead, and only where the window's other bounds take them in.

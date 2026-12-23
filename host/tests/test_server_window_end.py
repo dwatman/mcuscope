@@ -184,6 +184,86 @@ def test_a_host_channel_is_judged_to_the_end_too(c, monkeypatch, lock) -> None:
     fed.result(5)
 
 
+def test_a_host_row_is_judged_whatever_id_the_lock_notice_takes(c, monkeypatch, lock) -> None:
+    """The row is queued behind a batch the writer holds through the lock. The notice that
+    closes the lock episode goes into that batch, so the row's id is one past any count of
+    what was queued when the window ended."""
+    import asyncio
+
+    store = c.app.state.store
+
+    async def arrive() -> None:
+        lock.execute("BEGIN IMMEDIATE")
+        store.submit_line_nowait(
+            ts=time.time(), port="b", dir="-", chan="marker", seq=None, raw="note")
+        while store.db_locked_since is None:        # the writer has it in hand, and waits
+            await asyncio.sleep(0.005)
+        store.submit_line_nowait(
+            ts=time.time(), port="b", dir="tx", chan="cmd", seq=1, raw=">1 erase")
+
+    fed = on_subscribe(monkeypatch, arrive)
+    _at_the_end(monkeypatch, lock.rollback)
+    out = _post(c, "/assert", chan="cmd", forbid=["erase"], timeout_ms=400)
+    fed.result(5)
+    assert (out["status"], out["checked_lines"]) == ("fail", 1), out
+
+
+def test_a_loss_the_alias_counted_late_is_in_neither_side_of_a_window(c, monkeypatch) -> None:
+    """`ledger.late` (a line refused after its port stopped waiting for it) is in the total
+    a window compares, so it is in the marks it is compared at."""
+    c.app.state.ports.get("b").ledger.late = 1
+    fed = on_subscribe(monkeypatch, lambda: _feed(c, b"fine\n"))
+    out = _post(c, "/assert", forbid=["PANIC"])
+    fed.result(5)
+    assert (out["status"], out["gaps"]) == ("pass", []), out
+
+
+def test_a_refused_line_is_a_gap_after_an_earlier_late_loss_too(c, monkeypatch) -> None:
+    store = c.app.state.store
+    real, real_end = store.submit_line_nowait, server_mod.CaptureWatch._fix_end
+
+    def refuse(**kw):
+        if kw["dir"] == "rx":
+            raise StoreError("disk I/O error")
+        return real(**kw)
+
+    def fix_end(self) -> None:
+        _feed(c, b"PANIC\n")
+        real_end(self)
+        monkeypatch.setattr(store, "submit_line_nowait", refuse)
+
+    c.app.state.ports.get("b").ledger.late = 1
+    monkeypatch.setattr(server_mod.CaptureWatch, "_fix_end", fix_end)
+    out = _post(c, "/assert", forbid=["PANIC"], allow_empty=True, since_id=store.max_id())
+    assert out["status"] == "incomplete", out
+    assert out["gaps"] == ["port b lost 1 received line in the window "
+                           "(mcu lines --chan sys says why)"]
+
+
+def test_the_end_of_a_window_is_fixed_once(c) -> None:
+    """A handler woken as the deadline passes fixes the end ahead of the timer, which then
+    leaves it: the rows were judged against the first."""
+    import asyncio
+
+    from tests.support import on_loop
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        watch = server_mod.CaptureWatch(c.app.state.store, port="b", ports=c.app.state.ports)
+        watch.open()
+        try:
+            watch.end_at(loop.time())
+            await watch.last_batch()        # no pass of the loop since: the timer has not run
+            first = watch.end
+            assert first is not None
+            await asyncio.sleep(0.02)
+            assert watch.end is first
+        finally:
+            watch.close()
+
+    on_loop(c, run())
+
+
 def test_a_window_extended_past_its_end_goes_on(c) -> None:
     """Rows that came between the two ends are judged as any others."""
     import asyncio

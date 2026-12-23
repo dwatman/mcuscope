@@ -577,9 +577,9 @@ class _Drain:
     future: asyncio.Future
 
 
-def _resolve_drain(item: _Drain) -> None:
+def _resolve_drain(item: _Drain, newest: int) -> None:
     if not item.future.done():
-        item.future.set_result(None)
+        item.future.set_result(newest)
 
 
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
@@ -1599,7 +1599,7 @@ class Store:
                 # A barrier is not a write: resolve it rather than failing it, or the
                 # counter would report a lost line that never existed. "Everything ahead
                 # of me is done" is true once the queue has been abandoned.
-                _resolve_drain(req)
+                _resolve_drain(req, self._next_id - 1)
                 continue
             rows += 1
             if not req.future.done():
@@ -1657,7 +1657,8 @@ class Store:
                 return
             self._in_hand = 1
             if isinstance(req, _Drain):
-                _resolve_drain(req)   # nothing is in flight: the last batch is committed
+                # nothing is in flight: the last batch is committed
+                _resolve_drain(req, self._next_id - 1)
                 continue
             now = time.monotonic()
             hold = 0.0 if self._no_hold or capped or now < self._hold_off_until else _commit_hold(
@@ -1785,7 +1786,7 @@ class Store:
                 # Every exit from this batch releases the barrier, failures included: a
                 # waiter that outlived the rows it was waiting for must not hang.
                 if drain is not None:
-                    _resolve_drain(drain)
+                    _resolve_drain(drain, self._next_id - 1)
 
     async def _insert_when_unlocked(self, batch: list[_WriteReq]) -> None:
         """`_insert_batch`, retried with the batch kept while another process holds the
@@ -2198,6 +2199,18 @@ class Store:
         await self._queue.put(_Drain(future=fut))
         self.hurry()
         await fut
+
+    def barrier(self) -> asyncio.Future | None:
+        """drain_writes without the wait: a future for the newest id once every row queued
+        before this call is written. A row queued later gets an id above it, and no row is
+        broadcast from behind the barrier before the future is done. None with no writer
+        running or no room in the queue."""
+        if self._queue is None or not self.writer_alive or self._queue.full():
+            return None
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._queue.put_nowait(_Drain(future=fut))
+        self.hurry()
+        return fut
 
     # -- WebSocket fan-out ------------------------------------------------------------
 
