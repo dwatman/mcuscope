@@ -56,7 +56,9 @@ async def test_a_restored_copy_survives_the_daemon_that_was_writing_over_it(
         store._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     os.replace(tmp_path / "copy.db", db)
     if readers == "reopen":
+        store._cut_reads("reopen")
         store._close_read_conns()
+        store._reads_over = None
         with pytest.raises(StoreError, match="was replaced by another file"):
             await store.count_lines_safe()     # no reopen by path, before any tick has run
     await _add(store, 50, "after")             # still lands in the old file, by handle

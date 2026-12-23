@@ -400,6 +400,11 @@ _RETENTION_TICKS = 60      # size-cap ticks per age sweep, i.e. hourly
 MAX_SUBSCRIBERS = 256      # cap fan-out queues so connect/disconnect churn cannot eat RAM
 # The CLI maps a 503 to exit 3 by the `daemon is shutting down` prefix; keep it.
 SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
+READ_STOPPED_MSG = "daemon is shutting down; the read was cut short"
+# VM steps between looks at a worker read's stop flag (see _ReadConn): a few ms of scanning,
+# and few enough that taking the GIL for each costs a long read nothing.
+_READ_CHECK_STEPS = 100_000
+_READ_STOP_WAIT_S = 1.0    # what stop() gives cut reads to return before it closes the writer
 
 # Rows one commit may absorb. The writer runs on the event loop by design (that residency
 # is what keeps broadcasts after commit, the Python-owned id sequence uninterleaved, and
@@ -469,6 +474,11 @@ class CaptureLocked(StoreError):
     """Another process's write lock refused a delete; the rows before it stay deleted."""
 
 
+class ReadStopped(StoreError):
+    """A read on a worker cut short: the daemon is stopping, the capture failed, or nobody
+    waits for its answer any more."""
+
+
 class ReadBudgetExceeded(StoreError):
     """A read over too wide a window was stopped at its time budget: a 400, as below."""
 
@@ -480,6 +490,27 @@ class MatchBudgetExceeded(StoreError):
     become a CLI exit 2, which for `mcu wait` already means "pattern valid, nothing
     matched in the window" - conflating the two would corrupt scripted flows.
     """
+
+
+class _ReadConn(sqlite3.Connection):
+    """One worker thread's cached read connection (see Store._on_read_conn).
+
+    The flags change only under Store._read_conns_lock. Closing a connection while another
+    thread steps a statement on it is a use after free, so a busy one is never closed: it is
+    cut and `retired`, and its worker closes it when the read returns.
+    """
+
+    busy = False      # its worker is running a read on it
+    cut = False       # that read is to end now
+    retired = False   # closed, or closed by its worker once the read returns
+
+
+class _ReadCall:
+    """One offloaded read, for stopping it whether it is still queued or running."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self.conn: _ReadConn | None = None
 
 
 class _FailedConn:
@@ -621,6 +652,7 @@ def _schema_statement(marker: str) -> str:
 
 
 MATCH_WORKERS = 4          # size of the dedicated regex pool (see match_executor)
+READ_WORKERS = 4           # size of the pool for the other offloaded reads (see read_executor)
 # Ceiling on one `search()` call. This is what actually kills a catastrophic pattern, so it
 # is small: no honest single-line match on a <=255-byte protocol line comes near it.
 MATCH_TIMEOUT_S = 0.25
@@ -766,24 +798,25 @@ def compile_user_regex(pattern: str) -> regex.Pattern[str]:
         raise regex.error(f"{exc} (user patterns always compile as ASCII)") from None
 
 _match_pool: ThreadPoolExecutor | None = None
-_match_pool_lock = threading.Lock()
+_read_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
 
 
 def match_executor() -> ThreadPoolExecutor:
-    """The bounded thread pool that runs every user-supplied regex.
+    """The bounded thread pool that runs the stored-line regex scans (`match=` on /lines, the
+    patterns of a stored /assert).
 
-    All regex work the API accepts (`match=` on /lines and /wait, the /assert patterns) is
-    user text, and the heavy analytical reads (`_offload`) share the pool. Keeping them
-    off the default executor is the point: a burst of slow scans there would stall every
-    other piece of thread work the daemon does. (The serial reader join, the one wait that
-    must never queue, has its own pool in `serial_link`.)
+    All of it is user text, and one scan can take its whole budget (MATCH_BUDGET_S), so it
+    shares no pool: not the default executor, which every other piece of thread work uses,
+    nor read_executor. (The serial reader join, the one wait that must never queue, has its
+    own pool in `serial_link`.)
 
     Process-wide and never explicitly shut down: the daemon owns it for its lifetime, and
-    the threads are idle between queries. A query still running at interpreter exit delays
-    exit until it finishes (ThreadPoolExecutor joins its workers via atexit).
+    the threads are idle between queries. ThreadPoolExecutor joins its workers via atexit,
+    so Store.stop() cuts what still runs.
     """
     global _match_pool
-    with _match_pool_lock:
+    with _pool_lock:
         if _match_pool is None:
             _match_pool = ThreadPoolExecutor(
                 max_workers=MATCH_WORKERS, thread_name_prefix="mcu-match"
@@ -791,7 +824,21 @@ def match_executor() -> ThreadPoolExecutor:
         return _match_pool
 
 
-def _make_regexp(budget_s: float = MATCH_BUDGET_S):
+def read_executor() -> ThreadPoolExecutor:
+    """The pool for the reads that run no user pattern (`_offload`), kept like
+    match_executor and apart from it: a 5 ms read must not wait out four regex scans."""
+    global _read_pool
+    with _pool_lock:
+        if _read_pool is None:
+            _read_pool = ThreadPoolExecutor(
+                max_workers=READ_WORKERS, thread_name_prefix="mcu-read"
+            )
+        return _read_pool
+
+
+def _make_regexp(
+    budget_s: float = MATCH_BUDGET_S, stopped: Callable[[], bool] = lambda: False
+):
     """A cached-pattern, time-budgeted REGEXP implementation for SQLite (`raw REGEXP ?`).
 
     User-supplied patterns run here, so this has to survive a hostile one. Running match
@@ -812,6 +859,8 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
     caller as a generic OperationalError, and the flag is what tells a real budget stop
     from an unrelated SQL error. `window_spent` says which limit it was, because the two
     need different remedies (see _budget_error).
+
+    `stopped` ends the scan between two rows, budget or no budget (see _ReadConn.cut).
     """
     cache: dict[str, regex.Pattern[str]] = {}
     deadline: list[float | None] = [None]
@@ -819,6 +868,8 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
     def regexp(pattern: str, value: str | None) -> bool:
         if value is None:
             return False
+        if stopped():
+            raise InterruptedError("read stopped")
         pat = cache.get(pattern)
         if pat is None:
             pat = compile_user_regex(pattern)
@@ -961,12 +1012,12 @@ class Store:
         # no longer counts, so it forces a rebuild. ponytail: grows with the plot names a
         # capture has ever held (the rebuild's own scan holds as many at once).
         self._plot_evicted: set[tuple[str, str]] = set()
-        # One cached read connection per match_executor worker (see _read_conn). The set
-        # exists so stop() can close them all; `_read_epoch` retires the cached handles.
+        # One cached read connection per pool worker (see _on_read_conn), listed so the loop
+        # can stop their reads and close them. `_reads_over` says why no read runs any more.
         self._read_local = threading.local()
-        self._read_conns: set[sqlite3.Connection] = set()
+        self._read_conns: set[_ReadConn] = set()
         self._read_conns_lock = threading.Lock()
-        self._read_epoch = 0
+        self._reads_over: str | None = None
 
     # -- lifecycle --------------------------------------------------------------------
 
@@ -1011,7 +1062,7 @@ class Store:
                 self._tick_checks_blocking()
             else:
                 await asyncio.get_running_loop().run_in_executor(
-                    match_executor(), self._tick_checks_blocking)
+                    read_executor(), self._tick_checks_blocking)
         except Exception as exc:
             await self._fail_capture(str(exc) or type(exc).__name__)
             return False
@@ -1034,11 +1085,13 @@ class Store:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._fail_queued(reason)
+        self._cut_reads(reason)
         if self._conn is not None:
             # SQLite skips its checkpoint on close once the main file has moved, so the
             # -wal would stay at the path and be replayed into whatever file is there now.
             # Emptying it through the old handle first, before any reader closes, leaves
-            # nothing to replay. An open read (ours or another program's) refuses that;
+            # nothing to replay. An open read (ours are cut, another program's is not)
+            # refuses that;
             # then the -wal and -shm are moved off the path instead (also when stop()
             # cancels the wait).
             emptied = False
@@ -1109,6 +1162,7 @@ class Store:
     async def start(
         self, retention_days: int = 10, max_db_bytes: int = 0, min_sessions: int = 0
     ) -> None:
+        self._reads_over = None
         self._retention_days = retention_days
         self._max_db_bytes = max(0, int(max_db_bytes))
         self._min_sessions = max(0, int(min_sessions))
@@ -1383,6 +1437,7 @@ class Store:
                 log.error("capture %s %s; stopping without them: %d row%s not saved",
                           self._db_path, why, lost, "" if lost == 1 else "s")
         self.stop_subscribers()
+        await self._cut_reads_returned(_READ_STOP_WAIT_S)
         if self._conn is not None:
             self._conn.close()
             self._conn = None
@@ -1403,7 +1458,11 @@ class Store:
         Closes the feed too. The capture keeps committing for the graceful wait, and a
         fan-out after the sentinel sheds it from a full queue; a subscriber arriving after
         this call would never be sent one.
+
+        The reads on workers end here as well, so their clients get the shutdown's 503 rather
+        than the graceful wait's cancel, and none is still running when stop() closes up.
         """
+        self._cut_reads(READ_STOPPED_MSG)
         self._subscribers_closed = True
         self._subscribers_stopped.set()
         for q in self._subscribers:
@@ -1413,13 +1472,42 @@ class Store:
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(None)
 
-    def _close_read_conns(self) -> None:
+    def _cut_reads(self, reason: str) -> None:
+        """End every read running on a worker and refuse the later ones, with `reason`."""
         with self._read_conns_lock:
-            conns, self._read_conns = self._read_conns, set()
-            self._read_epoch += 1
-        for c in conns:
+            if self._reads_over is None:
+                self._reads_over = reason
+            for conn in self._read_conns:
+                if conn.busy:
+                    self._cut_locked(conn)
+
+    @staticmethod
+    def _cut_locked(conn: _ReadConn) -> None:
+        # Both: interrupt() reaches a statement at once, one that is a single long VM step
+        # (a bare COUNT(*)) included, and is lost between two statements; the flag is not.
+        conn.cut = True
+        conn.interrupt()
+
+    async def _cut_reads_returned(self, timeout: float) -> None:
+        """Wait up to `timeout` for the cut reads to be off their connections."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._read_conns_lock:
+                if not any(conn.busy for conn in self._read_conns):
+                    return
+            await asyncio.sleep(0.005)
+
+    def _close_read_conns(self) -> None:
+        """Close the idle read connections; a busy one is left to its worker (_ReadConn).
+        Follows _cut_reads, so no worker takes one up again."""
+        with self._read_conns_lock:
+            idle = {conn for conn in self._read_conns if not conn.busy}
+            for conn in self._read_conns:
+                conn.retired = True
+            self._read_conns -= idle
+        for conn in idle:
             with contextlib.suppress(Exception):
-                c.close()
+                conn.close()
 
     def _writer_exited(self, task: asyncio.Task) -> None:
         """Fail what is queued when the writer dies of an unexpected exception.
@@ -3108,58 +3196,92 @@ class Store:
             "WHERE p.port IS NOT NULL) SELECT port FROM p WHERE port IS NOT NULL"
         )]
 
-    def _read_on_private_conn(self, reader: Callable[..., Any], **kwargs: Any) -> Any:
+    def _read_on_private_conn(
+        self, reader: Callable[..., Any], *, call: _ReadCall | None = None, **kwargs: Any
+    ) -> Any:
         """Run one read on this worker thread's cached read connection."""
-        return self._on_read_conn(lambda conn: reader(conn=conn, **kwargs))
+        return self._on_read_conn(lambda conn: reader(conn=conn, **kwargs), call)
 
-    def _on_read_conn(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
-        """Call `fn` with this thread's cached read connection, once more on a fresh one if
-        `stop()` closed the handle between the epoch check and the query (the two are not
-        atomic). Every worker-side read goes through here."""
+    def _on_read_conn(
+        self, fn: Callable[[sqlite3.Connection], Any], call: _ReadCall | None = None
+    ) -> Any:
+        """Call `fn` with this thread's cached read connection. Every worker-side read goes
+        through here, so the loop can cut it (`call`, _cut_reads): it then raises ReadStopped."""
+        conn = self._take_read_conn(call)
         try:
-            return fn(self._read_conn())
-        except sqlite3.ProgrammingError:
-            if getattr(self._read_local, "epoch", None) == self._read_epoch:
-                raise
-            return fn(self._read_conn())
+            # Set for each read: query_can_ids puts its own handler in this one's place.
+            conn.set_progress_handler(lambda: conn.cut, _READ_CHECK_STEPS)
+            return fn(conn)
+        except Exception:
+            if conn.cut:
+                raise ReadStopped(self._reads_over or "read stopped") from None
+            raise
+        finally:
+            with self._read_conns_lock:
+                conn.busy = False
+                if call is not None:
+                    call.conn = None
+                if conn.retired:
+                    self._read_conns.discard(conn)
+            if conn.retired:
+                conn.close()
 
-    def _read_conn(self) -> sqlite3.Connection:
-        """This thread's cached read connection, opened on first use and kept until stop().
-
-        One per match_executor worker (threading.local), so an offloaded read no longer
-        pays a connect, the schema parse and a cold page cache per call. `stop()` closes
-        them all from the loop thread (hence check_same_thread=False) and bumps the epoch,
-        so a worker holding a closed handle reopens rather than failing.
-        """
-        local = self._read_local
-        conn = getattr(local, "conn", None)
-        if conn is not None and local.epoch == self._read_epoch:
-            return conn
-        conn = self._open_read_conn()
+    def _take_read_conn(self, call: _ReadCall | None) -> _ReadConn:
+        """This thread's read connection, marked busy. Opened on first use and kept until
+        stop(): one per worker, so a read does not pay a connect, the schema parse and a cold
+        page cache per call."""
+        conn = getattr(self._read_local, "conn", None)
+        if conn is None or conn.retired:
+            if self._reads_over is None:
+                conn = self._read_local.conn = self._open_read_conn()
         with self._read_conns_lock:
-            local.conn, local.epoch = conn, self._read_epoch
-            self._read_conns.add(conn)
-        return conn
+            over = self._reads_over
+            if over is None:
+                self._read_conns.add(conn)
+                if call is None or not call.stopped:
+                    conn.busy, conn.cut = True, False
+                    if call is not None:
+                        call.conn = conn
+                    return conn
+            unlisted = conn is not None and conn not in self._read_conns and not conn.retired
+        if unlisted:   # opened as the reads ended: _close_read_conns will not see it
+            conn.retired = True
+            conn.close()
+        raise ReadStopped(over or "read stopped")
+
+    async def _on_worker(
+        self, pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Run `fn` (which passes its `call=` to _on_read_conn) on `pool`. Cancelling this
+        stops the read too, rather than leaving a worker busy for nobody."""
+        call = _ReadCall()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                pool, functools.partial(fn, *args, call=call, **kwargs))
+        except asyncio.CancelledError:
+            with self._read_conns_lock:
+                call.stopped = True   # one still queued has no connection yet
+                if call.conn is not None:
+                    self._cut_locked(call.conn)
+            raise
 
     async def _offload(self, reader: Callable[..., Any], **kwargs: Any) -> Any:
         """Run an analytical read off the event loop, against its own read connection.
 
         Every heavy read shares one policy, so it is stated here rather than in five
-        near-identical wrappers: the work goes to **match_executor, never the default
-        pool**, because the default pool is what joins the serial reader thread on detach
-        and shutdown and must never queue behind an analytics scan. WAL lets these readers
-        run concurrently with the writer.
+        near-identical wrappers: the work goes to **read_executor, never the default
+        pool**, where it would hold up unrelated thread work, and never match_executor,
+        where it would queue behind regex scans. WAL lets these readers run concurrently
+        with the writer.
 
         An in-memory database cannot be reopened from another thread, so it runs inline.
-        `query_lines_safe` does not come through here: it offloads only when a `match` is
-        present and has to translate the regex budget, which is its own contract.
+        `query_lines_safe` does not come through here: it offloads only some queries and has
+        to translate the regex budget, which is its own contract.
         """
         if self._db_path in (":memory:", ""):
             return reader(**kwargs)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            match_executor(), functools.partial(self._read_on_private_conn, reader, **kwargs)
-        )
+        return await self._on_worker(
+            read_executor(), self._read_on_private_conn, reader, **kwargs)
 
     async def id_ceiling_safe(self, until_ts: float) -> int:
         """_window_id_ceiling, off the loop: an index walk the length of the window."""
@@ -3173,7 +3295,7 @@ class Store:
         """
         return await self._offload(self.count_lines, **kwargs)
 
-    def _open_read_conn(self) -> sqlite3.Connection:
+    def _open_read_conn(self) -> _ReadConn:
         """Open a read connection to the same DB file (WAL allows concurrent readers).
 
         No `regexp` is registered, as on the loop connection (see start()): the connection
@@ -3181,7 +3303,8 @@ class Store:
         query registers its own (`_query_lines_on`).
         """
         self._check_path()
-        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        # check_same_thread=False: the loop interrupts a read, and closes an idle connection.
+        conn = sqlite3.connect(self._db_path, check_same_thread=False, factory=_ReadConn)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA cache_size=-8000")   # 8 MB of page cache per reader
         return conn
@@ -3235,8 +3358,10 @@ class Store:
             return self.query_lines_context(rx, context, **kwargs)
         return self.query_lines(**kwargs)
 
-    def _query_lines_threadsafe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
-        return self._on_read_conn(lambda conn: self._query_lines_on(conn, **kwargs))
+    def _query_lines_threadsafe(
+        self, *, call: _ReadCall | None = None, **kwargs: Any
+    ) -> tuple[list[dict[str, Any]], bool]:
+        return self._on_read_conn(lambda conn: self._query_lines_on(conn, **kwargs), call)
 
     def _query_lines_on(
         self, conn: sqlite3.Connection, **kwargs: Any
@@ -3244,7 +3369,7 @@ class Store:
         # Arm a fresh budget for THIS query. The connection is cached across queries, and
         # the budget has to be per query, not per connection, or a long-lived connection
         # would carry an already-spent deadline into the next request.
-        rx = _make_regexp()
+        rx = _make_regexp(stopped=lambda: getattr(conn, "cut", False))
         conn.create_function("regexp", 2, rx, deterministic=True)
         try:
             return self._read_lines(rx, conn=conn, **kwargs)
@@ -3269,15 +3394,18 @@ class Store:
         because the pattern runs on the `regex` engine, which releases the GIL and honours
         a timeout (see _make_regexp); with stdlib `re` the pool was decoration. Match-free
         queries are cheap and bounded (limit <= 1000), so they run inline on the loop,
-        except with `until_ts`: `ts <= ?` is not sargable under `ORDER BY id`, and rows out
-        of id order after a clock step are read past one by one.
+        except with a time bound, which goes to read_executor: no `ts` term is sargable under
+        `ORDER BY id`, so after a clock step the rows out of time order are read past one by
+        one until `limit` are found.
         Falls back to inline for an in-memory DB, which cannot be reopened from another
         thread - that path still gets a budget, just on the loop connection.
         """
         if context:
             kwargs["context"] = context
+        timed = any(
+            kwargs.get(k) is not None for k in ("last_ms", "floor_ts", "since_ts", "until_ts"))
         offloadable = (
-            bool(kwargs.get("match")) or kwargs.get("until_ts") is not None
+            bool(kwargs.get("match")) or timed
         ) and self._db_path not in (":memory:", "")
         if not offloadable:
             if kwargs.get("match") and self._conn is not None:
@@ -3290,10 +3418,8 @@ class Store:
                         raise _budget_error(rx) from None
                     raise
             return self.query_lines(**kwargs)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            match_executor(), functools.partial(self._query_lines_threadsafe, **kwargs)
-        )
+        pool = match_executor() if kwargs.get("match") else read_executor()
+        return await self._on_worker(pool, self._query_lines_threadsafe, **kwargs)
 
     async def query_can_frames_safe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
         """query_can_frames, off the loop (see _offload).
@@ -3445,7 +3571,8 @@ class Store:
         conn = conn if conn is not None else self._conn
         assert conn is not None
         deadline = time.monotonic() + CAN_IDS_BUDGET_S
-        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        conn.set_progress_handler(
+            lambda: time.monotonic() > deadline or getattr(conn, "cut", False), 10_000)
         try:
             return self._can_ids_on(conn, port, bus, since_id, limit, window)
         except sqlite3.OperationalError as exc:

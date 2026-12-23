@@ -122,8 +122,8 @@ async def test_the_plot_summary_rebuild_holding_a_read_is_survived(tmp_path, mon
     assert "was replaced by another file" in store.capture_error
     assert len(_stale(tmp_path)) == 2
     release.set()
-    with pytest.raises(Exception):   # noqa: B017 - its connection was closed under it
-        await rebuild
+    await rebuild   # its statements were done, and its connection is its own to close
+    assert not store._read_conns
     await store.stop()
     assert _rows_at(db) == 300
 
