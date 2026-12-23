@@ -1668,10 +1668,10 @@ One command line carries at most 128 payload bytes (`MON_MAX_DATA`) for any `i2c
 Two artifacts, both part of v1:
 
 1.
-   `mcu ai-guide`: prints a compact reference covering what the daemon is, the exit-code contract, `--json`, and one example per major command, with the send-and-wait and lines-query patterns emphasized.
+   `mcu ai-guide`: prints a compact reference that opens with three worked recipes (after flashing, a board that sometimes crashes, a quiet view of a noisy board), then covers what the daemon is, the exit-code contract, `--json`, and one example per major command, with the send-and-wait and lines-query patterns emphasized.
    This lets an agent that only knows "run `mcu ai-guide`" self-serve the details on demand instead of bloating CLAUDE.md.
 2.
-   `docs/CLAUDE_SNIPPET.md`: a short block (a dozen-odd lines) the owner pastes into `~/.claude/CLAUDE.md`, saying: hardware debug bridge available; check `mcu status`; run `mcu ai-guide` for usage; typical loop is `mcu cmd`, `mcu wait`, `mcu lines`; always prefer `--json`.
+   `docs/CLAUDE_SNIPPET.md`: a short block (a dozen-odd lines) the owner pastes into `~/.claude/CLAUDE.md`, saying: hardware debug bridge available; check `mcu status`; run `mcu ai-guide` for usage; typical loop is `mcu cmd`, `mcu wait`, `mcu lines`; `--json` for an answer to parse or branch on, text for reading log lines.
 
 **[P2]** MCP wrapper: a separate small stdio MCP server exposing `cmd`, `wait`, `lines`, `can_dump`, `marker` as typed tools, calling the same REST API.
 Nothing in v1 may preclude this.

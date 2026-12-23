@@ -9,6 +9,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Added
 
+- `mcu ai-guide` opens with three worked recipes: after flashing, a board that sometimes crashes, and a quiet view of a noisy board. The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
 - A board that restarts unnoticed is now pointed out: when its tick goes back, a `sys` row says `tick went back A -> B (target reset?)`, `mcu status` and `mcu ports` show `resets=`, and `mcu assert` reports `resets` with a note after a `PASS`. The verdict does not change. It needs firmware that sends ticks (`!p`, `!ps`, `!can` or `!m @tick`).
 - `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.
 - `mcu lines --match RE -C N` shows N lines before and after each match (`context` on `/lines`).
