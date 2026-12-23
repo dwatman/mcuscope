@@ -891,14 +891,15 @@ function paintChanValues(chart) {
 }
 
 // The same readouts between two redraws of a wide window, which would hold them for up to a second.
-const NEWEST_LOOKBACK = 1000;   // samples; a name silent for longer keeps the value it shows
 function paintNewestValues(chart) {
   if (cursorIdx(chart.uplot) !== null) return;   // the value under the cursor stands
+  const xs = state.timeMode === "tick" ? chart.xsTick : chart.xsHost;
+  const left = xs[xs.length - 1] - spanFor(state.timeMode, chartSpan(chart));
   for (const [name, el] of chart.valEls) {
     const ys = chart.ys.get(name) || [];
-    let j = ys.length - 1;
-    for (const end = Math.max(-1, j - NEWEST_LOOKBACK); j > end && ys[j] == null;) j--;
-    if (j < 0 || ys[j] == null) continue;
+    let j = xs.length - 1;
+    while (j >= 0 && xs[j] >= left && ys[j] == null) j--;
+    if (j < 0 || xs[j] < left || ys[j] == null) continue;   // none in the window: as last drawn
     const text = fmtPlotVal(ys[j], chart.isInt.get(name));
     if (el.textContent !== text) el.textContent = text;
   }

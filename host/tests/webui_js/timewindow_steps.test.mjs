@@ -31,11 +31,14 @@ function cover(at) {
 // Every sample drawn, as the plain stepped path does.
 function plain(xs, ys) {
   const at = [];
-  let last = null;
+  let last = null, run = null;   // the run's first column and level, until it has any extent
   xs.forEach((x, i) => {
     const px = Math.round(x), y = ys[i];
     if (last !== null) at.push(["L", px, last]);
     if (y !== null) at.push([last === null ? "M" : "L", px, y]);
+    if (y !== null && last === null) run = [px, y];
+    else if (run && (px !== run[0] || (y !== null && y !== run[1]))) run = null;
+    if (y === null && run) { at.push(["L", px + 1, last]); run = null; }
     last = y;
   });
   return at;
@@ -57,6 +60,12 @@ test("a thinned path covers the pixels the whole one does, gaps and all", () => 
     const at = steps(xs, ys);
     assert.deepEqual(cover(at), cover(plain(xs, ys)), `round ${round}, ${n} samples`);
   }
+});
+
+test("a burst of one level between two breaks in a column is still drawn", () => {
+  const at = steps([0, 9.9, 10, 10.1, 10.2, 10.3, 20], [1, null, 80, 80, 80, null, 1]);
+  assert.deepEqual(cover(at).filter(([, c]) => c[1] === 80).map(([x]) => x), [10, 11]);
+  assert.ok(at.some(([op, , y]) => op === "L" && y === 80), "a pen put down and lifted leaves no ink");
 });
 
 test("the path's length goes by the columns, not by the samples", () => {

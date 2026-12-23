@@ -2251,7 +2251,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     A chart scrolled out of sight is drawn when it comes back.
   - Open charts share the height the plots column leaves empty: 150 px each at least, 420 px at most. Past that the column scrolls.
   - Within each chart: channel chips (auto-discovered from incoming events and `/plot/channels`) showing the name, the value and the unit, selectable time window (5 s, 30 s, 5 min, 1 h, the session).
-    - A chip's value is the one under the chart's cursor while it has one, else the newest drawn; uPlot's own legend is off.
+    - A chip's value is the one under the chart's cursor while it has one, else the newest in the window; uPlot's own legend is off.
     - A stream restored by the history seed lists its chips and lanes in its `!pd` field order, taken from the newest `!pd` among the rows the page loads with, or else from the stored one before them.
     - The cursor line carries the time under it, formatted as the lane cursor's.
     - A collapsed chart's head lists its shown channel names.

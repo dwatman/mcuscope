@@ -45,3 +45,35 @@ test("a socket replaced while the history is out leaves the first page to the ne
   assert.deepEqual(charts.get("p1|adhoc").ys.get("a"), [2, 5], "the first page's sample never reached its chart");
   assert.equal([...canRows.values()][0]?.count, 1, "nor its frame the CAN table");
 });
+
+test("a capture replaced while the first load is cut is noticed by the next backfill", async () => {
+  // The first socket named its capture in a frame that was staged and dropped with it.
+  const { state } = await import(webuiUrl("state.js"));
+  state.maxId = 0; buffer.length = 0; charts.clear(); canRows.clear();
+  let capture = "A";
+  const real = globalThis.fetch;
+  let open;
+  const out = new Promise((r) => { open = r; });
+  globalThis.fetch = async (url, opt) => {
+    if (String(url).startsWith("/status")) return { ok: true, status: 200, json: async () => ({ capture, ports: [] }) };
+    if (String(url).startsWith("/plot/channels")) await out;
+    return real(url, opt);
+  };
+  try {
+    connectWs();
+    env.sockets.at(-1).onopen();
+    env.sockets.at(-1).onmessage({ data: JSON.stringify([{ capture: "A" }]) });
+    for (let i = 0; i < 10; i++) await tick(0);
+    assert.equal(state.maxId, 5, "setup");
+    capture = "B";
+    page.length = 0;
+    page.push(makeRow(1, { raw: "new 1" }), makeRow(2, { chan: "event", raw: "!p 2 a=20" }));
+    connectWs();
+    env.sockets.at(-1).onopen();
+    open();
+    for (let i = 0; i < 40; i++) await tick(0);
+    assert.deepEqual(buffer.map((r) => r.raw), ["new 1", "!p 2 a=20"], "the dead capture's lines stayed");
+    assert.deepEqual(charts.get("p1|adhoc").ys.get("a"), [20]);
+    assert.equal(canRows.size, 0);
+  } finally { globalThis.fetch = real; }
+});

@@ -701,7 +701,7 @@ function redrawDigital() {
     if (!repaint) continue;
     drawDigitalLane(lane, winSec, xmax, cw, xmax === null ? null : axisFor(cw));
     lane.dirty = lane.fed = false;
-    lanesDrawnAt = now;
+    if (!hold) lanesDrawnAt = now;   // a lane drawn on its own does not make the others wait again
     lane.drawnEdge = xmax;
     lane.theme = themeNow;
     // Cleared here, not by the caller: redrawDigital skips a lane with no width, and

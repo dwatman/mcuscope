@@ -943,6 +943,10 @@ function dropStaging() {
   const st = staging;
   if (!st) return;
   staging = null;
+  // The capture the first page came from, dropped unread with the socket that named it: without it
+  // the next backfill cannot tell another capture from this one (captureChanged).
+  const named = st.rows.find(isCaptureToken);
+  if (captureId === null && named) captureId = named.capture;
   noteClears(st);
   for (const [p, id] of st.floor.panes) p.clearId = Math.max(p.clearId, id);
   canFloor = Math.max(canFloor, st.floor.can);

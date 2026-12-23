@@ -607,15 +607,18 @@ export function redrawHold(spanSec, px) {
 
 // A stepped trace (each value held until the next sample) with no more than four points per pixel
 // column: where a column holds many samples only its first, lowest, highest and last level can
-// show. `ys[i]` null lifts the pen, the level before it drawn up to there. `px` and `py` give device
+// show. `ys[i]` null lifts the pen, the level before it drawn up to there; a run of one level with no
+// width gets a pixel's, or a burst between two breaks would leave nothing. `px` and `py` give device
 // pixels; `path` takes moveTo and lineTo.
 export function thinSteps(path, xs, ys, from, to, px, py) {
   let pen = false, col = 0, first = 0, low = 0, high = 0, last = 0;
+  let runX = 0, inked = false;   // where the pen went down, and whether anything is drawn since
   let drawnTo = 0;   // the column the path has reached: short of `col` along a level that holds
   const closeColumn = () => {
     if (!pen || low === high) return;
     if (drawnTo < col) path.lineTo(col, first);
     drawnTo = col;
+    inked = true;
     if (low < Math.min(first, last)) path.lineTo(col, low);
     if (high > Math.max(first, last)) path.lineTo(col, high);
     path.lineTo(col, last);
@@ -625,6 +628,7 @@ export function thinSteps(path, xs, ys, from, to, px, py) {
     if (ys[i] == null) {
       closeColumn();
       if (pen && x > drawnTo) path.lineTo(x, last);
+      else if (pen && !inked && drawnTo === runX) path.lineTo(x + 1, last);
       pen = false;
       continue;
     }
@@ -634,8 +638,8 @@ export function thinSteps(path, xs, ys, from, to, px, py) {
       continue;
     }
     closeColumn();
-    if (!pen) { path.moveTo(x, y); drawnTo = x; }
-    else if (y !== last) { path.lineTo(x, last); path.lineTo(x, y); drawnTo = x; }
+    if (!pen) { path.moveTo(x, y); drawnTo = runX = x; inked = false; }
+    else if (y !== last) { path.lineTo(x, last); path.lineTo(x, y); drawnTo = x; inked = true; }
     pen = true; col = x; first = low = high = last = y;
   }
   closeColumn();

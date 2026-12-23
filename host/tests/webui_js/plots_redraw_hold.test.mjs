@@ -60,6 +60,27 @@ test("a 5 minute window waits for its pixel, its readout does not", () => {
   assert.deepEqual(chart.uplot.data[1].at(-1), 4);
 });
 
+test("between draws a chip shows what a draw would, for a channel silent longer than the window", () => {
+  const feed = (raw) => { id += 1; state.maxId = id; P.plotIngest({ id, ts: 5000 + id, port: "p2", chan: "event", raw }); };
+  const hex = (n) => n.toString(16).toUpperCase().padStart(4, "0");
+  feed("!pd 3 a:u2 b:u2");
+  feed(`!ps 3 ${hex(id)} 0001,004D`);
+  const c = P.charts.get("p2|s3");
+  c.canvasEl.clientWidth = 300;
+  c.window = 300;
+  P.redrawPlots();
+  c.uplot.setSize = (z) => Object.assign(c.uplot, z);
+  feed("!pd 3 a:u2");
+  for (let i = 0; i < 400; i++) feed(`!ps 3 ${hex(id * 1000 % 65536)} 0002`);
+  pass(5000);
+  const drawn = c.valEls.get("b").textContent;
+  assert.notEqual(drawn, "77", "setup: out of the window");
+  feed(`!ps 3 ${hex(id * 1000 % 65536)} 0003`);
+  pass(200);
+  assert.equal(c.valEls.get("a").textContent, "3");
+  assert.equal(c.valEls.get("b").textContent, drawn);
+});
+
 test("a change of the user's is drawn at once, and a pause draws what it freezes", () => {
   chart.dirty = true;
   assert.equal(pass(1), 1);
@@ -106,6 +127,12 @@ test("the lanes hold together too, their readouts current", () => {
   assert.equal(go(200), false);
   assert.equal(l.valEl.textContent, "1", "the readout waited with the picture");
   assert.equal(go(1000), true);
+  lane("00");
+  assert.equal(go(500), false);
+  l.dirty = true;                       // its colour, say
+  assert.equal(go(1), true);
+  lane("01");
+  assert.equal(go(480), true, "a lane drawn on its own started the hold again");
 });
 
 test("a cleared chart is no longer watched", () => {
