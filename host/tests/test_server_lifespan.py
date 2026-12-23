@@ -179,7 +179,7 @@ def test_saving_an_enabled_stream_the_runtime_would_refuse_is_refused(tmp_path) 
 # -- PUT /config/server uses the one host check ----------------------------------------------
 
 
-@pytest.mark.parametrize("host", ["   ", "a b", "a\x7fb", "a\x00b"])
+@pytest.mark.parametrize("host", ["   ", "a b", "a\x7fb", "a\x00b", "a..b", "x" * 64])
 def test_a_saved_host_is_held_to_the_loaders_check(tmp_path, host) -> None:
     with _client(_app(tmp_path)) as c:
         r = c.put("/config/server", json={"host": host, "port": 8558})

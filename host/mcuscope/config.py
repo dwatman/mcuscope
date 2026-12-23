@@ -71,6 +71,10 @@ def check_host(host: str) -> str:
     host = host.strip()
     if not host or any(c.isspace() or not c.isprintable() for c in host):
         raise ValueError(f"must be a host name or address, not {host!r}")
+    try:
+        host.encode("idna")   # what getaddrinfo does first; it raises on "a..b"
+    except UnicodeError:
+        raise ValueError(f"must be a host name or address, not {host!r}") from None
     return host
 
 
@@ -213,11 +217,11 @@ def read_config(
 ) -> tuple[Config, str]:
     """`load_config` plus the revision of the bytes it parsed (one read, so they agree)."""
     cfg_path = Path(path) if path is not None else default_config_path()
-    if not cfg_path.exists():
-        return Config(), ""
     _warn_sink.set(warnings)   # read by _warn in every loader helper below
     try:
-        raw = cfg_path.read_bytes()
+        raw = _read_bytes(cfg_path)
+        if raw is None:
+            return Config(), ""
         # utf-8-sig, not utf-8: a byte-order mark makes the parser fail on the first
         # character ("Empty key at line 1 col 0"), naming neither the cause nor the fix.
         # Rare on Linux, but on Windows it is what the ordinary tools produce - PowerShell's
@@ -231,12 +235,21 @@ def read_config(
     except tomlkit.exceptions.TOMLKitError as exc:
         raise ConfigError(f"{cfg_path}: invalid TOML: {exc}") from exc
     except OSError as exc:
-        # Unreadable, a directory, or replaced between exists() and read_text(): a startup
-        # failure naming the file, like every other config problem, not a traceback.
+        # Unreadable or a directory: a startup failure naming the file, like every other
+        # config problem, not a traceback.
         # _read_doc on the write path already converts the same way.
         raise ConfigError(f"{cfg_path}: cannot read: {exc}") from exc
     except (TypeError, ValueError, AttributeError) as exc:
         raise ConfigError(f"{cfg_path}: invalid value: {exc}") from exc
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    """The file's bytes, None when there is no file. Not `path.exists()` first: that raises,
+    or from Python 3.14 answers False, for a directory this user may not search."""
+    try:
+        return path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _as_bool(table: dict, key: str, default: bool, where: str, strict: bool = True) -> bool:
@@ -457,8 +470,14 @@ def _from_dict(data: dict) -> Config:
         host=host,
         port=_as_int(server_d, "port", ServerConfig.port, "server", 1, 65535),
     )
+    db_path = _as_str(storage_d, "db_path", StorageConfig.db_path, "storage")
+    if any(ord(c) < 0x20 for c in db_path or ""):
+        # Refused, not defaulted: the default is another capture. Usually "C:\temp\new.db",
+        # where TOML reads the backslashes as escapes.
+        raise ValueError(f"[storage] db_path holds a control character: {db_path!r} (write a "
+                         "path with backslashes in single quotes)")
     storage = StorageConfig(
-        db_path=_as_str(storage_d, "db_path", StorageConfig.db_path, "storage"),
+        db_path=db_path,
         # Bounded below because the sweep computes `now - retention_days * 86400`, so a zero
         # or negative value puts the cutoff in the future and the first sweep deletes the
         # entire capture. The write-back API already bounds this (ge=1); a hand-edited file
@@ -599,7 +618,7 @@ def _read_doc(path: Path, revision: str | None = None) -> tomlkit.TOMLDocument:
     """The file as a document. A `revision` other than the file's refuses with
     ConfigConflict; compared on the bytes parsed, so nothing lands between the two."""
     try:
-        raw = path.read_bytes() if path.exists() else None
+        raw = _read_bytes(path)
     except OSError as exc:
         raise ConfigError(f"{path}: cannot read: {exc}") from exc
     if revision is not None and revision != config_revision(raw):

@@ -585,6 +585,7 @@ Config lives at `platformdirs.user_config_dir("mcuscope")/config.toml` (`~/.conf
 On the client side, `mcu daemon start` waits up to 20 s for the daemon to answer; `MCUSCOPE_START_TIMEOUT` (seconds, floored at 0.5) overrides that for a cold or network filesystem.
 
 A named file (`--config` or `MCUSCOPED_CONFIG`) that does not exist is refused, so a mistyped name cannot run silently on the defaults and the user's real capture: `mcuscoped` prints `mcuscoped: no such config file: <path>` on stderr and exits 1, and `mcu daemon start` refuses the same way before spawning anything.
+`mcuscoped --config ""` is refused for the same reason; an empty `MCUSCOPED_CONFIG` counts as unset.
 At startup the daemon prints the config file it read, or that the default file was not found and defaults apply, and the capture database path.
 
 All keys optional; a missing default file is valid (defaults, no ports), so a first run needs no setup beyond starting the daemon and opening the UI:
@@ -629,9 +630,10 @@ Every loader warning for the file the daemon started with is logged once at star
 Value rules the loader enforces:
 
 - Bounds:
-  - `server.host` non-empty after stripping, with no whitespace or control character inside; anything else warns and binds `127.0.0.1`, since an empty host binds every interface.
+  - `server.host` non-empty after stripping, with no whitespace or control character inside and encodable by IDNA (no empty label, none over 63 characters); anything else warns and binds `127.0.0.1`, since an empty host binds every interface.
     `--host` and `PUT /config/server` share the check and refuse.
   - `server.port` 1..65535.
+  - `storage.db_path` without a character below 0x20; one refuses the start, since the default would be another capture.
   - `storage.retention_days` >= 1.
   - `storage.max_db_bytes` 0 (no cap) or >= 1048576.
   - `storage.min_sessions` >= 0.
