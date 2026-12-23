@@ -350,3 +350,19 @@ def test_a_symlink_to_a_device_is_written_in_place_and_both_kept(tmp_path) -> No
     out.fh.write("x")
     out.commit()
     assert dangling.is_symlink() and (tmp_path / "gone").read_text(encoding="utf-8") == "x"
+
+
+OUT_COMMANDS = [["log", "export"], ["log", "export", "--decode"], ["can", "dump"],
+                ["plot", "export"], ["session", "export", "run"]]
+
+
+@pytest.mark.parametrize("argv", OUT_COMMANDS, ids=" ".join)
+def test_an_out_path_that_names_no_file_is_refused_before_any_request(
+        tmp_path, capsys, argv) -> None:
+    """`-o DIR/` with no such directory wrote a file called DIR; `-o ''` is an unset variable."""
+    missing = f"{tmp_path / 'nosuch'}/"
+    for out, said in ((missing, "is a directory"), (str(tmp_path), "is a directory"),
+                      ("", "-o is empty")):
+        assert cli.main([*UNREACHABLE, *argv, "-o", out]) == 1, out
+        assert said in capsys.readouterr().err, out
+    assert list(tmp_path.iterdir()) == []

@@ -62,7 +62,7 @@ def test_every_page_of_an_export_reuses_one_until_ts_ceiling(client, monkeypatch
         assert r.status_code == 200, f"{path}: {r.text}"
         assert len(calls) == 1, f"{path} derived the ceiling {len(calls)} times"
         if rows is not None:
-            body = [ln for ln in r.text.splitlines() if ln and not ln.startswith(("id,", "ts,"))]
+            body = [ln for ln in r.text.splitlines() if ln and not ln.startswith("time,")]
             assert len(body) == rows, f"{path}: {r.text}"
 
 
@@ -95,9 +95,10 @@ def test_last_ms_on_a_quiet_capture_counts_back_from_now_on_every_export(client)
     before = time.time()
     cases = (
         # `chan`: the daemon's own session-start row is recent.
-        ("/lines/export", {"format": "csv", "chan": "debug"}, "id,ts,port,dir,chan,seq,raw"),
-        ("/can/frames", {"format": "csv"}, "id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data"),
-        ("/plot/export", {"names": "v"}, "ts,tick_ms,sid,name,value"),
+        ("/lines/export", {"format": "csv", "chan": "debug"}, "time,id,ts,port,dir,chan,seq,raw"),
+        ("/can/frames", {"format": "csv"},
+         "time,id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data,port,frame"),
+        ("/plot/export", {"names": "v"}, "time,ts,tick_ms,sid,name,value,port,unit"),
     )
     for path, params, header in cases:
         r = client.get(path, params={"last_ms": 60000, **params})
@@ -211,7 +212,7 @@ def test_id_to_zero_is_an_empty_window_on_every_export(client) -> None:
     assert client.get("/plot/series", params={"id_to": 0, "name": "v"}).json()["points"] == []
     # The csv exports still carry their header, so the file parses (SPEC 3.4).
     can_csv = client.get("/can/frames", params={"id_to": 0, "format": "csv"}).text
-    assert can_csv.splitlines() == ["id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data"]
+    assert can_csv.splitlines() == ["time,id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data,port,frame"]
     assert client.get("/lines", params={"id_to": -1}).status_code == 422, \
         "a negative bound is still an arithmetic slip"
 
@@ -267,7 +268,7 @@ def test_a_session_that_holds_no_lines_still_answers_empty(client) -> None:
     assert "!p v=" not in answers["/lines/export"].text
     assert answers["/can/frames"].json()["frames"] == []
     assert answers["/plot/series"].json()["points"] == []
-    assert answers["/plot/export"].text.splitlines() == ["ts,tick_ms,sid,name,value"]
+    assert answers["/plot/export"].text.splitlines() == ["time,ts,tick_ms,sid,name,value,port,unit"]
 
 
 # -- non-finite and out-of-range time bounds ----------------------------------------------

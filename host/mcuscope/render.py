@@ -6,6 +6,7 @@ Pure formatting, no click/typer: `/lines/export?format=text` must render a row e
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 from typing import Any
@@ -46,16 +47,35 @@ def fmt_ts(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts)) + f".{int(ts * 1000) % 1000:03d}"
 
 
+def fmt_local(ts: float) -> str:
+    """Local date and time with milliseconds, in the one form a spreadsheet, pandas and a
+    person all read (`2026-12-23 10:09:23.701`): a CSV's `ts` is seconds since 1970."""
+    return f"{_local_second(int(ts))}.{int(ts * 1000) % 1000:03d}"
+
+
+@functools.lru_cache(maxsize=16)
+def _local_second(sec: int) -> str:
+    """Cached: a CSV asks once per row, and rows come many to the second."""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sec))
+
+
+def same_day(a: float, b: float) -> bool:
+    """Whether two stamps fall on one local date."""
+    return time.localtime(a)[:3] == time.localtime(b)[:3]
+
+
 def one_line(raw: Any) -> str:
     """Device text as one line of output, each line boundary shown as an escape."""
     return str(raw).translate(_BREAKS)
 
 
-def fmt_line(row: dict[str, Any], show_port: bool = False) -> str:
-    """`HH:MM:SS.mmm chan| raw`, with `[port]` after the time when `show_port`.
+def fmt_line(row: dict[str, Any], show_port: bool = False, show_date: bool = False) -> str:
+    """`HH:MM:SS.mmm chan| raw`, with `[port]` after the time when `show_port`, and the date
+    before it when `show_date` (an export over more than one day: see same_day).
 
     The daemon's own rows (port "") show `[-]`, which no alias can be, so the column keeps
     its width.
     """
     port = f"[{row['port'] or '-'}] " if show_port else ""
-    return f"{fmt_ts(row['ts'])} {port}{row['chan']:>6}| {one_line(row['raw'])}"
+    stamp = fmt_local(row["ts"]) if show_date else fmt_ts(row["ts"])
+    return f"{stamp} {port}{row['chan']:>6}| {one_line(row['raw'])}"

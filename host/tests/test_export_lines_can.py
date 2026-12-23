@@ -111,7 +111,7 @@ def test_plot_export_takes_until_ts(client) -> None:
 def test_text_export_is_byte_identical_to_the_cli_renderer(client) -> None:
     rows = _seed(client)
     body = client.get("/lines/export", params={"format": "text", "chan": "debug"}).text
-    assert body == "".join(fmt_line(r) + "\n" for r in rows)
+    assert body == "".join(fmt_line(r, show_date=True) + "\n" for r in rows)
 
 
 def test_jsonl_export_carries_the_same_keys_as_a_lines_row(client) -> None:
@@ -124,8 +124,8 @@ def test_jsonl_export_carries_the_same_keys_as_a_lines_row(client) -> None:
 def test_csv_export_quotes_a_raw_line_with_a_comma_and_a_quote(client) -> None:
     _seed(client)
     lines = client.get("/lines/export", params={"format": "csv"}).text.splitlines()
-    assert lines[0] == "id,ts,port,dir,chan,seq,raw"
-    assert lines[-1].endswith('"a, b ""quoted"""'), (
+    assert lines[0] == "time,id,ts,port,dir,chan,seq,raw"
+    assert ',"a, b ""quoted"""' in lines[-1], (
         f"an unescaped comma or quote breaks the row into cells: {lines[-1]!r}"
     )
 
@@ -167,7 +167,7 @@ def test_export_of_an_empty_window_is_a_header_or_nothing(client) -> None:
     assert client.get("/lines/export", params={**params, "format": "text"}).text == ""
     assert client.get("/lines/export", params={**params, "format": "jsonl"}).text == ""
     csv = client.get("/lines/export", params={**params, "format": "csv"}).text
-    assert csv == "id,ts,port,dir,chan,seq,raw\n", "a CSV keeps its header so the file parses"
+    assert csv == "time,id,ts,port,dir,chan,seq,raw\n", "a CSV keeps its header so the file parses"
 
 
 def test_export_rejects_an_unknown_format_by_name(client) -> None:
@@ -228,9 +228,9 @@ def test_can_csv_columns_and_flag_encoding(client) -> None:
     _can(client, T0, 0x123, bus=2, data=b"\xde\xad", ext=True)
     text = client.get("/can/frames", params={"format": "csv"}).text
     header, row = text.splitlines()
-    assert header == "id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data"
+    assert header == "time,id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data,port,frame"
     cells = row.split(",")
-    assert cells[3:] == ["2", str(0x123), "1", "0", "2", "DEAD"], (
+    assert cells[4:10] == ["2", str(0x123), "1", "0", "2", "DEAD"], (
         f"bus/can_id/ext/rtr/dlc/data must survive the CSV as stored: {row!r}"
     )
 
@@ -246,7 +246,7 @@ def test_can_csv_is_ascending_where_the_json_is_newest_first(client) -> None:
     for i in range(3):
         _can(client, T0 + i, 0x100 + i)
     rows = client.get("/can/frames", params={"format": "csv"}).text.splitlines()[1:]
-    assert [int(r.split(",")[4]) for r in rows] == [0x100, 0x101, 0x102]
+    assert [int(r.split(",")[5]) for r in rows] == [0x100, 0x101, 0x102]
     js = client.get("/can/frames").json()["frames"]
     assert [f["can_id"] for f in js] == [0x102, 0x101, 0x100]
 
@@ -254,12 +254,12 @@ def test_can_csv_is_ascending_where_the_json_is_newest_first(client) -> None:
 def test_can_csv_of_an_empty_window_keeps_its_header(client) -> None:
     _can(client, T0, 0x100)
     text = client.get("/can/frames", params={"format": "csv", "until_ts": T0 - 60}).text
-    assert text == "id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data\n"
+    assert text == "time,id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data,port,frame\n"
 
 
 def test_can_frames_rejects_an_unknown_format_by_name(client) -> None:
     r = client.get("/can/frames", params={"format": "text"})
-    assert r.status_code == 400 and r.json()["error"] == "format must be 'json' or 'csv'"
+    assert r.status_code == 400 and r.json()["error"] == "format must be 'json', 'csv' or 'candump'"
 
 
 def test_can_csv_filename_is_the_can_kind(client) -> None:
@@ -297,7 +297,7 @@ def test_since_ts_bounds_plot_and_can_exports(client) -> None:
         _can(client, T0 + i, 0x100)
     r = client.get("/can/frames", params={"format": "csv", "since_ts": T0 + 1, "until_ts": T0 + 3})
     assert r.status_code == 200
-    stamps = [float(row.split(",")[1]) for row in r.text.splitlines()[1:]]
+    stamps = [float(row.split(",")[2]) for row in r.text.splitlines()[1:]]
     assert stamps == [T0 + 2, T0 + 3], "since_ts is exclusive, until_ts inclusive"
     for path, extra in (("/can/frames", {"format": "csv"}), ("/plot/export", {"names": "x"})):
         r = client.get(path, params={**extra, "since_ts": T0 + 3, "until_ts": T0 + 1})

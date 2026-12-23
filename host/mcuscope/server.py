@@ -86,7 +86,7 @@ from .config import (
 )
 from .disconnects import Disconnect, LinkDown
 from .link import Link
-from .render import fmt_line, without_sgr
+from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
     PortDropped,
@@ -1990,51 +1990,51 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         entries: list[tuple[str, Iterable[str]]] = [
             # Undecoded: decoding is a plot concern, and lines.txt is the run's console log.
             ("lines.txt", _text_lines(await store.open_lines_export(id_from=lo, id_to=hi),
-                                      show_port=_several_ports(request))),
+                                      show_port=_several_ports(request),
+                                      show_date=await _spans_days(store, id_from=lo, id_to=hi))),
         ]
         stems: dict[str, str] = {}
-        try:
-            for port, sid, names in await store.plot_streams_safe(id_from=lo, id_to=hi):
-                # One member per (port, stream): a sid is unique only within a port (2.5).
-                # Two stored ports differing only outside [A-Za-z0-9._-] sanitise to one
-                # stem (stored rows are not held to the alias grammar), and a zip written
-                # twice under one name carries it twice and reads back only the second
-                # board's rows. The first port keeps the plain stem, the next gets -2.
-                base = stems.get(port)
-                if base is None:
-                    safe = f"plot_{_FILENAME_UNSAFE.sub('_', port)}"
-                    base, n = safe, 1
-                    while base in stems.values():
-                        n += 1
-                        base = f"{safe}-{n}"
-                    stems[port] = base
-                stem = f"{base}_"
-                rows = await store.open_plot_export(names=names, port=port, id_from=lo, id_to=hi)
-                # Name-selected, so a name another stream of this port also uses would
-                # otherwise land in this file; the rows are filtered back to their stream.
-                mine = _stream_rows(rows, sid)
-                if sid is None:
-                    entries.append((f"{stem}adhoc.csv", _csv_long(_export_rows(mine))))
-                    continue
-                first_id = await store.first_export_line_id_safe(
-                    names=names, port=port, id_from=lo, id_to=hi
+        plots: list[_PlotMember] = []
+        for port, sid, names in await store.plot_streams_safe(id_from=lo, id_to=hi):
+            # One member per (port, stream): a sid is unique only within a port (2.5).
+            stem = f"plot_{_port_stem(stems, port)}_"
+            rows = await store.open_plot_export(names=names, port=port, id_from=lo, id_to=hi)
+            # Name-selected, so a name another stream of this port also uses would
+            # otherwise land in this file; the rows are filtered back to their stream.
+            mine = _stream_rows(rows, sid)
+            if sid is None:
+                plots.append(_PlotMember(f"{stem}adhoc.csv", port, sid, names, names, {}))
+                entries.append((plots[-1].file, _csv_long(_export_rows(mine))))
+                continue
+            first_id = await store.first_export_line_id_safe(
+                names=names, port=port, id_from=lo, id_to=hi
+            )
+            decs, defs, header = {}, [], names
+            if first_id is not None:
+                decs, defs, header = await _plot_export_defs(
+                    store, port=port, names=names, first_id=first_id, id_to=hi
                 )
-                decs, defs, header = None, [], names
-                if first_id is not None:
-                    decs, defs, header = await _plot_export_defs(
-                        store, port=port, names=names, first_id=first_id, id_to=hi
-                    )
-                entries.append((
-                    f"{stem}{_safe_download_stem(sid)}.csv",
-                    _csv_wide(_export_rows(mine, decs, defs), names, header),
-                ))
-        except MatchBudgetExceeded as exc:
-            return _bad_request(str(exc))
-        frames, _ = await store.query_can_frames_safe(limit=1, id_from=lo, id_to=hi)
-        if frames:
+            plots.append(_PlotMember(
+                f"{stem}{_safe_download_stem(sid)}.csv", port, sid, names, header, decs))
+            entries.append((
+                plots[-1].file, _csv_wide(_export_rows(mine, decs, defs), names, header)))
+        can_ports = []
+        for port in store.stored_ports():
+            frames, _ = await store.query_can_frames_safe(
+                limit=1, port=port, id_from=lo, id_to=hi)
+            if frames:
+                can_ports.append(port)
+        if can_ports:
             entries.append(
                 ("can.csv", _csv_can(await store.open_can_export(id_from=lo, id_to=hi)))
             )
+        for port in can_ports:   # one log per port: the format cannot name a board
+            entries.append((
+                f"can_{_port_stem(stems, port)}.log",
+                _candump_lines(await store.open_can_export(port=port, id_from=lo, id_to=hi)),
+            ))
+        lost, _lo, _hi = await store.rx_loss_safe(
+            port=None, ended=session["end_id"] is not None, id_from=lo, id_to=hi, floor_ts=None)
 
         def build(job: _ExportJob) -> str:
             tmp_path = job.mkstemp("bundle", ".zip")
@@ -2051,7 +2051,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     written = ["capture.db"]
                     zf.write(db_path, "capture.db")
                     for arcname, lines in entries:
-                        with zf.open(arcname, "w") as fh:
+                        # force_zip64: the size is not known here, and without it zipfile
+                        # fails the whole bundle once a member passes 2 GiB.
+                        with zf.open(_zip_member(arcname), "w", force_zip64=True) as fh:
                             for chunk in _chunked(lines):
                                 job.checkpoint()   # a member can take as long as the copy
                                 fh.write(chunk.encode())
@@ -2068,9 +2070,16 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                         "from_id": lo,
                         "to_id": hi,
                         "daemon_version": __version__,
+                        # Notices of lost lines, by port. One can be stored after the session
+                        # ended, and then no other member of the zip shows it.
+                        "lost": {port: {"notices": n, "first": raw}
+                                 for port, (raw, n) in lost.items()},
+                        # After the members are written, so the decoders have learned every
+                        # definition in the span.
+                        "plots": [m.manifest() for m in plots],
                         "files": written,
                     }
-                    zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+                    zf.writestr(_zip_member("manifest.json"), json.dumps(manifest, indent=2))
             finally:
                 job.remove(db_path)
             return tmp_path
@@ -2263,7 +2272,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return _bad_request(str(exc))
         render, media, ext = _LINES_EXPORT[format]
         if format == "text":
-            out = _text_lines(pulled, show_port=port is None and _several_ports(request))
+            out = _text_lines(
+                pulled, show_port=port is None and _several_ports(request),
+                show_date=await _spans_days(store, port=port, since_id=since_id, **win.scope),
+            )
         else:
             out = render(pulled)
         return _ClosingStream(
@@ -2288,11 +2300,14 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         limit: Annotated[UrlUInt, Query(ge=0)] = 100,  # noqa: B008 - 0 is the no-backfill probe
         format: str = "json",
     ):
-        if format not in ("json", "csv"):
-            return _bad_request("format must be 'json' or 'csv'")
+        if format not in ("json", *_CAN_EXPORT):
+            return _bad_request("format must be 'json', 'csv' or 'candump'")
         bad = _check_window(since_ts, until_ts) or _unknown_port(request, port)
         if bad is not None:
             return bad
+        if format == "candump" and port is None and _several_ports(request):
+            return _bad_request("format=candump has no port column, and this capture has several "
+                                "ports: choose one with port=")
         can_ids = []
         if id is not None:
             for element in id.split(","):
@@ -2307,17 +2322,18 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 can_ids.append(can_id)
         store = _store(request)
         win = await _resolve_window(
-            store, session, id_to, since_ts, until_ts, last_ms, freeze=format == "csv"
+            store, session, id_to, since_ts, until_ts, last_ms, freeze=format in _CAN_EXPORT
         )
         window = dict(port=port, bus=bus, can_ids=can_ids, since_id=since_id, **win.scope)
-        if format == "csv":
+        if format in _CAN_EXPORT:
             win = await _named_by_ids(store, win, since_id)
             frames = await store.open_can_export(**window)
+            render, media, ext = _CAN_EXPORT[format]
             return _ClosingStream(
-                _chunked(_csv_can(frames)),
+                _chunked(render(frames)),
                 source=frames,
-                media_type="text/csv",
-                headers=_attachment(export_filename("can", win.name, win.lo, win.hi, "csv")),
+                media_type=media,
+                headers=_attachment(export_filename("can", win.name, win.lo, win.hi, ext)),
             )
         rows, truncated, next_since_id = await store.can_frames_page_safe(limit=limit, **window)
         return {"frames": rows, "truncated": truncated, "next_since_id": next_since_id}
@@ -2466,7 +2482,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     @app.get("/plot/export")
     async def plot_export(
         request: Request,
-        names: str,
+        names: str | None = None,
         last_ms: UrlUInt | None = Query(default=None, ge=0, le=MAX_MS),  # noqa: B008
         since_id: UrlInt | None = Query(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID),  # noqa: B008
         since_ts: UrlFloat | None = None,
@@ -2481,14 +2497,19 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     ):
         # `port` scopes to one board: channel names are unique only within a port (SPEC
         # 9.2), so two boards declaring the same name otherwise interleave in one column.
-        name_list = [n for n in names.split(",") if n]
-        if (bad := _check_names(name_list)) is not None:
-            return bad
+        store = _store(request)
+        if names is not None:
+            name_list = [n for n in names.split(",") if n]
+            if (bad := _check_names(name_list)) is not None:
+                return bad
         if format not in ("long", "wide"):
             return _bad_request("format must be 'long' or 'wide'")
         bad = _check_window(since_ts, until_ts) or _unknown_port(request, port)
         if bad is not None:
             return bad
+        if names is None:   # every channel
+            name_list = store.stored_plot_names()
+        wanted = None if names is None else name_list
         if changes and not decode:
             return _bad_request("changes requires decode")
         if deadband is not None and not changes:
@@ -2497,7 +2518,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             bands = _parse_deadband(deadband, name_list)
         except ValueError as exc:
             return _bad_request(str(exc))
-        store = _store(request)
         # One window for every store call below: the capture keeps growing, so the
         # definitions and the anchor would otherwise describe a different window from the
         # one the CSV then streams.
@@ -2512,31 +2532,33 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             lower = min(since_id, MAX_LINE_ID - 1) + 1
             win.scope["id_from"] = max(lower, win.scope["id_from"] or lower)
         if format == "wide":
-            sids = await store.export_sids_safe(names=name_list, port=port, **win.scope)
+            sids = await store.export_sids_safe(names=wanted, port=port, **win.scope)
             if len(sids) > 1:
                 return _bad_request("wide export requires all channels to share one stream")
+            if wanted is None:
+                name_list = await store.export_names_safe(
+                    port=port, sid=sids[0], **win.scope) if sids else []
         # Every requested name is checked on every path, not only when the selection is
         # empty: the summary lookup is cheap. A name with no points in this window is still
         # known, so an empty window remains a header-only 200.
         known = {ch["name"] for ch in await store.query_plot_channels_safe(port=port)}
-        unknown = [n_ for n_ in name_list if n_ not in known]
+        unknown = [n_ for n_ in wanted or () if n_ not in known]
         if unknown:
             return _bad_request(
                 "no such plot channel: " + _excerpt(", ".join(unknown)) + "; see /plot/channels"
             )
         first_id = await store.first_export_line_id_safe(
-            names=name_list, port=port, **win.scope
+            names=wanted, port=port, **win.scope
         )
         decs: dict[str, p.PlotDecoder] | None = None
         defs: list[tuple[int, str, str]] = []
         header = name_list
-        if decode and first_id is not None:
-            try:
-                decs, defs, header = await _plot_export_defs(
-                    store, port=port, names=name_list, first_id=first_id, id_to=id_to
-                )
-            except MatchBudgetExceeded as exc:
-                return _bad_request(str(exc))
+        # `long` carries each channel's unit, which only its definition says.
+        if (decode or format == "long") and first_id is not None:
+            decs, defs, labels = await _plot_export_defs(
+                store, port=port, names=name_list, first_id=first_id, id_to=id_to
+            )
+            header = labels if decode else name_list
             # Judged over the window's own definitions too: a channel first declared inside
             # it is absent from the primed set, and the band would pass and do nothing.
             judged = [*decs.values(), *_def_decoders(raw for _id, _port, raw in defs)]
@@ -2548,8 +2570,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 )
         # open_plot_export, not iter_plot_export: an in-memory capture has no private read
         # connection, so its generator must be drained on the loop (see store.py).
-        rows = await store.open_plot_export(names=name_list, port=port, **win.scope)
-        rendered = _export_rows(rows, decs, defs)
+        rows = await store.open_plot_export(names=wanted, port=port, **win.scope)
+        rendered = _export_rows(rows, decs, defs, decode)
         if format == "wide":
             lines = _csv_wide(rendered, name_list, header, changes=changes, bands=bands)
         else:
@@ -2737,6 +2759,54 @@ class _ClosingStream(StreamingResponse):
             if close is not None:
                 with suppress(ValueError):   # "generator already executing"
                     close()
+
+
+class _PlotMember(NamedTuple):
+    """One plot CSV of a bundle, as the manifest describes it."""
+
+    file: str
+    port: str
+    sid: str | None
+    names: list[str]
+    header: list[str]
+    decs: dict[str, p.PlotDecoder]
+
+    def manifest(self) -> dict[str, Any]:
+        """The units are here because a wide CSV has no place for them. A channel redefined
+        during the session shows its last type and unit."""
+        dec = self.decs.get(self.port)
+        meta = dec.channel_meta() if dec is not None else {}
+        channels = []
+        for name, column in zip(self.names, self.header, strict=True):
+            m = meta.get(name, {})
+            m = m if m.get("sid") == self.sid else {}   # another stream declared the name last
+            channels.append(
+                {"name": name, "column": column, "type": m.get("type"), "unit": m.get("unit")})
+        return {"file": self.file, "port": self.port, "sid": self.sid, "channels": channels}
+
+
+def _port_stem(stems: dict[str, str], port: str) -> str:
+    """`port` as part of a bundle member's name.
+
+    Two stored ports differing only outside [A-Za-z0-9._-] sanitise to one stem (stored rows
+    are not held to the alias grammar), and a zip written twice under one name reads back only
+    the second board's rows. The first port keeps the plain stem, the next gets -2.
+    """
+    if port not in stems:
+        base = safe = _FILENAME_UNSAFE.sub("_", port)
+        n = 1
+        while base in stems.values():
+            n += 1
+            base = f"{safe}-{n}"
+        stems[port] = base
+    return stems[port]
+
+
+def _zip_member(name: str) -> zipfile.ZipInfo:
+    """A deflated member dated now: zipfile dates one opened by name 1980-01-01."""
+    info = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+    info.compress_type = zipfile.ZIP_DEFLATED
+    return info
 
 
 _END = object()
@@ -4264,10 +4334,20 @@ def _attachment(filename: str) -> dict[str, str]:
     return {"Content-Disposition": f'attachment; filename="{filename}"'}
 
 
-def _text_lines(rows: Iterable[dict[str, Any]], show_port: bool = False):
+def _text_lines(rows: Iterable[dict[str, Any]], show_port: bool = False, show_date: bool = False):
     """Yield the `mcu log` text rendering, one line per row (fmt_line, shared with the CLI)."""
     for r in rows:
-        yield fmt_line(r, show_port) + "\n"
+        yield fmt_line(r, show_port, show_date) + "\n"
+
+
+async def _spans_days(store: Store, **scope: Any) -> bool:
+    """Whether a text export needs the date on its lines: the first and last line of its
+    window fall on different local dates. Judged on the window and not on what the filters
+    leave, which is known only once the whole file has been read. `mcu log export` judges
+    the rows it pages itself the same way (cli._spans_days)."""
+    ends = [(await store.query_lines_safe(limit=1, order=order, **scope))[0]
+            for order in ("asc", "desc")]
+    return all(ends) and not same_day(ends[0][0]["ts"], ends[1][0]["ts"])
 
 
 def _several_ports(request: Request) -> bool:
@@ -4284,10 +4364,11 @@ def _jsonl_lines(rows: Iterable[dict[str, Any]]):
 
 
 def _csv_lines(rows: Iterable[dict[str, Any]]):
-    yield "id,ts,port,dir,chan,seq,raw\n"
+    yield "time,id,ts,port,dir,chan,seq,raw\n"
     for r in rows:
         yield (
-            f"{_fmt_num(r['id'])},{_fmt_num(r['ts'])},{_csv_cell(r['port'])},"
+            f"{fmt_local(r['ts'])},{_fmt_num(r['id'])},{_fmt_num(r['ts'])},"
+            f"{_csv_cell(r['port'])},"
             # `dir` is a three-value vocabulary the daemon writes, and one of the three is
             # `-`: guarding it turned every sys and marker row into `'-`, which is neither
             # what the JSON row says nor anything a device could inject.
@@ -4307,16 +4388,42 @@ _LINES_EXPORT = {
 def _csv_can(rows: Iterable[dict[str, Any]]):
     """Yield CAN CSV: the fields of a /can/frames row, one frame per line.
 
-    No `port` column: `port=` is how one board is selected (SPEC 3.4). `can_id` is decimal,
-    as in the JSON.
+    `can_id` is decimal, as in the JSON. `frame` repeats the id and the payload as candump
+    writes them (`123#1E05`): a spreadsheet reads the bare hex of `data` as a number, so
+    `00112233` loses its zeros and `1E05` becomes 100000, and the `#` keeps it text.
     """
-    yield "id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data\n"
+    yield "time,id,ts,tick_ms,bus,can_id,ext,rtr,dlc,data,port,frame\n"
     for r in rows:
         yield (
-            f"{_fmt_num(r['line_id'])},{_fmt_num(r['ts'])},{_fmt_num(r['tick_ms'])},"
+            f"{fmt_local(r['ts'])},{_fmt_num(r['line_id'])},{_fmt_num(r['ts'])},"
+            f"{_fmt_num(r['tick_ms'])},"
             f"{_fmt_num(r['bus'])},{_fmt_num(r['can_id'])},{int(r['ext'])},{int(r['rtr'])},"
-            f"{_fmt_num(r['dlc'])},{_csv_cell(r['data_hex'])}\n"
+            f"{_fmt_num(r['dlc'])},{_csv_cell(r['data_hex'])},{_csv_cell(r['port'])},"
+            f"{_candump_frame(r)}\n"
         )
+
+
+def _candump_frame(r: dict[str, Any]) -> str:
+    """One frame as `candump -L` writes it. The digit count of the id is what tells a reader
+    standard (3) from extended (8). A remote frame always carries its length, since SavvyCAN
+    does not read a bare `R`."""
+    can_id = f"{r['can_id']:08X}" if r["ext"] else f"{r['can_id']:03X}"
+    return f"{can_id}#R{r['dlc']}" if r["rtr"] else f"{can_id}#{r['data_hex'] or ''}"
+
+
+def _candump_lines(rows: Iterable[dict[str, Any]]):
+    """Yield a `candump -L` log, which can-utils, python-can and SavvyCAN read: the host time
+    of each frame, `can<bus>` for the interface, the frame. One port's frames only, since the
+    format has nowhere to say which board a frame came from."""
+    for r in rows:
+        yield f"({r['ts']:.6f}) can{r['bus']} {_candump_frame(r)}\n"
+
+
+# format -> (renderer, media type, filename extension) for a /can/frames export.
+_CAN_EXPORT = {
+    "csv": (_csv_can, "text/csv", "csv"),
+    "candump": (_candump_lines, "text/plain", "log"),
+}
 
 
 # One TCP write per CSV row is what a million-row export actually spends its time on:
@@ -4340,16 +4447,18 @@ def _chunked(lines: Iterable[str], size: int = _EXPORT_CHUNK_BYTES):
 
 
 def _csv_long(rows: Iterable[dict[str, Any]]):
-    """Yield long CSV: one point per row (ts,tick_ms,sid,name,value).
+    """Yield long CSV: one point per row (time,ts,tick_ms,sid,name,value,port,unit).
 
     Rows carry `out_name` and `cell` from `_export_rows`, which are the stored name and
     value unless `decode` renamed a bit lane or turned an enum into its label.
     """
-    yield "ts,tick_ms,sid,name,value\n"
+    yield "time,ts,tick_ms,sid,name,value,port,unit\n"
     for r in rows:
         yield (
-            f"{_fmt_num(r['ts'])},{_fmt_num(r['tick_ms'])},{_csv_cell(r['sid'] or '')},"
-            f"{_csv_cell(r['out_name'])},{r['cell']}\n"
+            f"{fmt_local(r['ts'])},{_fmt_num(r['ts'])},{_fmt_num(r['tick_ms'])},"
+            f"{_csv_cell(r['sid'] or '')},"
+            f"{_csv_cell(r['out_name'])},{r['cell']},{_csv_cell(r['port'])},"
+            f"{_csv_cell(r['unit'])}\n"
         )
 
 
@@ -4360,7 +4469,7 @@ def _csv_wide(
     changes: bool = False,
     bands: dict[str, float] | None = None,
 ):
-    """Yield wide CSV: one sample line per row (ts,tick_ms,<name>,...).
+    """Yield wide CSV: one sample line per row (time,ts,tick_ms,<name>,...,port).
 
     Rows arrive ordered by (line_id, name); points sharing a line_id are one sample.
     `header` renames the columns for `decode` without changing what keys them: the header
@@ -4369,7 +4478,7 @@ def _csv_wide(
     `port=` two boards share the file, and one board's sample is not the other's previous.
     """
     bands = bands or {}
-    yield "ts,tick_ms," + ",".join(_csv_cell(n) for n in (header or names)) + "\n"
+    yield ",".join(["time", "ts", "tick_ms", *map(_csv_cell, header or names), "port"]) + "\n"
     cur_id: int | None = None
     ts = tick = port = None
     values: dict[str, tuple[str, float | None]] = {}
@@ -4388,8 +4497,9 @@ def _csv_wide(
                 return None
             last.update(((port, n), v) for n, v in values.items())
             emitted = True
-        cols = ",".join(values.get(n, ("", None))[0] for n in names)
-        return f"{_fmt_num(ts)},{_fmt_num(tick)},{cols}\n"
+        cols = [values.get(n, ("", None))[0] for n in names]
+        return ",".join(
+            [fmt_local(ts), _fmt_num(ts), _fmt_num(tick), *cols, _csv_cell(port)]) + "\n"
 
     for r in rows:
         if r["line_id"] != cur_id:
@@ -4467,43 +4577,48 @@ def _renders_as_label(decs: Iterable[p.PlotDecoder], name: str) -> bool:
     return bool(kinds) and all(k in ("enum", "bit") for k in kinds)
 
 
-def _decode_map(dec: p.PlotDecoder) -> dict[str, tuple[str, Any, dict[int, str] | None]]:
-    """Stored channel name -> (column name, sid, enum labels) for every declared stream.
+# column name, sid, enum labels, unit
+_Decoded = tuple[str, Any, dict[int, str] | None, str | None]
+
+
+def _decode_map(dec: p.PlotDecoder) -> dict[str, _Decoded]:
+    """Stored channel name -> its _Decoded entry, for every declared stream.
 
     A bits channel is split into one stored point per lane at ingest, so decoding a lane is
     the rename to `<channel>.<lane>`; an enum stores its raw integer and renders as a label;
     an analog value is scaled at ingest and passes through.
     """
-    out: dict[str, tuple[str, Any, dict[int, str] | None]] = {}
+    out: dict[str, _Decoded] = {}
     for name, meta in dec.channel_meta().items():
         if meta["kind"] == "bit":
             # Labels, not values: a lane reads 0/1 in the CSV, never 0.0/1.0.
-            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"})
+            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"}, None)
         elif meta["kind"] == "enum":
-            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]})
+            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]},
+                         None)
         else:
-            out[name] = (name, meta["sid"], None)
+            out[name] = (name, meta["sid"], None, meta["unit"])
     return out
 
 
-def _render(
-    row: dict[str, Any], dmap: dict[str, tuple[str, Any, dict[int, str] | None]]
-) -> dict[str, Any]:
-    """`row` plus `out_name`, `cell` (CSV-ready) and `num` (None where the cell is a label)."""
+def _render(row: dict[str, Any], dmap: dict[str, _Decoded], decode: bool) -> dict[str, Any]:
+    """`row` plus `out_name`, `cell` (CSV-ready), `num` (None where the cell is a label) and
+    `unit`. Without `decode` the name and the value stay as stored."""
     entry = dmap.get(row["name"])
     if entry is None or entry[1] != row["sid"]:
         # channel_meta keys by name across streams (SPEC 2.5, last declaration wins), so a
         # name another sid declared must not relabel this row.
-        return {**row, "out_name": row["name"], "cell": _fmt_num(row["value"]),
-                "num": row["value"]}
-    out_name, _sid, labels = entry
+        entry = (row["name"], row["sid"], None, None)
+    out_name, _sid, labels, unit = entry
+    if not decode:
+        out_name, labels = row["name"], None
     if labels is None:
         return {**row, "out_name": out_name, "cell": _fmt_num(row["value"]),
-                "num": row["value"]}
+                "num": row["value"], "unit": unit}
     label = labels.get(int(row["value"]))
-    if label is None:   # an enum value the definition does not name stays the raw integer
-        return {**row, "out_name": out_name, "cell": _fmt_num(int(row["value"])), "num": None}
-    return {**row, "out_name": out_name, "cell": _csv_cell(label), "num": None}
+    # An enum value the definition does not name stays the raw integer.
+    cell = _fmt_num(int(row["value"])) if label is None else _csv_cell(label)
+    return {**row, "out_name": out_name, "cell": cell, "num": None, "unit": unit}
 
 
 def _stream_rows(rows: Iterable[dict[str, Any]], sid: str | None):
@@ -4517,8 +4632,10 @@ def _export_rows(
     rows: Iterable[dict[str, Any]],
     decs: dict[str, p.PlotDecoder] | None = None,
     defs: Iterable[tuple[int, str, str]] = (),
+    decode: bool = True,
 ):
-    """Export rows rendered through their own port's `!pd` definition in force at each.
+    """Export rows rendered through their own port's `!pd` definition in force at each;
+    without `decode` it gives them their unit alone.
 
     `decs` holds one decoder per port, since a sid is unique only within one (SPEC 2.5).
     `defs` are the `(id, port, raw)` `!pd` rows inside the window, ascending, learned as the
@@ -4535,7 +4652,7 @@ def _export_rows(
             if dec.learn(raw):
                 dmaps[port] = _decode_map(dec)
             i += 1
-        yield _render(row, dmaps.get(row["port"], {}))
+        yield _render(row, dmaps.get(row["port"], {}), decode)
 
 
 def _changed(
@@ -4577,10 +4694,7 @@ async def _plot_export_defs(
     defs: list[tuple[int, str, str]] = []
     since = max(0, first_id - PLOT_DEF_LOOKBACK) - 1
     while True:
-        page, truncated = await store.query_lines_safe(
-            port=port, chans=["event"], match=r"^!pd ", limit=1000,
-            since_id=since, id_to=id_to, order="asc",
-        )
+        page, truncated = await store.plot_defs_safe(port=port, since_id=since, id_to=id_to)
         for r in page:
             if r["id"] < first_id:
                 primed.append(r)

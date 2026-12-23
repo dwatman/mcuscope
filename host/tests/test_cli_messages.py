@@ -134,6 +134,33 @@ def test_plot_export_json_rows_are_objects_keyed_by_the_header(monkeypatch, caps
     assert type(rows[2]["value"]) is int                                       # -5 == -5.0
 
 
+def test_plot_export_without_names_asks_for_every_channel(monkeypatch, capsys) -> None:
+    seen = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, text="time,ts,tick_ms,sid,name,value,port,unit\n"
+                                        "2026-01-01 00:00:01.500,1.5,10,,8,8.7,1,\n")
+
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, answer, "--json", "plot", "export")
+    assert rc == 0, err
+    assert seen == [{"format": "long"}]
+    body = json.loads(out)
+    assert body["names"] is None
+    assert body["rows"] == [{"ts": 1.5, "tick_ms": 10, "sid": None, "name": "8", "value": 8.7,
+                             "port": "1", "time": "2026-01-01 00:00:01.500", "unit": None}]
+
+
+def test_a_channel_called_port_keeps_its_samples_in_json(monkeypatch, capsys) -> None:
+    body = "time,ts,tick_ms,port,port\n2026-01-01 00:00:01.500,1.5,10,42,board\n"
+    rc, out, err = run_mcu_canned(monkeypatch, capsys,
+                                  lambda request: httpx.Response(200, text=body),
+                                  "--json", "plot", "export", "--wide", "--names", "port")
+    assert rc == 0, err
+    assert json.loads(out)["rows"] == [
+        {"port": 42, "time": "2026-01-01 00:00:01.500", "ts": 1.5, "tick_ms": 10}]
+
+
 def test_a_plot_export_row_that_does_not_fit_its_header_is_a_daemon_error(monkeypatch,
                                                                          capsys) -> None:
     rc, out, _ = run_mcu_canned(monkeypatch, capsys,
@@ -217,3 +244,26 @@ def test_a_follows_snapshot_does_not_judge_names_yet(monkeypatch, capsys, final,
     dec = LineDecoder(names=["temp"])
     cli._tail_snapshot(s, None, None, 5, dec, show_port=False, final=final)
     assert ("--names temp" in capsys.readouterr().err) is warned
+
+
+def _wide(header: str, row: str):
+    return lambda request: httpx.Response(200, text=f"{header}\r\n{row}\r\n")
+
+
+@pytest.mark.parametrize("name", ["ts", "tick_ms"])
+def test_a_wide_json_export_refuses_a_channel_that_would_replace_the_stamp(
+        monkeypatch, capsys, name) -> None:
+    rc, out, err = run_mcu_canned(
+        monkeypatch, capsys, _wide(f"time,ts,tick_ms,{name},x,port", "t,9.5,300,5,1,a"),
+        "--json", "plot", "export", "--wide")
+    assert rc == 1 and f"a channel called {name}" in err + out
+    assert '"rows"' not in out
+
+
+def test_a_wide_json_export_says_when_a_channel_takes_the_port_key(monkeypatch, capsys) -> None:
+    rc, out, err = run_mcu_canned(
+        monkeypatch, capsys, _wide("time,ts,tick_ms,port,port", "t,9.5,300,5,a"),
+        "--json", "plot", "export", "--wide")
+    assert rc == 0, err
+    assert json.loads(out)["rows"] == [{"ts": 9.5, "tick_ms": 300, "port": 5, "time": "t"}]
+    assert 'note: "port" is the channel of that name' in err

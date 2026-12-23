@@ -161,6 +161,7 @@ GUARD_URLS = [
     "/can/frames?format=xml&bus=0",
     "/can/frames?format=csv",
     "/can/frames?format=xml",
+    "/can/frames?format=candump&port=board",
     "/can/frames?format=xml&since_ts=5&until_ts=1",
     "/can/frames?since_ts=inf",
     "/lines/export?since_ts=nan",
@@ -190,6 +191,8 @@ GUARD_URLS = [
     "/can/frames?session=run-a",
     # /plot/export: 422 pass
     "/plot/export?format=long",
+    "/plot/export?decode=1&changes=1&deadband=v=1",
+    "/plot/export?decode=1&changes=1&deadband=nosuch=1",
     "/plot/export?since_ts=x",
     "/plot/export?names=v&decode=2",
     "/plot/export?names=v&decode=",

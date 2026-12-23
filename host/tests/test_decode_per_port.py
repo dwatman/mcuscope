@@ -119,7 +119,7 @@ def test_long_decode_labels_each_board_from_its_own_definition(
     a = stack.alias
     feed(stack, (a, A_DEF), ("b", B_DEF), (a, s3(1, 1, 5)), ("b", s3(1, 1, 5)))
     rows = export(stack, names="mode", decode=1)
-    assert [r[4] for r in rows[1:]] == ["A_RUN", "B_ON"]
+    assert [r[5] for r in rows[1:]] == ["A_RUN", "B_ON"]
 
 
 def test_long_changes_keep_one_baseline_per_board(make_stack: Callable[..., Stack]) -> None:
@@ -130,7 +130,7 @@ def test_long_changes_keep_one_baseline_per_board(make_stack: Callable[..., Stac
     feed(stack, (a, A_DEF), ("b", B_DEF),
          (a, s3(1, 0, 5)), ("b", s3(1, 0, 5)), ("b", s3(2, 0, 9)), (a, s3(2, 0, 5)))
     rows = export(stack, names="v", decode=1, changes=1)
-    assert [r[4] for r in rows[1:]] == ["5.0", "5.0", "9.0"]
+    assert [r[5] for r in rows[1:]] == ["5.0", "5.0", "9.0"]
 
 
 def test_wide_decode_and_changes_are_per_board(make_stack: Callable[..., Stack]) -> None:
@@ -140,7 +140,7 @@ def test_wide_decode_and_changes_are_per_board(make_stack: Callable[..., Stack])
          (a, s3(1, 0, 5)), ("b", s3(1, 0, 5)), ("b", s3(2, 1, 5)), (a, s3(2, 0, 5)))
     rows = export(stack, names="mode,v", format="wide", decode=1, changes=1)
     # A's second sample equals A's first, so it is dropped although B's differs from it.
-    assert [r[2:] for r in rows[1:]] == [["A_IDLE", "5.0"], ["B_OFF", "5.0"], ["B_ON", "5.0"]]
+    assert [r[3:-1] for r in rows[1:]] == [["A_IDLE", "5.0"], ["B_OFF", "5.0"], ["B_ON", "5.0"]]
 
 
 def test_a_redefinition_on_one_board_does_not_reach_the_other(
@@ -152,7 +152,7 @@ def test_a_redefinition_on_one_board_does_not_reach_the_other(
          (a, "!pd 3 mode:u1:=0=A2_LOW,1=A2_HIGH v:u1"),
          (a, s3(2, 1, 0)), ("b", s3(2, 1, 0)))
     rows = export(stack, names="mode", decode=1)
-    assert [r[4] for r in rows[1:]] == ["A_RUN", "B_ON", "A2_HIGH", "B_ON"]
+    assert [r[5] for r in rows[1:]] == ["A_RUN", "B_ON", "A2_HIGH", "B_ON"]
 
 
 def test_a_board_whose_only_definition_is_older_than_a_page_of_rebroadcasts(
@@ -166,7 +166,7 @@ def test_a_board_whose_only_definition_is_older_than_a_page_of_rebroadcasts(
     raw_events(stack, a, [A_DEF] * 1001)
     feed(stack, ("b", s3(1, 1, 0)), (a, s3(1, 0, 0)))
     rows = export(stack, names="mode", decode=1)
-    assert [r[4] for r in rows[1:]] == ["B_ON", "A_IDLE"]
+    assert [r[5] for r in rows[1:]] == ["B_ON", "A_IDLE"]
 
 
 def test_port_scoped_decode_ignores_the_other_boards_later_definition(
@@ -176,7 +176,7 @@ def test_port_scoped_decode_ignores_the_other_boards_later_definition(
     a = stack.alias
     feed(stack, (a, A_DEF), (a, s3(1, 1, 0)), ("b", B_DEF), (a, s3(2, 0, 0)))
     rows = export(stack, names="mode", decode=1, port=a)
-    assert [r[4] for r in rows[1:]] == ["A_RUN", "A_IDLE"]
+    assert [r[5] for r in rows[1:]] == ["A_RUN", "A_IDLE"]
 
 
 def test_session_bundle_decodes_each_board_from_its_own_definition(
@@ -194,8 +194,8 @@ def test_session_bundle_decodes_each_board_from_its_own_definition(
     zf = zipfile.ZipFile(io.BytesIO(r.content))
     rows_a = zf.read(f"plot_{a}_3.csv").decode().splitlines()
     rows_b = zf.read("plot_b_3.csv").decode().splitlines()
-    assert [row.split(",")[2:] for row in rows_a[1:]] == [["A_RUN", "7.0"]]
-    assert [row.split(",")[2:] for row in rows_b[1:]] == [["B_OFF", "8.0"]]
+    assert [row.split(",")[3:-1] for row in rows_a[1:]] == [["A_RUN", "7.0"]]
+    assert [row.split(",")[3:-1] for row in rows_b[1:]] == [["B_OFF", "8.0"]]
 
 
 # -- CLI priming ------------------------------------------------------------------------
@@ -359,7 +359,7 @@ def test_two_ports_that_sanitise_alike_get_distinct_bundle_members(
     assert manifest["files"] == names, "the manifest must list exactly the zip's entries"
     # One board per member, and both boards survived: under the shared name the first
     # member's rows were lost and only the second board could be read back.
-    rows = {n: zf.read(n).decode().splitlines()[1].split(",")[2:] for n in plots}
+    rows = {n: zf.read(n).decode().splitlines()[1].split(",")[3:-1] for n in plots}
     assert sorted(rows.values()) == [["A_RUN", "7.0"], ["B_OFF", "8.0"]], rows
 
 
@@ -515,7 +515,7 @@ def test_a_negative_deadband_is_refused_by_name(make_stack: Callable[..., Stack]
     assert _export(stack, "v=-0").status_code == 200
     assert _export(stack, "v=0").status_code == 200
     rows = _export(stack, "v=1").text.strip().splitlines()[1:]
-    assert [r.split(",")[4] for r in rows] == ["5.0", "9.0"]
+    assert [r.split(",")[5] for r in rows] == ["5.0", "9.0"]
 
 
 # -- bundle members per port -----------------------------------------------------------------
@@ -542,12 +542,12 @@ def test_bundle_splits_one_sid_and_adhoc_per_port(make_stack: Callable[..., Stac
     assert plots == sorted([f"plot_{a}_3.csv", "plot_b_3.csv", f"plot_{a}_adhoc.csv",
                             "plot_b_adhoc.csv"])
     assert "plot_3.csv" not in zf.namelist() and "plot_adhoc.csv" not in zf.namelist()
-    assert zf.read(f"plot_{a}_3.csv").decode().splitlines()[1].split(",")[2:] == ["A_RUN", "7.0"]
-    assert zf.read("plot_b_3.csv").decode().splitlines()[1].split(",")[2:] == ["B_OFF", "8.0"]
+    assert zf.read(f"plot_{a}_3.csv").decode().splitlines()[1].split(",")[3:-1] == ["A_RUN", "7.0"]
+    assert zf.read("plot_b_3.csv").decode().splitlines()[1].split(",")[3:-1] == ["B_OFF", "8.0"]
     a_adhoc = zf.read(f"plot_{a}_adhoc.csv").decode().splitlines()
     b_adhoc = zf.read("plot_b_adhoc.csv").decode().splitlines()
-    assert len(a_adhoc) == 2 and a_adhoc[1].endswith(",rpm,10.0"), a_adhoc
-    assert len(b_adhoc) == 2 and b_adhoc[1].endswith(",rpm,20.0"), b_adhoc
+    assert len(a_adhoc) == 2 and a_adhoc[1].endswith(f",rpm,10.0,{a},"), a_adhoc
+    assert len(b_adhoc) == 2 and b_adhoc[1].endswith(",rpm,20.0,b,"), b_adhoc
 
 
 def test_bundle_member_names_sanitise_the_port(make_stack: Callable[..., Stack]) -> None:

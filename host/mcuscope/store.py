@@ -3950,7 +3950,7 @@ class Store:
         return await self._offload(self.plot_streams, **kwargs)
 
     def _export_where(
-        self, names: list[str], last_ms: int | None,
+        self, names: list[str] | None, last_ms: int | None,
         id_from: int | None = None, id_to: int | None = None,
         conn: sqlite3.Connection | None = None, port: str | None = None,
         until_ts: float | None = None, since_ts: float | None = None,
@@ -3960,17 +3960,18 @@ class Store:
         # `conn` is threaded through rather than defaulted to self._conn: iter_plot_export
         # streams on a private connection off the loop, and a sqlite3 connection may not be
         # used from another thread.
-        placeholders = ",".join("?" * len(names))
         window, wparams = self._window_terms(
             id_from=id_from, id_to=id_to, last_ms=last_ms, since_ts=since_ts,
             until_ts=until_ts, floor_ts=floor_ts, ceil_ts=ceil_ts, conn=conn,
             id_col="pp.line_id", ts_col="l.ts", port=port, port_col="l.port",
         )
-        clauses = [f"pp.name IN ({placeholders})", *window]
+        if names is None:   # every channel
+            return " AND ".join(window) or "1", wparams
+        clauses = [f"pp.name IN ({','.join('?' * len(names))})", *window]
         return " AND ".join(clauses), [*names, *wparams]
 
     def export_sids(
-        self, *, names: list[str], last_ms: int | None = None,
+        self, *, names: list[str] | None, last_ms: int | None = None,
         id_from: int | None = None, id_to: int | None = None,
         conn: sqlite3.Connection | None = None, port: str | None = None,
         until_ts: float | None = None, since_ts: float | None = None,
@@ -3984,7 +3985,7 @@ class Store:
         """
         c = conn if conn is not None else self._conn
         assert c is not None
-        if not names:
+        if names == []:
             return []
         where, params = self._export_where(
             names, last_ms, id_from, id_to, conn, port, until_ts, since_ts, floor_ts, ceil_ts
@@ -4001,10 +4002,63 @@ class Store:
         """export_sids, off the loop (see _offload). A DISTINCT scan over plot_points."""
         return await self._offload(self.export_sids, **kwargs)
 
+    def export_names(
+        self, *, sid: str | None, conn: sqlite3.Connection | None = None,
+        **window: Any,
+    ) -> list[str]:
+        """Every name stream `sid` has in a window, sorted."""
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        where, params = self._export_where(None, None, conn=conn, **window)
+        sql = (
+            "SELECT DISTINCT pp.name FROM plot_points pp CROSS JOIN lines l ON l.id = pp.line_id "
+            f"WHERE {where} AND pp.sid IS ? ORDER BY pp.name"
+        )
+        return [r["name"] for r in c.execute(sql, [*params, sid]).fetchall()]
+
+    async def export_names_safe(self, **kwargs: Any) -> list[str]:
+        """export_names, off the loop (see _offload)."""
+        return await self._offload(self.export_names, **kwargs)
+
+    def stored_plot_names(self) -> list[str]:
+        """Every channel name with a stored point, sorted: one idx_plot_name_line seek each.
+        The plot summary holds only the most recent ones (_keep_recent_names)."""
+        assert self._conn is not None
+        return [r[0] for r in self._conn.execute(
+            "WITH RECURSIVE n(name) AS (SELECT MIN(name) FROM plot_points UNION ALL "
+            "SELECT (SELECT MIN(name) FROM plot_points WHERE name > n.name) FROM n "
+            "WHERE n.name IS NOT NULL) SELECT name FROM n WHERE name IS NOT NULL"
+        )]
+
+    def plot_defs(
+        self, *, port: str | None, since_id: int, id_to: int | None, limit: int = 1000,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """A page of `!pd` rows after `since_id`, ascending, and whether more follow.
+
+        Not a `match` query: a definition is rebroadcast every few seconds at most, so a
+        window is nearly all other events, and a Python call for each one took 3.1 s at 3M
+        lines against 0.5 s here, with an export's first byte waiting on it.
+        """
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        ports = "" if port is None else "port = ? AND "
+        rows = c.execute(
+            f"SELECT id, port, raw FROM lines{_lines_index(port, ['event'])} WHERE {ports}"
+            "chan = 'event' AND id > ? AND id <= ? AND raw GLOB '!pd *' ORDER BY id LIMIT ?",
+            [*([] if port is None else [port]), since_id,
+             _MAX_LINE_ID if id_to is None else id_to, limit + 1],
+        ).fetchall()
+        return [dict(r) for r in rows[:limit]], len(rows) > limit
+
+    async def plot_defs_safe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
+        """plot_defs, off the loop (see _offload)."""
+        return await self._offload(self.plot_defs, **kwargs)
+
     def first_export_line_id(
         self,
         *,
-        names: list[str],
+        names: list[str] | None,
         last_ms: int | None = None,
         id_from: int | None = None,
         id_to: int | None = None,
@@ -4020,7 +4074,7 @@ class Store:
         The line that anchors `decode` to the `!pd` definitions in force at the window's
         start.
         """
-        if not names:
+        if names == []:
             return None
         conn = conn if conn is not None else self._conn
         assert conn is not None
@@ -4029,6 +4083,13 @@ class Store:
             until_ts=until_ts, floor_ts=floor_ts, ceil_ts=ceil_ts, conn=conn,
             id_col="pp.line_id", ts_col="l.ts", port=port, port_col="l.port",
         )
+        if names is None:
+            first = conn.execute(
+                "SELECT pp.line_id FROM plot_points pp INDEXED BY idx_plot_line "
+                "CROSS JOIN lines l ON l.id = pp.line_id "
+                f"WHERE {' AND '.join(window) or '1'} ORDER BY pp.line_id LIMIT 1", wparams,
+            ).fetchone()
+            return None if first is None else int(first[0])
         # One LIMIT 1 seek per name along idx_plot_name_line, then the least: `name IN (..)
         # ORDER BY line_id LIMIT 1` sorted every match of two or more names first.
         wanted = list(dict.fromkeys(names))
@@ -4049,7 +4110,7 @@ class Store:
     def iter_plot_export(
         self,
         *,
-        names: list[str],
+        names: list[str] | None,
         last_ms: int | None = None,
         id_from: int | None = None,
         id_to: int | None = None,
@@ -4081,7 +4142,7 @@ class Store:
         on the event loop. `open_plot_export` is what a request handler calls, and it is
         what applies that rule.
         """
-        if not names:
+        if names == []:
             return
         private = self._db_path not in (":memory:", "")
         conn = self._open_export_conn() if private else self._conn

@@ -281,3 +281,36 @@ def test_can_dump_ignoring_id_to_prints_no_frame_twice(monkeypatch, capsys) -> N
     assert cli.main([*UNREACHABLE, "--json", "can", "dump", "-n", "5000"]) == 0
     ids = _printed_ids(capsys.readouterr().out)
     assert len(ids) == len(set(ids)) == 1000
+
+
+# -- `--candump`: the frames for CAN tools -------------------------------------------------
+
+
+def test_can_dump_candump_writes_every_frame_and_counts_no_header(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    body = "(1.000000) can1 100#01\n(2.000000) can1 101#02\n"
+    seen = canned_text(monkeypatch, body)
+    out = tmp_path / "f.log"
+    assert cli.main(["--json", "can", "dump", "--candump", "-o", str(out), *UNREACHABLE]) == 0
+    assert dict(seen[0].url.params)["format"] == "candump"
+    assert out.read_text() == body
+    assert json.loads(capsys.readouterr().out)["frames"] == 2
+
+
+def test_can_dump_candump_refuses_what_it_cannot_do(capsys) -> None:
+    for extra, words in ((["--csv"], "--csv and --candump"), (["-f"], "--candump does not follow"),
+                         (["--json"], "--candump and --json")):
+        assert cli.main(["can", "dump", "--candump", *extra, *UNREACHABLE]) == 1
+        assert words in capsys.readouterr().err
+
+
+def canned_text(monkeypatch, body: str) -> list[httpx.Request]:
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=body)
+
+    canned(monkeypatch, answer)
+    return seen
