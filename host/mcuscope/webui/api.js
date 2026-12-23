@@ -1,12 +1,13 @@
 import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, getToken,
          clearPortColors, hooks } from "./state.js";
-import { canIngest, clearAllCan, canClearGen } from "./can.js";
+import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
-import { groupWindow } from "./chrome.js";
+import { widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, rebuild, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
+import { preferSession } from "./exportrange.js";
 
 // The trailing api() arguments of a request no user action makes (the stream's seeds and
 // backfills): a 401 shows the token badge instead of opening a prompt (state.js setTokenNeeded).
@@ -199,6 +200,7 @@ function noteCapture(id) {
 // again. Pane filters and live/paused state are kept; the relative-time/tick zeros re-anchor.
 function resetForDbReset() {
   state.captureGen++;
+  preferSession(null);   // session ids restart too: the remembered one names another run now
   buffer.length = 0;
   state.maxId = 0;
   canFloor = 0; chartFloor = 0;   // ids of the old capture (see dropStaging)
@@ -356,8 +358,8 @@ const SEED_CHANNELS = 32;
 const SEED_POINTS = 2000;
 const SEED_MAX_MS = 3600000;
 
-// The window to ask a channel for, in ms back from the anchor line's timestamp: the group
-// span (chrome.js groupWindow), which is what the charts a capture reset rebuilds show. `last_ms`
+// The window to ask a channel for, in ms back from the anchor line's timestamp: the widest span
+// a panel is remembered with (chrome.js widestWindow), so none comes up part empty. `last_ms`
 // is measured from the newest end, so a channel that stopped emitting needs its own silence
 // added or its window comes back empty - which is the half of this defect where a stopped
 // channel never appeared at all. The cap is what bounds the query when `last_ts` does not
@@ -366,7 +368,7 @@ const SEED_MAX_MS = 3600000;
 function seedLastMs(lastTs, anchorTs) {
   const idle = Number.isFinite(lastTs) && Number.isFinite(anchorTs)
     ? Math.max(0, anchorTs - lastTs) * 1000 : 0;
-  return Math.min(Math.round(idle) + groupWindow() * 1000, SEED_MAX_MS);
+  return Math.min(Math.round(idle) + widestWindow() * 1000, SEED_MAX_MS);
 }
 
 // The channels to seed, one entry per (port, name). An unfiltered /plot/channels names only
@@ -461,6 +463,30 @@ async function seedPlotHistory(gen, anchor, cleared, rows) {
     // Non-fatal, exactly as the definition seed above: this only adds history the live
     // stream would eventually redraw anyway, so a failure must leave the backfill running.
     console.error("plot history seed failed:", e);
+  }
+}
+
+// ---- CAN table seed ------------------------------------------------------------------
+//
+// The first page is the newest SEED_ROWS rows of everything, under 2 s of a busy board, so an id
+// seen every 40 s was missing from the table after a reload. The daemon lists the ids of the
+// minutes before that page instead (SPEC 3.4 /can/ids).
+const SEED_ROWS = 200;
+const CAN_SEED_MS = 300000;
+
+// The ids seen below `firstId`, the oldest row of the first page, so no frame is counted twice.
+// Empty on a failure: the table then starts from the page alone.
+async function fetchCanIds(firstId) {
+  const q = new URLSearchParams({
+    last_ms: String(CAN_SEED_MS), id_to: String(firstId - 1), limit: String(MAX_CAN_IDS),
+  });
+  if (canFloor > 0) q.set("since_id", String(canFloor));   // frames an earlier clear covered
+  try {
+    const body = await api("GET", "/can/ids?" + q.toString(), ...BG);
+    return (body && body.ids) || [];
+  } catch (e) {
+    console.error("CAN table seed failed:", e);
+    return [];
   }
 }
 
@@ -592,10 +618,12 @@ async function runBackfill(gen) {
     // reconnect fills the gap from the watermark, paged against the server's limit clamp.
     let rows;
     let gap = 0;
+    let older = false;   // the capture goes on below the first page
     if (firstConnect) {
-      const body = await api("GET", "/lines?order=desc&limit=200", ...BG);
+      const body = await api("GET", `/lines?order=desc&limit=${SEED_ROWS}`, ...BG);
       if (gen !== undefined && gen !== wsGen) return;
       rows = ((body && body.lines) || []).slice().reverse();
+      older = !!(body && body.truncated);
     } else {
       const filled = await fetchSince(gen, state.maxId);
       if (!filled) return;   // superseded; fetchSince has already said so
@@ -615,8 +643,11 @@ async function runBackfill(gen) {
     // just past the live edge instead of behind it.
     const anchor = rows.length ? rows[rows.length - 1] : null;   // newest row: the shared anchor
     if (firstConnect && anchor && typeof anchor.id === "number") {
+      const canPending = older && typeof rows[0].id === "number" ? fetchCanIds(rows[0].id) : [];
       await seedPlotHistory(gen, anchor, clears.charts, rows);
-      if (gen !== undefined && gen !== wsGen) return;   // re-check: the seed above awaited
+      const canIds = await canPending;
+      if (gen !== undefined && gen !== wsGen) return;   // re-check: the seeds above awaited
+      if (clears.can === canClearGen()) canSeed(canIds);
     }
     // Per row, as the live path is (see onmessage): one malformed row must not abandon the
     // rest of the backfill, which would leave a permanent hole the watermark then hides.

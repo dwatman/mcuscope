@@ -149,7 +149,7 @@ test("the id, data, period and count format as the CAN tool shows them", () => {
   ]);
   // The count is in the row's hover, so the table fits the 360 px sidebar with age visible.
   const trs = env.byId("canWrap").querySelectorAll("tr").slice(1);
-  assert.deepEqual(trs.map((tr) => tr.title), ["1 frame since clear", "2 frames since clear", "1 frame since clear"]);
+  assert.deepEqual(trs.map((tr) => tr.title), ["1 frame counted", "2 frames counted", "1 frame counted"]);
 });
 
 test("a second port adds divider rows, not a port column", () => {

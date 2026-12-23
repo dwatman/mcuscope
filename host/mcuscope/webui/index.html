@@ -14,7 +14,7 @@
 <div class="app">
   <!-- ===== status / setup bar ===== -->
   <header class="statusbar">
-    <div class="brand"><b>MCU</b><span>scope</span><span class="ver" id="brandVer" title="Daemon version"></span></div>
+    <div class="brand" id="brand" tabindex="-1"><b>MCU</b><span>scope</span><span class="ver" id="brandVer" title="Daemon version"></span></div>
     <div class="daemon" id="daemon" title="Daemon address. To reach this page across the LAN, start mcuscoped with --host 0.0.0.0 and set MCUSCOPED_TOKEN; this page will then ask for the token.">
       <span class="dot off" id="daemonDot"></span>
       <span class="dim" id="daemonVer">connecting...</span>
@@ -40,6 +40,11 @@
     <button class="btn primary" id="attachBtn">+ Attach</button>
     <button class="iconbtn" id="settingsBtn" title="Settings" aria-label="Settings">&#9881;</button>
     <button class="theme-toggle" id="themeBtn" title="Toggle light / dark theme" aria-label="Toggle light / dark theme">&#9681;</button>
+    <div class="action-done" id="sessionDone" role="status" hidden>
+      <span id="sessionDoneText"></span>
+      <button class="iconbtn" id="sessionDoneGet" type="button" title="Download this run as a zip: capture db, lines, plot and CAN CSVs">download bundle</button>
+      <button class="x" id="sessionDoneDismiss" type="button" title="Dismiss (Settings &gt; Sessions keeps the download)" aria-label="Dismiss this notice">&times;</button>
+    </div>
     <div class="action-err" id="actionErr" role="status" hidden>
       <span id="actionErrText"></span>
       <button class="x" id="actionErrDismiss" type="button" title="Dismiss" aria-label="Dismiss this error">&times;</button>
@@ -51,7 +56,7 @@
     <!-- terminal: shared toolbar + one or more independently-filtered panes -->
     <section class="terminal-col">
       <div class="term-shared">
-        <button class="iconbtn" id="pauseAllBtn" title="Pause or resume every pane, chart and lane and the CAN table">pause all</button>
+        <button class="iconbtn" id="pauseAllBtn" title="Pause or resume every pane, chart and lane and the CAN table (Space, while nothing has the focus)">pause all</button>
         <button class="iconbtn" id="clearAllBtn" title="Clear every pane, chart and lane and re-zero relative time and tick (view only; the capture keeps every line)">clear all</button>
         <div class="spacer"></div>
         <div class="seg" id="timeSeg" role="radiogroup" aria-label="Timestamp base" title="Timestamp base for panes and plots (relative zero is shared; delta is the gap to the line above)">
@@ -123,7 +128,7 @@
       </div>
       <select class="mini" id="cmdPort" title="Target port. The bracketed entry is auto: the sole attached port. With several attached, pick one; the bar will not send under (auto)."></select>
       <span class="cmd-prompt" id="prompt" title="cmd mode: sent with a seq, waits for the response">&gt;</span>
-      <input class="cmd" id="cmdInput" aria-label="Command" placeholder="type a command, Enter to send, up/down for history" autocomplete="off" spellcheck="false">
+      <input class="cmd" id="cmdInput" aria-label="Command" title="Press : outside a text box to get here" placeholder="type a command, Enter to send, up/down for history" autocomplete="off" spellcheck="false">
       <select class="mini" id="cmdEol" title="Line ending appended to each send. The bracketed entry is the port's own setting, used until you pick another. none appends nothing, for a target that frames its own input" aria-label="Line ending">
         <option value="">(LF)</option>
       </select>
@@ -217,7 +222,7 @@
       <span class="dim" id="cfgPath"></span>
       <span class="dim" id="cfgAuth"></span>
       <ul class="cfg-warn" id="cfgWarnings" aria-label="config file warnings" hidden></ul>
-      <span class="hint">Theme, colours, layout and export range are kept per browser, not in the config file.</span>
+      <span class="hint">Theme, colours, layout, hidden channels, chart windows, command port and export range are kept per browser, not in the config file.</span>
     </div>
 
     <section class="cfg-sec" id="cfgSecServer">
@@ -333,6 +338,7 @@
       </div>
       <button type="button" class="iconbtn" id="expReset" title="Forget the remembered range and go back to the open session">reset range</button>
     </div>
+    <div class="hint" id="expNote" hidden></div>
     <div id="expOptions"></div>
     <div class="inline-err" role="alert" id="expErr"></div>
   </div>

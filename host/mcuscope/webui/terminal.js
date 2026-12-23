@@ -1,5 +1,5 @@
 import { $, api, hooks, state, buffer, portColor, pad2, lineTick, noteRowTick,
-         tickAnchors } from "./state.js";
+         tickAnchors, userText } from "./state.js";
 import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, historyIdTo,
          planHistoryPage, narrowGap, emptyPaneText, paneHint, offersOlder, tsColumnWidth, paneCfgFromStorage,
          regexDialectIssue, asciiSpaces, gapTitle } from "./pane.js";
@@ -505,8 +505,8 @@ const MAX_MATCH_LEN = 200;
 // matching instead: past the budget the pattern is dropped, the box turns red and says so
 // (the view below it is unfiltered, and must never read as filtered), and that source is
 // never run again. One bounded hiccup instead of an unrecoverable freeze.
-const REGEX_TITLE = "Regex filter (JavaScript syntax, case-sensitive), e.g. ERR|WARN "
-  + "or ^!can \\S+ \\S+ 321 ";
+const REGEX_TITLE = "Regex filter (JavaScript syntax, case-sensitive; press / outside a text box "
+  + "to get here), e.g. ERR|WARN or ^!can \\S+ \\S+ 321 ";
 const SLOW_MSG = `pattern dropped: it spent over ${REGEX_BUDGET_MS} ms matching (catastrophic `
   + "backtracking). The lines below are UNFILTERED - edit the pattern to filter again.";
 
@@ -690,6 +690,18 @@ function applyRegex(pane, src) {
   }
 }
 
+// What the pane's filters leave out of its export, for the dialog, or "" when they leave nothing.
+function filterNote(pane) {
+  const parts = [];
+  if (pane.port !== "all") parts.push("port " + userText(pane.port));
+  if (pane.channels.size < ALL_CHANS.length) {
+    const on = ALL_CHANS.filter((ch) => pane.channels.has(ch)).map((ch) => TAG[ch]);
+    parts.push(on.length ? "channels " + on.join(" ") : "no channel");
+  }
+  if (pane.regex) parts.push("regex " + userText(pane.regexSrc));
+  return parts.length ? "This pane's filter applies: " + parts.join(", ") : "";
+}
+
 // Export this pane's capture rows: the pane's own three filters become the /lines/export
 // filters, so what downloads is what the pane selects, over whatever range is chosen.
 // A paused pane's "shown window" is the time span of the rows it is holding, bounded at its
@@ -707,6 +719,7 @@ function exportPane(pane) {
   const sinceId = Number.isFinite(firstId) ? firstId - 1 : null;
   openExportDialog({
     kind: "lines",
+    note: filterNote(pane),
     watermark: pane.autoscroll ? null : pane.frozenId,
     shown: pane.autoscroll || !(toTs >= fromTs) ? null : { fromTs, toTs, sinceId },
     options: [
@@ -784,10 +797,7 @@ function createPane(cfg) {
     chk.setAttribute("aria-pressed", on0 ? "true" : "false");
     // .chk is a <button> so Enter/Space toggle it natively (keyboard-operable, SPEC 9.1 a11y).
     chk.addEventListener("click", () => {
-      const on = !pane.channels.has(ch);
-      if (on) pane.channels.add(ch); else pane.channels.delete(ch);
-      chk.classList.toggle("off", !on);
-      chk.setAttribute("aria-pressed", on ? "true" : "false");
+      setPaneChannel(pane, ch, !pane.channels.has(ch));
       rebuild(pane); persistState();
     });
   });
@@ -902,10 +912,22 @@ function closePane(pane) {
   persistState();
 }
 
+// A pane's CAN id click with what it replaced, as stored and as copied to a new pane, or null.
+function canStash(pane) {
+  if (pane.canFilter === null) return null;
+  return { pattern: pane.canFilter, port: pane.canFilterPort, prev: pane.canFilterPrev };
+}
+
+function setCanStash(pane, can) {
+  pane.canFilter = can.pattern;
+  pane.canFilterPort = can.port;
+  pane.canFilterPrev = can.prev;
+}
+
 function persistState() {
   const st = {
     timeMode: state.timeMode,
-    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], regex: p.regexSrc })),
+    panes: panes.map((p) => ({ port: p.port, channels: [...p.channels], regex: p.regexSrc, can: canStash(p) })),
   };
   try { localStorage.setItem("termState", JSON.stringify(st)); } catch { /* private mode */ }
 }
@@ -937,7 +959,11 @@ function loadState() {
   else if (st && st.rel === true) state.timeMode = "rel";   // migrate the old boolean
   let cfgs = st && Array.isArray(st.panes) ? st.panes.map(paneCfgFromStorage) : null;
   if (!cfgs || !cfgs.length) cfgs = [{ port: "all", channels: ALL_CHANS, regex: "" }];
-  for (const c of cfgs) addPane(c);
+  for (const c of cfgs) {
+    const pane = addPane(c);
+    if (pane && c.can) { setCanStash(pane, c.can); showCanUnfilter(true); }
+  }
+  persistState();   // the stashes, which addPane's own save came too early for
   syncTimeSeg();
 }
 
@@ -947,8 +973,8 @@ function initTerminal() {
     const pane = addPane(last ? { port: last.port, channels: [...last.channels], regex: last.regexSrc } : {});
     // A clone of a pane a CAN id click filtered is one too, so unfilter restores both.
     if (pane && last && last.canFilter !== null) {
-      pane.canFilter = last.canFilter;
-      pane.canFilterPrev = last.canFilterPrev;
+      setCanStash(pane, canStash(last));
+      persistState();
     }
   });
   document.querySelectorAll("#timeSeg button").forEach((b) =>
@@ -986,26 +1012,52 @@ function initTerminal() {
 // show me its raw frames"). The pane is scrolled into view because the panes column may be
 // scrolled away from the row that was clicked.
 //
-// The pattern it replaces is kept, and an empty pattern (unfilter) puts it back on every pane
-// still showing what a click applied. A second click keeps the first stash, so unfilter goes
-// back to the user's own pattern; a pane whose box the user edited since is left as edited.
-export function filterPaneTo(pattern) {
+// The pane's port and event channel follow the pattern: frames are event lines of one port, so
+// on a pane showing another port, or none of the events, the pattern alone matched nothing.
+//
+// What it replaces is kept, and an empty pattern (unfilter) puts it back on every pane still
+// showing what a click applied. A second click keeps the first stash, so unfilter goes back to
+// the user's own filters; a pane whose box the user edited since is left as edited, and so is a
+// port or an event channel changed since.
+export function filterPaneTo(pattern, port = null) {
   if (!pattern) {
     for (const pane of panes) {
       if (pane.canFilter === null) continue;
       const restore = pane.regexSrc === pane.canFilter;
-      const prev = pane.canFilterPrev;
-      pane.canFilter = null; pane.canFilterPrev = "";
-      if (restore) setPaneRegex(pane, prev);
+      const prev = pane.canFilterPrev, clickedPort = pane.canFilterPort;
+      pane.canFilter = null; pane.canFilterPort = null; pane.canFilterPrev = null;
+      if (!restore) continue;
+      if (clickedPort !== null && pane.port === clickedPort) setPanePort(pane, prev.port);
+      if (!prev.event) setPaneChannel(pane, "event", false);
+      setPaneRegex(pane, prev.regex);
     }
     return;
   }
   const pane = panes[panes.length - 1];
   if (!pane) return;
-  if (pane.canFilter === null || pane.regexSrc !== pane.canFilter) pane.canFilterPrev = pane.regexSrc;
+  if (pane.canFilter === null || pane.regexSrc !== pane.canFilter) {
+    pane.canFilterPrev = { regex: pane.regexSrc, port: pane.port, event: pane.channels.has("event") };
+  }
   pane.canFilter = pattern;
+  pane.canFilterPort = port;
+  if (port !== null) setPanePort(pane, port);
+  setPaneChannel(pane, "event", true);
   setPaneRegex(pane, pattern);
   if (pane.el.scrollIntoView) pane.el.scrollIntoView({ block: "nearest" });
+}
+
+// The three below set a filter and its control together; setPaneRegex also rebuilds and saves.
+function setPanePort(pane, port) {
+  pane.port = port;
+  populatePortSelect(pane);
+}
+
+function setPaneChannel(pane, ch, on) {
+  if (on) pane.channels.add(ch); else pane.channels.delete(ch);
+  const chk = [...pane.el.querySelectorAll(".chk")].find((b) => b.dataset.ch === ch);
+  if (!chk) return;
+  chk.classList.toggle("off", !on);
+  chk.setAttribute("aria-pressed", on ? "true" : "false");
 }
 
 function setPaneRegex(pane, src) {
@@ -1014,6 +1066,16 @@ function setPaneRegex(pane, src) {
   clearTimeout(pane.regexTimer);   // the typed-input debounce must not re-apply the old value
   rebuild(pane);
   persistState();
+}
+
+// Put the caret in a pane's regex box: the pane holding the focus, else the last one, which is
+// also the one a CAN id click filters.
+export function focusFilter() {
+  const at = document.activeElement;
+  const pane = panes.find((p) => at && at.closest && at.closest(".pane") === p.el) || panes[panes.length - 1];
+  if (!pane) return;
+  pane.matchInput.focus();
+  pane.matchInput.select();
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,

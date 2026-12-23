@@ -5,10 +5,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { webuiUrl } from "./dom_stub.mjs";
 
-const { parseLayout, clampSideW, sideWidthFor, cleanTitle, parseTitles, belowFold } =
+const { parseLayout, clampSideW, sideWidthFor, cleanTitle, parseTitles, parseWindows, parseHidden, belowFold } =
   await import(webuiUrl("layout.js"));
 
-const DEFAULT = { sideW: null, expanded: false, hidden: false, canCap: null };
+const DEFAULT = { sideW: null, expanded: false, hidden: false, canCap: null, view: "both" };
 
 test("a corrupt stored layout falls back to the defaults", () => {
   for (const raw of [null, "", "{nope", "42", "null", "[]", '"wide"']) {
@@ -25,6 +25,8 @@ test("each field is validated on its own, so one bad value does not cost the res
   for (const canCap of [0, 4.9, 95.1, 100, -5]) {
     assert.equal(parseLayout(JSON.stringify({ canCap })).canCap, null, `canCap ${canCap}`);
   }
+  for (const view of ["can", "plots", "both"]) assert.equal(parseLayout(JSON.stringify({ view })).view, view);
+  for (const view of ["", "CAN", 1, null]) assert.equal(parseLayout(JSON.stringify({ view })).view, "both");
   assert.equal(parseLayout('{"canCap": 5}').canCap, 5);
   assert.equal(parseLayout('{"canCap": 95}').canCap, 95);
 });
@@ -81,4 +83,26 @@ test("nudgeCanCap: Down raises the CAN cap, Up lowers it, Shift quadruples, clam
   assert.equal(nudgeCanCap(93, "ArrowDown", false), 95);
   assert.equal(nudgeCanCap(8, "ArrowUp", true), 5);
   assert.equal(nudgeCanCap(45, "ArrowLeft", false), null, "a sideways key is not this divider's");
+});
+
+test("stored windows load only spans the selector offers, each on its own", () => {
+  const spans = [5, 30, 300];
+  for (const raw of [null, "{nope", "42", "[]"]) {
+    const got = parseWindows(raw, spans, 30);
+    assert.deepEqual([got.group, Object.keys(got.own)], [30, []], `for ${raw}`);
+  }
+  const got = parseWindows('{"group": 300, "own": {"p1|s0": 5, "p1|s1": 7, "toString": 30, "x": "5"}}', spans, 30);
+  assert.equal(got.group, 300);
+  assert.deepEqual({ ...got.own }, { "p1|s0": 5, toString: 30 });
+  assert.equal(parseWindows('{"group": 60}', spans, 30).group, 30);
+  assert.equal(got.own.constructor, undefined, "a device name must not reach Object.prototype");
+});
+
+test("stored hidden names load as strings only, charts and lanes apart", () => {
+  for (const raw of [null, "{nope", "42", '{"charts": "p1|s0|a"}']) {
+    const got = parseHidden(raw);
+    assert.deepEqual([got.charts.size, got.lanes.size], [0, 0], `for ${raw}`);
+  }
+  const got = parseHidden('{"charts": ["p1|s0|a", 3, null], "lanes": ["p1|led"]}');
+  assert.deepEqual([[...got.charts], [...got.lanes]], [["p1|s0|a"], ["p1|led"]]);
 });

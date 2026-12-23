@@ -44,6 +44,7 @@ globalThis.fetch = async (url) => {
 const { state, buffer } = await import(webuiUrl("state.js"));
 const { panes } = await import(webuiUrl("terminal.js"));
 const { connectWs, reconnectStream } = await import(webuiUrl("api.js"));
+const { loadRange, saveRange, preferSession } = await import(webuiUrl("exportrange.js"));
 
 panes.push(makePane());
 
@@ -168,4 +169,15 @@ test("a malformed staged row does not cost the rows behind it", async () => {
   assert.ok(buffer.some((r) => r.raw === "good-6") && buffer.some((r) => r.raw === "good-7"),
     "a malformed staged row took the rows behind it with it");
   assert.equal(state.maxId, 7);
+});
+
+test("a reset drops the run Export remembers, whose id names another run in the new capture", async () => {
+  await page([makeRow(1, { raw: "a-1" })]);
+  saveRange({ mode: "session", session: "2", fromTs: null, toTs: null });
+  preferSession(3);
+  assert.equal(loadRange().session, "3", "setup");
+  capture = newCapture();
+  frame(sock, [{ capture }]);
+  await settle();
+  assert.equal(loadRange().session, null);
 });

@@ -40,7 +40,7 @@ globalThis.fetch = async (url) => {
 };
 
 env.localStorage.setItem("termState", JSON.stringify({ timeMode: "host", panes: [
-  { port: "all", channels: ALL_CHANS, regex: "" },
+  { port: "all", channels: ALL_CHANS, regex: "", can: null },
   { port: 7, channels: "resp", regex: { a: 1 } },
   { port: "p1", channels: ["debug", "bogus"], regex: "line" },
   null,
@@ -144,7 +144,7 @@ test("hand-edited pane configs fall back per field, and what is written back is 
   assert.equal(mixed.regexSrc, "line");
   assert.equal(nul.port, "all");
   const saved = JSON.parse(env.localStorage.getItem("termState")).panes;
-  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, regex: "" },
+  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, regex: "", can: null },
     "the bad values must not be persisted back, or a reload never recovers");
 });
 

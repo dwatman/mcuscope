@@ -2303,6 +2303,7 @@ def test_a_null_field_in_a_daemon_body_is_an_exit_code_not_a_traceback(
 LIST_FIELDS = [
     (("lines",), "lines"),
     (("can", "dump"), "frames"),
+    (("can", "ids"), "ids"),
     (("session", "list"), "sessions"),
     (("ports",), "ports"),
     (("devices",), "devices"),

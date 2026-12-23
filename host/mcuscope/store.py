@@ -287,6 +287,32 @@ _RX_LOSS_GLOBS = (
 WINDOW_TS_SLACK_S = 10.0
 
 
+# /can/ids (SPEC 3.4): most ids one answer lists, and how many of an id's newest gaps its
+# period is taken over.
+CAN_IDS_MAX = 1000
+CAN_PERIOD_GAPS = 20
+# How long that read may take. It counts every frame in the window (2.4 s per million), and each
+# one running holds one of the few threads the other analytical reads share.
+CAN_IDS_BUDGET_S = 10.0
+
+
+def _tick_period(ticks: list[int | None]) -> float | None:
+    """The median gap between ticks given newest first, in ms, or None without a usable gap.
+
+    By the board's tick, which it stamps at reception: rows of one serial read share a host
+    time. A median, so one missed frame or one long silence does not move it. A backwards step
+    is a counter restart, not a gap.
+    """
+    gaps = sorted(
+        new - old for new, old in zip(ticks, ticks[1:], strict=False)
+        if new is not None and old is not None and new >= old
+    )
+    if not gaps:
+        return None
+    mid = len(gaps) // 2
+    return float(gaps[mid]) if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+
+
 def fold_breaks(raw: str) -> str:
     """`raw` as stored: CR and LF folded to a space, so one row is one line."""
     if "\n" in raw or "\r" in raw:
@@ -401,6 +427,10 @@ class CaptureUnreadable(StoreError):
 
 class CaptureLocked(StoreError):
     """Another process's write lock refused a delete; the rows before it stay deleted."""
+
+
+class ReadBudgetExceeded(StoreError):
+    """A read over too wide a window was stopped at its time budget: a 400, as below."""
 
 
 class MatchBudgetExceeded(StoreError):
@@ -3093,6 +3123,93 @@ class Store:
                 }
             )
         return out, truncated
+
+    async def query_can_ids_safe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
+        """query_can_ids, off the loop (see _offload)."""
+        return await self._offload(self.query_can_ids, **kwargs)
+
+    def query_can_ids(
+        self,
+        *,
+        port: str | None = None,
+        bus: int | None = None,
+        since_id: int | None = None,
+        limit: int = CAN_IDS_MAX,
+        conn: sqlite3.Connection | None = None,
+        **window: Any,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One row per (port, bus, id, standard/extended) in the window: its frame count, typical
+        period and newest frame. The most recently seen `limit` ids, newest first.
+
+        `window` is the scope `_window_terms` takes, as query_can_frames spells it.
+        """
+        conn = conn if conn is not None else self._conn
+        assert conn is not None
+        deadline = time.monotonic() + CAN_IDS_BUDGET_S
+        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        try:
+            return self._can_ids_on(conn, port, bus, since_id, limit, window)
+        except sqlite3.OperationalError as exc:
+            if time.monotonic() <= deadline:
+                raise
+            raise ReadBudgetExceeded(
+                f"counting the CAN ids took over {CAN_IDS_BUDGET_S:g} s; ask for a shorter window "
+                "(last_ms, since_ts or session)"
+            ) from exc
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    def _can_ids_on(
+        self, conn: sqlite3.Connection, port: str | None, bus: int | None, since_id: int | None,
+        limit: int, window: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        limit = max(0, min(int(limit), CAN_IDS_MAX))
+        clauses, params = self._window_terms(
+            port=port, conn=conn, id_col="cf.line_id", port_col="l.port", ts_col="l.ts", **window,
+        )
+        if bus is not None:
+            clauses.append("cf.bus = ?")
+            params.append(bus)
+        if since_id is not None:
+            clauses.append("cf.line_id > ?")
+            params.append(since_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # With MAX() the one aggregate of its kind, SQLite takes every bare column from the row
+        # that holds it, so each group's columns are its newest frame's. CROSS JOIN: see
+        # query_can_frames.
+        rows = conn.execute(
+            "SELECT MAX(cf.line_id) AS last_id, COUNT(*) AS n, l.ts, l.port, cf.bus, cf.can_id, "
+            "cf.ext, cf.rtr, cf.dlc, cf.data "
+            "FROM can_frames cf CROSS JOIN lines l ON l.id = cf.line_id "
+            f"{where} GROUP BY l.port, cf.bus, cf.can_id, cf.ext ORDER BY last_id DESC LIMIT ?",
+            (*params, limit + 1),
+        ).fetchall()
+        # The same window narrowed to one id, newest first, for its period.
+        tick_sql = (
+            "SELECT cf.tick_ms FROM can_frames cf CROSS JOIN lines l ON l.id = cf.line_id "
+            f"{where} {'AND' if clauses else 'WHERE'} cf.can_id = ? AND cf.ext = ? AND cf.bus = ? "
+            "AND l.port = ? AND cf.line_id <= ? ORDER BY cf.line_id DESC LIMIT ?"
+        )
+        out = []
+        for r in rows[:limit]:
+            ticks = [] if r["n"] < 2 else [t[0] for t in conn.execute(tick_sql, (
+                *params, r["can_id"], r["ext"], r["bus"], r["port"], r["last_id"],
+                min(r["n"], CAN_PERIOD_GAPS + 1),
+            ))]
+            out.append({
+                "port": r["port"],
+                "bus": r["bus"],
+                "can_id": r["can_id"],
+                "ext": bool(r["ext"]),
+                "count": r["n"],
+                "period_ms": _tick_period(ticks),
+                "last_id": r["last_id"],
+                "last_ts": r["ts"],
+                "rtr": bool(r["rtr"]),
+                "dlc": r["dlc"],
+                "data_hex": p.bytes_to_hex(r["data"] or b""),
+            })
+        return out, len(rows) > limit
 
     # -- plot reads (SPEC 9.2) --------------------------------------------------------
 

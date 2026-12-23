@@ -95,6 +95,7 @@ from .serial_link import (
     validate_device,
 )
 from .store import (
+    CAN_IDS_MAX,
     DAEMON_START_ROW,
     DAEMON_STOP_ROW,
     MATCH_BUDGET_S,
@@ -103,6 +104,7 @@ from .store import (
     CaptureMark,
     MatchBudgetExceeded,
     PatternTooLarge,
+    ReadBudgetExceeded,
     Store,
     StoreError,
     compile_user_regex,
@@ -2254,6 +2256,32 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             )
         rows, truncated, next_since_id = await store.can_frames_page_safe(limit=limit, **window)
         return {"frames": rows, "truncated": truncated, "next_since_id": next_since_id}
+
+    @app.get("/can/ids")
+    async def can_ids(
+        request: Request,
+        port: str | None = None,
+        bus: UrlUInt | None = Query(default=None, ge=p.CAN_BUS_MIN, le=p.CAN_BUS_MAX),  # noqa: B008
+        last_ms: UrlUInt | None = Query(default=None, ge=0, le=MAX_MS),  # noqa: B008
+        since_ts: UrlFloat | None = None,
+        until_ts: UrlFloat | None = None,
+        since_id: UrlInt | None = Query(default=None, ge=MIN_LINE_ID, le=MAX_LINE_ID),  # noqa: B008
+        session: str | None = None,
+        id_to: UrlUInt | None = Query(default=None, ge=0, le=MAX_LINE_ID),  # noqa: B008
+        limit: Annotated[UrlUInt, Query(ge=0, le=MAX_LINE_ID)] = CAN_IDS_MAX,  # noqa: B008
+    ) -> Any:
+        bad = _check_window(since_ts, until_ts) or _unknown_port(request, port)
+        if bad is not None:
+            return bad
+        store = _store(request)
+        win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
+        try:
+            rows, truncated = await store.query_can_ids_safe(
+                port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
+            )
+        except ReadBudgetExceeded as exc:
+            return _bad_request(str(exc))
+        return {"ids": rows, "truncated": truncated}
 
     # Meta learned from stored `!pd` rows for a port the manager has no decoder for, kept
     # per alias: the scan behind it covers PLOT_DEF_LOOKBACK ids and the web UI's seed makes

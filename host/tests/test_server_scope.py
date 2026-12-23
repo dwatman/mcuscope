@@ -101,10 +101,13 @@ def test_the_negative_limit_cases_cover_every_route_with_a_limit(stack: Stack) -
         if any(q["in"] == "query" and q["name"] == "limit" for q in op.get("parameters", []))
     }
     # /plot/series needs a `name` too, so it has a test of its own below.
-    assert {"/lines", "/can/frames", "/sessions", "/plot/series", "/plot/channels"} == derived
+    assert {"/lines", "/can/frames", "/can/ids", "/sessions", "/plot/series",
+            "/plot/channels"} == derived
 
 
-@pytest.mark.parametrize("path", ["/lines", "/can/frames", "/sessions", "/plot/channels"])
+@pytest.mark.parametrize(
+    "path", ["/lines", "/can/frames", "/can/ids", "/sessions", "/plot/channels"]
+)
 def test_a_negative_limit_is_refused(stack: Stack, path: str) -> None:
     with stack_client(stack) as c:
         assert c.get(path, params={"limit": -5}).status_code == 422, path

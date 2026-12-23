@@ -1,7 +1,7 @@
 import { $, root, state, hooks, portColor, PLOT_CAP, PLOT_SLACK } from "./state.js";
 import { openExportDialog, plotDecodeOptions, plotExportPath } from "./exportdlg.js";
-import { buildWindowButtons, colorFor, exitZoom, leaveZoom, openColorPicker, rgbToHex, saveColor,
-         soloShow, PLOT_WINDOW_DEFAULT } from "./chrome.js";
+import { buildWindowButtons, colorFor, exitZoom, isHidden, leaveZoom, openColorPicker, panelWindow,
+         rgbToHex, saveColor, saveShown, soloShow } from "./chrome.js";
 import { continueTick, firstAtOrAfter, fitAxisTicks, fmtAxisTick, getZoom, laneSegments, mergeNarrow,
          fmtTime, hostEpochAt, hostTsAt, newHostClock, newTickClocks, snapshotClocks, spanFor, tickOffsetAt,
          windowFor, zoomFor,
@@ -41,7 +41,7 @@ let digitalFrozenId = null;         // line-id watermark at pause, for the expor
 let digitalCursorX = null;          // time value the digital panel is currently driving the analog cursor to
 let chartHoverX = null;             // time under the pointer while it rests over an analog chart
 let cursorReadout = false;          // gutter readouts show the value at the cursor, not the live edge
-let digitalWindow = PLOT_WINDOW_DEFAULT;   // seconds shown; the panel has its OWN window (like each chart)
+let digitalWindow = panelWindow("lanes");   // seconds shown; the panel has its OWN window (like each chart)
 // Per-port reset offsets for the tick axis, shared with the charts (plots.js imports it).
 const tickClocks = newTickClocks();
 // Backward steps of the host wall clock (timewindow.js continueHost), shared the same way.
@@ -261,6 +261,7 @@ function addDigitalLane(port, name, ch) {
   lane.nameEl = nm;
   lane.portEl = pt;
   digitalLanes.set(lane.key, lane);
+  if (isHidden("lanes", lane.key)) applyLaneShow(lane, false);
   wireLaneColor(lane);
   updateDigitalCount();
   syncDigitalExportBtn();
@@ -333,6 +334,7 @@ function wireLaneColor(lane) {
     } else {
       applyLaneShow(lane, !lane.show);
     }
+    saveShown("lanes", [...digitalLanes.values()].map((l) => [l.key, l.show]));
     syncDigitalExportBtn();
     redrawDigital();
   };
@@ -400,7 +402,8 @@ function buildDigitalHead() {
   const spacer = document.createElement("div"); spacer.className = "spacer";
 
   // No zoom predicate: a zoom pauses the lanes, and only a resume, which drops it, thaws them.
-  const win = buildWindowButtons(digitalWindow, (secs) => { digitalWindow = secs; markDigitalDirty(); });
+  const win = buildWindowButtons(digitalWindow, (secs) => { digitalWindow = secs; markDigitalDirty(); },
+                                 undefined, "lanes");
 
   const pause = document.createElement("button");
   pause.className = "iconbtn"; pause.textContent = digitalPaused ? "resume" : "pause";
