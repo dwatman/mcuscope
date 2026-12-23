@@ -30,6 +30,8 @@ function drawnThenArrived(queue) {
 test("rows queued for the next flush count as new, and a rebuild does not draw them", () => {
   const pane = drawnThenArrived(true);
   setAutoscroll(pane, false);
+  assert.equal(pane.pending, 3, "the rows queued at the pause are the first of its N new");
+  assert.equal(pane.queue.length, 0, "left queued, the next flush would throw them away uncounted");
   rebuild(pane);   // a filter change, a backfill's end, the high-rate release
   assert.deepEqual(pane.rows.map((r) => r.id), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal(pane.pending, 3);

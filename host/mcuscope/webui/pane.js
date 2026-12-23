@@ -21,7 +21,7 @@ export const REGEX_BUDGET_MS = 250;
 // `els` carries the pane's elements - real ones from the template, fakes under test.
 // Everything else is the pane's state, and defaults the same way in both.
 export function newPaneModel(cfg = {}, els = {}) {
-  const channels = new Set(cfg.channels && cfg.channels.length ? cfg.channels : ALL_CHANS);
+  const channels = new Set(cfg.channels || ALL_CHANS);   // an empty list is a pane with every chip off
   return {
     ...els,
     port: cfg.port || "all",
@@ -155,11 +155,15 @@ export function paneCfgFromStorage(c) {
   const k = o.can && typeof o.can === "object" ? o.can : null;
   const prev = k && k.prev && typeof k.prev === "object" ? k.prev : null;
   const clicked = prev !== null && text(k.pattern) !== "" && k.pattern === o.regex;
+  // Every chip off is a choice and stays; names none of which this version has are not one.
+  const stored = Array.isArray(o.channels) ? o.channels : ALL_CHANS;
+  const known = stored.filter((ch) => ALL_CHANS.includes(ch));
   return {
     port: port(o.port),
-    channels: Array.isArray(o.channels) ? o.channels.filter((ch) => ALL_CHANS.includes(ch)) : ALL_CHANS,
+    channels: known.length || !stored.length ? known : ALL_CHANS,
     data: o.data === true,
     regex: text(o.regex),
+    slow: o.slow === true,
     can: !clicked ? null : {
       pattern: k.pattern,
       port: typeof k.port === "string" ? k.port : null,

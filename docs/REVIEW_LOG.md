@@ -1,5 +1,29 @@
 # Review round log
 
+## 2026-12-23 - The web UI from five angles, Linux
+
+Five readers drove the page against the simulator in Chromium, one each on the live stream and reconnects, the terminal, the charts and the CAN table, speed and memory, and accessibility and layout.
+Each fault was reproduced before it was fixed, and its test fails without the fix. No captured data was at risk in any of them: the capture held what the page did not show.
+The CHANGELOG lists the faults. New classes: 108, 109 and 110; the chart layout shift that the round below left open is class 110.
+
+Checked in Chromium after the fixes:
+
+- Layout: the plot under a chart's head stays at the same pixel live, paused and zoomed, at sidebar widths of 300, 360, 440, 480 and 560 px (56 px at 360 before).
+- Reconnects: two random sequences of 10 disturbances (cut links, a stopped or killed daemon, a new database, a purge), every row of the page compared with the capture.
+- Terminal: 16 random sequences of 30 rounds (filters, pauses, jumps, scrolls, cuts), every pane compared with the capture. One in about eight found a pane left blank by a scroll in the frame of its own move; fixed, and the same sequence then passed.
+- A pattern that hangs a match: the tab hung once, and the next load came up with it switched off.
+
+What was least certain: whether the note a hung pattern leaves survives a killed tab. It does, tried with a real profile.
+What had not been thought of: the checker counted a gap divider as a line, as the footer did. A divider is not a line, so both changed.
+
+Left as they are:
+
+- Several trace and lane colours in the light theme are under 3:1 against the panel.
+- Some details are in tooltips only, which touch and the keyboard do not reach.
+- After the daemon comes back, the page can take up to 15 s to try the stream again.
+- Rows a purge deletes stay on an open page until it is reloaded.
+- The badges that announce through `role=status` were not tried with a screen reader.
+
 ## 2026-12-23 - The 0.6.0 features together, before the release, Linux
 
 The 17 pull requests of the cycle had each been reviewed alone. Two fresh agents drove them in combination on 935183c, one over the daemon and the CLI, one over the web UI in Chromium, and reported 12 faults; none lost captured data.

@@ -136,7 +136,7 @@ test("only event rows on the !can token are decoded", () => {
 test("the id, data, period and count format as the CAN tool shows them", () => {
   reset();
   ingest("!can 100 - 7f DEADBEEF", { ts: 1000 });
-  ingest("!can 200 - 7f DEADBEEF", { ts: 1000.02 });   // 20 ms apart
+  ingest("!can 120 - 7f DEADBEEF", { ts: 1000.02 });   // 20 ms apart
   ingest("!can 300 x 0x1abcdef -", { ts: 1000 });
   ingest("!can 400 r 55 4", { ts: 1000 });
 

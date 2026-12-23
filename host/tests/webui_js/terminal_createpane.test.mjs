@@ -145,7 +145,7 @@ test("hand-edited pane configs fall back per field, and what is written back is 
   assert.equal(mixed.regexSrc, "line");
   assert.equal(nul.port, "all");
   const saved = JSON.parse(env.localStorage.getItem("termState")).panes;
-  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, data: false, regex: "", can: null },
+  assert.deepEqual(saved[1], { port: "all", channels: ALL_CHANS, data: false, regex: "", can: null, slow: false },
     "the bad values must not be persisted back, or a reload never recovers");
 });
 

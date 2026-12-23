@@ -16,9 +16,12 @@ env.byId("sidebar").setAttribute("data-view", "both");
 C.initCan();
 
 let id = 0;
+let tick = 0, lastTs = null;   // the board's clock runs with the host's, and on across its steps
 const frame = (cid, ts) => {
+  tick += lastTs === null || ts < lastTs ? 100 : Math.round((ts - lastTs) * 1000);
+  lastTs = ts;
   state.maxId = ++id;
-  C.canIngest({ id, ts, port: "p1", chan: "event", raw: `!can ${id} - ${cid.toString(16)} 0${id % 10}` });
+  C.canIngest({ id, ts, port: "p1", chan: "event", raw: `!can ${tick >>> 0} - ${cid.toString(16)} 0${id % 10}` });
 };
 const rowFor = (cid) => [...C.canRows.values()].find((e) => e.id === cid);
 const T = 100000;

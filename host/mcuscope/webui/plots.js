@@ -623,7 +623,7 @@ function addSample(chart, points, x, def) {
     if (def && chart.ys.has(name)) {
       const unit = unitOf(def, name) || null;
       if (chart.unit.get(name) !== unit) { chart.unit.set(name, unit); newChannel = unitChanged = true; }
-      chart.isInt.set(name, channelIsInt(def, name));
+      if (!typeUnknown(def, name)) chart.isInt.set(name, channelIsInt(def, name));
     }
     if (!chart.ys.has(name)) {
       if (plotChannelMeta.size >= MAX_CHANNELS) {
@@ -638,9 +638,10 @@ function addSample(chart, points, x, def) {
       newChannel = true;
     }
     chart.ys.get(name).push(val);
-    // Ad-hoc channels have no declared type; treat them as integer until a fractional
-    // value proves otherwise (then stay float, so the readout does not flip per sample).
-    if (chart.sid === null && chart.isInt.get(name) && !Number.isInteger(val)) {
+    // Ad-hoc channels have no declared type, nor does the history of one whose definition the
+    // daemon no longer holds; treat them as integer until a fractional value proves otherwise
+    // (then stay float, so the readout does not flip per sample).
+    if ((chart.sid === null || typeUnknown(def, name)) && chart.isInt.get(name) && !Number.isInteger(val)) {
       chart.isInt.set(name, false);
     }
   }
@@ -707,6 +708,12 @@ function channelIsInt(def, name) {
   return c.type !== "f4" && (c.scale === null || Number.isInteger(c.scale));
 }
 
+// A definition entry with no type: /plot/channels answers that for a name outside the newest `!pd`.
+function typeUnknown(def, name) {
+  const c = def && def.byName.get(name);
+  return !!c && !c.type;
+}
+
 const plotChannelMeta = new Map();
 
 function buildChartDom(chart) {
@@ -718,10 +725,13 @@ function buildChartDom(chart) {
   const collapse = document.createElement("button");
   collapse.className = "iconbtn plot-collapse"; collapse.textContent = "▾";  // down triangle
   collapse.title = "Hide / show this chart";
+  collapse.setAttribute("aria-label", "Show this chart");
+  collapse.setAttribute("aria-expanded", "true");
   collapse.addEventListener("click", () => {
     chart.collapsed = !chart.collapsed;
     chart.bodyEl.hidden = chart.collapsed;
     collapse.textContent = chart.collapsed ? "▸" : "▾";
+    collapse.setAttribute("aria-expanded", chart.collapsed ? "false" : "true");
     syncChartTitle(chart);
     if (!chart.collapsed) { chart.dirty = true; requestAnimationFrame(resizePlots); }
   });
@@ -747,7 +757,7 @@ function buildChartDom(chart) {
                                  () => chart.paused, chart.key);   // chartZoom: only a paused chart draws it
   chart.winEl = win;
   const pause = document.createElement("button");
-  pause.className = "iconbtn"; pause.textContent = "pause";
+  pause.className = "iconbtn pausebtn"; pause.textContent = "pause";
   chart.pauseBtn = pause;
   pause.addEventListener("click", () => setChartPaused(chart, !chart.paused));
   const exp = document.createElement("button");
@@ -755,11 +765,14 @@ function buildChartDom(chart) {
   exp.addEventListener("click", () => exportChart(chart));
   chart.exportBtn = exp;
   syncExportBtn(chart);
-  const spacer = document.createElement("div"); spacer.className = "spacer";
-  // One group, so a head too narrow for one line wraps the controls together, not "export" alone.
+  // Two groups, so a head too narrow for one line wraps the controls together, not "export" alone.
+  // What comes and goes (paused, the history tag, the zoom chip) is in the first, whose share of
+  // the line is fixed (style.css .plot-id), so none of it re-wraps the head and moves the plot.
+  const id = document.createElement("div"); id.className = "plot-id";
+  id.append(title, port, names, ptag, chart.historyTag, win.zoomChip);
   const ctl = document.createElement("div"); ctl.className = "plot-ctl";
   ctl.append(win, pause, exp);
-  head.append(collapse, title, port, names, ptag, chart.historyTag, spacer, ctl);
+  head.append(collapse, id, ctl);
   syncChartTitle(chart);
 
   const body = document.createElement("div");
@@ -1030,6 +1043,9 @@ function fmtPlotVal(v, isInt) {
 function xRangeFor(chart) {
   return (u, dmin, dmax) => {
     const z = chartZoom(chart);
+    // uPlot pads the range of a lone sample before asking, by years on a host time.
+    const xs = u.data && u.data[0];
+    if (xs && xs.length) dmax = xs[xs.length - 1];
     if (!z && !Number.isFinite(dmax)) return [0, 1];
     const w = windowFor(z, state.timeMode, chartSpan(chart), dmax);
     return [w.xmin, w.xmax];

@@ -21,7 +21,7 @@ const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the perio
 export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
-// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastId}; `moved` is a
+// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId}; `moved` is a
 // bit per byte that changed in any frame since the table last painted this row, and `base` the
 // last data frame's payload it is diffed against (a remote frame shows no payload and has none).
 const canRows = new Map();
@@ -181,7 +181,7 @@ function canEntry(port, bus, id, ext) {
       console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
     }
   }
-  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null };
+  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null };
   canRows.set(key, e);
   canRowsVersion += 1;
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
@@ -205,6 +205,19 @@ export function canSeed(ids) {
   }
 }
 
+// The ms between an id's last frame and one at (tick, ts). Host stamps are the arrival of a read,
+// so frames delivered in batches (a USB adapter's 16 ms timer) read 0, 0, 16: the board's own ticks
+// give the gap, across a wrap too. Where the two disagree by more than delivery can explain, the
+// board was reset or its tick is not in ms, and the host's gap is the one to believe.
+const CAN_TICK_SLACK_MS = 500;
+function frameGap(e, tick, ts) {
+  const host = (ts - e.lastTs) * 1000;
+  if (e.lastTick === null) return host;
+  const gap = (tick - e.lastTick) >>> 0;
+  if (gap === 0) return host;   // a board with no clock behind its ticks
+  return Math.abs(gap - host) <= CAN_TICK_SLACK_MS + 0.1 * Math.abs(host) ? gap : host;
+}
+
 function canIngest(row) {
   noteRowTs(row.ts);
   if (row.chan !== "event" || !row.raw.startsWith("!can")) return;
@@ -212,7 +225,7 @@ function canIngest(row) {
   if (!f) return;
   const e = canEntry(row.port || "-", f.bus, f.id, f.ext);
   if (e.lastTs !== null) {
-    const dt = (row.ts - e.lastTs) * 1000;   // inter-arrival in ms
+    const dt = frameGap(e, f.tick, row.ts);
     if (dt >= 0) {
       if (e.period !== null) e.jitter = CAN_ALPHA * Math.abs(dt - e.period) + (1 - CAN_ALPHA) * e.jitter;
       e.period = e.period === null ? dt : CAN_ALPHA * dt + (1 - CAN_ALPHA) * e.period;
@@ -233,6 +246,7 @@ function canIngest(row) {
   }
   e.ext = f.ext; e.rtr = f.rtr; e.dlc = f.dlc; e.hex = f.hex;
   e.lastTs = row.ts;
+  e.lastTick = f.tick;
   e.lastId = row.id;
   e.count += 1;
   canDirty = true;
@@ -428,6 +442,10 @@ function buildCanTable(wrap, entries, multi, version) {
   // its id count; bus 1 rows are untinted (unmarked on the wire too), the rest carry a
   // per-bus tint via data-bus so a group stays identifiable when scrolled past its divider.
   const collapsed = multi ? loadCollapsed() : new Set();
+  // A rebuild replaces the divider the keyboard is on, a collapse of it included.
+  const at = document.activeElement;
+  const focused = at && at.dataset ? at.dataset.group : undefined;
+  let refocus = null;
   let group = null;
   if (!entries.length) {
     const tr = document.createElement("tr");
@@ -455,7 +473,13 @@ function buildCanTable(wrap, entries, multi, version) {
       pt.style.setProperty("--pc", portColor(e.port));
       const bus = document.createElement("span");
       bus.textContent = ` CAN${e.bus}` + (hidden ? ` (${n} id${n === 1 ? "" : "s"})` : "");
-      td.append(caret, pt, bus);
+      const btn = document.createElement("span");
+      btn.append(caret, pt, bus);
+      makeSpanButton(btn, `${label} ids`, () => toggleCollapsed(label));
+      btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+      btn.dataset.group = label;
+      if (label === focused) refocus = btn;
+      td.append(btn);
       tr.appendChild(td);
       tr.addEventListener("click", () => toggleCollapsed(label));
       tbody.appendChild(tr);
@@ -474,6 +498,7 @@ function buildCanTable(wrap, entries, multi, version) {
   }
   table.appendChild(tbody);
   wrap.replaceChildren(table);
+  if (refocus) refocus.focus();
   canView = { version, filter: canFilter, layout: canLayoutVersion, cells };
 }
 

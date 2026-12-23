@@ -175,7 +175,8 @@ export function exitZoom() { zoomExit(); }
 // `current` is the selected seconds; `onSelect(secs, event)` fires on click; `onZoom()` says
 // whether the surface draws a standing zoom (it is frozen). Picking a span also leaves a drag
 // zoom, since the span is then what the panel should draw; the freeze stays, which is the pause
-// button's to lift. `key` names the panel its picks are remembered under (panelWindow).
+// button's to lift. The zoom's chip is `win.zoomChip`, for the caller to place beside the title: in
+// the selector it widened the controls, which wrapped and moved the plot. `key` names the panel its picks are remembered under (panelWindow).
 export function buildWindowButtons(current, onSelect, onZoom = () => true, key = null) {
   const win = document.createElement("div");
   win.className = "plot-win";
@@ -200,12 +201,11 @@ export function buildWindowButtons(current, onSelect, onZoom = () => true, key =
   }
   const chip = document.createElement("button");
   chip.className = "zoom";
-  chip.setAttribute("role", "radio");
   chip.hidden = true;
   chip.title = "Zoomed to the dragged range, with every chart and the lanes paused on it. "
     + "Click to return to the window, still paused (a double-click on a chart also resumes)";
   chip.addEventListener("click", () => { zoomLeave(); paintWindowGroups(); });
-  win.appendChild(chip);
+  win.zoomChip = chip;
   group.chip = chip;
   rovingRadios(win);
   windowGroups.set(win, group);
@@ -217,8 +217,7 @@ function paintWindowGroup(win, g) {
   const zoomed = zoomText !== null && g.onZoom();
   g.chip.hidden = !zoomed;
   if (zoomed) g.chip.textContent = zoomText + " ×";
-  // On the zoom the chip is the checked item and no span is.
-  setRadios(win, (b) => (b === g.chip ? zoomed : !zoomed && Number(b.dataset.secs) === g.secs));
+  setRadios(win, (b) => !zoomed && Number(b.dataset.secs) === g.secs);   // on the zoom, no span is lit
 }
 
 // Also a surface's pause or resume: whether it draws a standing zoom follows its freeze.

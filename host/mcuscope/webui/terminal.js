@@ -218,8 +218,10 @@ function updateShown(pane) {
   syncHint(pane);
   // A jump's rows are not the page's loaded lines, so there is no count to set them against.
   const { total, hidden } = pane.seek ? { total: 0, hidden: 0 } : scopeCounts(pane);
-  pane.shownEl.textContent = pane.regexSrc && !pane.seek ? `${pane.rows.length} / ${pane.historyLoaded + total} lines`
-    : pane.rows.length + " lines";
+  let n = pane.rows.length;
+  for (const r of pane.rows) if (r.chan === "gap") n -= 1;   // a divider is not a line
+  pane.shownEl.textContent = pane.regexSrc && !pane.seek ? `${n} / ${pane.historyLoaded + total} lines`
+    : n + " lines";
   if (!pane.dataEl) return;
   // Nor can the data lines a jump leaves out be counted, as the daemon does not serve them.
   const uncounted = pane.seek && !pane.data && pane.channels.has("event");
@@ -294,7 +296,8 @@ function render(pane, shift = false) {
     first = Math.max(0, total - visCount);
   } else {
     const maxFirst = Math.max(0, total - visCount);
-    first = Math.min(Math.max(0, Math.floor(sc.scrollTop / LINE_H) - OVERSCAN), maxFirst);
+    pane.winTop = sc.scrollTop;
+    first = Math.min(Math.max(0, Math.floor(pane.winTop / LINE_H) - OVERSCAN), maxFirst);
   }
   const last = Math.min(total, first + visCount);
 
@@ -320,7 +323,10 @@ function render(pane, shift = false) {
   // selfScroll marks the scroll event a move made here fires as ours. With the offset where the
   // handler last saw it nothing moved and no event is coming, so a flag left set would swallow
   // the user's next scroll: on a paused pane, the top hit that pages history.
-  if (pane.selfScroll && sc.scrollTop === pane.seenTop) pane.selfScroll = false;
+  if (pane.selfScroll) {
+    pane.winTop = sc.scrollTop;   // past any clamp to the new extent
+    if (pane.winTop === pane.seenTop) pane.selfScroll = false;
+  }
 }
 
 // The drawn row that holds `node`, or null.
@@ -502,6 +508,9 @@ function setAutoscroll(pane, on) {
     fillPane(pane);
   } else {
     freezeAt(pane, drawnTop(pane));
+    // Rows queued and not drawn yet are past the freeze: they are the first of its "N new".
+    pane.queue.length = 0;
+    watchRegex(() => { refillRegexBudget(pane); pane.pending = countPending(pane); });
     updateJump(pane);
     pane.jumpBtn.classList.add("show");
     syncHint(pane);
@@ -561,27 +570,31 @@ onFreezeChanged(updateShared);
 function countPending(pane) {
   let n = 0;
   for (const row of buffer) {
-    if (row.id > pane.frozenId && row.id > pane.clearId && matches(pane, row)) n += 1;
+    // A gap divider is not a line that arrived.
+    if (row.id > pane.frozenId && row.id > pane.clearId && row.chan !== "gap" && matches(pane, row)) n += 1;
   }
   return n;
 }
 
-function rebuild(pane) {
+function rebuild(pane) { watchRegex(() => select(pane)); }
+
+function select(pane) {
   // Showing a jump, the rows are the capture's around one line, so a filter change asks again there.
+  pane.regexDropped = false;
   if (pane.seek) { loadSeek(pane); return; }
   const top = pane.autoscroll ? Infinity : pane.frozenId;
   // A frozen pane re-filters its own snapshot: the shared buffer has moved on past the freeze.
   const src = pane.autoscroll ? buffer : (pane.frozenRows || buffer);
   refillRegexBudget(pane);
   const hadRegex = pane.regex !== null;
-  const select = () =>
+  const pick = () =>
     src.filter((row) => row.id > pane.clearId && row.id <= top && matches(pane, row));
-  pane.rows = select();
+  pane.rows = pick();
   pane.fedId = state.maxId;   // as a feed does; only a pause from live reads it (drawnTop)
   resetHistory(pane);   // the rows re-derive from the buffer; the capture pages are gone with them
   // The budget dropped the pattern part-way through the pass above, leaving a half-filtered
   // set; re-derive once (now pattern-free, so cheap) to match what the input box says.
-  if (hadRegex && pane.regex === null) pane.rows = select();
+  if (hadRegex && pane.regex === null) pane.rows = pick();
   pane.regexDropped = false;
   if (pane.rows.length > VIEW_MAX) pane.rows.splice(0, pane.rows.length - VIEW_MAX);
   notePorts(pane, pane.rows);
@@ -635,7 +648,9 @@ function filters(pane) {
 // the pane's text is older. Once the buffer no longer reaches back to `from`, adding would leave a
 // hole, so the pane starts over from the buffer and a page of its own. A pattern gets no page here:
 // one that matches nothing reads the whole capture, and a flood would ask again every second.
-function catchUp(pane, from = pane.fedId) {
+function catchUp(pane, from = pane.fedId) { watchRegex(() => takeIn(pane, from)); }
+
+function takeIn(pane, from) {
   if (!buffer.length || buffer[0].id > from || pane.regexDropped) {
     if (pane.regex) rebuild(pane); else refill(pane);
     return;
@@ -663,7 +678,7 @@ function refresh(pane, since = Infinity) {
   pane.fedId = state.maxId;
   pane.queue.length = 0;
   refillRegexBudget(pane);
-  pane.pending = countPending(pane);
+  watchRegex(() => { pane.pending = countPending(pane); });
   updateJump(pane);
   render(pane);
 }
@@ -684,6 +699,9 @@ function flush() {
   flushTimer = null;
   if (document.hidden) return;   // see the visibilitychange handler in initTerminal
   for (const pane of panes) {
+    // The pattern was dropped on a live row, a history page or a highlight: the rows it hid are
+    // still missing from a pane whose box now says "unfiltered".
+    if (pane.regexDropped) { refill(pane); continue; }
     if (!pane.autoscroll) {
       // Frozen: the view is untouched and `pending` was already counted up as the rows
       // arrived (routeLiveRow), so there is nothing here but the jump button to refresh.
@@ -773,7 +791,36 @@ function spendRegex(pane, ms) {
     pane.regex = null;
     pane.regexDropped = true;
     markInvalid(pane, SLOW_MSG);
+    scheduleFlush();   // which selects the pane's rows again
   }
+}
+
+// The budget is read between matches, and one match can run for minutes: the page hangs in it, and
+// with the pattern stored so did every later load. So the armed patterns are noted in storage while
+// rows are matched, and a load that finds the note left behind by a hung page (older than
+// HUNG_MS: another tab may be matching right now) treats those patterns as dropped.
+const REGEX_WATCH_KEY = "mcuscope.regexWatch";
+const HUNG_MS = 2000;
+let watching = false;
+
+function watchRegex(fn) {
+  const srcs = watching ? [] : panes.filter((p) => p.regex).map((p) => p.regexSrc);
+  if (!srcs.length) return fn();
+  watching = true;
+  try { localStorage.setItem(REGEX_WATCH_KEY, JSON.stringify({ at: Date.now(), srcs })); } catch { /* private mode */ }
+  try { return fn(); } finally {
+    watching = false;
+    try { localStorage.removeItem(REGEX_WATCH_KEY); } catch { /* private mode */ }
+  }
+}
+
+function hungPatterns() {
+  try {
+    const w = JSON.parse(localStorage.getItem(REGEX_WATCH_KEY));
+    if (!w || !Array.isArray(w.srcs) || Date.now() - w.at < HUNG_MS) return [];
+    localStorage.removeItem(REGEX_WATCH_KEY);
+    return w.srcs;
+  } catch { return []; }
 }
 
 // ---- scroll-to-top history paging (pane.js historyIdTo / planHistoryPage) ------------
@@ -914,7 +961,7 @@ async function loadHistoryPage(pane, idTo, opts) {
     if (pane.historyGen !== gen) return true;
     notePageAnchors(pane, served);
     refillRegexBudget(pane);   // one page is one filtering episode
-    const lines = served.filter((r) => matches(pane, r));
+    const lines = watchRegex(() => served.filter((r) => matches(pane, r)));
     let oldestServedId = null;
     for (const r of served) if (oldestServedId === null || r.id < oldestServedId) oldestServedId = r.id;
     const step = planHistoryPage({ lines, truncated, served: served.length,
@@ -1390,6 +1437,7 @@ function createPane(cfg) {
   syncChips(pane);
 
   pane.matchInput.value = cfg.regex || "";
+  if (cfg.slow) pane.regexSlow = cfg.regex;   // dropped before the page was loaded again
   applyRegex(pane, cfg.regex || "");
   pane.matchInput.addEventListener("input", () => {
     applyRegex(pane, pane.matchInput.value);   // validity feedback is immediate
@@ -1424,10 +1472,20 @@ function createPane(cfg) {
   pane.scrollEl.addEventListener("scroll", () => {
     const sc = pane.scrollEl;
     pane.seenTop = sc.scrollTop;
-    if (pane.selfScroll) { pane.selfScroll = false; return; }
+    if (pane.selfScroll) {
+      pane.selfScroll = false;
+      // One event covers a frame: a user's scroll in the frame of our move comes in with it, and
+      // left the window drawn for the offset we moved to, blank where the user is.
+      if (pane.autoscroll || sc.scrollTop === pane.winTop) return;
+      scheduleRender(pane);
+      if (sc.scrollTop < LINE_H) loadHistory(pane);
+      return;
+    }
     const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < LINE_H;
     if (atBottom && pane.seek) { scheduleRender(pane); loadNewer(pane); }   // only the buttons leave a jump
-    else if (atBottom && !pane.autoscroll) setAutoscroll(pane, true);
+    // Only a scroll reaches the bottom to resume: a pane that got taller (a bigger window, a strip
+    // dismissed) is moved there by the browser, before it is measured again.
+    else if (atBottom && !pane.autoscroll && (sc.clientHeight || 300) === pane.viewH) setAutoscroll(pane, true);
     else if (!atBottom && pane.autoscroll) { setAutoscroll(pane, false); scheduleRender(pane); }
     else if (!pane.autoscroll) scheduleRender(pane);   // re-virtualize the visible window
     // At the top of a paused pane: pull one older page from the capture.
@@ -1595,7 +1653,8 @@ function persistState() {
     timeMode: state.timeMode,
     panes: panes.map((p) => {
       const { channels, data, regex } = ownFilters(p);   // a jump's own do not outlive it
-      return { port: p.port, channels: [...channels], data, regex, can: canStash(p) };
+      return { port: p.port, channels: [...channels], data, regex, can: canStash(p),
+               slow: regex !== "" && regex === p.regexSlow };
     }),
   };
   try { localStorage.setItem("termState", JSON.stringify(st)); } catch { /* private mode */ }
@@ -1628,8 +1687,9 @@ function loadState() {
   else if (st && st.rel === true) state.timeMode = "rel";   // migrate the old boolean
   let cfgs = st && Array.isArray(st.panes) ? st.panes.map(paneCfgFromStorage) : null;
   if (!cfgs || !cfgs.length) cfgs = [{ port: "all", channels: ALL_CHANS, regex: "" }];
+  const hung = hungPatterns();
   for (const c of cfgs) {
-    const pane = addPane(c);
+    const pane = addPane(hung.includes(c.regex) ? { ...c, slow: true } : c);
     if (pane && c.can) { setCanStash(pane, c.can); showCanUnfilter(true); }
   }
   persistState();   // the stashes, which addPane's own save came too early for
@@ -1773,6 +1833,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
+         panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget, watchRegex,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment, setTimeMode, fillPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

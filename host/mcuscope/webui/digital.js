@@ -466,10 +466,13 @@ function buildDigitalHead() {
   collapse.className = "iconbtn plot-collapse";
   collapse.textContent = digitalCollapsed ? "▸" : "▾";   // right / down triangle
   collapse.title = "Hide / show the digital lanes";
+  collapse.setAttribute("aria-label", "Show the digital lanes");
+  collapse.setAttribute("aria-expanded", digitalCollapsed ? "false" : "true");
   collapse.addEventListener("click", () => {
     digitalCollapsed = !digitalCollapsed;
     $("digitalWrap").hidden = digitalCollapsed || digitalLanes.size === 0;
     collapse.textContent = digitalCollapsed ? "▸" : "▾";
+    collapse.setAttribute("aria-expanded", digitalCollapsed ? "false" : "true");
     if (!digitalCollapsed) markDigitalDirty();
   });
 
@@ -484,14 +487,12 @@ function buildDigitalHead() {
   digitalPausedTag = ptag;
   digitalHistoryTag = historyTag();
 
-  const spacer = document.createElement("div"); spacer.className = "spacer";
-
   // No zoom predicate: a zoom pauses the lanes, and only a resume, which drops it, thaws them.
   const win = buildWindowButtons(digitalWindow, (secs) => { digitalWindow = secs; markDigitalDirty(); },
                                  undefined, "lanes");
 
   const pause = document.createElement("button");
-  pause.className = "iconbtn"; pause.textContent = digitalPaused ? "resume" : "pause";
+  pause.className = "iconbtn pausebtn"; pause.textContent = digitalPaused ? "resume" : "pause";
   pause.classList.toggle("on", digitalPaused);
   pause.addEventListener("click", () => setDigitalPaused(!digitalPaused));
   digitalPauseBtn = pause;
@@ -504,7 +505,9 @@ function buildDigitalHead() {
 
   const ctl = document.createElement("div"); ctl.className = "plot-ctl";
   ctl.append(win, pause, exp);
-  head.append(collapse, title, count, ptag, digitalHistoryTag, spacer, ctl);
+  const id = document.createElement("div"); id.className = "plot-id";   // as a chart's (plots.js)
+  id.append(title, count, ptag, digitalHistoryTag, win.zoomChip);
+  head.append(collapse, id, ctl);
 }
 
 // No lane shown, nothing to export: say so on the button rather than letting the click do

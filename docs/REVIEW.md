@@ -1130,6 +1130,21 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, a drag that scrolled a terminal pane copied only the rows on screen when it ended, or nothing after a further scroll.
 - Sweep: every `replaceChildren`, `remove()` and `innerHTML`/`textContent` rebuild of rows a user can select, `grep -n "replaceChildren\|\.remove()" host/mcuscope/webui/*.js`; the terminal's rows are the only ones redrawn on scroll.
 
+### 108. A scroll event taken for a user's, or for the code's own
+- Invariant: a scroll handler tells a user's scroll from one the browser or the code made by the state it left (the measured height, the offset last drawn for), not by a flag alone; one event covers everything that moved in a frame.
+- Bit: 2026-12-23, a paused pane at its bottom resumed when the window grew, since the browser clamps the offset and fires the same event; and a wheel turn in the frame of the pane's own move was swallowed with it, leaving the pane blank.
+- Sweep: `grep -n '"scroll"\|scrollTop =\|selfScroll' host/mcuscope/webui/*.js`.
+
+### 109. A time budget checked only between units of work that can each overrun it
+- Invariant: where one unit can run without end and cannot be interrupted, the budget is backed by a record that outlives the process it hangs.
+- Bit: 2026-12-23, a pane's regex budget is read between matches, so one catastrophic match hung the page, and the saved pattern hung it again at every reload.
+- Sweep: every `performance.now()` budget in `host/mcuscope/webui/*.js`, and every loop deadline in the daemon.
+
+### 110. A state change that re-wraps the row its control is in
+- Invariant: text or a control that appears with a state (paused, zoomed) has its space reserved, so the target under the pointer does not move between two clicks.
+- Bit: 2026-12-23, pausing or zooming a chart wrapped its head and moved the plot 56 px, and the CAN head's tag moved it 29 px more. 0.5.0 did the same.
+- Sweep: every `hidden =`, `textContent =` and class toggle inside a `flex-wrap` row; measure the element below at every sidebar width, before and after.
+
 ## Fix batches
 
 When fixes are delegated to parallel agents, partition batches by file so no two agents touch one file; each batch's new tests go in its own file; shared documents (SPEC) are assigned by section, with re-read-and-retry on a failed edit anchor; the fix-diff leg runs after every batch has landed, over the round's whole diff.

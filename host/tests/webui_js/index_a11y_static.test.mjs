@@ -29,3 +29,9 @@ test("E-11: the command result is a status region; the two bar inputs have names
     assert.ok(m && m[1].trim(), `${id} is named by its placeholder only`);
   }
 });
+
+test("the scrollback announces nothing on its own: a log role alone reads every line out", () => {
+  const m = /<div class="scrollback"[^>]*>/.exec(html);
+  assert.match(m[0], /\brole="log"/);
+  assert.match(m[0], /\baria-live="off"/);
+});

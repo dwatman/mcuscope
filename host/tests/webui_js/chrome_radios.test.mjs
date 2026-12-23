@@ -87,22 +87,22 @@ test("other keys pass through untouched", () => {
   assert.deepEqual(t.log, []);
 });
 
-test("window selectors are radiogroups, and the zoom chip is the stop while it stands", () => {
+test("window selectors are radiogroups, and on a zoom none is checked and the first is the stop", () => {
   let left = 0;
   onZoomControls({ leave: () => { left += 1; showZoom(null); }, exit: () => showZoom(null) });
   const win = buildWindowButtons(30, () => {});
-  const [s5, s30, s5m, , , chip] = win.children;
+  const [s5, s30, s5m] = win.children, chip = win.zoomChip;
   assert.equal(win.getAttribute("role"), "radiogroup");
-  assert.deepEqual([s5, chip].map((b) => b.getAttribute("role")), ["radio", "radio"]);
+  assert.equal(s5.getAttribute("role"), "radio");
+  assert.equal(win.children.includes(chip), false, "in the selector, the chip widens the controls and moves the plot");
   assert.equal(s30.tabIndex, 0);
   showZoom("1.20 s");
-  assert.deepEqual(win.children.map((b) => b.tabIndex), [-1, -1, -1, -1, -1, 0]);
-  assert.equal(chip.getAttribute("aria-checked"), "true");
+  assert.deepEqual(win.children.map((b) => b.tabIndex), [0, -1, -1, -1, -1]);
   assert.equal(s30.getAttribute("aria-checked"), "false");
-  win.emit("keydown", { key: "ArrowRight", target: chip, preventDefault() {} });
-  assert.equal(left, 1, "arrowing off the chip picks a span, which leaves the zoom");
+  win.emit("keydown", { key: "ArrowRight", target: s5, preventDefault() {} });
+  assert.equal(left, 1, "arrowing in the group picks a span, which leaves the zoom");
   assert.equal(chip.hidden, true);
-  assert.equal(s5.tabIndex, 0, "right of the chip wraps to the first span");
+  assert.equal(s30.tabIndex, 0);
   assert.equal(s5m.tabIndex, -1);
 });
 

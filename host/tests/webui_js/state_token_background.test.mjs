@@ -71,3 +71,34 @@ test("the token guard's 429 lockout leaves the badge showing; the next success h
   await S.api("GET", "/status", undefined, undefined, { background: true });
   assert.equal(badge.hidden, true);
 });
+
+test("a refused token is not repeated by the background requests, and is tried again a minute on", async () => {
+  fresh();
+  S.setToken("old");
+  const sent = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (path, opt) => { sent.push((opt.headers || {}).Authorization); return real(path, opt); };
+  const poll = () => S.api("GET", "/status", undefined, undefined, { background: true }).catch(() => {});
+  const now = performance.now.bind(performance);
+  try {
+    for (let i = 0; i < 4; i++) await poll();
+    assert.deepEqual(sent, ["Bearer old", undefined, undefined, undefined],
+      "each repeat counts toward the daemon's lockout, which then refuses the right token too");
+    assert.equal(S.backgroundToken(), null, "the stream's handshake holds it back as well");
+    assert.equal(S.getToken(), "old", "still the stored one: a user action sends it");
+
+    performance.now = () => now() + 61000;
+    accept = "old";   // the daemon came back with its old token
+    await poll();
+    assert.equal(sent.at(-1), "Bearer old");
+    assert.equal(S.backgroundToken(), "old");
+    accept = "sekrit";
+    await poll();
+    S.setToken("sekrit");
+    await poll();
+    assert.equal(sent.at(-1), "Bearer sekrit", "a new token goes out at once");
+  } finally {
+    globalThis.fetch = real;
+    performance.now = now;
+  }
+});

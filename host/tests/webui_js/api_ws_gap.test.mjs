@@ -147,3 +147,30 @@ test("a reconnect backfill too long to fetch breaks the charts at its divider", 
   assert.deepEqual(charts.get("p1|adhoc").ys.get("a"), [2, 4, null]);
   assert.deepEqual(digitalLanes.get("p1|st").vs, [0, 1, null]);
 });
+
+test("a reconnect backfill that fails leaves a divider for what it did not fetch", async () => {
+  await open();
+  send(...traceRows());
+  connectWs();
+  sock = env.sockets.at(-1);
+  sock.onopen();
+  pages = () => { throw new Error("database is busy"); };
+  send(ev(20, "!p 20 a=20"));
+  for (let i = 0; i < 8; i++) await tick(0);
+  const gaps = buffer.filter((r) => r.chan === "gap");
+  assert.deepEqual(gaps.map((g) => [g.id, g.raw]), [[19, "gap: 14 lines not loaded"]],
+    "the lines around the hole read as neighbours");
+  assert.deepEqual(charts.get("p1|adhoc").ys.get("a"), [2, 4, null, 20]);
+});
+
+test("a failed backfill with nothing missing marks nothing", async () => {
+  await open();
+  send(...traceRows());
+  connectWs();
+  sock = env.sockets.at(-1);
+  sock.onopen();
+  pages = () => { throw new Error("database is busy"); };
+  send(ev(6, "!p 6 a=6"));
+  for (let i = 0; i < 8; i++) await tick(0);
+  assert.equal(buffer.some((r) => r.chan === "gap"), false);
+});
