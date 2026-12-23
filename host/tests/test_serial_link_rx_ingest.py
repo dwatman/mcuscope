@@ -564,6 +564,28 @@ async def test_link_rows_keep_their_place_while_the_port_stops(tmp_path, monkeyp
             "port board disconnected on request; reconnect to resume"]
 
 
+async def test_a_cut_line_is_recorded_once_when_a_stop_gives_up_on_its_rows(
+    tmp_path, monkeypatch
+) -> None:
+    async with _consuming(tmp_path) as (store, port):
+        port._on_connect("/dev/x")
+        await until(lambda: store.count_lines() == 1)
+        gate, real = asyncio.Event(), store._insert_when_unlocked
+
+        async def insert(batch) -> None:
+            await gate.wait()
+            await real(batch)
+
+        monkeypatch.setattr(store, "_insert_when_unlocked", insert)
+        port._on_bytes(time.time(), b"part")
+        port._on_disconnect()
+        await port.stop()           # gives up on the detach row after 2 s, not on the cut's
+        gate.set()
+        await until(lambda: not port.ledger.rows)
+        assert port.ledger.pending() == []
+        assert port.ledger.downs[-1].row_id == 2
+
+
 async def test_a_release_row_follows_the_lines_received_before_it(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
     async with _consuming(tmp_path) as (store, port):

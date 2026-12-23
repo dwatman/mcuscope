@@ -45,6 +45,11 @@ class LinkDown:
             return None
         return fut.result()["id"]
 
+    @property
+    def ended_after(self) -> int:
+        """The newest line stored before it ended: its own row can have been queued then."""
+        return max(self.until, self.row_id or 0)
+
 
 @dataclass(frozen=True)
 class Disconnect:
@@ -117,7 +122,7 @@ def joined(
             if d.before and _over(rec, id_from, floor_ts):
                 continue    # the row that says it came back is gone
             if d.end_ts is None and rec.end_ts is not None and (
-                    id_to is None or rec.until < id_to):
+                    id_to is None or rec.ended_after < id_to):
                 since, partial = d.start_ts, d.daemon or rest is not None
                 d = replace(d, end_ts=rec.end_ts, seconds=(
                     rec.end_ts - since if partial and since is not None
@@ -138,7 +143,7 @@ def joined(
             if rec.first and (not before or alias in told):
                 continue
             d = _from_link(alias, rec, before)
-            if id_to is not None and rec.until >= id_to:
+            if id_to is not None and rec.ended_after >= id_to:
                 d = replace(d, end_ts=None, seconds=None)
             # Its return can have a row where its start has none.
             out = [o for o in out if not (
@@ -152,7 +157,7 @@ def joined(
 def _over(rec: LinkDown, id_from: int, floor_ts: float | None) -> bool:
     """Whether it had ended when a window after line `id_from`, or from `floor_ts`, began."""
     return rec.end_ts is not None and (
-        rec.until < id_from or (floor_ts is not None and rec.end_ts < floor_ts))
+        rec.ended_after < id_from or (floor_ts is not None and rec.end_ts < floor_ts))
 
 
 def _was_away(rec: LinkDown, id_from: int, floor_ts: float | None) -> bool:

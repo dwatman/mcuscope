@@ -1798,9 +1798,12 @@ class SerialPort:
             if write is None:
                 await self._store.add_line(**line)
             else:
-                write.append(await self._store.submit_line(**line))
+                # Its own future, not write[0]: stop() can cancel this wait, and that would
+                # cancel the wait of an earlier row of the same disconnect with it.
+                fut = await self._store.submit_line(**line)
+                write.append(fut)
                 self._store.hurry()
-                await write[0]
+                await fut
         except StoreError as exc:
             # Nothing retrieves this task (see _spawn_sys), so a raise here reaches the user
             # only as asyncio's "Task exception was never retrieved" traceback. A store that

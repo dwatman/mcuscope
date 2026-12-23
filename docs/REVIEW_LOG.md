@@ -22,12 +22,13 @@ Measured, before and after:
 | a cheap read behind four abandoned scans | 28.8 s | 4 ms |
 | two `match` scans at once, 600k lines | 16.4 s | 2.2 s |
 
-Four independent reviews of the merged fixes followed, each by a fresh agent:
+Five independent reviews of the merged fixes followed, each by a fresh agent:
 
 - The first found 9 more faults, among them the start of a live window (class 109) and scans fighting over the GIL.
 - The second found that the commit hold at low rates lost the last lines of a printing port at every detach (84 of 1026 lines; now 0), that it held up `/wait`, and that lines a stopped port left with the store were placed wrong in a window.
 - The third found that a window opened with `since_id` could wait out a commit hold already running, and that a disconnect, error or reconnect row could be stored ahead of the lines received before it (12 of 12 with a crash message at the unplug; now 0). It also found two small faults in the marks and two tests that failed under load. 40 CLI commands and the stop times matched `develop`.
 - The fourth found that the fix for the row order could still swap link rows on a port that dropped twice behind a backlog. Every row that waits for received lines now goes through one queue: 60 random flap and stop runs stored in order.
+- The fifth found nothing new in those fixes, and two older faults that need a stalled store: a cut line recorded twice after a detach, and a window with `since_id` at a disconnect's own row that passed.
 
 Held up:
 
@@ -35,7 +36,7 @@ Held up:
 - `kill -9` at 20 random moments: 126 to 207 ms of lines lost each time, always announced, no duplicate.
 - Disk full, a 42 s foreign write lock, clock steps from -1 h to +40 days, storms of attach, detach, purge and session changes: every lost line counted, integrity ok.
 - 22,000 `/lines`, `/can` and `/plot` queries against a brute-force oracle, no mismatch.
-- Three boards at about 5300 lines/s together for 106 minutes: 34 million lines received, none dropped, no write error, 32 million trimmed by the size cap. Threads and file descriptors stayed flat; memory went from 211 to 234 MB, slowing. This ran before the fixes of the last three reviews.
+- Three boards at about 5300 lines/s together for 106 minutes: 34 million lines received, none dropped, no write error, 32 million trimmed by the size cap. Threads and file descriptors stayed flat; memory went from 211 to 234 MB, slowing. This ran before the fixes of the last four reviews.
 
 Left as they are:
 
