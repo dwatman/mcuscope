@@ -200,6 +200,10 @@ function noteCapture(id) {
 // Wipe the stale watermark and pane buffers so a fresh (post-reset) low-id sequence is accepted
 // again. Pane filters and live/paused state are kept; the relative-time/tick zeros re-anchor.
 function resetForDbReset() {
+  // Rows staged while captureChanged asked /status go unread: the re-seed fetches them. Dropped
+  // through dropStaging, the wipes below would count as the user's clears and hide the rows up to
+  // the last staged one.
+  staging = null;
   state.captureGen++;
   preferSession(null);   // session ids restart too: the remembered one names another run now
   buffer.length = 0;
