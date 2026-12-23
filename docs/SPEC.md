@@ -136,6 +136,18 @@ Cut events of one type in a row are one **episode**, announced once so a high-ra
   It then sends `!e event <type> overflow cut=<n>`, `<n>` counting every cut line of the episode, the first included; the notice comes before the whole event that ended it.
 - `monitor_init` drops an open episode without a count.
 
+A line the port's `uart_write` refuses is dropped whole and counted.
+The monitor announces it with `!e txdrop <n>`, `<n>` being the lines dropped since the previous notice:
+- It is sent at the start of the first `monitor_poll` in which it fits, before anything else that poll sends.
+  The lines were lost before the notice; lines sent after them and before that poll stand between the gap and the notice.
+- After a notice the next one waits at least 1 s (on a port with no clock, 2000 `monitor_poll` calls), and carries everything dropped meanwhile.
+  The wait doubles, up to 16 times that, each time it ends with new drops to announce, and returns to 1 s after a wait in which nothing was dropped.
+  On a TX buffer with no room to spare the notice itself makes another line miss, which calls for the next notice; the doubling slows that to one line every 16 s, and only spare room for the notice (at most 21 bytes) ends it.
+- It does not end an open episode of cut `!e` events (above).
+- A notice that does not fit is retried on the next poll and is not counted as a dropped line.
+- `monitor_init` forgets drops not yet announced.
+- Only lines the monitor sends are counted; text the application writes to the UART itself is not.
+
 Handlers are allowed to block briefly (a few ms bus timeout) inside the superloop; this is accepted for v1 and must be documented in the firmware integration notes.
 
 ### 2.4 v1 command set
@@ -148,6 +160,7 @@ A version above the one the host implements writes one sys row per connect namin
 It says nothing about whether the CAN shims are implemented: a target with no CAN still answers `can=1` and `ERR 7 nosup` on use.
 `mon=<version>` is the MCUscope release the monitor sources came from (`MONITOR_VERSION`, 5.2); a monitor older than 0.6.0, or another implementation (the simulator), sends none.
 `txdrop=<n>` is the number of lines the port's `uart_write` refused since `monitor_init` (`monitor_tx_dropped`), sent only when it is not zero.
+It is the running total; `!e txdrop <n>` (2.3) announces the same drops as they happen.
 Unknown tokens must be tolerated by the daemon.
 
 CAN (classic):
@@ -359,6 +372,7 @@ Error notices (firmware reporting a rejected call):
 - The monitor emits `!e event <type> overflow` right after the first event line of a type it had to cut to the line limit, and `!e event <type> overflow cut=<n>` when that episode ends (2.3), so a `!p` that lost its trailing pairs or a shortened marker is never silent.
   Between the two, further cut lines of that type carry no notice of their own.
 - The monitor emits `!e can bus <n> dropped` once per init for a received frame on an undeclared bus (above).
+- The monitor emits `!e txdrop <n>` when lines did not fit the port's TX buffer, `<n>` counting those lost since the last such notice (2.3).
 
 Other event types may be added later (`!gpio`, `!adc` for change notifications); the daemon must store unknown `!` lines as generic events without failing.
 In the v1 core, all plot lines are stored as generic event rows; decoding into `plot_points` (section 9.2) is added in phase 7.
@@ -1465,6 +1479,7 @@ Footprint, measured with arm-none-eabi-gcc 13.3 (STM32CubeIDE), `-ffunction-sect
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
 - Measured before 0.6.0; `mon=` and `txdrop=` in `info` add about 80 bytes of flash and no RAM.
+  The `!e txdrop` notice adds about 260 bytes at -Os (430 at -O2) and 10 bytes of RAM.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 2.8 KB more (0.2 KB if the application already links printf).
 - Link with newlib-nano (`--specs=nano.specs`): against standard newlib, `vsnprintf` pulls in float printf, soft-double and malloc, so a build that calls `monitor_eventf` takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano (24 to 31 KB and 2.1 KB more than a build that does not call it).
@@ -1522,7 +1537,7 @@ typedef struct {
 void monitor_init(const monitor_port_t *port);
 // Call from the superloop. Drains RX, dispatches at most one command per call,
 // drains the CAN RX queue into events, and rebroadcasts due plot definitions.
-// Cheap when idle. A handler may call it to keep the superloop alive while it waits;
+// Announces dropped lines (2.3). Cheap when idle. A handler may call it to keep the superloop alive while it waits;
 // that nested call skips RX (argv still points into the line buffer), so the next
 // command waits for the handler to return.
 void monitor_poll(void);
@@ -1555,7 +1570,8 @@ void monitor_eventf(const char *fmt, ...) MON_PRINTF(1, 2);
 int monitor_mark(const char *text);
 
 // Lines the port layer refused to send (SPEC 5.2). Monotonic during a run; only
-// monitor_init() clears it. `info` reports it as txdrop=<n> (2.4).
+// monitor_init() clears it. `info` reports it as txdrop=<n> (2.4), and monitor_poll
+// announces new drops as "!e txdrop <n>" (2.3).
 uint32_t monitor_tx_dropped(void);
 
 // --- typed plot streams (protocol 2.5) ---

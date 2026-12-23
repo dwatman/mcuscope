@@ -971,6 +971,11 @@ static void test_overflow_episode_direct(void) {
 // `wait <tag>`: polls three times as a blocking handler would, then reports the argv it
 // sees afterwards, which must still be its own.
 static int h_wait(int argc, char **argv, char *resp, size_t resp_max) {
+	if (argc > 1 && strcmp(argv[1], "drop") == 0) {
+		fake_tx_set_reject(true);
+		monitor_eventf("x lost");
+		fake_tx_set_reject(false);
+	}
 	for (int i = 0; i < 3; i++) {
 		monitor_poll();
 	}
@@ -1171,7 +1176,7 @@ static void test_tx_drop_counter(void) {
 	fake_tx_set_reject(false);
 	fake_feed(">2 ping\n");
 	run();
-	check("tx resumes after reject", fake_tx(), "<2 OK monitor 1 testmon\n");
+	check("tx resumes after reject", fake_tx(), "!e txdrop 1\n<2 OK monitor 1 testmon\n");
 	check_int("tx dropped unchanged", (long)monitor_tx_dropped(), 1);
 
 	// `info` carries the count while it is non-zero, before the port's own tokens.
@@ -1188,6 +1193,125 @@ static void test_tx_drop_counter(void) {
 	run();
 	check("info drops txdrop after init", fake_tx(),
 		  "<4 OK up=1234 can=2 mon=" MONITOR_VERSION " rst=por fw=1.2.3\n");
+}
+
+// --- "!e txdrop <n>": dropped lines are announced once a line fits (SPEC 2.3) ---------
+
+static void drop_events(int n) {
+	fake_tx_set_reject(true);
+	for (int i = 0; i < n; i++) {
+		monitor_eventf("x lost");
+	}
+	fake_tx_set_reject(false);
+}
+
+static void test_txdrop_notice(void) {
+	reset_all();
+	fake_set_tick(0xFFFFFE00u);   // the hold time below spans the tick wrap
+	run();
+	check("no drop, no notice", fake_tx(), "");
+
+	// One notice for the burst, ahead of what the next poll sends.
+	drop_events(3);
+	fake_feed(">1 ping\n");
+	run();
+	check("txdrop one per burst", fake_tx(), "!e txdrop 3\n<1 OK monitor 1 testmon\n");
+	fake_tx_reset();
+	run();
+	check("txdrop not repeated", fake_tx(), "");
+
+	// Drops within the hold time wait for its end, then go out as one count.
+	drop_events(2);
+	run();
+	fake_set_tick(0xFFFFFE00u + 999u);
+	drop_events(1);
+	run();
+	check("txdrop held off", fake_tx(), "");
+	fake_set_tick(0xFFFFFE00u + 1000u);
+	run();
+	check("txdrop after the hold", fake_tx(), "!e txdrop 3\n");
+	fake_tx_reset();
+
+	// Drops in every hold time double the next one, up to 16 s: a full ring would otherwise
+	// lose a line to each notice for ever. The hold after the notice above is already 2 s.
+	uint32_t t = 0xFFFFFE00u + 1000u;
+	static const uint32_t HOLD[] = {2000, 4000, 8000, 16000, 16000};
+	for (size_t i = 0; i < sizeof HOLD / sizeof HOLD[0]; i++) {
+		drop_events(1);
+		fake_set_tick(t + HOLD[i] - 1u);
+		run();
+		check("txdrop hold doubled", fake_tx(), "");
+		t += HOLD[i];
+		fake_set_tick(t);
+		run();
+		check("txdrop after the doubled hold", fake_tx(), "!e txdrop 1\n");
+		fake_tx_reset();
+	}
+
+	// A hold time with nothing lost brings it back to 1 s.
+	t += 16000;
+	fake_set_tick(t);
+	run();
+	drop_events(1);
+	run();
+	drop_events(2);
+	fake_set_tick(t + 1000u);
+	run();
+	check("txdrop hold back to 1 s", fake_tx(), "!e txdrop 1\n!e txdrop 2\n");
+	reset_all();
+
+	// A notice that does not fit is retried, and is not itself a dropped line.
+	fake_tx_set_reject(true);
+	monitor_eventf("x lost");
+	run();
+	run();
+	check_int("rejected notice not counted", (long)monitor_tx_dropped(), 1);
+	fake_tx_set_reject(false);
+	run();
+	check("txdrop retried", fake_tx(), "!e txdrop 1\n");
+	fake_tx_reset();
+
+	// A poll nested in a handler announces too, ahead of the handler's response.
+	reset_all();
+	fake_feed(">9 wait drop\n");
+	monitor_poll();   // the handler loses a line, then polls
+	check("nested poll sends txdrop", fake_tx(), "!e txdrop 1\n<9 OK argv=[wait drop]\n");
+	reset_all();
+
+	// Re-init forgets drops not yet announced, and ends the hold.
+	drop_events(4);
+	monitor_init(&g_port);
+	fake_set_tick(20000);
+	run();
+	check("txdrop forgotten by init", fake_tx(), "");
+	drop_events(1);
+	run();
+	monitor_init(&g_port);
+	drop_events(2);
+	run();
+	check("txdrop hold ended by init", fake_tx(), "!e txdrop 1\n!e txdrop 2\n");
+
+	// No clock: the hold counts polls.
+	reset_all();
+	monitor_init(&g_port_noclock);
+	drop_events(1);
+	monitor_poll();
+	drop_events(5);
+	for (int i = 0; i < 1999; i++) {
+		monitor_poll();
+	}
+	check("clockless txdrop held off", fake_tx(), "!e txdrop 1\n");
+	monitor_poll();
+	check("clockless txdrop after 2000 polls", fake_tx(), "!e txdrop 1\n!e txdrop 5\n");
+	fake_tx_reset();
+	drop_events(1);
+	for (int i = 0; i < 3999; i++) {
+		monitor_poll();
+	}
+	check("clockless txdrop hold doubled", fake_tx(), "");
+	monitor_poll();
+	check("clockless txdrop after 4000 polls", fake_tx(), "!e txdrop 1\n");
+	monitor_init(&g_port);
 }
 
 // --- emit_ok overflow: an over-long OK payload answers ERR 8, never a truncated OK ---
@@ -1927,6 +2051,7 @@ int main(void) {
 	test_can_dlc_clamp();
 	test_can_tx_id_range();
 	test_tx_drop_counter();
+	test_txdrop_notice();
 	test_i2c_scan_bus_shorted();
 	test_payload_wire_clamp();
 	test_ok_overflow();

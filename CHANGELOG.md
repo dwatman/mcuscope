@@ -20,6 +20,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: markers draw as vertical lines on the charts and the digital lanes, with their text on hover.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
 - Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
+- Firmware: lines that did not fit the TX buffer are announced in the log as `!e txdrop <n>` once there is room. While losses go on, one notice every 1 to 16 s carries the count. Before, they left a silent gap. Copy the monitor files into your project again to get it.
 - Firmware: `monitor.h` can be included from C++; before, a C++ application or an Arduino sketch did not link.
 - Docs: the integration guide covers use under an RTOS, a bus function the linker ignores, and a table-driven `var` command that changes variables while the firmware runs.
 - `mcu status` shows the web UI address, the capture's size (and what counts against its cap), config warnings, and lines that could not be saved.

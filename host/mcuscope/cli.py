@@ -3943,7 +3943,12 @@ READING THE CAPTURE (lines, tail and log export)
                                   type or a marker's @<tick> is not sent at all; a !p whose
                                   first pair does not fit arrives as "!p <tick>".
                                   "!e can bus <n> dropped": a frame for a bus above the
-                                  build's MON_CAN_BUSES was dropped (sent once per init)
+                                  build's MON_CAN_BUSES was dropped (sent once per init).
+                                  "!e txdrop <n>": n monitor lines (plots, CAN, events,
+                                  replies) did not fit the board's TX buffer and were lost
+                                  since the previous such notice. The first comes right
+                                  after the loss; while losses go on, one every 1 to 16 s.
+                                  The firmware's own printf text is not counted
   Every --json row carries the decoded text in "decoded" (and in "raw") when decoding.
 
 VERDICTS (one pass/fail answer instead of a log to read)
