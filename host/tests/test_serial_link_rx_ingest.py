@@ -11,6 +11,7 @@ import time
 import pytest
 
 from mcuscope import protocol as p
+from mcuscope import serial_link
 from mcuscope.serial_link import RX_SAFETY_CAP, SerialPort
 from mcuscope.store import Store
 
@@ -431,5 +432,36 @@ async def test_stranded_lines_are_logged_not_only_recorded(tmp_path, caplog) -> 
         with caplog.at_level("WARNING"):
             await port.stop("detach")
         assert "port board: dropped 2 received lines not yet stored at detach" in caplog.text
+    finally:
+        await store.stop()
+
+
+async def test_a_mark_inside_a_burst_ends_at_the_line_before_it(tmp_path) -> None:
+    store, port = await _port(tmp_path)
+    try:
+        assert port.mark_rx().cut == store.max_id()       # nothing on its way
+        port._on_bytes(time.time(), b"one\ntwo\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"three\n")
+        assert (mark.cut, mark.left) == (None, 2)
+        await port._consume_burst()
+        rows, _ = store.query_lines(chans=["debug"], limit=10, order="asc")
+        assert [r["raw"] for r in rows if r["id"] <= mark.cut] == ["one", "two"]
+        assert mark.left == 0 and mark.dropped == 0
+    finally:
+        await store.stop()
+
+
+async def test_a_mark_counts_the_loss_of_the_lines_before_it_only(tmp_path, monkeypatch) -> None:
+    store, port = await _port(tmp_path)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 2)
+    try:
+        port._on_bytes(time.time(), b"one\n")
+        mark = port.mark_rx()
+        port._on_bytes(time.time(), b"two\nthree\nfour\n")        # sheds "one" and "two"
+        port._on_bytes(time.time(), b"x" * (RX_SAFETY_CAP + 1) + b"\n")
+        assert (port.rx_dropped, mark.dropped) == (3, 1)
+        await port._consume_burst()
+        assert mark.cut is not None and mark.dropped == 1
     finally:
         await store.stop()

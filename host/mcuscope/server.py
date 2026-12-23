@@ -92,6 +92,7 @@ from .serial_link import (
     PortDropped,
     PortError,
     PortManager,
+    RxMark,
     SerialPort,
     cached_comports,
     learn_stored_plot_defs,
@@ -2980,13 +2981,39 @@ def _in_rows(row: dict[str, Any], terms: dict[str, Any]) -> bool:
     )
 
 
+# How long past its end a live window waits until what the ports had received by then is
+# stored: two commit holds of the store, with room for a slow disk.
+WINDOW_SETTLE_S = 0.5
+_SETTLE_POLL_S = 0.01
+
+
+class _WindowEnd(NamedTuple):
+    """What had been received when a live window ended."""
+
+    last_id: int                 # the newest row already handed to the store
+    marks: dict[str, RxMark]     # and per port, what it still held
+    drain: asyncio.Future | None   # the host's own rows, for a `chan` that judges them
+    seen: Any                    # CaptureWatch.on_end's
+
+    def unsettled(self) -> dict[str, int]:
+        """Lines not stored yet, per port; "" for the host's own rows."""
+        left = {alias: mark.left for alias, mark in self.marks.items() if mark.left}
+        return left if self.drain is None or self.drain.done() else {**left, "": 1}
+
+    def holds(self, row: dict[str, Any]) -> bool:
+        """Whether `row` was received by then."""
+        mark = self.marks.get(row["port"]) if row["dir"] == "rx" else None
+        return row["id"] <= (self.last_id if mark is None or mark.cut is None else mark.cut)
+
+
 class CaptureWatch:
     """A live view of the rows committed after the watch opened, for /wait and /assert.
 
     Both endpoints watch the same feed and differ only in the verdict they reach, so the
     ordering rules that make the watch correct live here rather than in each handler:
     the watermark is read before subscribing, a burst is drained past the deadline, the
-    shed-row count follows the subscriber, and the subscription is always released.
+    shed-row count follows the subscriber, and a window that ends by the clock is judged over
+    what had been received by then, stored or not. `_judge` closes it.
     """
 
     def __init__(
@@ -3002,6 +3029,13 @@ class CaptureWatch:
         self._ports = ports
         self.quiet = _quiet()
         self.port = port
+        # Read as the window ends, by the clock: a verdict takes its counters from there.
+        self.on_end: Callable[[], Any] = lambda: None
+        self.end: _WindowEnd | None = None
+        self._end_at: float | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._held: list[dict[str, Any]] = []   # rows that came since `end`
+        self.unsettled: dict[str, int] = {}     # what last_batch could not wait for
         self._rows = _verdict_rows(chan)
         self._maxsize = maxsize   # only the drop-accounting tests pass a small one
         self._q: asyncio.Queue[dict[str, Any]] | None = None
@@ -3042,6 +3076,51 @@ class CaptureWatch:
         if self._q is not None:
             self._store.unsubscribe(self._q)
             self._q = None
+        self._withdraw_end()
+
+    def _withdraw_end(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        if self.end is not None and self.end.drain is not None:
+            self.end.drain.cancel()
+        self._timer = self.end = self._end_at = None
+
+    def end_at(self, when: float) -> None:
+        """The window ends at loop time `when`. On a timer, since the handler can be in a scan
+        then; one that is over and is given a later end goes on as if it had not been."""
+        if when == self._end_at:
+            return
+        self._withdraw_end()
+        self._end_at = when
+        self._timer = asyncio.get_running_loop().call_at(when, self._fix_end)
+
+    def _fix_end(self) -> None:
+        chans = self._rows["chans"] or ()
+        host = any(c in ("cmd", "sys", "marker") for c in chans)
+        board = self._ports is not None and not any(c in ("cmd", "sys") for c in chans)
+        self.end = _WindowEnd(
+            # A store that has stopped writing holds nothing back.
+            self._store.max_queued_id() if self._store.writer_alive else MAX_LINE_ID,
+            self._ports.mark_rx(self.port) if board else {},
+            asyncio.ensure_future(self._store.drain_writes()) if host else None, self.on_end())
+
+    async def last_batch(self) -> list[dict[str, Any]]:
+        """The candidates still to judge of a window that has ended: next_batch's, once what
+        had been received by the end is stored (`unsettled`: what was not in time), and none
+        received later."""
+        loop = asyncio.get_running_loop()
+        if self.end is None:
+            self._fix_end()
+        assert self.end is not None
+        until = loop.time() + WINDOW_SETTLE_S
+        while True:
+            self.unsettled = self.end.unsettled()
+            # After that look, so what it found stored is in the queue. Kept drained
+            # meanwhile, or a busy port's later rows shed the ones waited for.
+            await self.next_batch(0)
+            if not self.unsettled or self._stopped or loop.time() >= until:
+                return [r for r in self._held if self.end.holds(r)]
+            await asyncio.sleep(_SETTLE_POLL_S)
 
     def dropped_total(self) -> int:
         """Rows the feed shed for this subscriber, collecting anything shed since the last take.
@@ -3073,11 +3152,15 @@ class CaptureWatch:
         actually matched.
 
         An empty list is not None: rows arrived but none cleared the watermark and channel
-        filter, so the window is still live and the caller keeps waiting.
+        filter, so the window is still live and the caller keeps waiting. Rows that came after
+        the window's end are kept for last_batch, which tells what was received before it.
         """
         q = self._q
         if q is None:
             raise RuntimeError("CaptureWatch.next_batch before open()")
+        if self.end is None and self._held:   # the end they came after was withdrawn
+            held, self._held = self._held, []
+            return held
         if self._stopped:
             raise CaptureStopped(_SHUTDOWN_MSG)
         rows: list[dict[str, Any]] = []
@@ -3101,7 +3184,11 @@ class CaptureWatch:
                 raise CaptureStopped(_SHUTDOWN_MSG)
         if not rows:
             return None
-        return [r for r in rows if r["id"] > self._start_id and _in_rows(r, self._rows)]
+        rows = [r for r in rows if r["id"] > self._start_id and _in_rows(r, self._rows)]
+        if self.end is not None:
+            self._held += rows
+            return []
+        return rows
 
 
 class _SendTally:
@@ -3300,10 +3387,14 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
 
         deadline = started + body.timeout_ms / 1000.0
+        watch.end_at(deadline)
         unjudged = 0
         while True:
             remaining = deadline - loop.time()
-            candidates = await watch.next_batch(remaining)
+            if remaining > 0:
+                candidates = await watch.next_batch(remaining)
+            else:
+                candidates = await watch.last_batch()
             if candidates:
                 idx = await _live_scan(
                     _search_batch, pattern, [r["raw"] for r in candidates], deadline=deadline
@@ -3322,15 +3413,14 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
-            # Window spent, or the blocking get timed out with nothing to show for it.
-            if remaining <= 0 or candidates is None:
+            if remaining <= 0:
                 break
         return {
             "status": "timeout",
             "line": None,
             "waited_ms": (loop.time() - started) * 1000.0,
             "cmd_result": cmd_result,
-            "dropped": watch.dropped_total() + unjudged,
+            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()),
             "trimmed": trimmed,
             "sends": tally.sends,
             "send_failures": tally.failures,
@@ -3918,25 +4008,35 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         raise
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
-    except BaseException:
-        watch.close()
-        raise
-    def live_gaps(down: list[Disconnect]) -> list[str]:
-        """The stored part's, then from the counters, not the sys rows: an episode writes no
-        row per lost line."""
-        if not from_board:
-            return stored_gaps
+
+    def counted() -> tuple[list[Disconnect], dict[str, int], dict[str, int]]:
+        """Per now: the window's disconnects, and the lines lost and cut off per port."""
         lost = {alias: n - lost_before.get(alias, 0)
                 for alias, n in ports.rx_dropped(port_filter).items()}
-        if accepts(down):
-            for alias, n in ports.cuts(port_filter).items():
-                lost[alias] = lost.get(alias, 0) - n + cuts_before.get(alias, 0)
         for pt in watched:   # a line counted before the window, still arriving inside it
             if pt.discarded_at >= opened:
                 lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
-        return [*(stored_uncut if accepts(down) else stored_gaps), *(
-            f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
-            "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
+        return down_now(), lost, {alias: n - cuts_before.get(alias, 0)
+                                  for alias, n in ports.cuts(port_filter).items()}
+
+    def live_gaps(seen: tuple[list[Disconnect], dict[str, int], dict[str, int]]) -> list[str]:
+        """The stored part's, then from the counters, not the sys rows: an episode writes no
+        row per lost line."""
+        down, lost, cut = seen
+        gaps = stored_uncut if accepts(down) else stored_gaps
+        if from_board:
+            lost = {alias: n - (cut.get(alias, 0) if accepts(down) else 0)
+                    for alias, n in lost.items()}
+            gaps = [*gaps, *(
+                f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
+                "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
+        why = ("another process holds the capture's write lock"
+               if store.db_locked_since is not None
+               else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
+        late = [f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
+                else "rows the host wrote" for alias, n in watch.unsettled.items()]
+        return [*gaps, *(f"{what} in the window not stored in time to be judged ({why})"
+                         for what in late)]
 
     unjudged = 0
     cmd_result = None
@@ -3960,14 +4060,16 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             except PortError as exc:
                 return _bad_request(str(exc))
             if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
-                down = down_now()
+                seen = counted()
                 return verdict(
                     0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result,
-                    live_gaps(down), reset_count(), down,
+                    live_gaps(seen), reset_count(), seen[0],
                 )
 
         deadline = started + body.timeout_ms / 1000.0
         min_deadline = started + body.min_window_ms / 1000.0
+        watch.on_end = counted
+        held_open = False       # past its last expectation, so its end is the clock's
         while True:
             now = loop.time()
             # Every expectation met: the window has served its purpose, unless a minimum
@@ -3981,17 +4083,24 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             if away and disconnects.planned_reset(away, or_lasting=True):
                 until = max(until, min(deadline, now + max(
                     0.0, (away[0].start_ts or 0) + disconnects.RESET_LIMIT_S - time.time())))
-            if expects_met and now >= until and not undrained:
+            if expects_met and now >= until and not undrained and not held_open:
                 break
-            undrained = False
             # Wake at the minimum's end rather than the timeout's, so a quiet window that
             # has already satisfied its expectations returns then instead of hanging on
             # for the full timeout waiting for a row that may never come.
-            remaining = (min(deadline, until) if expects_met else deadline) - now
+            end = min(deadline, until) if expects_met else deadline
+            remaining = end - now
             # Judge the batch even once the window is spent: `send` gets the same timeout
             # as the whole window, so a command that consumes it leaves a match already
             # queued. One watch for both loops, because only /wait had this.
-            candidates = await watch.next_batch(remaining)
+            if remaining > 0:
+                watch.end_at(end)
+                candidates = await watch.next_batch(remaining)
+            elif expects_met and not held_open:
+                candidates = await watch.next_batch(0)
+            else:
+                candidates = await watch.last_batch()
+            held_open, undrained = expects_met, False
             if candidates:
                 texts = [r["raw"] for r in candidates]
                 if forbid_pats:
@@ -4024,10 +4133,16 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             # batch is the minimum elapsing rather than the end, so re-evaluate instead.
             if remaining <= 0:
                 break
-        down = down_now()
+        if watch.end is None:
+            seen = counted()
+        else:       # as the window ended, and what was lost since of the lines it had
+            seen = watch.end.seen
+            seen[1].update({alias: max(seen[1].get(alias, 0),
+                                       mark.dropped - lost_before.get(alias, 0))
+                            for alias, mark in watch.end.marks.items()})
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, live_gaps(down), reset_count(), down,
+            cmd_result, live_gaps(seen), reset_count(), seen[0],
         )
     finally:
         watch.close()

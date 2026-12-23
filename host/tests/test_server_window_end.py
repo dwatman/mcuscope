@@ -1,0 +1,211 @@
+"""The end of a live /wait or /assert window (SPEC 3.4): what the ports had received by then is
+judged, stored or not, and nothing received later. The store is held back by another
+connection's write lock, which is where a line waits longest."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mcuscope import server as server_mod
+from mcuscope.serial_link import RX_SAFETY_CAP
+from mcuscope.store import StoreError
+from tests.support import attach_quiet, mk_app, on_subscribe
+
+
+@pytest.fixture
+def c(tmp_path):
+    with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as client:
+        attach_quiet(client, "b", "other")
+        yield client
+
+
+@pytest.fixture
+def lock(c, tmp_path):
+    """Another program's write lock on the capture, taken by `lock.execute("BEGIN IMMEDIATE")`."""
+    conn = sqlite3.connect(tmp_path / "cap.db", timeout=5, isolation_level=None,
+                           check_same_thread=False)
+    yield conn
+    if conn.in_transaction:
+        conn.rollback()
+    conn.close()
+
+
+def _feed(c: TestClient, data: bytes, alias: str = "b") -> None:
+    c.app.state.ports.get(alias)._on_bytes(time.time(), data)
+
+
+def _at_the_end(monkeypatch, fn) -> list:
+    """Run `fn` as the window ends, once what was received by then is marked."""
+    real, ended = server_mod.CaptureWatch._fix_end, []
+
+    def fix_end(self) -> None:
+        real(self)
+        ended.append(self.end)
+        fn()
+
+    monkeypatch.setattr(server_mod.CaptureWatch, "_fix_end", fix_end)
+    return ended
+
+
+def _held_back(c, monkeypatch, lock, data: bytes):
+    """`data` arrives in the window, behind another program's write lock."""
+    def arrive() -> None:
+        lock.execute("BEGIN IMMEDIATE")
+        _feed(c, data)
+    return on_subscribe(monkeypatch, arrive)
+
+
+def _post(c: TestClient, path: str, **body) -> dict:
+    r = c.post(path, json={"port": "b", "timeout_ms": 150, **body})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_line_received_in_the_window_and_stored_after_it_is_judged(c, monkeypatch, lock) -> None:
+    fed = _held_back(c, monkeypatch, lock, b"fine\nPANIC\n")
+    ended = _at_the_end(monkeypatch, lock.rollback)
+    out = _post(c, "/assert", forbid=["PANIC"])
+    fed.result(5)
+    assert ended[0].marks["b"].behind == 2, "precondition: neither was stored at the end"
+    assert (out["status"], out["checked_lines"], out["gaps"]) == ("fail", 2, []), out
+
+
+def test_a_wait_matches_a_line_stored_after_its_timeout(c, monkeypatch, lock) -> None:
+    fed = _held_back(c, monkeypatch, lock, b"fine\nready\n")
+    _at_the_end(monkeypatch, lock.rollback)
+    out = _post(c, "/wait", match="ready")
+    fed.result(5)
+    assert (out["status"], out["dropped"]) == ("match", 0), out
+
+
+def test_the_end_of_a_minimum_window_is_judged_like_a_timeout(c, monkeypatch, lock) -> None:
+    async def arrive() -> None:
+        await c.app.state.store.add_line(
+            ts=time.time(), port="b", dir="rx", chan="debug", seq=None, raw="ready")
+        lock.execute("BEGIN IMMEDIATE")
+        _feed(c, b"PANIC\n")
+
+    fed = on_subscribe(monkeypatch, arrive)
+    _at_the_end(monkeypatch, lock.rollback)
+    out = _post(c, "/assert", expect=["ready"], forbid=["PANIC"], min_window_ms=150,
+                timeout_ms=30_000)
+    fed.result(5)
+    assert (out["status"], out["checked_lines"]) == ("fail", 2), out
+    assert out["elapsed_ms"] < 30_000
+
+
+@pytest.mark.parametrize("late", [b"PANIC\n", b"x" * (RX_SAFETY_CAP + 1) + b"\n"],
+                         ids=["a line", "a lost line"])
+def test_nothing_received_after_the_window_changes_its_verdict(
+    c, monkeypatch, lock, late
+) -> None:
+    fed = _held_back(c, monkeypatch, lock, b"fine\n")
+
+    def end() -> None:
+        _feed(c, late)
+        lock.rollback()
+
+    _at_the_end(monkeypatch, end)
+    out = _post(c, "/assert", forbid=["PANIC"])
+    fed.result(5)
+    assert (out["status"], out["checked_lines"], out["gaps"]) == ("pass", 1, []), out
+
+
+def test_a_late_line_does_not_match_a_wait(c, monkeypatch, lock) -> None:
+    fed = _held_back(c, monkeypatch, lock, b"fine\n")
+
+    def end() -> None:
+        _feed(c, b"ready\n")
+        lock.rollback()
+
+    _at_the_end(monkeypatch, end)
+    out = _post(c, "/wait", match="ready")
+    fed.result(5)
+    assert (out["status"], out["dropped"]) == ("timeout", 0), out
+
+
+def test_lines_not_stored_in_time_make_the_window_incomplete(c, monkeypatch, lock) -> None:
+    monkeypatch.setattr(server_mod, "WINDOW_SETTLE_S", 0.05)
+    fed = _held_back(c, monkeypatch, lock, b"one\ntwo\n")
+    out = _post(c, "/assert", forbid=["PANIC"])
+    fed.result(5)
+    assert out["status"] == "incomplete", out
+    assert out["gaps"] == ["port b: 2 lines received in the window not stored in time to be "
+                           "judged (another process holds the capture's write lock)"]
+    assert out["reason"] == out["gaps"][0]
+    out = _post(c, "/wait", match="ready")
+    assert (out["status"], out["dropped"]) == ("timeout", 2), out
+    # Another board's lines are no part of the window.
+    assert _post(c, "/assert", port="other", forbid=["PANIC"], allow_empty=True)["status"] \
+        == "pass"
+
+
+def test_a_line_received_in_the_window_and_then_refused_is_a_gap(c, monkeypatch) -> None:
+    store = c.app.state.store
+    real = store.submit_line_nowait
+
+    def refuse(**kw):
+        if kw["dir"] == "rx":
+            raise StoreError("disk I/O error")
+        return real(**kw)
+
+    def end() -> None:
+        monkeypatch.setattr(store, "submit_line_nowait", refuse)
+
+    def arrive() -> None:       # on the tick the window ends, ahead of its consumer
+        real_end = server_mod.CaptureWatch._fix_end
+
+        def fix_end(self) -> None:
+            _feed(c, b"PANIC\n")
+            real_end(self)
+            end()
+        monkeypatch.setattr(server_mod.CaptureWatch, "_fix_end", fix_end)
+
+    arrive()
+    out = _post(c, "/assert", forbid=["PANIC"], allow_empty=True)
+    assert out["status"] == "incomplete", out
+    assert out["gaps"] == ["port b lost 1 received line in the window "
+                           "(mcu lines --chan sys says why)"]
+
+
+def test_a_host_channel_is_judged_to_the_end_too(c, monkeypatch, lock) -> None:
+    def arrive() -> None:
+        lock.execute("BEGIN IMMEDIATE")
+        c.app.state.store.submit_line_nowait(
+            ts=time.time(), port="b", dir="tx", chan="cmd", seq=1, raw=">1 erase")
+
+    fed = on_subscribe(monkeypatch, arrive)
+    _at_the_end(monkeypatch, lock.rollback)
+    assert _post(c, "/assert", chan="cmd", forbid=["erase"])["status"] == "fail"
+    fed.result(5)
+
+
+def test_a_window_extended_past_its_end_goes_on(c) -> None:
+    """Rows that came between the two ends are judged as any others."""
+    import asyncio
+
+    from tests.support import on_loop
+
+    store = c.app.state.store
+
+    async def run() -> list:
+        loop = asyncio.get_running_loop()
+        watch = server_mod.CaptureWatch(store, port="b", ports=c.app.state.ports)
+        watch.open()
+        try:
+            watch.end_at(loop.time())
+            while watch.end is None:
+                await asyncio.sleep(0)
+            await store.add_line(
+                ts=time.time(), port="b", dir="rx", chan="debug", seq=None, raw="late")
+            assert await watch.next_batch(0) == []
+            watch.end_at(loop.time() + 60)
+            return await watch.next_batch(1)
+        finally:
+            watch.close()
+
+    assert [r["raw"] for r in on_loop(c, run())] == ["late"]

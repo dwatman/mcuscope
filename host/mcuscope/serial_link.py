@@ -482,6 +482,21 @@ class _Hole(NamedTuple):
     text: str | None   # its sys row, or None inside an episode already announced
 
 
+@dataclass(eq=False)
+class RxMark:
+    """A moment in a port's received lines, for a verdict that ends there (SPEC 3.4)."""
+
+    port: SerialPort
+    behind: int               # `_rx_in` then: every line up to there was received before it
+    dropped: int              # `rx_dropped` then, plus what is lost of those lines since
+    cut: int | None = None    # once they are all stored or lost: none of them is past this id
+
+    @property
+    def left(self) -> int:
+        """How many of those lines are not stored yet."""
+        return 0 if self.cut is not None else max(1, self.behind - self.port._rx_out)
+
+
 @dataclass(frozen=True)
 class _WriteHealth:
     """Consecutive failed writes, the last error, and when the streak began (SPEC 3.2)."""
@@ -547,6 +562,9 @@ class SerialPort:
         self._rx_in = 0
         self._rx_out = 0
         self._holes: deque[_Hole] = deque()
+        self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
+        self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
+        self._burst_lost = 0                                 # of them, in rx_dropped so far
         self._queue_overflow = _EpisodeNotice()
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -710,7 +728,7 @@ class SerialPort:
         stranded = len(self._rx_lines)
         partial = self._take_partial()
         if stranded or partial:
-            self._rx_lines.clear()
+            self._shed(stranded)
             lost = []
             if stranded:
                 lost.append(f"{stranded} received line{'s' if stranded != 1 else ''} "
@@ -723,6 +741,9 @@ class SerialPort:
             log.warning(text)
             self._lose(stranded + (1 if partial else 0), text)
         self._rx_out = self._rx_in      # nothing more will be taken from the queue
+        if not behind:                  # else what became of the last burst is not known
+            self._burst, self._burst_lost = [], 0
+            self._reach_marks(self._rx_in, self._newest_line())
         self._record_losses(
             stopping=True, newest=self._store.max_queued_id() if behind else None)
         self._say_resets(stopping=True)
@@ -1249,13 +1270,47 @@ class SerialPort:
         if excess > 0:
             # Storage cannot keep up: shed the oldest lines, keep the newest, and record
             # the loss once per overflow episode (plus a running counter).
-            for _ in range(excess):
-                queue.popleft()
+            self._shed(excess)
             self._rx_out += excess
             self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping oldest lines",
                        self._queue_overflow)
         if not self._rx_wake.is_set():
             self._rx_wake.set()
+
+    def _shed(self, n: int) -> None:
+        """Drop the `n` oldest queued lines; the caller counts them."""
+        gone = self._rx_in - len(self._rx_lines)
+        for mark in self._marks:
+            mark.dropped += min(n, max(0, mark.behind - gone))
+        for _ in range(n):
+            self._rx_lines.popleft()
+
+    def mark_rx(self) -> RxMark:
+        """Mark this moment: lines received later get an id above the mark's `cut`."""
+        mark = RxMark(self, self._rx_in, self.rx_dropped - self._burst_lost)
+        if self._rx_out == self._rx_in:
+            mark.cut = self._newest_line()
+        else:
+            self._marks.append(mark)
+        return mark
+
+    def _reach_marks(self, first: int, before: int) -> None:
+        """Settle the marks inside the burst just finished. `first` lines had left the queue
+        ahead of it, and `before` was the newest stored line then.
+
+        No line behind the burst is with the store yet, so a mark at its end or past it can
+        take the newest line; one inside it takes the last row ahead of it."""
+        if not self._marks:
+            return
+        ids = [f.result()["id"] if f is not None and f.done() and not f.cancelled()
+               and f.exception() is None else None for f in self._burst]
+        for mark in self._marks:
+            ahead = ids[:max(0, mark.behind - first)]
+            mark.dropped += ahead.count(None)
+            if mark.behind <= self._rx_out:
+                mark.cut = max([before, *(i for i in ahead if i is not None)]) \
+                    if mark.behind < first + len(ids) else self._newest_line()
+        self._marks = [mark for mark in self._marks if mark.cut is None]
 
     async def _consume(self) -> None:
         while not self._last_burst:
@@ -1269,6 +1324,8 @@ class SerialPort:
         """Take the whole burst that is already queued, not one line at a time: the store can
         then commit it as a single batch (see _store_rx_batch)."""
         queue = self._rx_lines
+        first, before = self._rx_in - len(queue), self._newest_line()
+        self._burst, self._burst_lost = [], 0
         batch = [queue.popleft() for _ in range(min(len(queue), RX_BATCH_MAX))]
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
@@ -1280,6 +1337,8 @@ class SerialPort:
             # The lines are lost to storage; say so instead of dropping them silently.
             log.warning("port %s: failed to store rx lines: %s", self.alias, exc)
         self._rx_out += len(batch)
+        self._reach_marks(first, before)
+        self._burst, self._burst_lost = [], 0
         self._record_losses()
 
     # -- line storage + response matching ---------------------------------------------
@@ -1302,12 +1361,14 @@ class SerialPort:
         for i, (ts, line) in enumerate(batch):
             try:
                 prepared.append(await self._submit_rx_line(ts, line))
+                self._burst.append(prepared[-1].future)
             except asyncio.CancelledError:
                 # stop() cancels on store backpressure: what the store never took goes
                 # back to the queue, where stop() counts the lines it strands.
                 self._rx_lines.extendleft(reversed(batch[i:]))
                 raise
             except Exception as exc:
+                self._burst.append(None)
                 self._drop_rx_line(exc)
         for prep in prepared:
             try:
@@ -1327,6 +1388,7 @@ class SerialPort:
         commit can be well past.
         """
         self.rx_dropped += 1
+        self._burst_lost += 1
         if self._unstorable is None:
             log.warning("port %s: dropping unstorable rx line: %s", self.alias, exc)
         now, at = time.time(), self._newest_line()
@@ -2143,6 +2205,11 @@ class PortManager:
         totals.update((a, pt.rx_dropped) for a, pt in self._stopping.items())
         totals.update((a, pt.rx_dropped) for a, pt in self._ports.items())
         return totals if alias is None else {alias: totals.get(alias, 0)}
+
+    def mark_rx(self, alias: str | None = None) -> dict[str, RxMark]:
+        """SerialPort.mark_rx of every port (just `alias` when given), one stopping included."""
+        return {a: pt.mark_rx() for a, pt in (*self._stopping.items(), *self._ports.items())
+                if alias in (None, a)}
 
     def resets(self, alias: str | None = None) -> int:
         """Times a tick went back so far, on `alias` or on every port, detached ones included."""
