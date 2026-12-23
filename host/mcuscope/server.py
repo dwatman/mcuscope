@@ -3765,12 +3765,10 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
-        # Retrospective. One window for every pattern and the count: each query would
-        # otherwise re-anchor at its own now, and the verdict spans them all.
+        # Retrospective. One window for every pattern and the count, up to the newest line
+        # now: each is a query of its own, and lines go on being stored between them.
         win = await _resolve_window(
-            store, body.session, None, None, None, body.last_ms,
-            freeze=body.last_ms is not None,
-        )
+            store, body.session, None, None, None, body.last_ms, freeze=True)
         id_from, id_to, floor_ts, ceil_ts = (
             win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")
         )

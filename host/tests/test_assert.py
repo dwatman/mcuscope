@@ -882,3 +882,25 @@ def test_purge_refuses_a_non_finite_before_ts_and_deletes_nothing(tmp_path, toke
         assert r.status_code == 400, r.text
         assert r.json()["error"] == "before_ts must be a finite number"
         assert len(c.get("/lines", params={"limit": 200}).json()["lines"]) == before
+
+
+@pytest.mark.parametrize("scope", [{}, {"since_id": 0}, {"session": "s"}])
+def test_a_stored_window_ends_at_the_newest_line_of_the_call(tmp_path, monkeypatch, scope) -> None:
+    """Every pattern and the count judge the same lines, whatever is stored between them."""
+    with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as c:
+        c.post("/sessions", json={"name": "s"})
+        _lines(c, "boot")
+        store = c.app.state.store
+        real, left = store.query_lines_safe, ["started", "done"]
+
+        async def slow(**kw):
+            out = await real(**kw)
+            if left and kw.get("match"):
+                await _line_coro(c, left.pop(0))
+            return out
+
+        monkeypatch.setattr(store, "query_lines_safe", slow)
+        body = c.post("/assert", json={"expect": ["boot", "done", "started"], **scope}).json()
+        assert not left, "precondition: both lines came during the call"
+        assert [e["matched"] for e in body["expect"]] == [True, False, False], body
+        assert body["checked_lines"] == 1
