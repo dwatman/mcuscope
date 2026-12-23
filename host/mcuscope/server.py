@@ -1511,9 +1511,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     async def disconnect_port(request: Request, alias: str):
         # Close and stop retrying, but keep the attachment: reconnect above resumes it.
         ports = _ports(request)
-        if not await ports.hold(alias):
+        twins = await ports.hold(alias)
+        if twins is None:
             return _bad_request(f"no such port: {_excerpt(alias)}")
-        return {"port": ports.get(alias).status()}
+        return {"port": ports.get(alias).status(), "also_released": twins}
 
     @app.get("/devices")
     async def devices() -> dict[str, Any]:
@@ -3991,8 +3992,12 @@ async def _stored_disconnects(
     found, any_up = await store.disconnects_safe(
         port=body.port, id_from=id_from,
         **{k: win.scope[k] for k in ("id_to", "floor_ts", "ceil_ts")})
+    lo = id_from
+    if not lo and win.scope["floor_ts"] is None:
+        # The whole capture begins at its oldest line: a purge took what was before it.
+        lo = max((store.min_id() or 0) - 1, 0)
     found = disconnects.joined(
-        found, downs, id_from=id_from, floor_ts=win.scope["floor_ts"],
+        found, downs, id_from=lo, floor_ts=win.scope["floor_ts"],
         id_to=win.scope["id_to"] if _ended_session(store, body, win) else None)
     return disconnects.of_window(found, body.port, any_up)
 

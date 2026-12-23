@@ -2524,6 +2524,11 @@ class Store:
                 # middle range): which is now latest takes a scan.
                 self._plot_dirty = True
 
+    def min_id(self) -> int | None:
+        """The oldest stored line's id, None in an empty capture."""
+        assert self._conn is not None
+        return self._conn.execute("SELECT MIN(id) FROM lines").fetchone()[0]
+
     def max_id(self, conn: sqlite3.Connection | None = None) -> int:
         """The newest line id. Answered from the writer's own sequence while it runs.
 

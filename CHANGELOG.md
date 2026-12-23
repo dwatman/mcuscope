@@ -41,8 +41,8 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: hidden channels and lanes, each chart's time window, the sidebar view and the command bar's port survive a reload.
 - Web UI: ending a named session offers its bundle for download, and the export dialog preselects that session instead of the automatic one that follows it.
 - Web UI: the export dialog says which of the pane's filters apply.
-- `mcu release ALIAS` lends a port to another program, such as a flasher on the same UART, and `mcu reconnect ALIAS` takes it back.
-- `mcu attach --save` keeps the port in the config file, and `--no-identify` skips the `ping` sent on connect; without `--save` a note says the port is gone when the daemon stops.
+- `mcu release ALIAS` lends a port to another program, such as a flasher on the same UART, and `mcu reconnect ALIAS` takes it back. Another alias of the same device that is waiting for it is released too, and named.
+- `mcu attach --save` keeps the port in the config file, and `--no-identify` skips the `ping` sent on connect; without `--save` a note says the port is gone when the daemon stops. A port saved under a new alias stops its other saved aliases from attaching at start.
 - A command that times out says what the port did meanwhile: sent nothing, sent bytes with no line ending, or sent lines but has not answered as a monitor since the daemon started (`rx_lines`, `rx_bytes`, `ever_answered` on `/cmd`).
 - A port that shows no lines says why, in `mcu status`, `mcu ports` and on its chip: how long it has been silent, a prompt still without a line ending, or a count of bytes with no line ending, which a wrong baud rate looks like (`rx_bytes`, `last_rx_ts`, `rx_idle_s`, `rx_pending` on `/status`).
 - Web UI: clicking a port's name opens its settings, so a wrong baud rate is corrected in place; the chip shows the baud rate.

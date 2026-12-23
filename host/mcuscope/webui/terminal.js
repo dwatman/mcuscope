@@ -5,7 +5,7 @@ import { ALL_CHANS, REGEX_BUDGET_MS, HISTORY_PAGE, HISTORY_HOPS, newPaneModel, h
          paneHint, offersOlder, offersNewer, tsColumnWidth, paneCfgFromStorage,
          regexDialectIssue, asciiSpaces, gapTitle, isDataRow, hiddenDataText, DATA_TITLE, matchesRaw,
          withoutSgr, sgrRuns, textPieces, lineLevel, hostTime, copyLine } from "./pane.js";
-import { estimateTick, fmtDelta, noteTickAnchor, TIME_AXIS_LABELS } from "./timewindow.js";
+import { estimateTick, fmtDelta, noteTickAnchor, tickNear, TIME_AXIS_LABELS } from "./timewindow.js";
 import { anyLive, bornPaused, freezeChanged, onFreezeChanged, pauseAll,
          pauseAllLabel, registerSurface } from "./freeze.js";
 import { charts, clearZoom, scheduleResizeRedraw, onResizeRedraw, paneMouseMove, paneMouseLeave,
@@ -505,6 +505,7 @@ function setAutoscroll(pane, on) {
     updateJump(pane);
     pane.jumpBtn.classList.add("show");
     syncHint(pane);
+    fillAnchors(pane);
   }
   freezeChanged();   // as the other two surfaces do: this also ends the pause-all latch
 }
@@ -852,6 +853,44 @@ function notePageAnchors(pane, served) {
   }
 }
 
+// A filtered page, above all one without the data lines, often holds no tick at all: on most boards
+// only those carry one, and its estimates would all read "~-". Look one up in the capture just before
+// each stretch of lines that has none within PROBE_GAP_S (or just after, for the lines that follow it,
+// where the board had sent none yet), at most PROBES_MAX stretches a call.
+const PROBE_GAP_S = 5;
+const PROBES_MAX = 40;
+const PROBE_LINES = 500;   // how far back each looks: a tick further off is a poor estimate
+async function fillAnchors(pane) {
+  const f = pane.frozenAnchors;
+  if (state.timeMode !== "tick" || pane.autoscroll || !filters(pane) || !f || f.gen !== state.captureGen) return;
+  const asked = f.asked || (f.asked = new Set());
+  const from = new Map();   // port -> host time its lines have a near enough tick from
+  let want = [];
+  for (const r of pane.rows) {
+    if (!r.port || r.chan === "gap") continue;
+    if (lineTick(r) !== null || asked.has(r.id)) { from.set(r.port, r.ts); continue; }
+    const last = from.get(r.port);
+    if (last !== undefined && Math.abs(r.ts - last) < PROBE_GAP_S) continue;
+    from.set(r.port, r.ts);
+    if (!tickNear(f.map, r, PROBE_GAP_S)) want.push(r);
+  }
+  const step = Math.ceil(want.length / PROBES_MAX);
+  for (const r of want) asked.add(r.id);
+  want = want.filter((_, i) => i % step === 0);
+  const found = await Promise.all(want.map(async (r) => {
+    const look = async (order, since, to) => {
+      const q = new URLSearchParams({ port: r.port, chan: "event", match: "^!((p|ps|can) |m @)", limit: "1",
+                                      order, since_id: String(Math.max(0, since)), id_to: String(to) });
+      return (await api("GET", "/lines?" + q.toString(), undefined, undefined, { background: true })).lines[0];
+    };
+    try { return await look("desc", r.id - PROBE_LINES, r.id) || await look("asc", r.id, r.id + PROBE_LINES); }
+    catch { return null; }   // it goes on reading "~-"
+  }));
+  if (pane.frozenAnchors !== f || !found.some(Boolean)) return;
+  notePageAnchors(pane, found.filter(Boolean));
+  render(pane);
+}
+
 // Fetch and prepend one page below `idTo`; true once rows landed or the walk is over.
 // `opts` goes to api(): a page nobody asked for must not open the token prompt.
 async function loadHistoryPage(pane, idTo, opts) {
@@ -892,9 +931,11 @@ async function loadHistoryPage(pane, idTo, opts) {
     pane.selfScroll = true;
     pane.scrollEl.scrollTop += (gaps.length + step.rows.length - lead) * LINE_H;
     render(pane);
+    fillAnchors(pane);
     return !!step.rows.length || step.done;
   } catch (e) {
-    hooks.reportError("history failed: " + e.message);
+    // A page nobody asked for (fillPane): a pane kept on a port that is gone failed at every load.
+    if (!(opts && opts.background)) hooks.reportError("history failed: " + e.message);
     return true;   // the next attempt is the user's next top hit, not a retry loop
   }
 }
@@ -1090,6 +1131,7 @@ async function loadSeek(pane) {
     if (!pane.rows.length) { pane.markId = null; render(pane); return null; }
     const at = Math.min(up.rows.length, pane.rows.length - 1);
     markRow(pane, at);
+    fillAnchors(pane);
     return pane.rows[at];
   } catch (e) {
     if (pane.historyGen !== gen) return null;
@@ -1129,6 +1171,7 @@ async function loadNewer(pane) {
       if (!kept.length) continue;
       pane.rows = pane.rows.concat(kept);
       notePorts(pane, kept);
+      fillAnchors(pane);
       break;
     }
   } catch (e) {
@@ -1145,7 +1188,11 @@ async function goTo(input) {
   input.classList.toggle("invalid", !at);
   if (!at) { input.setAttribute("aria-invalid", "true"); return; }
   input.removeAttribute("aria-invalid");
-  const landed = (await Promise.all(panes.map((p) => seekPane(p, { ...at })))).find(Boolean);
+  const landed = (await Promise.all(panes.map((p) => {
+    // "Show around" took these off for its own line, and the jump to it is over.
+    if (p.seek && p.seek.own) { applyFilters(p, ownFilters(p)); p.seek.own = null; }
+    return seekPane(p, { ...at });
+  }))).find(Boolean);
   // The date and time landed on, since a pane shows no date and the nearest line can be days off.
   if (landed && input.value === typed) input.value = momentText(landed.ts);
 }
@@ -1154,7 +1201,8 @@ async function goTo(input) {
 // the rows it has or, where they do not reach, from the capture. A live pane follows its tail.
 function showMoment(ts) {
   return Promise.all(panes.filter((p) => !p.autoscroll).map((pane) => {
-    const at = nearestRow(pane, ts, state.maxId);
+    // A jump still loading replaces these rows when it lands, and a new one takes its place.
+    const at = pane.seek && pane.seek.loading ? -1 : nearestRow(pane, ts, state.maxId);
     if (at < 0) return seekPane(pane, { ts });
     markRow(pane, at);
     return pane.rows[at];
@@ -1553,7 +1601,7 @@ function syncTimeSeg() {
 function setTimeMode(mode) {
   state.timeMode = mode;
   syncTimeSeg();
-  panes.forEach((p) => render(p));
+  panes.forEach((p) => { render(p); fillAnchors(p); });
   // The shared drag-zoom (plots.js) is a range in the old mode's units, so it is dropped with
   // the mode; clearZoom repaints the charts and the lanes and leaves the freeze alone.
   for (const chart of charts.values()) chart.dirty = true;
@@ -1715,5 +1763,5 @@ export function focusFilter() {
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
          panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget,
-         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment,
+         applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment, setTimeMode, fillPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

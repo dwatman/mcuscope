@@ -878,6 +878,22 @@ export function initSettings() {
 // means the config file was not updated, surfaced via the existing daemon-chip flash
 // rather than a dedicated UI (this is a side effect of attach, not the primary action).
 // `autoconnect` false is the box unticked on a port the file had it ticked for.
+// Turn off, in `ports`, the reconnect of every other alias of `entry`'s device: at start the daemon
+// attaches the first of two and refuses the rest, so a renamed port came back under its old name.
+async function yieldTwins(ports, entry) {
+  let devices = [];
+  try { devices = (await api("GET", "/devices")).devices || []; } catch { /* compared as written */ }
+  const keyOf = ({ device, serial_number: sn }) => {
+    const d = devices.find((x) => (sn ? x.serial_number === sn : device && (x.device === device || x.by_id === device)));
+    return d ? d.device : sn ? "serial " + sn : device;
+  };
+  const key = keyOf(entry);
+  if (!key || key.includes("://")) return;   // two connections to one URL are allowed
+  ports.forEach((p, i) => {
+    if (p.alias !== entry.alias && p.autoconnect && keyOf(p) === key) ports[i] = { ...p, autoconnect: false };
+  });
+}
+
 export async function saveAttachedPortToConfig(alias, device, baud, eol, serialNumber,
                                                identify = true, autoconnect = true) {
   try {
@@ -893,6 +909,7 @@ export async function saveAttachedPortToConfig(alias, device, baud, eol, serialN
     if (serialNumber) entry.serial_number = serialNumber;
     const at = ports.findIndex((p) => p.alias === alias);
     if (at < 0) ports.push(entry); else ports[at] = entry;
+    if (autoconnect) await yieldTwins(ports, entry);
     await api("PUT", "/config/ports", { ports, revision: current.revision });
   } catch (e) {
     hooks.reportError("save to config failed: " + e.message);

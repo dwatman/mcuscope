@@ -561,6 +561,12 @@ function anchorFor(anchors, row) {
   return i < 0 ? null : { a: list[i], gap: Math.round((row.ts - list[i].ts) * 1000) };
 }
 
+// Whether an earlier anchor of `row`'s port lies within `secs` of it.
+export function tickNear(anchors, row, secs) {
+  const f = anchorFor(anchors, row);
+  return !!f && Math.abs(f.gap) <= secs * 1000;
+}
+
 // The estimated tick for `row`, or null with no earlier anchor on its port.
 export function estimateTick(anchors, row) {
   const f = anchorFor(anchors, row);

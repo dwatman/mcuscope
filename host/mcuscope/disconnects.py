@@ -81,8 +81,8 @@ def in_live_window(
             if rec.end is not None and rec.end < opened:
                 continue
             if rec.first and (rec.start >= opened or any(
-                    d.port == alias and d.daemon for d in found)):
-                continue    # attached since, or told by the daemon's own time away
+                    d.port == alias and (d.daemon or d.before) for d in found)):
+                continue    # attached since, or part of a time down already found
             if since is None or rec.first:
                 found.append(_from_link(alias, rec, rec.start < opened))
     # A port attached since the start is no part of the window until it opens.
@@ -104,28 +104,34 @@ def joined(
     out = []
     for d in stored:
         rec = recs.pop((d.port, d.row_id), None)
-        if rec is None and d.end_ts is None and d.daemon:
+        rest = None
+        if rec is None and d.end_ts is None and (d.daemon or d.before):
             # The daemon is back: the port's first time down in this run is the rest of it.
-            rec = next((r for r in downs.get(d.port, []) if r.first), None)
+            rec = rest = next((r for r in downs.get(d.port, [])
+                               if r.first and (d.daemon or r.after > (d.row_id or 0))), None)
         if rec is not None:
             if d.before and _over(rec, id_from, floor_ts):
                 continue    # the row that says it came back is gone
             if d.end_ts is None and rec.end_ts is not None and (
                     id_to is None or rec.until < id_to):
-                since = d.start_ts
+                since, partial = d.start_ts, d.daemon or rest is not None
                 d = replace(d, end_ts=rec.end_ts, seconds=(
-                    rec.end_ts - since if d.daemon and since is not None
-                    else None if d.daemon or rec.end is None else rec.end - rec.start))
+                    rec.end_ts - since if partial and since is not None
+                    else None if partial or rec.end is None else rec.end - rec.start))
         out.append(d)
     have = {(d.port, d.row_id) for d in stored if d.row_id is not None}
+    told = {d.port for d in stored if d.daemon or d.before}
     for alias, rs in downs.items():
         for rec in rs:
-            if rec.first or (rec.row_id is not None and (alias, rec.row_id) in have):
+            if rec.row_id is not None and (alias, rec.row_id) in have:
                 continue
             if _over(rec, id_from, floor_ts) or (id_to is not None and rec.after >= id_to):
                 continue
             before = rec.after < id_from or (floor_ts is not None and rec.start_ts < floor_ts)
             if before and rec.gone:
+                continue
+            # Attached and not open yet: no hole in a window it was attached in (SPEC 3.4).
+            if rec.first and (not before or alias in told):
                 continue
             d = _from_link(alias, rec, before)
             if id_to is not None and rec.until >= id_to:

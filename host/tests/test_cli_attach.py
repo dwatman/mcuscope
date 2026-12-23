@@ -337,6 +337,55 @@ def test_save_keeps_the_port_and_leaves_the_others(stack: Stack, capsys) -> None
         [("a", "sim://a2", True), ("z", None, True), ("b", "sim://b", True)]
 
 
+def test_save_under_a_new_alias_stops_the_old_one_attaching(monkeypatch, capsys) -> None:
+    """At start the daemon attaches the first of two names for a device and refuses the other, so
+    a renamed port came back under its old name after "attaches it at every start"."""
+    def entry(alias: str, auto: bool = True, **named: str) -> dict:
+        return {"alias": alias, "device": None, "serial_number": None, "baud": 9600,
+                "eol": "lf", "autoconnect": auto, "identify": True, **named}
+
+    by_id = "/dev/serial/by-id/usb-x"
+    saved = [entry("old", device="/dev/x"), entry("link", device=by_id),
+             entry("sn", serial_number="SN1"), entry("off", False, device="/dev/x"),
+             entry("z", device="/dev/y"), entry("s", device="socket://h:1")]
+    puts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "PUT":
+            puts.append(json.loads(request.content)["ports"])
+            return httpx.Response(200, json={"ok": True})
+        if path == "/config":
+            return httpx.Response(200, json={"revision": "r", "ports": saved})
+        if path == "/devices":
+            return httpx.Response(200, json={"devices": [
+                {"device": "/dev/x", "by_id": by_id, "serial_number": "SN1"},
+                {"device": "/dev/y", "by_id": None, "serial_number": None}]})
+        return httpx.Response(200, json={"port": {"alias": "b", "connected": True}, "ports": []})
+
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, handler,
+                                  "attach", "/dev/x", "--alias", "b", "--save")
+    assert rc == 0 and "saved: the daemon attaches it at every start" in out
+    assert {pt["alias"]: pt["autoconnect"] for pt in puts[0]} == {
+        "old": False, "link": False, "sn": False, "off": False, "z": True, "s": True, "b": True}
+    assert [ln for ln in err.splitlines() if "is saved for the same device" in ln] == [
+        f"note: {a} is saved for the same device; the daemon no longer attaches it at start"
+        for a in ("old", "link", "sn")]
+    # Two connections to one URL are allowed, so neither is turned off.
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler,
+                                "attach", "socket://h:1", "--alias", "b", "--save")
+    assert rc == 0 and all(pt["autoconnect"] for pt in puts[1] if pt["alias"] in ("s", "old"))
+    assert "same device" not in err
+
+
+def test_release_names_the_other_alias_it_released(monkeypatch, capsys) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"port": {"alias": "a", "device": "/dev/x"},
+                                         "also_released": ["b"]})
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, handler, "release", "a")
+    assert rc == 0 and out.endswith("also released, as another name of the same device: b\n")
+
+
 def _save_against(monkeypatch, capsys, puts: list[httpx.Response]) -> tuple[int, str, list]:
     seen: list[dict] = []
 

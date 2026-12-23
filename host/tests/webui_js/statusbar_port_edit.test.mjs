@@ -12,6 +12,7 @@ const PORT = { alias: "brd", device: "/dev/ttyACM0", resolved_device: "/dev/ttyA
 const ENTRY = { alias: "brd", device: "/dev/ttyACM0", baud: 9600, autoconnect: true };
 const OTHER = { alias: "z", device: "COM9", baud: 9600, autoconnect: true };
 
+let ports = null;   // GET /ports, where it is ahead of the last /status
 let port = PORT, saved = [], refuse = null, configDown = false, hold = null;
 const sent = [];
 globalThis.fetch = async (path, opt = {}) => {
@@ -20,6 +21,7 @@ globalThis.fetch = async (path, opt = {}) => {
   const ok = (body) => ({ ok: true, status: 200, json: async () => body });
   if (method === "POST" && refuse) return { ok: false, status: 400, json: async () => ({ error: refuse }) };
   if (p === "/status") return ok({ version: "1", uptime_s: 1, ports: [port] });
+  if (p === "/ports" && method === "GET" && ports) return ok({ ports });
   if (p === "/devices") {
     if (hold) await hold;
     return ok({ devices: [{ device: "/dev/ttyACM0", by_id: BY_ID }, { device: "/dev/ttyACM1" }] });
@@ -106,6 +108,30 @@ test("a port released while the dialog was open stays released too", async () =>
   el("baudSel").value = "115200";
   await apply();
   assert.equal(body("POST /ports").held, true);
+});
+
+test("a port released since the last poll stays released too", async () => {
+  await openFor({});
+  ports = [{ ...port, held: true, connected: false }];
+  el("baudSel").value = "115200";
+  await apply();
+  ports = null;
+  assert.equal(body("POST /ports").held, true);
+});
+
+test("saving a renamed port turns off the reconnect of its other names", async () => {
+  const names = [{ ...ENTRY, alias: "old" }, { ...ENTRY, alias: "link", device: BY_ID }, OTHER];
+  await openFor({}, names);
+  el("saveToConfig").checked = true;
+  await apply();
+  const put = body("PUT /config/ports").ports;
+  assert.deepEqual(put.map((p) => [p.alias, p.autoconnect]),
+    [["old", false], ["link", false], ["z", true], ["brd", true]]);
+  // Unticking it is no claim on the device.
+  await openFor({}, [ENTRY, { ...ENTRY, alias: "old" }]);
+  el("saveToConfig").checked = false;
+  await apply();
+  assert.deepEqual(body("PUT /config/ports").ports.map((p) => p.autoconnect), [false, true]);
 });
 
 test("an edit made while the device list loads is applied, not taken for the old value", async () => {

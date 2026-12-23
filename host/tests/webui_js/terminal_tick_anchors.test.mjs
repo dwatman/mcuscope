@@ -1,0 +1,100 @@
+// terminal.js fillAnchors: under the tick time base, a page read without the plot and CAN lines
+// takes the ticks its estimates start from out of the capture (SPEC 9.1).
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { installDom, webuiUrl, makePane, makeRow, tick } from "./dom_stub.mjs";
+
+installDom();
+// Every 10th line is text and the rest plot samples, one line a second; the board resets at 600.
+let gap = 1;   // s a line
+const tickOf = (id) => (id >= 600 ? (id - 600) * 1000 + 5 : id * 1000);
+const captured = (id) => makeRow(id, { ts: 1000 + id * gap, port: "p1", ...(id % 10
+  ? { chan: "event", raw: `!p ${tickOf(id)} a=1` } : { chan: "debug", raw: "text " + id }) });
+let probes = [], data = true, firstTick = 0;
+globalThis.fetch = async (url) => {
+  const q = new URL(url, "http://x").searchParams;
+  const re = q.has("match") ? new RegExp(q.get("match")) : null;
+  if (re) probes.push(q);
+  const lo = Number(q.get("since_id") || 0) + 1, hi = Number(q.get("id_to")), lines = [];
+  const asc = q.get("order") === "asc";
+  for (let i = 0; i <= hi - lo && lines.length < Number(q.get("limit")); i++) {
+    const row = captured(asc ? lo + i : hi - i);
+    if (row.id < firstTick && row.chan === "event") continue;
+    if (row.chan === "event" && (q.get("data") === "0" || !data)) continue;
+    if ((re && !re.test(row.raw)) || (q.has("chan") && !q.getAll("chan").includes(row.chan))) continue;
+    lines.push(row);
+  }
+  return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ lines, truncated: lo > 1 }) };
+};
+const { state } = await import(webuiUrl("state.js"));
+const T = await import(webuiUrl("terminal.js"));
+const { estimateTick } = await import(webuiUrl("timewindow.js"));
+const estimate = (pane, r) => estimateTick(pane.frozenAnchors.map, r);
+
+async function page(timeMode, over = {}) {
+  probes = [];
+  state.timeMode = timeMode; state.anchorTick = 0; state.maxId = 1000;
+  const pane = makePane({ autoscroll: false, frozenId: 1000, frozenRows: [captured(1000)], rows: [captured(1000)], data: false,
+                          frozenAnchors: { gen: state.captureGen, map: new Map() }, ...over });
+  await T.loadHistory(pane);
+  for (let i = 0; i < 8; i++) await tick(0);
+  return pane;
+}
+const estimates = (pane) => pane.vlist.children.map((ln) => [ln.__row.id, ln.children[0].textContent]);
+
+test("a page without its data lines still estimates the ticks, across a reset too", async () => {
+  const pane = await page("tick");
+  assert.equal(pane.rows.length, 100);
+  assert.ok(probes.length > 0 && probes.length <= 40, `${probes.length} lookups`);
+  const f = pane.frozenAnchors;
+  const off = pane.rows.filter((r) => estimateTick(f.map, r) === null);
+  assert.deepEqual(off.map((r) => r.id), [], "no line reads ~-");
+  assert.equal(estimateTick(f.map, captured(990)), tickOf(990));
+  assert.equal(estimateTick(f.map, captured(10)), tickOf(10));
+  const drawn = estimates(pane);
+  assert.ok(drawn.length && drawn.every(([id, t]) => t === "~" + tickOf(id)), JSON.stringify(drawn.slice(0, 4)));
+  const n = probes.length;
+  T.setTimeMode("tick");
+  await T.loadHistory(pane);
+  for (let i = 0; i < 8; i++) await tick(0);
+  assert.equal(probes.length, n, "and what was asked is not asked again");
+});
+
+test("nothing is looked up in another time base, live, or with the data lines there", async () => {
+  await page("host");
+  assert.equal(probes.length, 0);
+  await page("tick", { data: true });
+  assert.equal(probes.length, 0);
+});
+
+test("switching to the tick base looks up what the pane already holds", async () => {
+  const pane = await page("host");
+  T.panes.push(pane);
+  try {
+    T.setTimeMode("tick");
+    for (let i = 0; i < 8; i++) await tick(0);
+    assert.ok(probes.length > 0);
+    assert.ok(estimates(pane).every(([, t]) => t !== "~-"));
+  } finally { T.panes.length = 0; }
+});
+
+test("lines from before the board's first tick do not hide it from the ones after", async () => {
+  firstTick = 11;   // text at 10, then samples
+  gap = 0.1;
+  try {
+    const pane = await page("tick");
+    const drawn = new Map(pane.rows.map((r) => [r.id, estimate(pane, r)]));
+    assert.equal(drawn.get(10), null, "nothing earlier to estimate from");
+    assert.notEqual(drawn.get(20), null, "1 s on, well inside one lookup's stretch");
+  } finally { firstTick = 0; gap = 1; }
+});
+
+test("a board that sends no ticks keeps reading ~-", async () => {
+  data = false;
+  try {
+    const pane = await page("tick");
+    assert.ok(probes.length > 0);
+    assert.ok(estimates(pane).every(([, t]) => t === "~-"));
+  } finally { data = true; }
+});

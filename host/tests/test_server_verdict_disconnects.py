@@ -628,3 +628,74 @@ def test_a_device_node_that_vanishes_and_returns(tmp_path, monkeypatch) -> None:
             for fd in ends:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+
+
+# -- across features --------------------------------------------------------------------------
+
+
+async def _open_held(c: TestClient, port) -> None:
+    """A port attached held opens and sends a line. It has no consumer to feed."""
+    port._on_connect("sim://x")
+    await _settled(port)
+    await _rows(c.app.state.store, (time.time(), port.alias, "hello"))
+
+
+@pytest.mark.parametrize("scope", ["since_id", "session", "last_ms"])
+def test_a_port_still_released_after_a_restart_is_a_gap_in_a_later_window(c, scope) -> None:
+    """The restart brings a released port back unopened. A stored window that opened after that
+    passed over it, where the live one said it was away."""
+    ports = c.app.state.ports
+    on_loop(c, _rows(c.app.state.store, (time.time(), "", DAEMON_START_ROW)))
+    lent = on_loop(c, ports.attach("lent", "sim://x", identify=False, held=True))
+    on_loop(c, _settled(lent))
+    c.post("/sessions", json={"name": "s"})
+    window = {"since_id": {"since_id": _mark(c)}, "session": {"session": "s"},
+              "last_ms": {"last_ms": 200}}[scope]
+    if scope == "last_ms":
+        time.sleep(0.3)
+    out = _assert(c, port="lent", allow_empty=True, **window)
+    assert out["status"] == "incomplete" and len(out["disconnects"]) == 1, out
+    assert "for the whole window" in out["reason"]
+    if scope == "last_ms":
+        return
+    # Nobody asked for it by name: the other ports are what is judged.
+    on_loop(c, _feed(c, b"hello\n"))
+    assert _assert(c, port=None, **window)["status"] == "pass"
+    on_loop(c, _open_held(c, lent))
+    out = _assert(c, port="lent", **window)
+    assert "already disconnected when the window opened" in out["reason"], out
+
+
+def test_a_port_attached_inside_the_window_is_no_gap(c) -> None:
+    since = _mark(c)
+    on_loop(c, c.app.state.ports.attach("new", "sim://x", identify=False, held=True))
+    assert _assert(c, port="new", since_id=since, allow_empty=True)["status"] == "pass"
+
+
+def test_a_port_down_before_a_restart_is_one_disconnect_live_and_stored(c) -> None:
+    store, ports, now = c.app.state.store, c.app.state.ports, time.time() - 100
+    on_loop(c, _rows(store, (now, "new", "port new connected: /dev/x"), (now + 1, "new", "hello"),
+                     (now + 2, "new", "port new disconnected")))
+    mark = _mark(c)
+    on_loop(c, _rows(store, (now + 5, "", DAEMON_STOP_ROW), (now + 9, "", DAEMON_START_ROW)))
+    port = on_loop(c, ports.attach("new", "sim://x", identify=False, held=True))
+    windows = ({}, {"timeout_ms": 50})
+    for live in windows:
+        out = _assert(c, since_id=mark, port="new", **live)
+        assert out["status"] == "incomplete" and len(out["disconnects"]) == 1, (live, out)
+    on_loop(c, _open_held(c, port))
+    for live in windows:
+        (d,) = _assert(c, since_id=mark, port="new", **live)["disconnects"]
+        assert d["end_ts"] is not None and d["seconds"] is None, (live, d)
+
+
+def test_a_disconnect_from_before_a_purge_is_no_gap_of_the_whole_capture(c) -> None:
+    on_loop(c, _reset(c, before=b"hello\n", after=b"ready\n"))
+    since = _mark(c)
+    assert _assert(c)["status"] == "incomplete"
+    c.post("/purge", json={"all": True})
+    on_loop(c, _feed(c, b"hello\n"))
+    assert _assert(c)["status"] == "pass"
+    on_loop(c, _reset(c, after=b"ready\n"))
+    assert len(_assert(c)["disconnects"]) == 1, "and one since the purge still is"
+    assert len(_assert(c, since_id=since)["disconnects"]) == 1

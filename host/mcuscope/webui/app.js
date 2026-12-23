@@ -217,6 +217,19 @@ canPlotDivider.addEventListener("dblclick", () => {
 // Three keys, none of them taken from a field being typed in or from an open dialog. Space acts
 // only with nothing focused: on a focused button it is that button's own key, and in a
 // scrollback it pages.
+let keyed = null;   // the control the keyboard is on; a mouse click focuses one too, and leaves Space free
+document.addEventListener("focusin", (e) => { keyed = e.target; });
+document.addEventListener("click", (e) => { if (e.detail) keyed = null; });
+
+// Whether the button the keyboard was on went away (hidden, disabled, its row rebuilt), which drops
+// the focus to the page: the next Space was meant for it. Asked once, so a second press pauses.
+function buttonLost() {
+  const el = keyed;
+  keyed = null;
+  return !!el && el.tagName === "BUTTON" && (!el.isConnected || el.disabled
+    || (el.checkVisibility ? !el.checkVisibility() : el.hidden));
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
   if ([...document.querySelectorAll("dialog")].some((d) => d.hasAttribute("open"))) return;
@@ -225,7 +238,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/") focusFilter();
   else if (e.key === ":") $("cmdInput").focus();
   else if (e.key === " " && !e.shiftKey && (!at || at === document.body)) {
-    if (!e.repeat) $("pauseAllBtn").click();
+    if (!e.repeat && !buttonLost()) $("pauseAllBtn").click();
   } else return;
   e.preventDefault();
 });

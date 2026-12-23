@@ -2066,13 +2066,26 @@ class PortManager:
         async with self._lock:
             return await self._detach_locked(alias)
 
-    async def hold(self, alias: str) -> bool:
+    async def hold(self, alias: str) -> list[str] | None:
+        """Release `alias`; None if there is no such port.
+
+        Another alias of the same device waits for it to come free, and would take it from the
+        program it is lent to: those are released too, and returned.
+        """
+        bound = {a: pt.binding for a, pt in self._ports.items()}
+        # Off the loop and before the lock, as in attach.
+        keys = await asyncio.to_thread(_port_keys, bound) if len(bound) > 1 else {}
         async with self._lock:
             port = self._ports.get(alias)
             if port is None:
-                return False
-            await port.hold()
-            return True
+                return None
+            twins = [pt for a, pt in self._ports.items()
+                     if a != alias and not pt.connected and not pt.held and a in keys
+                     and keys[a] == keys.get(alias) and pt.binding == bound[a]
+                     and port.binding == bound[alias]]
+            for pt in [*twins, port]:   # the waiting ones first, or one could open it between
+                await pt.hold()
+            return [pt.alias for pt in twins]
 
     async def _detach_locked(self, alias: str, cause: str = "detach") -> bool:
         port = self._ports.pop(alias, None)
