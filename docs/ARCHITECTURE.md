@@ -96,6 +96,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     `/devices` shares it too, from a worker thread, because a setupapi scan is far too slow to run on the event loop.
   - `_EpisodeNotice`: a recurring condition reports once per episode rather than once per occurrence.
     - Lost lines go through `SerialPort._lose`: every one is counted, placed and on record until a committed row holds it. A loss with lines still queued ahead of it waits as a `_Hole`, since its place is known only once they are stored.
+    - A row for a change of the link goes through `_spawn_link_row`, which stores it after the lines received before it, however long a commit is held.
     - `/assert` over a stored window reads the rows back (`Store.rx_loss`), so their wording is an interface, held as the `RX_*` constants and `rx_span` in `store.py`.
       `unrecorded_loss` covers what no committed row says yet, a detached port's included; it is read after the window is frozen and before the rows are.
     - The same ledger records when the link was down (`LinkDown`). `disconnects.py` joins that with the sys rows (`Store.disconnects`) for `/assert`: the rows survive a restart, the record has what no committed row says yet. Their wording is an interface too (`LINK_*`).
