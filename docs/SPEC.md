@@ -1890,6 +1890,22 @@ Panels:
     - So does a live pane that shows no line; there the click pauses the pane first, as a scroll up does.
     - A pane takes at most about 5000 lines from the capture.
       A walk that stops there says `view limit reached (5000 lines); older lines are in the capture`; `no older lines to load` means the capture holds none for that filter above the pane's clear point.
+  - **Jumps** show the capture around one line, however old, in place of a pane's own lines.
+    - `show around`, a button on the line under the pointer, is offered in a pane whose regex or channel filter leaves lines out.
+      It takes those two filters off and shows the line among its neighbours. The port and DATA filters stay.
+    - The toolbar's `go to` box takes every pane to one moment, each under its own filters.
+      It reads a host time as `mcu lines --from` does (`14:05`, `14:05:30.250`, or with a date, `2026-01-31 14:05`), or `#1234` for a line id, in every time base.
+      A time with no date is the latest one that is not in the future. The box is left holding the date and time landed on, and is marked when its text is neither form.
+    - A jump lands on the line asked for, or on the first one after it that the pane's filters let through (the last one, where none follows), highlights it and puts it mid-pane.
+    - It pauses the pane and reads the capture up to the line the pane is frozen at. A jump to something newer first moves the freeze to the newest line.
+    - Scrolling to the top loads older lines as above, and to the bottom newer ones: 200 lines a page, at most about 5000 each way.
+      A walk down whose filter matches nothing stops after 5 pages with `no match in the next N lines` and offers `search newer`, as does a view too short to scroll. Reaching the bottom does not resume the pane.
+    - A jump shows lines from before the pane's clear point too, since it names them.
+    - Data lines left out of a jump are named in the footer (`data lines hidden`) without a count.
+    - A filter changed during a jump asks the capture again around the same line.
+    - The footer's `back` returns to the view the jump replaced: its lines, scroll offset and filters, live again if it was live and nothing has paused it since. A jump that fails goes back the same way.
+      Resuming, by the pill or the jump-to-latest control, ends the jump too; the filters `show around` took off come back, less any the user has set since.
+      So do clearing the pane and a CAN id click, which both leave it paused. The page stores the pane's own filters, never the ones a jump took off.
   - Lines are color-coded by channel (debug, cmd, resp, event, marker, sys) with `HH:MM:SS.mmm` timestamps.
     - When a pane's port filter is "all" and more than one port is attached, or its lines come from more than one, each line is prefixed with a small colored port tag.
     - The firmware's own colours are shown: SGR foreground codes 30 to 37 and 90 to 97 (and the first 16 of `38;5;n`) in the theme's palette, a reset or 39 ending them.
@@ -1909,7 +1925,7 @@ Panels:
   - Autoscroll is on by default and pauses automatically when the user scrolls up.
     While paused the pane is frozen and its scrollbar stays put; new matching lines are only counted on a "jump to latest" control.
     A pane freezes at the newest line it drew: lines that had arrived but were not yet drawn count as new.
-  - Resuming (that control, the pause pill, or scrolling back to the bottom) folds the buffered lines in and snaps to the newest.
+  - Resuming (that control, the pause pill, or, outside a jump, scrolling back to the bottom) folds the buffered lines in and snaps to the newest.
   - "Clear view" clears that pane's screen only, never the database; a clear (a pane, clear-all, or the CAN table's) clicked while the page's backfill is still loading also covers the rows that backfill delivers and the live rows that reached the page while it loaded; live rows arriving after the click still show, unless that backfill also delivered them. Pane layouts persist in localStorage.
 - **Pause-all is one state over every freezable surface** (panes, charts, the digital panel, the CAN table), not a fan-out to independent flags:
   - It governs surfaces created *after* it too: a pane added, or a chart built for a stream that first appears, while the UI is frozen comes up frozen.

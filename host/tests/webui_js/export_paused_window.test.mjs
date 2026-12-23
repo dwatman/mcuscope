@@ -163,6 +163,14 @@ function pane(over = {}) {
   return p;
 }
 
+test("a pane showing a jump exports its shown window up to its last line, short of the freeze", async () => {
+  const p = pane({ autoscroll: false, frozenId: 77, seek: { id: 10, loading: false } });
+  await pressExport(() => exportPane(p), "Shown");
+  assert.equal(params().get("id_to"), "11", "line 12 can share line 11's timestamp and is not on screen");
+  await pressExport(() => exportPane(p), "Session");
+  assert.equal(params().get("id_to"), "77", "any other range still goes up to the freeze");
+});
+
 test("a paused pane exports up to its freeze, not to now", async () => {
   const p = pane({ autoscroll: false, frozenId: 77 });
   await pressExport(() => exportPane(p), "Shown");

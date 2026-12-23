@@ -47,6 +47,7 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Web UI: clicking a port's name opens its settings, so a wrong baud rate is corrected in place; the chip shows the baud rate.
 - Web UI: the attach dialog has a tick box for the `ping` sent on connect, and "Save to config" is now "Reconnect automatically when MCUscope starts".
 - Web UI: a port that would not open shows the system's error text in its hover (`disconnect_detail` on `/status`).
+- Web UI: `show around` on a line of a filtered pane shows the lines around it, unfiltered, and the toolbar's `go to` box takes every pane to a time or a line id. Both page older and newer from there, and `back` returns to the view before.
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 
 ### Fixed

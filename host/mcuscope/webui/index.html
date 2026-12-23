@@ -65,6 +65,7 @@
           <button data-time="rel" role="radio" aria-checked="false">rel</button>
           <button data-time="delta" role="radio" aria-checked="false" title="Gap to the line above; the charts stay on host time">delta</button>
         </div>
+        <input class="mini" id="gotoTime" placeholder="go to 14:05:30" aria-label="Go to a time or line" autocomplete="off" title="Pause every pane at a host time, then Enter: 14:05, 14:05:30.250, or 2026-01-31 14:05 for another day; #1234 goes to that line id. Each pane keeps its filters; its back button returns">
         <button class="iconbtn" id="addPaneBtn" title="Add a pane">+ pane</button>
         <span class="dim" id="paneCount" title="panes open / maximum"></span>
       </div>
@@ -386,6 +387,8 @@
       <div class="spacer"></div>
       <span class="dim hint"></span>
       <button type="button" class="iconbtn older" hidden>search older</button>
+      <button type="button" class="iconbtn newer" title="Read the next pages of the capture for lines this pane's filter matches" hidden>search newer</button>
+      <button type="button" class="iconbtn back" title="Back to the lines and filters this pane had before the jump" hidden>back</button>
     </div>
   </div>
 </template>
