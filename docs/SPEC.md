@@ -561,6 +561,8 @@ This keeps IRQ context out of the monitor entirely.
 
    At start:
    - A capture SQLite cannot read fails the start with `capture <path> is unreadable (<sqlite error>): move it aside or set storage.db_path`; nothing past the file header is written.
+   - One it cannot open for writing (write-locked by another process for the 5 s it waits, read-only, a directory) fails the start with `cannot open capture <path>: <sqlite error>`, and a disk too full for the first row with `cannot write capture <path>: <reason>`.
+     Each is one line and exit 3: a daemon that cannot record does not start, where one already running waits a write lock out.
    - When the capture's newest lifecycle row is `daemon start` (the previous run never wrote `daemon stop`: a kill, a crash, power loss), a `sys` row records `previous run ended without a clean stop after line <id> (<local time>); lines in flight were lost`.
    - On POSIX a new capture is created 0600, which its `-wal` and `-shm` take on, and missing parent directories 0700; existing files and directories keep their modes.
    - `config.toml` and the update-check cache are created the same way (0600, directories 0700) and are replaced with the mode of the file they replace.

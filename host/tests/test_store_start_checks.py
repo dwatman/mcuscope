@@ -147,9 +147,26 @@ async def test_a_capture_that_cannot_be_opened_is_not_called_unreadable(tmp_path
     path = tmp_path / "a-directory.db"
     path.mkdir()
     store = Store(str(path))
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(CaptureUnreadable) as info:
+        await store.start()
+    assert str(info.value) == f"cannot open capture {path}: unable to open database file"
+    assert store._conn is None
+
+
+async def test_a_capture_locked_at_start_closes_its_connection(tmp_path, monkeypatch) -> None:
+    opened = []
+
+    def locked(self) -> int:
+        opened.append(self._conn)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "_max_session_ref_id", locked)
+    store = Store(str(tmp_path / "c.db"))
+    with pytest.raises(CaptureUnreadable, match="cannot open capture .*database is locked"):
         await store.start()
     assert store._conn is None
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
 
 
 async def test_a_code_fault_at_start_is_not_blamed_on_the_file(tmp_path, monkeypatch) -> None:

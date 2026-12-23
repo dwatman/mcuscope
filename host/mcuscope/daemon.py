@@ -288,9 +288,10 @@ class Server(uvicorn.Server):
 
 
 class _ShortCaptureError(logging.Filter):
-    """A corrupt capture is the user's to fix: uvicorn's lifespan log gets its message,
-    not a traceback. Starlette hands uvicorn the traceback as text, so it is recognised by
-    its last line, which names the exception class."""
+    """A capture that cannot be used (corrupt, locked, read-only, on a full disk) is the
+    user's to fix: uvicorn's lifespan log gets its message, not a traceback. Starlette hands
+    uvicorn the traceback as text, so it is recognised by its last line, which names the
+    exception class."""
 
     PREFIX = f"{CaptureUnreadable.__module__}.{CaptureUnreadable.__qualname__}: "
 

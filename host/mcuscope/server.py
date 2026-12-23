@@ -106,6 +106,7 @@ from .store import (
     STOP_FLUSH_S,
     CaptureLocked,
     CaptureMark,
+    CaptureUnreadable,
     MatchBudgetExceeded,
     PatternTooLarge,
     ReadBudgetExceeded,
@@ -584,9 +585,14 @@ def create_app(
             checker = UpdateChecker(enabled=config.update.check)
             app.state.update_checker = checker
             checker.maybe_check()
-            await store.add_line(
-                ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
-            )
+            try:
+                await store.add_line(
+                    ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
+                )
+            except StoreError as exc:
+                # A full disk opens fine and fails here, on the first commit.
+                raise CaptureUnreadable(
+                    f"cannot write capture {resolve_db_path(config)}: {exc}") from None
             open_session = store.active_session()
             if open_session is not None and not open_session["auto"]:
                 # A named run outlives the daemon process: a restart mid-bench (config
