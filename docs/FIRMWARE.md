@@ -25,6 +25,9 @@ Set `identify = false` on the port to stop that (see [Configuration](CONFIGURATI
 One rule: a debug line must not begin with `<` or `!`.
 Those first characters mark protocol lines (`<` a response, `!` an event).
 
+If the board's own USB is the serial port, it disappears at every reset, and MCUscope opens it again within about a second of its return (typically 0.2 to 0.4 s on Linux).
+To lose no boot messages, wait before the first print until the host has opened the port (the CDC "DTR set" callback of your USB stack), with a timeout so that the board also starts without a PC.
+
 ## 2. Plots and markers from `printf`
 
 ### Plot lines

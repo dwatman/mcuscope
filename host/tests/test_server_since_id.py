@@ -9,14 +9,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mcuscope import serial_link
-from tests.support import mk_app, on_loop, on_subscribe
+from tests.support import attach_quiet, mk_app, on_loop, on_subscribe
 
 
 @pytest.fixture
 def c(tmp_path):
     with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as client:
-        for alias in ("b", "other"):
-            on_loop(client, client.app.state.ports.attach(alias, "sim://none", held=True))
+        attach_quiet(client, "b", "other")
         yield client
 
 

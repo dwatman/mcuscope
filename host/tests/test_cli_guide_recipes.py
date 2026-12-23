@@ -33,8 +33,9 @@ def _recipe(number: int) -> list[str]:
     return re.findall(r"^ {7}mcu (.+)$", body, flags=re.M)
 
 
-def _run(stack: Stack, command: str, expect_rc: int = 0, **swap: str) -> str:
-    """Run a recipe line; each `swap` must be in it, so a reworded guide fails here."""
+def _run(stack: Stack, command: str, expect_rc: int = 0, warns: str = "", **swap: str) -> str:
+    """Run a recipe line; each `swap` must be in it, so a reworded guide fails here.
+    `warns` is text of its one warning, empty when it must give none."""
     argv = shlex.split(command)
     for old, new in swap.items():
         old = EXAMPLES.get(old, old)
@@ -42,7 +43,7 @@ def _run(stack: Stack, command: str, expect_rc: int = 0, **swap: str) -> str:
         argv = [re.sub(rf"\b{re.escape(old)}\b", new, a) for a in argv]
     r = run_mcu(stack, *argv)
     assert r.returncode == expect_rc, (argv, r.stdout, r.stderr)
-    assert "warning" not in r.stderr, (argv, r.stderr)
+    assert r.stderr.count("warning") == bool(warns) and warns in r.stderr, (argv, r.stderr)
     return r.stdout + r.stderr
 
 
@@ -137,7 +138,8 @@ def test_it_sometimes_crashes(demo: Stack) -> None:
     assert "state=IDLE" in out and "tri=" in out and RESET in out, out
     _assert_only_moves(out)
 
-    assert "PANIC" in _run(demo, no_fault, expect_rc=1)
+    # This board's port went with it, as one on its own USB does.
+    assert "PANIC" in _run(demo, no_fault, expect_rc=1, warns="port board was disconnected for ")
     assert "FAILED  forbid 'target reset': port board: tick went back" in _run(
         demo, no_reset, expect_rc=1)
     # With several boards the guide says to add -p: the reset row is the board's, not the daemon's.
@@ -156,7 +158,7 @@ def test_it_sometimes_crashes(demo: Stack) -> None:
     assert demo.wait_connected(False)
     _run(demo, start)
     _run(demo, stop)
-    _run(demo, no_fault, expect_rc=1)
+    _run(demo, no_fault, expect_rc=1, warns="port board was disconnected for the whole window")
     _run(demo, ping, expect_rc=1)
 
 

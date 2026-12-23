@@ -27,7 +27,7 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 # Third-party `regex`, not stdlib `re`, for every USER-supplied pattern: it releases the
@@ -37,6 +37,7 @@ import regex
 
 from . import dirs
 from . import protocol as p
+from .disconnects import Disconnect
 from .render import DATA_TOKENS, without_sgr
 
 # An event row whose first token is not a plot or CAN data token (render.is_data_row is the
@@ -278,6 +279,8 @@ RX_DROPPED = "port {port}: dropped "                     # + what, and why
 RX_OVERFLOW = "port {port}: rx queue overflow"
 RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
 RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
+# The second row of such a line, once its place is known.
+RX_CUT_PLACED = RX_DROPPED + "the partial line cut off above"
 # Closes an episode whose later losses the opening row did not count: "dropped N more
 # received lines between A and B".
 RX_MORE = " more received line"
@@ -294,6 +297,12 @@ def rx_span(first: int, last: int) -> str:
 _RX_LOSS_GLOBS = (
     RX_DROPPED + "*", RX_OVERFLOW + "*", "port {port}: *" + RX_UNSTORABLE + "*", RX_CUT + "*",
 )
+
+# The rows that say when a port was open (SPEC 3.2), read back by `disconnects` in the same
+# way: LINK_UP + the device, LINK_DOWN + why if there is a reason (RX_CUT is one of them).
+LINK_UP = "port {port} connected: "
+LINK_DOWN = "port {port} disconnected"
+LINK_DETACHED = "port {port} detached"
 
 # A tick that went back (SPEC 3.2): + "A -> B (target reset?)", and RESET_MORE's text when
 # the row stands for earlier ones too. Written by serial_link, counted by tick_resets.
@@ -2890,7 +2899,7 @@ class Store:
         return int(c.execute(sql, params).fetchone()[0])
 
     def rx_loss(
-        self, *, port: str | None, ended: bool = False,
+        self, *, port: str | None, ended: bool = False, skip_cut: bool = False,
         conn: sqlite3.Connection | None = None, **window: Any,
     ) -> tuple[dict[str, tuple[str, int]], int, float]:
         """What the sys rows say was lost of `port`'s received lines (every port when None)
@@ -2899,7 +2908,8 @@ class Store:
 
         A row is placed by the span it names, wherever it was written, and by its own id if it
         names none (a capture made before 0.6.0). `ended`: `id_to` is the end marker of a
-        closed session, so a loss after it is outside.
+        closed session, so a loss after it is outside. `skip_cut` leaves out the partial
+        lines cut off by a disconnect.
         """
         c = conn if conn is not None else self._conn
         assert c is not None
@@ -2926,7 +2936,10 @@ class Store:
                 " ORDER BY id", [name, lo, *globs],
             )
             count, first_raw = 0, ""
+            cut = (RX_CUT.format(port=name), RX_CUT_PLACED.format(port=name))
             for line_id, ts, raw in rows:
+                if skip_cut and raw.startswith(cut):
+                    continue
                 span = _RX_SPAN_RE.search(raw)
                 if span is not None:
                     inside = int(span[1]) <= hi and int(span[2] or span[1]) >= lo
@@ -2938,6 +2951,105 @@ class Store:
             if count:
                 found[name] = (first_raw, count)
         return found, lo, hi
+
+    def disconnects(
+        self, *, port: str | None, id_from: int | None, id_to: int | None,
+        floor_ts: float | None, ceil_ts: float | None,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[list[Disconnect], bool]:
+        """When `port` (every port when None) was not open in a stored window, from the sys
+        rows that say so, and whether any of them was open at some time in it.
+
+        The window begins after line `id_from`. Before a port is first opened in a daemon run,
+        and after a detach, it is not attached: that is no hole unless it began in the window.
+        """
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        lo = max(id_from or 0, 0 if floor_ts is None else self._window_id_floor(floor_ts, conn) - 1)
+        hi = math.inf if id_to is None else id_to
+        # A start with no stop before it is a daemon that was killed.
+        runs = [(r[0], r[1], None if r[2] == DAEMON_STOP_ROW else "start") for r in c.execute(
+            "SELECT id, ts, raw FROM lines INDEXED BY idx_lines_port_chan_id WHERE port = '' "
+            "AND chan = 'sys' AND raw IN (?, ?) ORDER BY id", (DAEMON_START_ROW, DAEMON_STOP_ROW))]
+        oldest = c.execute("SELECT MIN(id) FROM lines").fetchone()[0]
+        trimmed = oldest is not None and oldest > 1
+
+        def heard(name: str, above: float, upto: float, since: float = 0.0) -> bool:
+            """Whether a line the board sent is stored there: the port was open then."""
+            return any(c.execute(
+                f"SELECT 1 FROM lines{_lines_index(name, [chan])} WHERE port = ? AND chan = ? "
+                "AND id > ? AND id <= ? AND ts >= ? LIMIT 1",
+                (name, chan, above, min(upto, _MAX_LINE_ID), since),
+            ).fetchone() for chan in ("debug", "resp", "event"))
+
+        found: list[Disconnect] = []
+        any_up = False
+        for name in [port] if port is not None else self.stored_ports(conn=c):
+            up_text, detached = LINK_UP.format(port=name), LINK_DETACHED.format(port=name)
+            where = (f"SELECT id, ts, raw FROM lines{_lines_index(name, ['sys'])} WHERE port = ? "
+                     "AND chan = 'sys' AND (raw GLOB ? OR raw GLOB ? OR raw = ?) AND id ")
+            args = [name, up_text + "*", LINK_DOWN.format(port=name) + "*", detached]
+            rows = [*c.execute(where + "<= ? ORDER BY id DESC LIMIT 1", [*args, lo]),
+                    *c.execute(where + "> ? ORDER BY id", [*args, lo])]
+            events = [(r[0], r[1], "up" if r[2].startswith(up_text)
+                       else "gone" if r[2] == detached else "down") for r in rows]
+            events = sorted(events + [(i, ts, kind or "stop") for i, ts, kind in runs])
+            # None (no row yet), "" (not attached), "up", "down", or "off" (the daemon stopped)
+            state: str | None = None
+            down_row = None            # what put it down before the window
+            now: Disconnect | None = None
+            was_up = False
+            before_id = this_id = 0    # the event before this one
+            for line_id, ts, kind in events:
+                if line_id > hi or (ceil_ts is not None and ts > ceil_ts):
+                    continue
+                inside = line_id > lo and (floor_ts is None or ts >= floor_ts)
+                before_id, this_id = this_id, line_id
+                if inside and not state and kind in ("start", "stop", "gone") and (
+                        (state is None and trimmed) or heard(name, before_id, line_id)):
+                    state = "up"       # the row that said so is trimmed
+                if now is not None and not now.before and kind in ("start", "stop"):
+                    now = replace(now, daemon=True)
+                if inside and state in ("down", "off") and now is None:
+                    now = Disconnect(name, None, before=True, daemon=state == "off",
+                                     row_id=None if state == "off" else down_row)
+                    state = "down"
+                if kind == "up":
+                    if inside:
+                        if now is None and state == "up":
+                            now = Disconnect(name, None)   # a row that said so is missing
+                        if now is not None:
+                            since = now.start_ts
+                            secs = None if since is None or ts < since else ts - since
+                            found.append(replace(now, end_ts=ts, seconds=secs))
+                        was_up = True
+                    now, state = None, "up"
+                    continue
+                if not inside:
+                    # What a detach or a stopped daemon leaves is no hole of a later window.
+                    if kind == "stop":
+                        state = "off" if state in ("up", "down") else state
+                    elif kind != "down":
+                        state = ""
+                    elif state != "down":
+                        state, down_row = "down", line_id
+                    continue
+                # The oldest row kept, saying it went down, is of a port that was open.
+                if state == "up" or (state is None and kind == "down"):
+                    now = Disconnect(name, None if kind == "start" else ts,
+                                     daemon=kind in ("start", "stop"), row_id=line_id)
+                    was_up = True
+                    state = "down"
+            if state == "down" and now is None:
+                now = Disconnect(name, None, before=True, row_id=down_row)
+            if now is not None:
+                found.append(now)
+            any_up = any_up or was_up or state == "up" or heard(name, lo, hi, floor_ts or 0.0)
+        return found, any_up
+
+    async def disconnects_safe(self, **kwargs: Any) -> tuple[list[Disconnect], bool]:
+        """disconnects, off the loop (see _offload)."""
+        return await self._offload(self.disconnects, **kwargs)
 
     def tick_resets(
         self, *, port: str | None, conn: sqlite3.Connection | None = None, **window: Any,

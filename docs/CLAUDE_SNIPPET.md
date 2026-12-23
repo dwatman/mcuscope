@@ -26,7 +26,7 @@ Use it to talk to the attached MCU.
   - With more than one port attached, every write (`cmd`, `send`, `wait`/`assert --send`, bus commands) needs `-p <alias>`; reads without `-p` span every port.
   - `wait` and `assert` judge only lines the board sent: their own command, markers and sys notices never match or count, so match the board's reply, not the command text.
   - A `--send` the monitor refuses or never answers ends `wait` at once with `send_failed`, exit 1.
-  - A verdict over a window that held no lines is `empty`, exit 1 (a `--forbid` over nothing proves nothing); `--allow-empty` accepts it. One whose window has lines missing is `incomplete`, exit 1: retry it when `dropped` is non-zero; `gaps` names lines the capture itself lost.
+  - A verdict over a window that held no lines is `empty`, exit 1 (a `--forbid` over nothing proves nothing); `--allow-empty` accepts it. One whose window has lines missing is `incomplete`, exit 1: retry it when `dropped` is non-zero; `gaps` names lines the capture itself lost, or a port that was disconnected. For a planned reset of a board whose own USB is the serial port, add `--expect-reset`.
   - `-p <alias>` reads also show the daemon's own rows (markers made without `-p`, session boundaries); `wait`/`assert` do not, so mark with `mcu -p <alias> mark ...`.
   - With `--json`, an error carries `kind` (`no_such_port`, `port_disconnected`, `usage`, ...) to act on instead of the text.
   - `mcu lines --since-id N --limit M` pages forward: the next M rows above id N, not the newest; while it reports `truncated`, call again from the newest id returned.

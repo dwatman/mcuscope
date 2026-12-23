@@ -32,11 +32,16 @@ from serial.tools import list_ports
 from . import link as _link
 from . import pjstream
 from . import protocol as p
+from .disconnects import LinkDown
 from .link import Link, is_url_device, open_link
 from .store import (
+    LINK_DETACHED,
+    LINK_DOWN,
+    LINK_UP,
     RESET_MORE,
     RESET_ROW,
     RX_CUT,
+    RX_CUT_PLACED,
     RX_DROPPED,
     RX_MORE,
     RX_OVERFLOW,
@@ -95,6 +100,7 @@ STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already 
 # recorded once and the retries go to the daemon log instead. A few *distinct* reasons
 # still get through, because a changed reason (node back, but permission denied) is news.
 MAX_ERR_NOTICES = 3
+LINK_DOWNS_KEPT = 64    # times down remembered per alias; stored windows read the sys rows
 IDENTIFY_TIMEOUT_MS = 1000   # the connect-time `ping` that names the board (SPEC 3.2)
 # How far below the newest id prime_plot_defs is allowed to search for `!pd` rows. It
 # deliberately mirrors PLOT_DEF_LOOKBACK in webui/api.js, which bounds the same scan for
@@ -243,6 +249,10 @@ def _port_keys(bindings: dict[str, _Binding]) -> dict[str, str]:
 
 class PortError(RuntimeError):
     """Raised when an operation needs a connected port and there is none."""
+
+
+class PortDropped(PortError):
+    """The link went away while a command that had been sent waited for its response."""
 
 
 def validate_device(device: str | None) -> None:
@@ -401,11 +411,13 @@ class _Loss:
     last_ts: float
     first_id: int
     last_id: int
+    cut: int = 0   # how many of `n` are partial lines cut off by a disconnect
 
     def __add__(self, other: _Loss) -> _Loss:
         return _Loss(self.n + other.n,
                      min(self.first_ts, other.first_ts), max(self.last_ts, other.last_ts),
-                     min(self.first_id, other.first_id), max(self.last_id, other.last_id))
+                     min(self.first_id, other.first_id), max(self.last_id, other.last_id),
+                     self.cut + other.cut)
 
     def times(self) -> str:
         return f"{_hms(self.first_ts)} and {_hms(self.last_ts)}"
@@ -415,12 +427,16 @@ class _Loss:
 
 
 class _LossLedger:
-    """An alias's placed losses that no committed sys row records yet. It belongs to the alias
-    and not to one attachment: a row can still be on its way when its port has stopped."""
+    """An alias's placed losses that no committed sys row records yet, and when its link was
+    down. It belongs to the alias and not to one attachment: a row can still be on its way
+    when its port has stopped, and a re-attach is one time down."""
 
     def __init__(self) -> None:
         self.lost: _Loss | None = None               # no row yet, or it was refused
         self.rows: dict[asyncio.Task, _Loss] = {}    # filed, and not yet committed
+        # Newest last. A window that this cut short would still show more than one of them.
+        self.downs: deque[LinkDown] = deque(maxlen=LINK_DOWNS_KEPT)
+        self.cuts = 0                                # partial lines cut off by a disconnect
 
     def add(self, loss: _Loss) -> None:
         self.lost = loss if self.lost is None else self.lost + loss
@@ -435,6 +451,22 @@ class _LossLedger:
 
         self.rows[task] = loss
         task.add_done_callback(done)
+
+    @property
+    def is_down(self) -> bool:
+        return bool(self.downs) and self.downs[-1].end is None
+
+    def down(self, after: int, first: bool = False) -> LinkDown:
+        """The link is down from now, unless it already was; the record of it. `after` is the
+        newest stored line, `first` a port that has yet to open for the first time."""
+        if not self.is_down:
+            self.downs.append(LinkDown(time.perf_counter(), time.time(), after, first))
+        return self.downs[-1]
+
+    def up(self, newest: int) -> None:
+        if self.is_down:
+            down = self.downs[-1]
+            down.end, down.end_ts, down.until = time.perf_counter(), time.time(), newest
 
     def pending(self) -> list[_Loss]:
         return [*([self.lost] if self.lost is not None else []), *self.rows.values()]
@@ -590,6 +622,7 @@ class SerialPort:
     # -- lifecycle --------------------------------------------------------------------
 
     def start(self) -> None:
+        self.ledger.down(self._newest_line(), first=True)
         self._consumer_task = self._loop.create_task(self._consume())
         self._thread = threading.Thread(
             target=self._reader, name=f"serial-{self.alias}", daemon=True
@@ -603,7 +636,8 @@ class SerialPort:
     async def hold(self) -> None:
         self._mark_held()
         # Filed here: the reader's own disconnect row is withheld once the stop event is set.
-        self._spawn_sys(f"port {self.alias} disconnected on request; reconnect to resume")
+        self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} on request; reconnect to resume",
+                        write=self.ledger.down(self._newest_line()).write)
         await self.stop("disconnect")
 
     def _mark_held(self) -> None:
@@ -613,6 +647,7 @@ class SerialPort:
 
     def start_held(self) -> None:
         """In place of start(): attached but never opened, as hold() leaves a port."""
+        self.ledger.down(self._newest_line(), first=True)
         self._mark_held()
         self._spawn_sys(f"port {self.alias} attached, still disconnected on request; "
                         "reconnect to resume")
@@ -621,6 +656,7 @@ class SerialPort:
         """Stop the reader and consumer; `cause` names the stop in the dropped-lines row."""
         self._stop.set()
         behind = False
+        was_connected = self.connected
         link = self._link
         if link is not None:
             # Native ports implement this; pyserial's URL handlers (socket://, rfc2217://)
@@ -650,6 +686,7 @@ class SerialPort:
                     await self._loop.run_in_executor(
                         _join_pool, self._close_link_locked, link
                     )
+        down = self.ledger.down(self._newest_line())   # a reader that is stuck never says so
         if self._consumer_task is not None:
             # Its burst is already with the store, so give it a moment to land: a refusal is
             # then counted, and the losses below are placed after its lines.
@@ -689,7 +726,10 @@ class SerialPort:
         self._say_resets(stopping=True)
         if cause == "detach":
             # Without it the board's lines simply stop, which reads later as a hung board.
-            self._spawn_sys(f"port {self.alias} detached", stopping=True)
+            down.gone = True
+            self._spawn_sys(LINK_DETACHED.format(port=self.alias), True, down.write)
+        elif cause == "re-attach" and was_connected:
+            self._spawn_sys(f"{LINK_DOWN.format(port=self.alias)} to re-attach", True, down.write)
         # A PortError (not cancel()): CancelledError is a BaseException and would blow
         # through send_command's caller instead of resolving as a normal error envelope.
         self._fail_pending(PortError(f"port {self.alias} detached"))
@@ -912,7 +952,9 @@ class SerialPort:
 
     def _spawn_loss(self, text: str, loss: _Loss, stopping: bool = False) -> None:
         """_spawn_sys for a row recording `loss`, which is kept if the row is not stored."""
-        task = self._spawn_sys(text, stopping)
+        # The row of a line cut off by a disconnect is that disconnect's row too.
+        is_down = loss.cut and self.ledger.downs and text.startswith(RX_CUT.format(port=self.alias))
+        task = self._spawn_sys(text, stopping, self.ledger.downs[-1].write if is_down else None)
         if task is None:
             self.ledger.add(loss)
         else:
@@ -923,19 +965,21 @@ class SerialPort:
             self._newest = self._store.max_id()
         return self._newest
 
-    def _lose(self, n: int, text: str, notice: _EpisodeNotice | None = None) -> None:
+    def _lose(self, n: int, text: str, notice: _EpisodeNotice | None = None,
+              cut: int = 0) -> None:
         """Account for `n` received lines that will not be stored.
 
         `text` is their sys row; inside an episode `notice` has already announced they are
         only counted, and one closing row gives the count (see _record_losses).
         """
         self.rx_dropped += n
+        self.ledger.cuts += cut
         announce = notice is None or not notice.triggered
         if notice is not None:
             notice.report(lambda: None)
         now, at = time.time(), self._newest_line()
         self._holes.append(
-            _Hole(self._rx_in, _Loss(n, now, now, at, at), text if announce else None))
+            _Hole(self._rx_in, _Loss(n, now, now, at, at, cut), text if announce else None))
         self._record_losses()
 
     def _record_losses(self, stopping: bool = False, newest: int | None = None) -> None:
@@ -974,6 +1018,11 @@ class SerialPort:
         """Lines in `rx_dropped` that were received behind lines not yet stored."""
         return sum(h.loss.n for h in self._holes)
 
+    @property
+    def cuts_ahead(self) -> int:
+        """Those of them that are partial lines cut off by a disconnect."""
+        return sum(h.loss.cut for h in self._holes)
+
     def _announce_cut_now(self) -> None:
         """The row of a line cut by a disconnect waits for its place (see _Hole), but not past
         the row of the next connect: it goes out as it stands, and a second row places it."""
@@ -984,11 +1033,13 @@ class SerialPort:
             if hole.text is not None and hole.text.startswith(cut):
                 self._spawn_loss(hole.text + hole.loss.where(), hole.loss)
                 self._holes[i] = hole._replace(
-                    text=f"{RX_DROPPED.format(port=self.alias)}the partial line cut off above")
+                    text=RX_CUT_PLACED.format(port=self.alias))
 
     def _on_connect(self, dev: str, short: str | None = None,
                     description: str | None = None) -> None:
         self._announce_cut_now()
+        if self.ledger.is_down and not self._stop.is_set():
+            self.ledger.up(self._newest_line())
         self.connected = True
         self._connected_at = time.monotonic()
         self._plot_bad_at.clear()
@@ -1006,7 +1057,7 @@ class SerialPort:
         note = ""
         if failed:
             note = f" (after {failed} failed attempt{'s' if failed != 1 else ''})"
-        self._spawn_sys(f"port {self.alias} connected: {dev}{note}")
+        self._spawn_sys(f"{LINK_UP.format(port=self.alias)}{dev}{note}")
         self.target = None
         if self.identify and not self._stop.is_set():
             task = self._loop.create_task(self._identify())
@@ -1068,15 +1119,20 @@ class SerialPort:
         # or a `!can` frame, it was misclassified rather than merely ugly. Once stopping,
         # this row is withheld, so stop() takes the partial for its own row instead.
         partial = 0 if self._stop.is_set() else self._take_partial()
+        # Down already unless it was connected: since start(), hold() or the last time. Once
+        # stopping it is stop() that says so: the alias can have another port by now.
+        write = self.ledger.down(self._newest_line()).write \
+            if self.connected and not self._stop.is_set() else None
         if partial:
-            self._lose(1, f"{RX_CUT.format(port=self.alias)}a {partial}-byte partial line)")
+            self._lose(1, f"{RX_CUT.format(port=self.alias)}a {partial}-byte partial line)",
+                       cut=1)
         elif self.connected:
-            self._spawn_sys(f"port {self.alias} disconnected")
+            self._spawn_sys(LINK_DOWN.format(port=self.alias), write=write)
         self.connected = False
         self.target = None
         # Fail in-flight commands promptly: no response can arrive on a dead link,
         # so callers should not wait out their full timeout.
-        self._fail_pending(PortError(f"port {self.alias} disconnected"))
+        self._fail_pending(PortDropped(f"port {self.alias} disconnected"))
 
     def _fail_pending(self, exc: Exception) -> None:
         for pend in list(self._pending.values()):
@@ -2092,6 +2148,25 @@ class PortManager:
             if a in totals:
                 totals[a] -= pt.rx_loss_ahead
         return totals
+
+    def cuts(self, alias: str | None = None, before: bool = False) -> dict[str, int]:
+        """The part of rx_dropped (`before`: of rx_dropped_before) that is partial lines cut
+        off by a disconnect."""
+        out = {a: ledger.cuts for a, ledger in self._all_ledgers().items()}
+        if before:
+            for a, pt in (*self._stopping.items(), *self._ports.items()):
+                out[a] -= pt.cuts_ahead
+        return out if alias is None else {alias: out.get(alias, 0)}
+
+    def downs(self, alias: str | None = None) -> dict[str, list[LinkDown]]:
+        """When the link was down, per alias (just `alias` when given), detached ones
+        included."""
+        return {a: list(ledger.downs) for a, ledger in self._all_ledgers().items()
+                if alias in (None, a)}
+
+    def _all_ledgers(self) -> dict[str, _LossLedger]:
+        return {**self._ledgers, **{a: pt.ledger for a, pt in (
+            *self._stopping.items(), *self._ports.items())}}
 
     def unrecorded_loss(self, alias: str | None = None) -> dict[str, list[_Loss]]:
         """Lost lines in no committed sys row, per alias (just `alias` when given), detached
