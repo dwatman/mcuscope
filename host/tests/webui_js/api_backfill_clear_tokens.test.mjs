@@ -45,7 +45,7 @@ globalThis.fetch = async (url) => {
 };
 
 env.localStorage.setItem("termState", JSON.stringify({ timeMode: "host", panes: [
-  { port: "all", channels: ALL_CHANS, regex: "" },
+  { port: "all", channels: ALL_CHANS, data: true, regex: "" },
 ] }));
 
 const { state, buffer } = await import(webuiUrl("state.js"));

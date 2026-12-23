@@ -4,7 +4,7 @@ import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
-import { VIEW_MAX, panes, matches, rebuild, render, updateJump,
+import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
 import { gapRow } from "./pane.js";
 import { preferSession } from "./exportrange.js";
@@ -42,7 +42,7 @@ function setAuthFailed() {
 // saturated link can deliver thousands of rows a second, and the terminal panes are by far
 // the most expensive consumer: every row is filter-tested against every pane and joins a
 // render queue. Above HIGH_RATE_ON rows/s the panes stop being fed row by row: each live pane
-// is instead rebuilt from the shared buffer once per rate window, so it still shows the newest
+// instead takes in the shared buffer's new rows once per rate window, so it still shows the newest
 // lines, and the readout says so. CAN and plots keep updating, because those are bounded
 // aggregations that do not grow with the line count. Coming back down uses a lower threshold
 // so a burst cannot flap the mode.
@@ -88,7 +88,7 @@ function renderRate() {
 function setHighRate(on) {
   if (highRate === on) return;
   highRate = on;
-  if (!on) panes.forEach(rebuild);   // refill from the shared buffer
+  if (!on) for (const p of panes) refresh(p);
   renderRate();
 }
 
@@ -107,9 +107,9 @@ function tickRate() {
   setLineRate(lineRate);
   if (lineRate >= HIGH_RATE_ON) setHighRate(true);
   else if (lineRate <= HIGH_RATE_OFF) setHighRate(false);
-  // A paused pane stays frozen; a live one shows the newest lines, rebuilt from the bounded
-  // shared buffer, which costs a screenful of DOM a second instead of every row's.
-  if (highRate) panes.forEach((p) => { if (p.autoscroll) rebuild(p); });
+  // A paused pane stays frozen; a live one takes in the second's rows at once, which costs a
+  // screenful of DOM a second instead of every row's.
+  if (highRate) panes.forEach((p) => { if (p.autoscroll) catchUp(p); });
   renderRate();
 }
 // Nobody is reading the readout in a hidden tab, and rows keep arriving; skip the work and
@@ -137,8 +137,8 @@ function routeLiveRow(row, canCleared = false, chartsCleared = false) {
 
 function feedPanes(row) {
   // Panes are not fed while shedding: no filter test, no queue, and no `pending` increment
-  // either. The counts are not lost with the work: setHighRate(false) rebuilds every pane, and
-  // a frozen pane's "N new" is re-derived from the shared buffer there (terminal.js rebuild),
+  // either. The counts are not lost with the work: setHighRate(false) refreshes every pane, and
+  // a frozen pane's "N new" is re-derived from the shared buffer there (terminal.js refresh),
   // so the jump button ends the episode reading what actually arrived.
   if (highRate) return;
   let need = false;
@@ -601,7 +601,8 @@ function clearTokens() {
 // everything captured since the watermark. Rows already in the buffer are deduped by id.
 async function runBackfill(gen) {
   // A fresh page or a post-reset re-seed; on a reconnect the charts already hold this history.
-  const firstConnect = state.maxId === 0;
+  const since = state.maxId;
+  const firstConnect = since === 0;
   // A clear clicked while this runs covers the rows it is about to deliver, whose clearId is
   // the watermark from before them (SPEC 9.1). One boolean for the whole backfill: the daemon
   // freezes the first page's id_to when it processes the request, so a clear clicked inside
@@ -688,7 +689,7 @@ async function runBackfill(gen) {
     // a genuinely idle target.
     hooks.reportError("backfill failed: " + e.message);
   }
-  panes.forEach(rebuild);
+  for (const p of panes) refresh(p, since);
 }
 
 // While a backfill runs after (re)connect, live /ws rows are queued in `staging` rather than

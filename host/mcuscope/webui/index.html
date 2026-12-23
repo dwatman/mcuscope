@@ -358,12 +358,13 @@
     <div class="term-toolbar">
       <select class="mini port-sel" title="Port filter"></select>
       <div class="channels" role="group" aria-label="Channel filter" title="Channel filter">
-        <button type="button" class="chk" data-ch="debug">dbg</button>
-        <button type="button" class="chk" data-ch="cmd">cmd</button>
-        <button type="button" class="chk" data-ch="resp">resp</button>
-        <button type="button" class="chk" data-ch="event">evt</button>
-        <button type="button" class="chk" data-ch="marker">mrk</button>
-        <button type="button" class="chk" data-ch="sys">sys</button>
+        <button type="button" class="chk" data-ch="debug" title="DBG: text the firmware prints (chan debug)">dbg</button>
+        <button type="button" class="chk" data-ch="cmd" title="CMD: what was sent to the board (chan cmd)">cmd</button>
+        <button type="button" class="chk" data-ch="resp" title="RESP: the monitor's answers to commands (chan resp)">resp</button>
+        <button type="button" class="chk" data-ch="event" title="EVT: event lines starting with ! (chan event), such as !e firmware notices. The DATA chip adds plot and CAN lines">evt</button>
+        <button type="button" class="chk" data-ch="data" title="DATA: plot and CAN data lines (!p, !pd, !ps, !can), part of EVT. Off by default: the charts and the CAN table show them decoded">data</button>
+        <button type="button" class="chk" data-ch="marker" title="MRK: markers from the firmware or from mcu mark (chan marker)">mrk</button>
+        <button type="button" class="chk" data-ch="sys" title="SYS: MCUscope's own notices, such as connects and lost lines (chan sys)">sys</button>
       </div>
       <div class="match-group">
         <input class="mini match" placeholder="regex" aria-label="Regex filter">
@@ -381,6 +382,7 @@
     <div class="term-footer">
       <button type="button" class="pill live" title="Click to pause / resume autoscroll">live</button>
       <span class="shown dim" title="Lines in this pane; the view keeps the newest 5000"></span>
+      <span class="hidden-data dim" hidden></span>
       <div class="spacer"></div>
       <span class="dim hint"></span>
       <button type="button" class="iconbtn older" hidden>search older</button>

@@ -209,8 +209,6 @@ function portColor(alias) {
 // resetForDbReset, which drops every other wire-keyed model).
 export function clearPortColors() { portColorCache.clear(); }
 
-function pad2(n) { return String(n).padStart(2, "0"); }
-
 // A form field's value as a whole number, or NaN for anything else: optional minus, decimal
 // digits, surrounding whitespace. parseInt() reads "1e9" as 1 and Number() reads "0x3E8",
 // "1e3" and "1000.0" as 1000, so either lets a value the user can see is not a plain integer
@@ -513,7 +511,7 @@ function setCmdModeFor(alias, mode) {
   try { localStorage.setItem(MODE_KEY, JSON.stringify(cmdModes)); } catch { /* private mode */ }
 }
 
-export { $, api, root, sidebar, pad2, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
+export { $, api, root, sidebar, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
          userText, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
          BUFFER_MAX, BUFFER_SLACK, PLOT_CAP, PLOT_SLACK, downloadPath, navigates, saveBlob,
          getToken, setToken, promptForToken, resetTokenPrompt,

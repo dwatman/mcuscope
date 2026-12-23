@@ -31,6 +31,16 @@ def without_sgr(text: str) -> str | None:
     return None if plain == text else plain
 
 
+# First tokens of the lines that carry samples rather than text: plot samples and
+# definitions, CAN frames (SPEC 2.4, 2.5). `data=0` and `--no-data` leave them out.
+DATA_TOKENS = ("!p", "!pd", "!ps", "!can", *(f"!can{n}" for n in range(1, 10)))
+
+
+def is_data_row(row: dict[str, Any]) -> bool:
+    """Whether `row` is a plot or CAN data line (SPEC 3.4 `data`)."""
+    return row["chan"] == "event" and row["raw"].partition(" ")[0] in DATA_TOKENS
+
+
 def fmt_ts(ts: float) -> str:
     """Time of day with milliseconds, for per-line output where the date is noise."""
     return time.strftime("%H:%M:%S", time.localtime(ts)) + f".{int(ts * 1000) % 1000:03d}"

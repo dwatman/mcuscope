@@ -48,6 +48,7 @@ test("a network failure still reads unreachable, and an answer clears both", asy
   answer = "down";
   await refreshStatus();
   assert.equal(text("daemonVer"), "daemon unreachable");
+  assert.match(env.byId("daemon").title, /Start the daemon with: mcu daemon start/);
   assert.equal(placeholder(), "daemon unreachable");
   answer = null;
   await refreshStatus();
