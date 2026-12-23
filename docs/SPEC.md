@@ -512,8 +512,8 @@ This keeps IRQ context out of the monitor entirely.
    - Each sweep that expires lines records a `sys` row `storage: expired <n> lines older than <local time>` and adds them to `/status` `lines_expired`, so a clock stepped forward cannot empty a capture without a trace.
    - Optionally also enforce a size cap, `storage.max_db_bytes` (default 0, meaning no cap), checked at startup and once a minute.
      - While live content exceeds it, trim the **oldest** lines until the capture is back under 90% of the cap, and record a `sys` row saying how many were lost.
-   - The size cap honours the `min_sessions` floor where it can, so a protected run is the last thing to go, but not absolutely.
-     If the protected sessions alone exceed the cap it trims into them and logs a warning, because a cap that can be silently suspended is not a bound on disk use at all.
+   - The `min_sessions` floor does not hold against the size cap, which trims strictly from the oldest line up: first what precedes the protected sessions, then those sessions from their oldest line, then anything newer, the running session last.
+     Trimming into protected sessions logs a warning. Sparing them would either suspend the cap silently, which is then no bound on disk use at all, or spend the run being captured now.
    - The cap is measured against live content (allocated pages minus the freelist), not the file size, because SQLite reuses freed pages rather than shrinking.
      - A file-size cap would keep reading "too big" after each trim and delete until the capture was empty.
    - Age retention is the primary bound; the size cap is an opt-in disk-space guard.

@@ -4401,20 +4401,11 @@ class Store:
             return None
         return int(row[0]), int(row[1])
 
-    def _delete_oldest_chunk(self, limit: int, span: tuple[int, int] | None = None) -> int:
-        """Delete up to `limit` of the oldest lines by id and commit (FK cascades children).
-
-        `span` keeps protected sessions out of the delete (see retention_span): the lines
-        below it go first, then those above it. Two statements, because one `id < ? OR
-        id > ?` walks the whole protected span on every chunk once the lines below it are
-        gone.
-        """
-        if span is None:
-            return self._delete_lines("SELECT id FROM lines ORDER BY id LIMIT ?", (limit,))
-        n = self._delete_lines(
-            "SELECT id FROM lines WHERE id < ? ORDER BY id LIMIT ?", (span[0], limit))
-        return n or self._delete_lines(
-            "SELECT id FROM lines WHERE id > ? ORDER BY id LIMIT ?", (span[1], limit))
+    def _delete_oldest_chunk(self, limit: int, id_to: int = _MAX_LINE_ID) -> int:
+        """Delete up to `limit` of the oldest lines by id, none above `id_to`, and commit (FK
+        cascades children)."""
+        return self._delete_lines(
+            "SELECT id FROM lines WHERE id <= ? ORDER BY id LIMIT ?", (id_to, limit))
 
     def _delete_range_chunk(self, id_from: int, id_to: int, limit: int) -> int:
         return self._delete_lines(
@@ -4546,11 +4537,12 @@ class Store:
         freelist = self._conn.execute("PRAGMA freelist_count").fetchone()[0]
         return max(0, (page_count - freelist)) * page_size
 
-    async def _trim_oldest(self, want: int, span: tuple[int, int] | None) -> int:
-        """Delete up to `want` of the oldest lines, in loop-yielding chunks."""
+    async def _trim_oldest(self, want: int, id_to: int = _MAX_LINE_ID) -> int:
+        """Delete up to `want` of the oldest lines, none above `id_to`, in loop-yielding
+        chunks."""
         dropped = 0
         while dropped < want:
-            n = self._delete_oldest_chunk(min(_RETENTION_CHUNK, want - dropped), span)
+            n = self._delete_oldest_chunk(min(self._chunk_rows(), want - dropped), id_to)
             if n == 0:
                 break
             dropped += n
@@ -4568,11 +4560,10 @@ class Store:
         time. Only ever removes the oldest lines, so a capture is truncated at its start,
         never sampled or holed in the middle.
 
-        The session floor is honoured where it can be, so a protected run is the last thing
-        to go. It cannot be honoured absolutely, though: if the protected sessions alone
-        exceed the cap, refusing to trim them would quietly turn the cap into no cap at all
-        and let the disk fill. So a second pass ignores the floor and says so loudly - a
-        configured size cap is a hard bound, and the alternative is a silent one.
+        The session floor does not hold here: strictly oldest first, so a protected run goes
+        only once nothing older is left, and before anything newer than it. Sparing it would
+        either turn the cap into no cap at all or spend the run being captured now. Trimming
+        into it is logged.
         """
         async with self._sweep_lock:
             return await self._sweep_size_locked()
@@ -4641,16 +4632,18 @@ class Store:
         excess = used - int(cap * 0.9)
         want = min(rows, max(1, int(excess / bytes_per_row)))
         span = self.retention_span()
-        dropped = await self._trim_oldest(want, span)
-        if dropped < want and span is not None:
-            forced = await self._trim_oldest(want - dropped, None)
-            if forced:
-                dropped += forced
+        dropped = 0
+        if span is not None:
+            dropped = await self._trim_oldest(want, span[0] - 1)
+            protected = await self._trim_oldest(want - dropped, span[1])
+            if protected:
+                dropped += protected
                 log.warning(
-                    "storage: the %d protected session(s) alone exceed the %d byte cap; "
-                    "trimmed %d of their lines to keep the cap a real bound",
-                    self._min_sessions, cap, forced,
+                    "storage: the protected sessions (min_sessions %d) and what came after "
+                    "them exceed the %d byte cap; trimmed %d of their oldest lines to keep "
+                    "the cap a real bound", self._min_sessions, cap, protected,
                 )
+        dropped += await self._trim_oldest(want - dropped)
         if dropped:
             # Return the freed pages to the filesystem where the database was created with
             # incremental auto-vacuum (see start()); a no-op on one that was not, where the
