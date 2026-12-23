@@ -49,14 +49,14 @@ The format is `!p <tick> <name>=<value> ...`.
 
 To plot a fraction without float `printf`, keep the value as a scaled integer and print the scale as an exponent: `%de-2` for hundredths, `%de-3` for thousandths (`%ld` for a `long`).
 Do not split it into two integers with `%d.%02d`: below zero, -0.50 prints as `0.-50`, which is not a number, so the whole line is not plotted.
-If your firmware does have float `printf`, `%g` output is accepted as it is.
+If your firmware does have float `printf`, `%g` output is accepted as it is, except `nan` and `inf`: one of those and the whole line is not plotted.
 
 ### Markers
 
 A marker annotates the timeline: it draws as a full-width divider in the terminal and as a vertical line on the charts:
 
 ```c
-printf("!m @%lu calibration start\n", tick_ms);
+printf("!m @%lu calibration start\n", (unsigned long)tick_ms);
 printf("!m boot done\n");                        // no timebase: leave the tick out
 ```
 

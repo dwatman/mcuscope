@@ -8,14 +8,14 @@
 // way). A bus the board does not have can instead be built out with -DMON_NO_<FAMILY>
 // (INTEGRATION.md, 1).
 //
-// See INTEGRATION.md for wiring details. The three port callbacks (uart_read,
-// uart_write, tick_ms) are the only mandatory glue; they sit on top of your UART
-// circular-buffer driver and your millisecond tick.
+// See INTEGRATION.md for wiring details. The port callbacks uart_read and uart_write are
+// the only mandatory glue, on top of your UART circular-buffer driver; tick_ms, your
+// millisecond tick, is optional but wanted.
 
 #include "monitor.h"
 
 // =====================================================================================
-// 1. Port callbacks (MANDATORY) - back these with your UART ring buffer and systick.
+// 1. Port callbacks - back these with your UART ring buffer and systick.
 // =====================================================================================
 
 // TODO: pull up to `max` bytes out of your UART RX ring buffer (non-blocking).
@@ -37,7 +37,8 @@ static bool port_uart_write(const uint8_t *buf, size_t len) {
 }
 
 // TODO: return a free-running millisecond counter (e.g. from SysTick). Wraps at 2^32,
-//       which the monitor handles.
+//       which the monitor handles. No tick at all: delete this and set .tick_ms to NULL.
+//       Do not leave it returning a constant: the monitor's timers would never expire.
 static uint32_t port_tick_ms(void) {
 	// Example: return HAL-free systick_ms();
 	return 0;
