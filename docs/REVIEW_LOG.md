@@ -11,6 +11,9 @@ Each was reproduced first; every new test fails with its fix reverted.
 - **`mcu status` counted unsaved lines without the reason**: `write_error_detail`.
 - Two tests failed as root or without IPv6 for reasons of their own, and now skip there.
 
+A fresh review of the change found one fault: with the write queue full, the locked stop cancelled the writer and logged no count of the rows it lost. Fixed, with the count now asserted for a queue with room and a full one, including callers waiting for room.
+It also led to `mcu daemon stop` waiting 15 s (a locked stop with a request parked took 11.7 s against its 10 s), and to a copy keeping the held end lines when the lines between were trimmed.
+
 Left as they are: beside a backward step of the wall clock the reduced trace of a long chart window can be thinner for a few seconds (exports hold every sample), and the reset detection limits listed in SPEC 3.2.
 Not run: Windows by hand, and a real board.
 

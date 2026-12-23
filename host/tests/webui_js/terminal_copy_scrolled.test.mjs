@@ -112,6 +112,17 @@ test("a row kept for a selection goes with the next draw after the selection doe
   assert.equal(drawn(105), undefined);
 });
 
+test("a selected row is drawn again when the regex marks something in it", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105);
+  select(start, drawn(110));
+  pane.regex = /line/;
+  T.render(pane);
+  assert.equal(drawn(105).querySelectorAll("mark").length, 1);
+  pane.regex = null;
+});
+
 test("lines trimmed from the pane since they were selected are said to be missing", () => {
   paused();
   scrollTo(100);
@@ -122,7 +133,21 @@ test("lines trimmed from the pane since they were selected are said to be missin
   scrollTo(20);
   select(start, drawn(225));
   const text = copied();
-  assert.match(text, /^\(the lines selected before these are no longer in the pane\)\n/);
-  assert.deepEqual(ids(text), span(201, 225));
+  assert.match(text, /^.*line 105\n\(any lines between these are no longer in the pane\)\n.*line 201\n/);
+  assert.deepEqual(ids(text), [105, ...span(201, 225)]);
+  pane.rows = all;
+});
+
+test("a selection trimmed from the pane whole still copies the lines it started and ended in", () => {
+  paused();
+  scrollTo(100);
+  const start = drawn(105), end = drawn(110);
+  select(start, end);
+  const all = pane.rows;
+  pane.rows = all.slice(200);
+  scrollTo(20);
+  assert.match(copied(), /^.*line 105\n\(any lines between these are no longer in the pane\)\n.*line 110\n$/);
+  select(start, start);
+  assert.deepEqual(ids(copied()), [105]);
   pane.rows = all;
 });

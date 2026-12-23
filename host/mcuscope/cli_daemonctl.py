@@ -164,8 +164,9 @@ def _start_timeout_default() -> float:
 DAEMON_START_TIMEOUT_S = _start_timeout_default
 # How long `daemon stop` waits for the daemon to exit after a clean stop request
 # (POST /shutdown, or the SIGTERM fallback on POSIX). Graceful shutdown itself is
-# capped at 5s of in-flight requests (daemon.GRACEFUL_SHUTDOWN_S) plus the store flush.
-DAEMON_STOP_GRACE_S = 10.0
+# capped at 5 s of in-flight requests (daemon.GRACEFUL_SHUTDOWN_S), then the port teardown
+# and 5.5 s for the last writes (store.STOP_FLUSH_S): 11.7 s measured with the capture locked.
+DAEMON_STOP_GRACE_S = 15.0
 
 _STATUS_BODY_KEYS = {"version", "uptime_s", "ports"}
 
