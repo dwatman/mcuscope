@@ -14,7 +14,7 @@ import pytest
 
 from mcuscope import cli, cli_client
 from mcuscope.config import default_config_path
-from tests.support import CHILD_TEXT, STATUS, Stack, recorder
+from tests.support import CHILD_TEXT, STATUS, Stack, child_env, recorder
 from tests.test_cli import MCU, _answers, _daemon_config, _spawn_env, run_mcu
 
 DEAD = "http://127.0.0.1:1"
@@ -132,7 +132,7 @@ def _answering(monkeypatch, pid: int, absent_first: int = 0) -> list[int]:
     """/status answers for `pid` after `absent_first` probes; returns the probe log."""
     probes: list[int] = []
 
-    def status_body(s, timeout=2.0):
+    def status_body(s, timeout=2.0, **kw):
         probes.append(1)
         if len(probes) <= absent_first:
             return None
@@ -200,7 +200,7 @@ def test_restart_carries_the_running_daemons_config_and_sim(fake_spawn, monkeypa
     running.write_text("", encoding="utf-8")
     mine.write_text("", encoding="utf-8")
 
-    def status_body(s, timeout=2.0):
+    def status_body(s, timeout=2.0, **kw):
         probes.append(1)
         body = {"version": "0", "uptime_s": 0.0, "ports": [], "pid": 4242}
         if len(probes) == 1:
@@ -268,7 +268,7 @@ def test_the_alias_hint_is_left_off_when_ports_cannot_be_listed(monkeypatch, cap
 
 
 def test_daemon_status_hints_how_to_start_at_the_default_url(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     assert cli.main(["daemon", "status"]) == 3
     assert "not running; start it with 'mcu daemon start'" in capsys.readouterr().out
     assert cli.main(["daemon", "status", "--url", DEAD]) == 3
@@ -522,3 +522,33 @@ def test_without_open_a_running_daemon_is_still_refused(monkeypatch, capsys) -> 
     recorder(monkeypatch)
     assert cli.main(["daemon", "start", "--url", DEAD]) == 1
     assert "daemon already running" in capsys.readouterr().err
+
+
+# -- startup work ------------------------------------------------------------------------------
+
+
+def test_a_run_builds_the_command_tree_once(monkeypatch, capsys) -> None:
+    import typer
+
+    built = []
+    real = typer.main.get_command
+
+    def get_command(app):
+        built.append(app)
+        return real(app)
+
+    monkeypatch.setattr(typer.main, "get_command", get_command)
+    assert cli.main(["--json", "--version"]) == 0
+    assert built.count(cli.app) == 1
+
+
+def test_the_console_entry_spares_the_collector_and_the_click_import() -> None:
+    code = ("import gc, sys, mcuscope.cli as c\n"
+            "sys.argv = ['mcu', '--version']\n"
+            "rc = c.console_entry()\n"
+            "print(rc, gc.isenabled(), gc.get_threshold()[0] > 10000, "
+            "gc.get_freeze_count() > 0, 'click' in sys.modules)\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, **CHILD_TEXT,
+                       timeout=60, env=child_env())
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[-1] == "0 True True True False"

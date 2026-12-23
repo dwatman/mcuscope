@@ -345,3 +345,17 @@ def test_every_form_of_log_export_dates_a_window_of_two_days(tc, monkeypatch, ca
     assert export("--match", "new") == export("--match", "new", "--decode") == dated[1:]
     # One line kept is one day: no date.
     assert export(*kept, "--limit", "1") == [f"{fmt_ts(later)}  debug| new"]
+
+
+def test_a_printed_time_given_to_to_includes_its_row() -> None:
+    """Rows print their time cut to the millisecond; as an exact bound it left out the row."""
+    from mcuscope import cli
+    from mcuscope.cli_output import parse_clock
+
+    exact = parse_clock("2026-09-01T10:11:33.710")
+    _, until = cli._clock_bounds(None, "2026-09-01T10:11:33.710")
+    assert exact + 0.000999 < until < exact + 0.001
+    for text in ("2026-09-01T10:11:33", "2026-09-01T10:11:33.71"):   # not a printed time
+        assert cli._clock_bounds(None, text)[1] == parse_clock(text)
+    since, _ = cli._clock_bounds("2026-09-01T10:11:33.710", "2026-09-01T10:11:33.710")
+    assert since == exact

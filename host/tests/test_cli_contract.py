@@ -441,7 +441,7 @@ def test_json_mode_gets_one_object_from_the_keyboard_interrupt_arm(monkeypatch, 
 
     # The hoist result this argv really produces; stubbed because the app it walks is the
     # object being replaced below.
-    monkeypatch.setattr(cli, "_split_global_opts", lambda argv: (["--json"], ["status"]))
+    monkeypatch.setattr(cli, "_split_global_opts", lambda argv, root: (["--json"], ["status"]))
     monkeypatch.setattr(cli, "app", boom)
     rc = cli.main(["--json", "status"])
     out, err = capsys.readouterr()
