@@ -5,8 +5,11 @@ on:
     # Branches only: the Release workflow re-runs tests and lint on the tagged commit
     # (ubuntu, py3.12), and full CI already ran on the branch push of the same commit,
     # so CI on the tag push again is pure duplication.
-    branches: ['**']
+    # A feature branch is tested by its pull request; running its pushes too ran every job
+    # twice. Run one without a pull request by hand (workflow_dispatch).
+    branches: [main, develop]
   pull_request:
+  workflow_dispatch:
 
 # Least privilege: nothing here writes to the repo, and artifact upload is authorised by
 # the runner, not by this token. Declared explicitly so a permissive repo/org default
@@ -24,6 +27,7 @@ jobs:
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: host
@@ -31,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout
@@ -53,7 +57,7 @@ jobs:
           cache-dependency-glob: host/pyproject.toml
 
       # Pinned rather than left to whatever the runner image ships: test_webui_js.py skips
-      # itself below node 18, so an image that dropped or downgraded node would turn the whole
+      # itself below node 22, so an image that dropped or downgraded node would turn the whole
       # web UI suite into a silent skip. The guard below then proves it did not.
       - name: Set up Node.js (for the web UI JS tests)
         uses: actions/setup-node@v7
@@ -83,9 +87,13 @@ jobs:
       # -rs and the tee'd report exist for the verify steps below: they read this run's
       # own skip report instead of re-running the C and JS suites, which used to double
       # their cost on every job.
-      - name: Test (pytest, with coverage)
+      # Four processes: most of the suite's time is spent waiting on daemons and children, so
+      # it takes about a quarter as long. Coverage is measured once per OS.
+      - name: Test (pytest)
         shell: bash
-        run: uv run --no-sync python -m pytest --cov=mcuscope --cov-report=term-missing -rs | tee pytest-report.txt
+        env:
+          COV: ${{ matrix.python-version == '3.13' && '--cov=mcuscope --cov-report=term-missing' || '' }}
+        run: uv run --no-sync python -m pytest -n 4 --dist worksteal $COV -rs | tee pytest-report.txt
 
       # The sanitizer case skips by design on Windows, where MinGW-w64 ships no ASan
       # runtime; any other skip in the file means gcc/make went missing. One process per
@@ -130,6 +138,44 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: firmware/tests
         run: make asan
+
+  # Every other install resolves to the newest versions, so a `>=` in pyproject.toml that is
+  # too low would only be found by a user who has the old one. The JS and C suites do not
+  # depend on these versions and run in `test`.
+  oldest-deps:
+    name: test (oldest dependencies, py3.10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: true
+          cache-dependency-glob: host/pyproject.toml
+
+      - name: Install the lowest version each dependency allows
+        run: |
+          uv venv --python 3.10
+          uv pip install --resolution lowest-direct -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: uv run --no-sync python -m ruff check .
+
+      - name: Test (pytest)
+        run: >
+          uv run --no-sync python -m pytest -n 4 --dist worksteal -rs
+          --ignore tests/test_webui_js.py --ignore tests/test_firmware_monitor.py
 
   build:
     name: build (wheel + sdist)

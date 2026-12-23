@@ -8,6 +8,7 @@ by the e2e and CLI suites.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -59,7 +60,21 @@ def _isolated_user_dirs(tmp_path, monkeypatch):
     isolate_user_dirs(monkeypatch, tmp_path)
 
 
+def _restore_ignored_signals() -> None:
+    """Undo a SIGINT or SIGHUP the shell set to ignored (`nohup`, `&` in a script).
+
+    Every child the suite spawns would inherit it, and the stop tests would then wait on
+    signals that do nothing.
+    """
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    hup = getattr(signal, "SIGHUP", None)
+    if hup is not None and signal.getsignal(hup) == signal.SIG_IGN:
+        signal.signal(hup, signal.SIG_DFL)
+
+
 def pytest_configure(config) -> None:
+    _restore_ignored_signals()
     config.addinivalue_line(
         "markers", "child_crash_expected: the test crashes a spawned child on purpose"
     )
@@ -97,8 +112,14 @@ def make_stack() -> Iterator[Callable[..., Stack]]:
         return s
 
     yield _make
+    errors = []
     for s in created:
-        s.close()
+        try:
+            s.close()
+        except Exception as exc:  # noqa: BLE001 - the other daemons must still stop
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 @pytest.fixture

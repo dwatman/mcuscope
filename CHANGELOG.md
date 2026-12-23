@@ -120,6 +120,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 ## [0.5.0] - 2026-11-25
 
 Entries marked **Upgrade:** change behaviour a script may rely on.
+- Python 3.14 is tested and listed as supported.
+- The lowest `pydantic` accepted is 2.0.3: `/openapi.json` failed on 2.0.2.
 
 ### Changed
 

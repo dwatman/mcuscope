@@ -30,8 +30,10 @@ def stack(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:   # set up before conftest's per-test patch
         isolate_user_dirs(mp, tmp_path_factory.mktemp("timeline"))
         st = Stack()
-        yield st
-        st.close()
+        try:
+            yield st
+        finally:
+            st.close()
 
 
 def _add_lines(stack: Stack, rows: list[tuple[str, str]], gap_s: float = 0.0) -> list[float]:

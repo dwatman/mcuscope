@@ -30,6 +30,17 @@ export function webuiDir() {
   return fileURLToPath(WEBUI);
 }
 
+// The page's long one-shot timers (the 5 s "connection held" check, the reconnect backoff, a
+// result's hide delay) must not hold the process open once the tests are done: node waits for
+// each before it exits. Such a timer still fires while a test runs. A shorter one stays as it is,
+// since a test may await it; one that awaits a long one is reported cancelled, so fake its clock.
+const LONG_TIMER_MS = 1000;
+const nodeSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  const timer = nodeSetTimeout(fn, ms, ...args);
+  return ms >= LONG_TIMER_MS ? timer.unref() : timer;
+};
+
 class FakeClassList {
   constructor() { this.set = new Set(); }
   add(...cs) { for (const c of cs) this.set.add(c); }

@@ -1820,7 +1820,7 @@ The `host/tests/` suite, roughly 4 minutes, no hardware and no daemon subprocess
   - `test_security.py` holds the hostile-input and bind-policy guards.
   Per-feature files cover assert, sessions, plot, config, pidfile and the update check.
 - Web UI JavaScript: `host/tests/test_webui_js.py` runs `node --test` over the `*.test.mjs` files in `host/tests/webui_js/`, against the shipped `webui/*.js` modules under a hand written DOM stub.
-  No npm packages, no browser driver; skips cleanly without node 18+.
+  No npm packages, no browser driver; skips cleanly without node 22+.
   Logic reachable only through a laid-out canvas is out of the stub's range and belongs in a DOM-free module instead, as `timewindow.js` does for the time-to-pixel projection.
 - Firmware: `monitor.c`/`monitor_cmds.c` must compile with a host compiler.
   `firmware/tests/` holds a host-side harness (fake shims, feed lines in, assert responses), wired into pytest by `test_firmware_monitor.py` through a makefile and skipping cleanly with no compiler.
