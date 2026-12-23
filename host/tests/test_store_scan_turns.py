@@ -46,6 +46,7 @@ def test_the_turn_goes_to_the_one_waiting_longest(monkeypatch) -> None:
     monkeypatch.setattr(store_mod, "SCAN_SLICE_S", 0.01)
     turn, order = _ScanTurn(), []
     assert turn.take("a", lambda: False) == 0.0 and turn.owner == "a"
+    turn.until = time.monotonic() + 60        # "a" is inside its slice: nobody takes it
 
     def wait(me: str) -> None:
         turn.take(me, lambda: False)
@@ -58,7 +59,6 @@ def test_the_turn_goes_to_the_one_waiting_longest(monkeypatch) -> None:
         threads[-1].start()
         while me not in turn._waiting:
             time.sleep(0.001)
-    turn.until = time.monotonic() + 60        # "a" is inside its slice: nobody takes it
     time.sleep(0.03)
     assert order == []
     turn.release("a")

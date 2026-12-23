@@ -676,6 +676,7 @@ async def test_lines_refused_after_stop_gave_up_on_them_are_counted(tmp_path, mo
     mgr = PortManager(store, asyncio.get_running_loop())
     try:
         port = await mgr.attach("t", device=UNOPENABLE, identify=False)
+        await until(lambda: _rows(store, "sys"))    # that it did not open, or it is held below
         await store.drain_writes()
         store._insert_when_unlocked = held
         port._on_bytes(time.time(), b"".join(b"line %d\n" % i for i in range(5)))
