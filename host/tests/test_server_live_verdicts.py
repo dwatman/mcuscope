@@ -417,7 +417,7 @@ def test_wait_with_send_still_matches_when_the_send_used_the_whole_window(
     stack = make_stack()
     port = stack.app.state.ports._ports[stack.alias]
 
-    async def answered_at_the_deadline(cmd, timeout_ms, eol=None):
+    async def answered_at_the_deadline(cmd, timeout_ms, eol=None, locked=None):
         await asyncio.sleep(timeout_ms / 1000.0)
         return {"status": "ok", "seq": 0, "data": "", "latency_ms": float(timeout_ms),
                 "line_id": None}
@@ -452,7 +452,7 @@ def test_assert_with_send_still_judges_lines_the_send_used_the_whole_window_for(
 
     # Answered just as the window ends: a send that times out now fails the assert outright
     # (SPEC 3.4), so the window-consuming send has to be one that succeeds.
-    async def answered_at_the_deadline(cmd, timeout_ms, eol=None):
+    async def answered_at_the_deadline(cmd, timeout_ms, eol=None, locked=None):
         await asyncio.sleep(timeout_ms / 1000.0)
         return {"status": "ok", "seq": 0, "data": "", "latency_ms": float(timeout_ms),
                 "line_id": None}
@@ -474,6 +474,36 @@ def test_assert_with_send_still_judges_lines_the_send_used_the_whole_window_for(
     assert body["checked_lines"] > 0, body
     assert body["status"] == "pass", body
     assert body["expect"][0]["matched"] is True
+
+
+@pytest.mark.parametrize("endpoint", ["/wait", "/assert"])
+def test_a_send_queued_behind_another_command_opens_the_window_at_its_turn(
+    make_stack, endpoint
+) -> None:
+    """One command is in flight per port, so a `send` can wait for its turn. Counted from
+    the request, the window was over before the command went out: /assert passed over
+    whatever the command caused, and /wait missed its line."""
+    stack = make_stack()
+    port = stack.app.state.ports._ports[stack.alias]
+    store, loop = stack.app.state.store, stack.app.state.ports._loop
+
+    async def after_another_command(cmd, timeout_ms, eol=None, locked=None):
+        await asyncio.sleep(0.9)        # another client's command, longer than the window
+        locked()
+        loop.call_later(0.2, lambda: asyncio.ensure_future(store.add_line(
+            ts=time.time(), port=stack.alias, dir="rx", chan="debug", seq=None,
+            raw="HardFault")))
+        return {"status": "ok", "seq": 0, "data": "", "latency_ms": 1.0, "line_id": None}
+
+    port.send_command = after_another_command
+    body = {"send": "go", "timeout_ms": 700, "port": stack.alias}
+    with _http(stack) as h:
+        if endpoint == "/wait":
+            res = h.post("/wait", json={**body, "match": "HardFault"}).json()
+            assert res["status"] == "match", res
+        else:
+            res = h.post("/assert", json={**body, "forbid": ["HardFault"]}).json()
+            assert res["status"] == "fail", res
 
 
 # -- owed by the coverage disposition ---------------------------------------------------

@@ -3193,6 +3193,7 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
         raise
     repeater: asyncio.Task | None = None
     tally = _SendTally()
+    window = [started]   # when the window opens: `started`, or a queued command's turn
     try:
         cmd_result = None
         if body.send is not None and port_obj is not None:
@@ -3217,9 +3218,11 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                     if body.send_mode == "raw":
                         await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
                     else:
-                        cmd_result = await watch.until_stopped(
-                            port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                        )
+                        # The window counts from the command's turn, not from a wait
+                        # behind another client's command.
+                        cmd_result = await watch.until_stopped(port_obj.send_command(
+                            body.send, body.timeout_ms, body.eol,
+                            locked=lambda: window.append(loop.time())))
                 except PortError as exc:
                     return _bad_request(str(exc))
                 tally.sends = 1
@@ -3237,7 +3240,7 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                         "send_failures": tally.failures,
                     }
 
-        deadline = started + body.timeout_ms / 1000.0
+        deadline = window[-1] + body.timeout_ms / 1000.0
         unjudged = 0
         while True:
             remaining = deadline - loop.time()
@@ -3887,6 +3890,7 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
 
     unjudged = 0
     cmd_result = None
+    window = [started]   # when the window opens: `started`, or a queued command's turn
     # Stored lines can have met every expectation: what queued behind them is still judged.
     undrained = body.since_id is not None
     try:
@@ -3895,9 +3899,11 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                 if body.send_mode == "raw":
                     await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
                 else:
-                    cmd_result = await watch.until_stopped(
-                        port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                    )
+                    # The window counts from the command's turn, not from a wait behind
+                    # another client's command.
+                    cmd_result = await watch.until_stopped(port_obj.send_command(
+                        body.send, body.timeout_ms, body.eol,
+                        locked=lambda: window.append(loop.time())))
             except PortDropped as exc:
                 if not from_board:    # rows of the host's own say nothing of what came of it
                     return _bad_request(str(exc))
@@ -3913,8 +3919,8 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
                     live_gaps(down), reset_count(), down,
                 )
 
-        deadline = started + body.timeout_ms / 1000.0
-        min_deadline = started + body.min_window_ms / 1000.0
+        deadline = window[-1] + body.timeout_ms / 1000.0
+        min_deadline = window[-1] + body.min_window_ms / 1000.0
         while True:
             now = loop.time()
             # Every expectation met: the window has served its purpose, unless a minimum

@@ -93,6 +93,9 @@ CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (se
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
 STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already has
+# How long a command waits for the one in flight on its port before it is refused. Below the
+# 5 s a client allows a call over its own timeout_ms (cli.py), so the refusal reaches it.
+CMD_LOCK_WAIT_S = 4.0
 # Distinct failure notices recorded per disconnected episode. Reconnect retries repeat
 # for as long as the device stays away, so a sys row per attempt buries the capture in
 # exactly the state where it most needs reading: an unplugged board overnight is
@@ -1729,17 +1732,30 @@ class SerialPort:
         await self._store_sys(f"port {self.alias}: break {ms} ms")
 
     async def send_command(
-        self, cmd_text: str, timeout_ms: int, eol: str | None = None
+        self, cmd_text: str, timeout_ms: int, eol: str | None = None,
+        locked: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Assign a seq, send, and await the matching response or timeout (SPEC /cmd).
 
         `eol` overrides the port's line ending for this command only; None is the default.
+        One command is in flight per port. This one waits its turn for CMD_LOCK_WAIT_S at
+        most and is then refused unsent; `locked` is called once it has the turn, which is
+        when a caller's own window should start.
         """
-        async with self._cmd_lock:
+        try:
+            await asyncio.wait_for(self._cmd_lock.acquire(), CMD_LOCK_WAIT_S)
+        except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
+            raise PortError(
+                f"port {self.alias} is busy with another command; nothing was sent") from None
+        try:
+            if locked is not None:
+                locked()
             # The response is one of the port's own lines, and the writer cannot tell: no
             # commit is held for more rows while a command waits for it.
             with self._store.no_hold():
                 return await self._round_trip(cmd_text, timeout_ms, eol)
+        finally:
+            self._cmd_lock.release()
 
     async def _round_trip(self, cmd_text: str, timeout_ms: int, eol: str | None) -> dict[str, Any]:
         """send_command, with the command lock held."""

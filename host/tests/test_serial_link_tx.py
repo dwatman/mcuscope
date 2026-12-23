@@ -13,6 +13,7 @@ import httpx
 import pytest
 import serial
 
+from mcuscope import serial_link
 from mcuscope import sim as mcu_sim
 from mcuscope import store as store_mod
 from mcuscope.serial_link import PortError, SerialPort, _Pending
@@ -168,6 +169,38 @@ async def test_latency_is_measured_to_the_response_lines_arrival(tmp_path) -> No
         result = await port.send_command("ping", 5000)
         assert result["status"] == "ok", result
         assert result["latency_ms"] < 200, result
+
+
+async def test_a_command_behind_another_is_refused_unsent_after_a_bounded_wait(
+    monkeypatch,
+) -> None:
+    # Unbounded, it went out after its client had given up and been told it failed.
+    monkeypatch.setattr(serial_link, "CMD_LOCK_WAIT_S", 0.05)
+    port, wire = _port(_RowStore())
+    await port._cmd_lock.acquire()      # another command is in flight
+    turns: list[int] = []
+    with pytest.raises(PortError, match="port board is busy with another command; "
+                                        "nothing was sent"):
+        await port.send_command("reboot", 20, locked=lambda: turns.append(1))
+    assert not wire.write_entered and not port._pending and not turns
+    assert port._cmd_lock.locked(), "the refused command released a lock it never held"
+    port._cmd_lock.release()
+    assert (await port.send_command("ping", 20))["status"] == "timeout"
+    assert not port._cmd_lock.locked()
+
+
+async def test_a_command_says_when_its_turn_came() -> None:
+    port, wire = _port(_RowStore())
+    await port._cmd_lock.acquire()
+    events: list[str] = []
+    wire.write = lambda data: events.append("write")
+    task = asyncio.create_task(
+        port.send_command("ping", 20, locked=lambda: events.append("turn")))
+    await asyncio.sleep(0.05)
+    assert events == [], "not before the command ahead of it is done"
+    port._cmd_lock.release()
+    await task
+    assert events == ["turn", "write"]
 
 
 async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
