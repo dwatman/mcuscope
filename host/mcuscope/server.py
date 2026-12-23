@@ -47,7 +47,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -254,6 +254,9 @@ UrlFloat = Annotated[
 UrlBool = Annotated[bool, _url_grammar("true|false|1|0", "true, false, 1 or 0")]
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
 class _Body(BaseModel):
     """Every request body. An unknown field is a 422 naming it, not dropped: a misspelled
     `session` or `timeout_ms` would otherwise answer over a window the caller did not select
@@ -261,6 +264,16 @@ class _Body(BaseModel):
     integer still fills a float field."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _encodable(cls, value: Any) -> Any:
+        """Refuse a lone surrogate (`"\\ud800"`), which SQLite and a UTF-8 answer both raise
+        on. Pydantic does so itself only for a field with a bound or a pattern."""
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, str) and _SURROGATE_RE.search(item):
+                raise PydanticCustomError("lone_surrogate", "must not hold a lone surrogate")
+        return value
 
 
 # The line ending appended to an outgoing line. A closed domain like SendMode below, and

@@ -728,7 +728,7 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 
 - **400**: a request the handler rejects.
 - **413**: a request body over 64 KiB, refused on its `Content-Length` before any of it is read, or once the bytes received pass the cap, however the body is framed.
-- **422**: a field outside its declared type or bound (the message names the field and the value, quoted up to 80 characters), a body field the endpoint does not declare, or a query parameter the route does not declare (`chans: unknown query parameter`).
+- **422**: a field outside its declared type or bound (the message names the field and the value, quoted up to 80 characters), a body field the endpoint does not declare, or a query parameter the route does not declare (`chans: unknown query parameter`). A string holding a lone UTF-16 surrogate (`"\ud800"`) is one too, in any field.
   The message lists at most five errors, then `; and N more`.
 - **401** / **429**: the token guard.
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
