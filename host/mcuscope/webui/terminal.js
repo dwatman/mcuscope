@@ -308,15 +308,7 @@ function render(pane, shift = false) {
   if (pane.tickZero !== state.anchorTick) shift = false;
   pane.tickZero = state.anchorTick;
   if (!(shift && shiftWindow(pane, first, last))) {
-    const frag = document.createDocumentFragment();
-    const els = [];
-    for (let i = first; i < last; i++) {
-      const el = buildLine(pane, pane.rows[i], pane.rows[i - 1]);
-      els.push(el);
-      frag.appendChild(el);
-    }
-    pane.vlist.replaceChildren(frag);
-    pane.domEls = els;
+    drawWindow(pane, first, last);
   }
   if (!total) renderEmpty(pane);
   pane.winFirst = first;
@@ -329,6 +321,62 @@ function render(pane, shift = false) {
   // handler last saw it nothing moved and no event is coming, so a flag left set would swallow
   // the user's next scroll: on a paused pane, the top hit that pages history.
   if (pane.selfScroll && sc.scrollTop === pane.seenTop) pane.selfScroll = false;
+}
+
+// The drawn row that holds `node`, or null.
+function rowOf(node) {
+  const el = node && (node.closest ? node : node.parentElement);
+  const ln = el && el.closest(".ln");
+  return ln && ln.__row ? ln : null;
+}
+
+// The drawn rows the page's selection starts and ends in. The browser keeps a selection only as
+// long as those two elements stay in the page, so a drag that scrolls the list, or a scroll before
+// the copy, must neither remove nor replace them.
+function selectionEnds(pane) {
+  const sel = document.getSelection && document.getSelection();
+  if (!sel || !sel.rangeCount) return [];
+  const ends = [rowOf(sel.anchorNode), rowOf(sel.focusNode)].filter((el) => el && pane.vlist.contains(el));
+  return ends[0] === ends[1] ? ends.slice(0, 1) : ends;
+}
+
+// Build the window's rows into the page. A row a selection ends in stays the element it was, or,
+// outside the window, stays in the page unseen (.offview) on the side its line is on.
+function drawWindow(pane, first, last) {
+  const els = [];
+  for (let i = first; i < last; i++) els.push(buildLine(pane, pane.rows[i], pane.rows[i - 1]));
+  const before = [], after = [], kept = new Set();
+  for (const el of pane.rows.length ? selectionEnds(pane) : []) {
+    const at = pane.rows.indexOf(el.__row);
+    // Not one of the pane's lines any more, unless it was trimmed off the top while selected.
+    if (at < 0 && el.__row.id >= pane.rows[0].id) continue;
+    if (at >= first && at < last) {
+      const fresh = els[at - first];
+      if (el.textContent !== fresh.textContent) continue;   // drawn differently now (another time base)
+      el.className = fresh.className;
+      el.classList.remove("offview");
+      els[at - first] = el;
+    } else {
+      el.classList.add("offview");
+      (at < first ? before : after).push(el);
+    }
+    kept.add(el);
+  }
+  const byId = (a, b) => a.__row.id - b.__row.id;
+  pane.heldEls = [...before.sort(byId), ...after.sort(byId)];
+  let frag = document.createDocumentFragment();
+  if (kept.size) {
+    for (const el of [...pane.vlist.children]) if (!kept.has(el)) el.remove();
+    for (const el of [...before, ...els, ...after]) {
+      if (kept.has(el)) { pane.vlist.insertBefore(frag, el); frag = document.createDocumentFragment(); }
+      else frag.appendChild(el);
+    }
+    pane.vlist.appendChild(frag);
+  } else {
+    for (const el of els) frag.appendChild(el);
+    pane.vlist.replaceChildren(frag);
+  }
+  pane.domEls = els;
 }
 
 // An empty pane names the likely cause (pane.js emptyPaneText). The element is not a row: it
@@ -383,7 +431,14 @@ function shiftWindow(pane, first, last) {
   for (let i = 0; i + shift < els.length; i++) {
     if (els[i + shift].__row !== pane.rows[first + i]) return false;
   }
-  for (let i = 0; i < shift; i++) els[i].remove();
+  const ends = selectionEnds(pane);
+  for (const el of pane.heldEls) if (!ends.includes(el)) el.remove();
+  pane.heldEls = pane.heldEls.filter((el) => ends.includes(el));
+  for (let i = 0; i < shift; i++) {
+    if (!ends.includes(els[i])) { els[i].remove(); continue; }
+    els[i].classList.add("offview");
+    pane.heldEls.push(els[i]);
+  }
   const kept = els.slice(shift);
   const frag = document.createDocumentFragment();
   for (let i = pane.winLast; i < last; i++) {
@@ -1353,7 +1408,7 @@ function createPane(cfg) {
 
 // A copy across the cells of a line, or across lines, gives each row as one line of `mcu lines`
 // text (pane.js copyLine): the browser's own puts every cell on a line of its own. Rows the
-// selection touches are copied whole. A selection inside one cell is the user's own few words, and
+// selection touches are copied whole, with the lines between that are scrolled out of the page. A selection inside one cell is the user's own few words, and
 // one that reaches rows of two panes has no one order to copy them in: both stay the browser's.
 // Listened for on the document: a drag released over a toolbar or footer still copies the rows, and
 // the browser sends that copy to wherever the selection starts.
@@ -1366,15 +1421,32 @@ function copyRows(e) {
   const at = inside.closest ? inside : inside.parentElement;
   const ln = at && at.closest(".ln");
   if (ln && ln !== at) return;
-  const picked = panes.map((p) => [p, (p.domEls || []).filter((el) => selects(range, el))])
+  const picked = panes.map((p) => [p, [...p.heldEls, ...(p.domEls || [])].filter((el) => selects(range, el))])
     .filter(([, els]) => els.length);
   if (picked.length !== 1) return;
   const [pane, els] = picked[0];
   // Select-all, or anything else that runs right across the pane, is more than its rows.
   if (!pane.el.contains(range.startContainer) && !pane.el.contains(range.endContainer)) return;
-  const rows = els.map((el) => el.__row);
-  e.clipboardData.setData("text/plain", rows.map((r) => copyLine(r, pane.tagged)).join("\n") + "\n");
+  const { rows, cut } = pickedRows(pane, range, els);
+  e.clipboardData.setData("text/plain", (cut ? "(the lines selected before these are no longer in the pane)\n" : "")
+    + rows.map((r) => copyLine(r, pane.tagged) + "\n").join(""));
   e.preventDefault();
+}
+
+// The pane's rows from the one the range starts in to the one it ends in; an end outside the rows
+// stands for the first or last row drawn that it covers (`els`). `cut`: the first row has been
+// trimmed from the pane since it was selected.
+function pickedRows(pane, range, els) {
+  const at = (el) => pane.rows.indexOf(el.__row);
+  const mine = (el) => el && pane.vlist.contains(el);
+  const start = rowOf(range.startContainer), end = rowOf(range.endContainer);
+  let from = mine(start) ? at(start) : Math.min(...els.map(at));
+  const cut = from < 0;
+  if (!cut && mine(start) && !selects(range, start)) from += 1;
+  let to = mine(end) ? at(end) : -1;
+  if (to < 0) to = Math.max(...els.map(at));
+  else if (!selects(range, end)) to -= 1;
+  return { rows: pane.rows.slice(Math.max(from, 0), to + 1), cut };
 }
 
 // Whether the range covers any of `el`'s text. intersectsNode alone also counts a row the drag

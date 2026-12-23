@@ -535,7 +535,8 @@ class SerialPort:
         self._reset_timer: asyncio.TimerHandle | None = None   # writes the row held back
         self._reset_text = ""            # the latest one's "A -> B"
         self._resets_unsaid = 0          # counted, and in no row yet
-        self.resets_pending = 0          # those, and the ones whose row is still on its way
+        # [how many a row on its way stands for, its write once queued] (see resets_pending)
+        self._reset_rows: list[tuple[int, list[asyncio.Future]]] = []
         # Write health (SPEC 3.2): a port whose RX still flows while every write times out
         # reads as connected on every other counter. One immutable value, swapped in one
         # store: _write_bytes runs on a worker thread and status() reads on the loop, so
@@ -666,7 +667,11 @@ class SerialPort:
         # Let in-flight sys-row writes land (or cancel them if the store is wedged),
         # so no task dies pending at loop close.
         if self._bg_tasks:
-            _done, still_pending = await asyncio.wait(set(self._bg_tasks), timeout=2.0)
+            # Ports stop one after another, and no row lands under another process's write
+            # lock: the full wait for each would add up past what a stop is given.
+            locked = cause == "shutdown" and self._store.db_locked_since is not None
+            _done, still_pending = await asyncio.wait(
+                set(self._bg_tasks), timeout=STOP_BURST_S / 5 if locked else 2.0)
             # A loss row is left to finish, since its ledger must learn whether it was stored.
             # A stopping store resolves it, unless it still waits for room in a full queue.
             for task in still_pending - self.ledger.rows.keys():
@@ -854,21 +859,24 @@ class SerialPort:
 
     # -- loop-side callbacks ----------------------------------------------------------
 
-    def _spawn_sys(self, text: str, stopping: bool = False) -> asyncio.Task | None:
+    def _spawn_sys(
+        self, text: str, stopping: bool = False, write: list[asyncio.Future] | None = None,
+    ) -> asyncio.Task | None:
         """Fire-and-forget a sys-row write, keeping a strong task reference.
 
         The event loop holds only weak references to tasks, so an unreferenced
         create_task can be garbage-collected mid-flight and the row silently lost.
 
         `stopping` is for the rows stop() itself files: it has already set the stop event,
-        and its _bg_tasks barrier below still bounds and cancels them.
+        and its _bg_tasks barrier below still bounds and cancels them. `write` is given the
+        store's future for the row once it is queued.
         """
         if self._stop.is_set() and not stopping:
             # Stopping: stop() has (or is about to have) awaited the _bg_tasks barrier;
             # a task spawned after it would die pending at loop close. The reader thread
             # can still post callbacks that land here after the join timeout.
             return None
-        task = self._loop.create_task(self._store_sys(text))
+        task = self._loop.create_task(self._store_sys(text, write))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
@@ -1367,7 +1375,6 @@ class SerialPort:
         # One restart, one count: every other line type starts again from its next line.
         self.ticks = {kind: (tick, ts)}
         self.resets += 1
-        self.resets_pending += 1
         self._resets_unsaid += 1
         self._reset_text = f"{prev[0]} -> {tick}"
         wait = self._reset_row_at + RESET_ROW_GAP_S - time.monotonic()
@@ -1388,16 +1395,23 @@ class SerialPort:
             return
         self._reset_row_at = time.monotonic()
         more = RESET_MORE.format(n=n - 1) if n > 1 else ""
+        entry: tuple[int, list[asyncio.Future]] = (n, [])
         task = self._spawn_sys(f"{RESET_ROW.format(port=self.alias)}{self._reset_text} "
-                               f"(target reset?){more}", stopping)
+                               f"(target reset?){more}", stopping, entry[1])
+        if task is not None:
+            self._reset_rows.append(entry)
+            task.add_done_callback(lambda _task: self._reset_rows.remove(entry))
 
-        def written(_task: asyncio.Task | None = None) -> None:
-            self.resets_pending -= n
+    @property
+    def resets_pending(self) -> int:
+        """Resets counted and in no stored row yet.
 
-        if task is None:
-            written()
-        else:
-            task.add_done_callback(written)
+        Read off the write itself, which the commit resolves, and not off the task awaiting
+        it, which runs later: in between, a window opening would have the row in what it reads
+        and the same reset in what it still counts.
+        """
+        return self._resets_unsaid + sum(
+            n for n, write in self._reset_rows if not (write and write[0].done()))
 
     def _decode_can(self, parts: list[str]) -> dict[str, Any] | None:
         try:
@@ -1444,12 +1458,16 @@ class SerialPort:
         """
         await learn_stored_plot_defs(self._store, self.alias, self.plot_decoder)
 
-    async def _store_sys(self, text: str) -> bool:
+    async def _store_sys(self, text: str, write: list[asyncio.Future] | None = None) -> bool:
         """Store one sys row; False when the store refused it."""
+        line = {"ts": time.time(), "port": self.alias, "dir": "-", "chan": "sys",
+                "seq": None, "raw": text}
         try:
-            await self._store.add_line(
-                ts=time.time(), port=self.alias, dir="-", chan="sys", seq=None, raw=text
-            )
+            if write is None:
+                await self._store.add_line(**line)
+            else:
+                write.append(await self._store.submit_line(**line))
+                await write[0]
         except StoreError as exc:
             # Nothing retrieves this task (see _spawn_sys), so a raise here reaches the user
             # only as asyncio's "Task exception was never retrieved" traceback. A store that

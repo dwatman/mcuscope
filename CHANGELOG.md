@@ -25,6 +25,11 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ### Fixed
 
+- The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits.
+- `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
+- `mcu assert --since-id` with `--timeout` could count one board reset twice.
+- Web UI: selecting lines by a drag that scrolls the pane, or scrolling before copying, lost most of the selection. The whole of it is copied now.
+- `mcu status` says why lines were not saved, instead of always suggesting a full disk (`write_error_detail` on `/status`).
 - Web UI: a pane's regex, and `mcu tail -f --match`, match a coloured line without its colour codes too, as the daemon does.
 - Web UI: colour codes no longer show as stray characters, nor are they copied.
 - Web UI: the port tag stays while a pane holds lines of more than one board, when only one is attached now.

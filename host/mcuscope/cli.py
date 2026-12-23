@@ -74,6 +74,8 @@ from .cli_output import (
     cmd_err_text,
     confirm_or_exit,
     daemon_error_kind,
+    decided,
+    decided_code,
     decimal_float,
     die,
     die_daemon,
@@ -235,8 +237,9 @@ def status(ctx: typer.Context) -> None:
         print("  CAPTURE STOPPED: the store writer is not running; no lines are being saved")
     if body.get("write_errors"):
         # A count over the daemon's life, so it does not claim the failure is still on.
+        why = body.get("write_error_detail")
         print(f"  LINES NOT SAVED: write_errors={body['write_errors']} since the daemon started; "
-              "check for a full disk")
+              + (f"the last: {one_line(str(why))}" if why else "check for a full disk"))
     if isinstance(body.get("db_locked_since"), (int, float)):
         print(f"  CAPTURE BLOCKED: another process has held a write lock on the capture "
               f"since {fmt_datetime(body['db_locked_since'])}; close it")
@@ -2010,6 +2013,7 @@ def assert_(
     gaps = res.get("gaps") or []
     for gap in gaps:
         err(f"warning: the capture has a gap in the window: {one_line(gap)}")
+    code = decided(0 if res["status"] == "pass" else 1)
     if s.json_out:
         out_json(res)
     else:
@@ -2055,7 +2059,7 @@ def assert_(
                 n = res["resets"]
                 print(f"note: the board's tick went back {n} time{'s' if n != 1 else ''} in the "
                       "window, so it may have reset (mcu lines --chan sys says when)")
-    raise typer.Exit(0 if res["status"] == "pass" else 1)
+    raise typer.Exit(code)
 
 
 session_app = typer.Typer(help="Name a span of the capture so a run can be queried later.")
@@ -3430,6 +3434,8 @@ def _await_spawned(
     _record_own_daemon(pid_path, proc.pid, pid)
     ui_url = _ui_url(s)
     ports = restore.run(s) if restore is not None else []
+    if restore is not None and restore.failed:
+        decided(1)
     if s.json_out:
         res: dict[str, Any] = {"ok": True, "pid": pid, "ui_url": ui_url}
         if restore is not None:
@@ -3570,11 +3576,12 @@ def daemon_status(ctx: typer.Context) -> None:
     s = settings_of(ctx)
     body = _status_body(s)   # anything that is not mcuscoped counts as not running (exit 3)
     if body is None:
+        code = decided(3)
         if s.json_out:
             out_json({"running": False})
         else:
             print("not running" + start_hint(s))
-        raise typer.Exit(3)
+        raise typer.Exit(code)
     if s.json_out:
         out_json({"running": True, "version": body["version"], "uptime_s": body["uptime_s"]})
     else:
@@ -3777,7 +3784,8 @@ HEALTH
                                    <db>-wal.stale-<stamp> / -shm.stale-<stamp> files are a
                                    replaced capture's leftovers, safe to delete
     LINES NOT SAVED                write_errors: lines received and lost since the daemon
-                                   started; a full disk is the usual cause
+                                   started, and why the last one was
+                                   (write_error_detail); often a full disk
     config warning: <text>         config_warnings: a setting the daemon refused or did not
                                    know, and runs without
     CAPTURE BLOCKED since T        db_locked_since: another program holds a write lock on
@@ -4219,8 +4227,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
         return _dispatch_error("aborted", 1)
     except OSError as exc:
         # `mcu tail | head` closes the pipe early. That is the reader's normal exit, not
-        # our failure, so report success - and redirect stdout to devnull first, because
-        # the interpreter flushes it during shutdown and would print its own
+        # our failure, so report success (or the verdict a command had reached before it
+        # printed: `mcu assert | head -1` must not turn a FAIL into 0) - and redirect stdout
+        # to devnull first, because the interpreter flushes it during shutdown and would
+        # print its own
         # "Exception ignored ... BrokenPipeError" and exit 120 over the top of us.
         # Any other OSError is a real failure and keeps going to the crash handler - which
         # is why this arm is BrokenPipeError alone: it sees errors from the whole program,
@@ -4228,10 +4238,10 @@ def _dispatch(argv: list[str] | None = None) -> int:
         # serial URL exit 0. The streams themselves translate the one case that qualifies.
         if not isinstance(exc, BrokenPipeError):
             if output_failed():
-                return 1             # our own stdout refused a write; the guard reported it
+                return decided_code() or 1   # our own stdout refused a write; already reported
             raise
         _silence_stdout()
-        return 0
+        return decided_code()
     except KeyboardInterrupt:
         return _dispatch_error("interrupted", 1)
     except (KeyError, IndexError) as exc:
@@ -4248,8 +4258,8 @@ def _dispatch(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # e.g. --help
         code = int(exc.code) if isinstance(exc.code, int) else 0
         # `mcu lines | head` is not a failure, so a library's own answer to EPIPE is
-        # translated back to 0.
-        return 0 if code == 1 and _is_broken_pipe_exit(exc) else code
+        # translated back to what the command had reached, 0 when it had reached nothing.
+        return decided_code() if code == 1 and _is_broken_pipe_exit(exc) else code
 
 
 def console_entry() -> int:

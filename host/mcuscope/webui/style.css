@@ -212,6 +212,7 @@ input.mini::placeholder { color: var(--text-faint); }
 /* Fixed 18px rows (must equal LINE_H in app.js): the virtualizer renders only the visible
    screenful, so the scrollback stays a ~50-node DOM no matter how many lines are buffered. */
 .ln { position: relative; display: flex; gap: 12px; padding: 0 14px; white-space: pre; height: 18px; line-height: 18px; overflow: hidden; }
+.ln.offview { position: absolute; left: 0; right: 0; height: 0; }   /* scrolled away, kept for the selection ending in it */
 .ln:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .ln.copied { background: var(--accent-soft); }   /* brief flash after a double-click copy */
 .ln.sought { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }   /* where a jump landed */
