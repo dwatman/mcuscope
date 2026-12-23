@@ -216,6 +216,31 @@ def _normalize_com(name: str) -> str:
     return name.upper().removeprefix("\\\\.\\")
 
 
+_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
+
+
+def _port_keys(bindings: dict[str, _Binding]) -> dict[str, str]:
+    """The port each alias's (device, serial_number) names right now, comparable between them.
+
+    Links are resolved, so a by-id path matches the /dev/ttyACM* it points at. An alias whose
+    port is unknown, or a URL (what two connections to one address mean is up to the far
+    end), is left out. Can enumerate the ports: never call it on the loop.
+    """
+    infos: list[Any] = []
+    if any(sn for _dev, sn in bindings.values()):
+        try:
+            infos = cached_comports()
+        except Exception as exc:    # a setupapi hiccup: the open still refuses a second one
+            log.debug("cannot resolve serial numbers: %s", exc)
+    keys = {}
+    for alias, (dev, sn) in bindings.items():
+        if sn:
+            dev = next((i.device for i in infos if i.serial_number == sn), None)
+        if not is_url_device(dev):
+            keys[alias] = _normalize_com(dev) if os.name == "nt" else os.path.realpath(dev)
+    return keys
+
+
 class PortError(RuntimeError):
     """Raised when an operation needs a connected port and there is none."""
 
@@ -570,6 +595,10 @@ class SerialPort:
             target=self._reader, name=f"serial-{self.alias}", daemon=True
         )
         self._thread.start()
+
+    @property
+    def binding(self) -> _Binding:
+        return self.device, self.serial_number
 
     async def hold(self) -> None:
         self._mark_held()
@@ -1809,9 +1838,6 @@ class SerialPort:
         }
 
 
-_Binding = tuple[str | None, str | None]   # (device, serial_number), as attached
-
-
 class PortManager:
     def __init__(
         self,
@@ -1867,6 +1893,7 @@ class PortManager:
         eol: str = p.DEFAULT_EOL,
         replaces: SerialPort | None = None,
         held: bool = False,
+        resolve: bool = True,
     ) -> SerialPort:
         """Attach `alias`, replacing any port already under it.
 
@@ -1876,6 +1903,13 @@ class PortManager:
         `replaces` is for reconnect: the port the caller read under `alias`. A detach, a
         re-attach or a disconnect that lands during the prime raises PortError rather
         than being undone.
+
+        A device attached under another alias is refused, except to a port keeping its own
+        binding: names that differed can come to mean one device after a replug, and a
+        released port must be able to come back. `resolve=False` compares the names as
+        written, for the config's ports at startup, where a match by resolving can be as
+        brief and a refusal is for good. Two that do meet are told apart by the open, which
+        fails for the second and is retried.
         """
         was_held = replaces is not None and replaces.held
         validate_device(device)  # reject file-write/SSRF device gadgets before opening anything
@@ -1900,6 +1934,13 @@ class PortManager:
         # `POST /ports/{alias}/reconnect` must not produce. Constructing the port is inert;
         # nothing starts until start() below.
         await port.prime_plot_defs()  # recover typed-stream defs (SPEC 9.2)
+        # Off the loop and before the lock, as the prime is: it can enumerate the ports. An
+        # alias attached or moved meanwhile is compared by name only, and the open refuses the
+        # rest. Not for a reconnect, which keeps its binding and so is not compared.
+        keys: dict[str, str] = {}
+        bound = {a: pt.binding for a, pt in self._ports.items()}
+        if resolve and replaces is None:
+            keys = await asyncio.to_thread(_port_keys, {**bound, alias: port.binding})
         async with self._lock:
             # Re-checked here, not before the prime: stop_all() can drain every port while
             # this attach sits in its (unlocked) prime query, and starting the port then
@@ -1918,10 +1959,17 @@ class PortManager:
                     raise PortError(f"port {alias} was disconnected during the reconnect")
             if not replacing and len(self._ports) >= MAX_PORTS:
                 raise PortError(f"too many ports attached (max {MAX_PORTS})")
+            old = self._ports.get(alias)
+            if old is None or old.binding != port.binding:
+                # Before the detach below, so a refusal leaves the old attachment running.
+                self._refuse_twin(alias, port.binding, {
+                    a: key for a, key in keys.items()
+                    if a == alias or (a in self._ports and self._ports[a].binding == bound[a])})
             if replacing:
-                old = self._ports[alias]
                 # Replacing an alias is how a baud change is done.
                 await self._detach_locked(alias, "re-attach")
+                if self._closed:    # stop_all() saw no port to wait for during that
+                    raise PortError(f"port {alias} detached")
                 # The old port kept capturing through the prime above, so a `!pd` it stored
                 # after that query is in its decoder and not in the primed one. Its defs are
                 # never older than the primed ones, so they win.
@@ -1946,6 +1994,17 @@ class PortManager:
                 port.start()
             self._ports[alias] = port
             return port
+
+    def _refuse_twin(self, alias: str, binding: _Binding, keys: dict[str, str]) -> None:
+        """Raise if another alias has the device `binding` names; `keys` from _port_keys."""
+        mine = keys.get(alias)
+        for pt in self._ports.values():
+            if pt.alias == alias or (binding[0] and is_url_device(binding[0])):
+                continue
+            if pt.binding == binding or (mine is not None and keys.get(pt.alias) == mine):
+                raise PortError(
+                    f"{binding[0] or f'serial {binding[1]}'} is already attached as "
+                    f"{pt.alias}; detach that first, or use it under that name")
 
     async def detach(self, alias: str) -> bool:
         async with self._lock:

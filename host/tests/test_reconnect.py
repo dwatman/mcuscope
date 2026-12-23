@@ -1248,7 +1248,7 @@ def test_the_attach_cap_refuses_the_port_past_it(monkeypatch) -> None:
         mgr = serial_link.PortManager(store, asyncio.get_running_loop())
         try:
             for i in range(3):
-                await mgr.attach(f"p{i}", device=UNOPENABLE)
+                await mgr.attach(f"p{i}", device=f"{UNOPENABLE}-p{i}")
             with pytest.raises(PortError):
                 await mgr.attach("one-too-many", device=UNOPENABLE)
             assert mgr.get("one-too-many") is None

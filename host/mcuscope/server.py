@@ -601,7 +601,7 @@ def create_app(
                     try:
                         await ports.attach(
                             pc.alias, pc.device, pc.baud, pc.serial_number,
-                            pc.identify, pc.eol, held=pc in held_ports,
+                            pc.identify, pc.eol, held=pc in held_ports, resolve=False,
                         )
                     except PortError as exc:
                         # One bad config entry must not abort startup: log it, record a

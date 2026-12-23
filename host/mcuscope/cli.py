@@ -569,6 +569,8 @@ def _print_opened(verb: str, port: dict[str, Any], shown: str) -> None:
 def _open_hint(detail: str) -> str:
     """What usually causes an open error. Told apart by how pyserial prints it on each OS, not
     by this machine's OS or by the message, which Windows translates."""
+    if "this MCUscope" in detail:
+        return "'mcu ports' shows the other alias; detach one of the two"
     if "PermissionError(13" in detail or "[Errno 16]" in detail:
         return "another program has the port open; close it there"
     if "[Errno 13]" in detail:
@@ -3804,7 +3806,8 @@ HEALTH
   disconnect_reason (--json, and in brackets above):
     connecting    no open attempt has resolved yet; wait one retry interval
     no_device     board powered off or unplugged: fix power/cable
-    open_failed   present but will not open (another process holds it, permissions), or
+    open_failed   present but will not open (another program has it, named in
+                  disconnect_detail where visible; or permissions), or
                   for socket:// the far end is down; retried every few seconds on its own
                   (`mcu reconnect ALIAS` only skips the wait); disconnect_detail has the
                   OS error, shown in brackets by status and ports
@@ -3832,7 +3835,8 @@ HEALTH
                                   by USB serial number (4th column of `mcu devices`),
                                   re-resolved on every open; a device or --serial, not both
   mcu detach board                (an alias never contains '/')
-  mcu release board               close the port so a flasher on the same UART can use it;
+  mcu release board               close the port so a flasher on the same UART can use it
+                                  (any other program gets "busy" while it is attached);
                                   then `mcu reconnect board` opens it again and says whether
                                   it did, as attach does (it also skips a retry wait)
 

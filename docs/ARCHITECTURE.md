@@ -63,6 +63,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     (A sized read on a socket fetched one byte per syscall: 0.2 MB/s against 600.)
   - Holds the URL-scheme allowlist, and `cancel_read`/`cancel_write`, which the URL handlers do not implement and now say so with a bool rather than a suppressed AttributeError.
   - On Windows `SerialLink.send_break` sets and clears the break itself: pyserial discards the `SetCommBreak`/`ClearCommBreak` results, and on an unplugged USB adapter both fail, so its `send_break` reported a break that never left the host.
+  - `open_link` keeps other programs off a local port on POSIX (Windows does it by itself), and the rule for any change there is that the port must not stay locked once nothing has it open.
+    - `TIOCEXCL` belongs to the tty, not to us: it survives a SIGKILL for as long as anything else has the tty open. `close()` clears it, `_can_lock_tty` keeps it off a pty (alive with its master), an rfcomm port (open in `rfcomm connect`) and a serial console (open in the kernel), and `_program_holding` refuses a port that is already in use, looking before the open and again under the lock.
+    - What is left needs a killed daemon and a program that still has the port open and that we could not see or stop: another user's, open first, or root's at any time. The port is then busy until that program closes it.
   - `SerialLink.write` raises on a short count: pyserial returns one, not an error, for a write cut off by `cancel_write` (which the reader sends on a disconnect) or by aborted Win32 I/O.
   - `SerialPort` accepts the opener, so `SourceLink` can drive the reader's success path in-process; before that, every reader test drove a device that could never open.
 - **`serial_link.py`** - `SerialPort` (reader thread, reconnect backoff, seq/pending machinery) and `PortManager`.

@@ -462,6 +462,13 @@ This keeps IRQ context out of the monitor entirely.
 1. Open and own one or more serial ports; auto-reconnect with backoff when a device disappears and reappears.
    - Device identity across replug: on Linux a port may be attached by its `/dev/serial/by-id/...` path, which follows the device to whatever port it enumerates on (the UI's "bind to this device" box); a plain `/dev/ttyACM0` opens whatever is on that port.
      - On either OS a port may instead specify `serial_number`, which the daemon resolves to a device via pyserial `list_ports` at each (re)connect attempt.
+   - A local port is open to the daemon alone, on Linux as on Windows: two readers of one tty each get part of the bytes, and neither can tell.
+     - Another program's open then fails with "busy", except as root; `mcu release` lends the port.
+     - A port another program already has open is not opened (`open_failed`), and `disconnect_detail` names that program when the daemon may see it (its own user's processes). It is checked before the open, which would raise DTR.
+     - A port is never left locked once nothing has it open: release, detach and stop unlock it, and after a kill the kernel does.
+       The kernel's lock (`TIOCEXCL`) goes at the last close. If a program of root or another user has the port open too when the daemon is killed, the port stays busy until that program closes it.
+       So it is not set on a pty, a Bluetooth `rfcomm` port or a serial console, which something else can keep open for good. Those take an advisory `flock` only, which MCUscope, esptool and other pyserial programs that ask for exclusive access respect.
+     - One device takes one alias (3.4 `POST /ports`).
    - The backoff is presence-gated: while the device node is absent the daemon polls for it every 0.25 s (cheaply) and opens 0.15 s after it reappears.
      - A replug therefore reconnects within a fraction of a second instead of waiting out the grown interval.
    - The settle is there because a node can appear a moment before it is openable, and a reappearance resets the backoff to its minimum rather than continuing to double.
@@ -833,6 +840,10 @@ One of `device` or `serial_number` is required (400 otherwise); `serial_number` 
 `alias` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`, and `baud` is 1..100000000, `device` at most 512 characters and `serial_number` at most 128 - the bounds `PUT /config/ports` enforces (3.3.1), so an entry the config loader would reject cannot be attached live either.
 Any bound violated is a 422; a character below 0x20 in `device` or `serial_number` is a 400, as on `PUT /config/ports`.
 Attaching with an existing alias replaces that attachment (this is how a baud change is done).
+A device already attached under another alias, a released one included, is a 400 naming that alias, and changes nothing.
+By-id links, serial numbers and the case of a COM name are resolved first; URLs are not compared.
+An attach or reconnect that keeps the alias's own device is never refused for this: two aliases can come to mean one device after a replug, and then the second to open reports `open_failed` and retries.
+The config's ports at startup are compared as written for the same reason; `mcu daemon restart` attaches the others through this endpoint, so of two such aliases it reports the second as failed.
 The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts.
 `identify: false` skips the connect-time `ping` (3.2), as in the config.
 `held: true` attaches without opening the device even once, the state `POST /ports/{alias}/disconnect` leaves; `mcu daemon restart` uses it for a released port, which a flasher may be using.
