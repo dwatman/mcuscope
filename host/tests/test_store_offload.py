@@ -101,16 +101,30 @@ async def test_a_failed_capture_cuts_a_running_read_with_its_reason(tmp_path) ->
         await store.stop()
 
 
-async def test_a_cut_reaches_a_regex_scan(tmp_path) -> None:
+@pytest.mark.parametrize("read", ["a regex scan", "the CAN id count"])
+async def test_a_cut_reaches(tmp_path, read) -> None:
     store = await started_store(tmp_path / "c.db")
     conn = store._open_read_conn()
     conn.cut = True                           # the flag alone, as if the interrupt was lost
     try:
-        await add_row(store, time.time(), "hello")
+        if read == "a regex scan":
+            await add_row(store, time.time(), "hello")
+            scan, found = (lambda: store._query_lines_on(conn, match="hello")[0]), 1
+        else:
+            first = store._next_id          # enough frames for the progress handler to run
+            store._conn.executemany(
+                "INSERT INTO lines(id, ts, port, dir, chan, seq, raw) VALUES(?,?,'b','rx',"
+                "'event',NULL,'!can')", [(first + i, time.time()) for i in range(20_000)])
+            store._conn.executemany(
+                "INSERT INTO can_frames(line_id, tick_ms, bus, can_id, ext, rtr, dlc, data) "
+                "VALUES(?,?,1,?,0,0,0,x'')", [(first + i, i, i % 7) for i in range(20_000)])
+            store._conn.commit()
+            store._next_id += 20_000
+            scan, found = (lambda: store.query_can_ids(conn=conn)[0]), 7
         with pytest.raises(sqlite3.OperationalError):
-            store._query_lines_on(conn, match="hello")
+            scan()
         conn.cut = False
-        assert len(store._query_lines_on(conn, match="hello")[0]) == 1
+        assert len(scan()) == found
     finally:
         conn.close()
         await store.stop()
