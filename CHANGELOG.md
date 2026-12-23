@@ -14,6 +14,14 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
 - Firmware: `monitor.h` can be included from C++; before, a C++ application or an Arduino sketch did not link.
 - Docs: the integration guide covers use under an RTOS, a bus function the linker ignores, and a table-driven `var` command that changes variables while the firmware runs.
+- `mcu status` shows the web UI address, the capture's size (and what counts against its cap), config warnings, and lines that could not be saved.
+- `mcu daemon start --open` opens the web UI when the daemon is already running, exit 0; exit 1 if `--sim` or `--config` asked for a different daemon.
+- `mcu session stop NAME` refuses when another session is the running one, and `mcu session start` names the session it ended (`closed` under `--json`).
+- `--chan` (on `lines`, `tail`, `log export`), `--names` and `--deadband` can be repeated.
+- `mcu lines` and `mcu log export` take `-n` for `--limit`.
+- `can tx`, `i2c wr` and `spi xfer` take data bytes with spaces: `mcu can tx 123 01 02`.
+- `mcu --help` groups its commands, and a guessed name (`mcu grep`, `mcu connect`, `mcu tail --last-ms`) is answered with the command to use.
+- A `--decode --match` query that finds nothing says that `--match` reads the captured line, not the decoded text.
 - A `!p`, `!pd` or `!ps` line that is not plotted now says why: one `sys` row per episode naming the token (`!p not plotted: bad value "21.5C" for temp`), and a `plot_undecodable` count per port on `/status`.
   The `!can decode failure` row gives its reason too.
 - `mcu detach` leaves a `sys` row, `port X detached`, so a later reader does not take the silence for a hung board.
@@ -34,9 +42,12 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - Docs: the example plot line lost every negative value that was not whole (`temp=0.-50`); it now prints a scaled integer, `temp=%de-2`.
 - Firmware: the port template did not compile where the guide says to put it, and clashed with your copy in an IDE that builds every `.c` file.
   It is now `port_template/monitor_port.c.txt`, to be copied to `monitor_port.c`, and the guide and the template both call `monitor_port_init()`.
+- **Upgrade:** a single-value option given twice is refused, exit 1. The CLI kept the last and dropped the others: `--chan debug --chan sys` returned no debug lines, and `wait --match a --match b` waited for `b` only.
 
 ### Changed
 
+- **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
+- `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
 
 ## [0.5.0] - 2026-11-25

@@ -152,7 +152,7 @@ def test_tail_n0_prints_no_truncation_note(monkeypatch, capsys) -> None:
     rc, _, err = run_mcu_canned(monkeypatch, capsys, truncated, "can", "dump", "-n", "0")
     assert rc == 0 and "truncated" not in err
     # Positive control: -n 1 over the same answer still notes it.
-    rc, _, err = run_mcu_canned(monkeypatch, capsys, truncated, "tail", "-n", "1")
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, truncated, "--json", "tail", "-n", "1")
     assert "truncated" in err
 
 
@@ -223,7 +223,7 @@ def _flags_of(*path: str) -> set[str]:
 
 
 @pytest.mark.parametrize(("argv", "path"), [
-    (["tail", "-n", "2"], ("tail",)),
+    (["--json", "tail", "-n", "2"], ("tail",)),
     (["log", "export", "--limit", "2"], ("log", "export")),
     (["lines", "--limit", "2"], ("lines",)),
 ])
