@@ -517,8 +517,8 @@ This keeps IRQ context out of the monitor entirely.
    - Each sweep that expires lines records a `sys` row `storage: expired <n> lines older than <local time>` and adds them to `/status` `lines_expired`, so a clock stepped forward cannot empty a capture without a trace.
    - Optionally also enforce a size cap, `storage.max_db_bytes` (default 0, meaning no cap), checked at startup and once a minute.
      - While live content exceeds it, trim the **oldest** lines until the capture is back under 90% of the cap, and record a `sys` row saying how many were lost.
-   - The size cap honours the `min_sessions` floor where it can, so a protected run is the last thing to go, but not absolutely.
-     If the protected sessions alone exceed the cap it trims into them and logs a warning, because a cap that can be silently suspended is not a bound on disk use at all.
+   - The `min_sessions` floor does not hold against the size cap, which trims strictly from the oldest line up: first what precedes the protected sessions, then those sessions from their oldest line, then anything newer, the running session last.
+     Trimming into protected sessions logs a warning. Sparing them would either suspend the cap silently, which is then no bound on disk use at all, or spend the run being captured now.
    - The cap is measured against live content (allocated pages minus the freelist), not the file size, because SQLite reuses freed pages rather than shrinking.
      - A file-size cap would keep reading "too big" after each trim and delete until the capture was empty.
    - Age retention is the primary bound; the size cap is an opt-in disk-space guard.
@@ -739,6 +739,7 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
 - **403**: the Host and same-origin guards and the loopback-only endpoints.
 - **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), or the daemon is shutting down.
+  A read of stored lines still running when the last two happen is cut short and answers so too.
 - **500**: an unhandled fault.
 
 400 and 422 are distinct classes and a client may branch on them: a 422 is never a request the daemon could serve later.
@@ -753,6 +754,7 @@ Body types are strict: `true` is not the integer 1 and `"yes"` is not a boolean;
 Query and path parameters hold the same line: an integer is ASCII digits (a leading `-` only on `since_id` and `decimate`), a number ASCII decimal with an optional exponent, a boolean `true`, `false`, `1` or `0`; anything else (`+2`, ` 3 `, `1_0`, `yes`) is a 422 `<name>: must be ...`.
 The non-finite words (`inf`, `nan`) pass the grammar to the time bounds' own 400 below.
 Times in queries are either absolute unix seconds (float) or relative via `last_ms`.
+A client that disconnects before its answer to `/lines`, `/can/*`, `/plot/series` or `/sessions` stops the read behind it.
 
 Every request is checked against a **Host allowlist** before it reaches a route: the `Host` header must name an IP literal, `localhost` (or `localhost.localdomain` / `ip6-localhost`), or the address the daemon was configured to bind.
 Anything else is 403.
@@ -768,7 +770,7 @@ A long soak is watched with repeated calls rather than one held request, so a st
 ```json
 {"version": ..., "pid": n, "ppid": n, "uptime_s": ..., "now": ts, "db_path": ..., "config_path": ..., "config_warnings": ["..."], "db_size_bytes": ...,
  "db_content_bytes": n, "db_max_bytes": n, "lines_trimmed": n, "lines_expired": n, "write_errors": n, "write_error_detail": "..." | null,
- "db_locked_since": ts | null, "capture_error": "..." | null,
+ "db_locked_since": ts | null, "capture_error": "..." | null, "db_read_error": "..." | null,
  "writer_alive": true, "ws_dropped": n, "capture": "hex", "session": {...} | null,
  "update": {"latest": "0.2.0", "available": true, "checked_at": ts, "url": "..."} | null,
  "plotjuggler": {"enabled": bool, "dest": "host:port", "target": "addr:port" | null},
@@ -796,6 +798,7 @@ SQLite keeps freed pages for reuse rather than returning them all at once, so th
 `lines_expired` counts the lines the retention sweep deleted for age (`retention_days`).
 `db_locked_since` is when another process began holding the capture's write lock, null while none does; captured lines wait meanwhile.
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
+`db_read_error` is why SQLite refused the reads this answer needs (an I/O error, say), null when it did not: `db_content_bytes` is then 0 and `session` null, and every other field still holds.
 `rx_bytes` counts every byte a port read, ending in a line or not, and like `lines_rx` it survives a re-attach.
 `last_rx_ts` is when the last one came and `rx_idle_s` how long ago that was (measured without the wall clock), both null until this attachment reads one.
 `rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, the text after the last CR that has any, in its last 80 characters, without terminal codes, null when that is not printable ASCII or was discarded over the byte cap.
@@ -1126,6 +1129,7 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
   `closed` is the named session this start ended, null when it ended none or an automatic one; it is decided with the start, so of several clients starting at once each session's end is reported to exactly one.
   `POST /sessions/stop` takes an optional body `{"id": n}`: a 400 that stops nothing when session `n` is not the running one.
   `POST /sessions` strips the name and refuses one that is then empty (422), as it does a name over 128 characters; names need not be unique.
+  A name that would read as a session reference by id, all ASCII digits or `id:<digits>`, is refused too (422).
   Each listed session carries `lines`, the number still stored, and `trimmed`, true when its first line is gone (retention, the size cap or a purge took its oldest lines); `mcu session list` shows `(trimmed)`.
   `GET /sessions?name=<id|name>` returns just that session (an empty list when there is none), resolved server-side through the sessions name index like every other session reference.
   A client resolving a name must use it: the list is capped at 1000 rows and has no cursor, so paging cannot reach a session older than that.
@@ -1146,6 +1150,8 @@ The two are separable on purpose: forgetting a mislabelled run must not destroy 
     A daemon started with no board attached is not a run, and a list full of those would bury the ones that are. Its lines stay; only the label goes.
 
   `/lines`, `/lines/export`, `/can/frames`, `/can/ids`, `/plot/series` and `/plot/export` accept `session=<id|name>` (a name resolves to the newest match).
+  Here and wherever a session is named (`/assert`, `/purge`, `/sessions?name=`, the session exports), `id:<n>` is the session with that id and nothing else.
+  A bare number is an id or, where no session has it, a name. An older capture can hold a session named with another one's id; that number is then a 400 naming both sessions and the `id:<n>` that reaches each.
   A reference that resolves to no session is a 400 saying `no such session: X`, as it already is on `/assert`, `/purge` and the session exports.
   It never widens to the whole capture, and it is not an empty 200 either: "this run captured nothing" and "you typed the name wrong" must not be the same answer.
   A session that exists and holds no lines is still a 200 with nothing in it.
@@ -1243,7 +1249,7 @@ CREATE INDEX idx_lines_chan_id ON lines(chan, id);   -- id, not ts: /lines order
 CREATE INDEX idx_lines_port_id ON lines(port, id);   -- /lines?port=, and the per-port counts
 CREATE INDEX idx_lines_port_chan_id ON lines(port, chan, id);   -- port with chan
 CREATE INDEX idx_lines_host ON lines(id) WHERE dir <> 'rx';     -- a verdict's rx-only count
-CREATE INDEX idx_lines_plain_event ON lines(id, port)           -- /lines?data=0: the few event
+CREATE INDEX idx_lines_text_event ON lines(id, port)           -- /lines?data=0: the few event
   WHERE chan = 'event' AND <first token is not a data token>;   -- rows that are not samples
 
 CREATE TABLE sessions(

@@ -38,6 +38,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `/plot/channels` is served from a per-(port, name) summary the writer maintains after each committed batch, not from a GROUP BY over `plot_points`.
     A delete subtracts its points from the summary; a start, a delete that takes a channel's newest sample while older ones remain, or a delete while a rebuild is in flight marks it dirty.
     The next read then rebuilds it from SQL off the loop (`_scan_plot_summary`), merging what the writer landed during the scan.
+    The names-per-port cap is not applied to those lines before the merge, or a name dropped then would lose the points counted so far.
     The plain GROUP BY form lives only in the tests, as their oracle (`test_store_plot_summary.query_plot_channels`).
   - Schema: `lines`, `can_frames` and `sessions` (SPEC 3.5) plus `plot_points` (SPEC 9.2).
     Later columns arrive through `_MIGRATIONS`, since `CREATE TABLE IF NOT EXISTS` cannot alter an existing table.
@@ -45,17 +46,23 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - `stored_ports()` skips along `idx_lines_port_id` (one seek per port, the daemon's port `""` excluded); `/ports` `stored` and the text export's port-column rule read it on the loop, like `has_port_rows`.
   - The daemon's automatic session is opened through `open_auto_session` or `remove_session`, which look for a running one under `_session_lock`: checked outside it, the open closes a named session being started.
   - Retention is age-based with a `min_sessions` floor, plus an opt-in size cap measured against live content rather than file size.
+    - Every delete runs on the loop in committed chunks, each sized by the time the last one took (`_chunk_rows`, about 30 ms, 500 to 5000 lines): a line with 16 plot points costs about 7 times a plain one.
     - The hourly age sweep starts its walk at the last full sweep's cutoff while the floor has not risen (`_last_age_sweep`): otherwise every protected expired row is read and rejected each hour, on the loop.
       The writer drops that record when it commits a row stamped below it (a clock stepped back), and a sweep that saw it dropped mid-walk records nothing.
   - Thread work runs on private pools, so nothing that must answer promptly queues behind analytics or on the *default* executor.
     Every `asyncio.to_thread` shares the default one; config writes and streamed exports still use it.
-    - `match_executor()` runs the history regexes (`/lines`, retrospective `/assert`), the `/can/frames` join, the row counts and every other `_offload` read: the heaviest reads the API serves.
+    - `match_executor()` runs the history regexes (`/lines?match=`, retrospective `/assert`), each of which can take its whole 30 s budget.
+    - `read_executor()` runs every other offloaded read (`_offload`: the `/can/frames` join, the row counts, the plot reads; and `/lines` with a time bound) and the minute's tick checks, so none of them waits for a regex scan.
     - Live `/wait` and `/assert` matching has its own pool in `server.py` (`_live_scan`), so a live match is not reported late behind a history scan.
     - `serial_link.py` joins reader threads on `_join_pool` (detach and shutdown wait on it) and runs device writes (`/send`, `/cmd`, `/break`) on `_write_pool`.
     - Session export and bundle builds run on their own bounded pool in `server.py`: 2 workers, 2 queued, 503 beyond (or a wait, with `wait=1`).
       An abandoned build is stopped by a progress handler on the copy's connection (`_ExportJob.on_open`), not `interrupt()`, which is lost between two statements; `checkpoint()` stops the bundle's later members.
       A bundle claims its slot (`_admit`) before it takes `_sweep_lock`, so retention never queues behind a bundle that is itself queued.
-  - Each `match_executor` worker keeps one read connection per store (`_read_conn`, a `threading.local`), opened `check_same_thread=False` so `stop()` can close it from the loop; the regex budget is still re-armed per query.
+  - Each worker of those two pools keeps one read connection per store (`_ReadConn`, in a `threading.local`); the regex budget is still re-armed per query.
+    - A connection is never closed while its worker runs a statement on it: that is a use after free inside `sqlite3`, not an exception. The loop closes idle ones only; a busy one is marked `retired` and its worker closes it.
+    - A read is stopped by its connection's `cut` flag (looked at by a progress handler and by the REGEXP callback) together with `interrupt()`, which alone is lost between two statements. It then raises `ReadStopped`, a 503.
+    - `stop_subscribers()` and `_fail_capture` cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
+    - Cancelling the awaiting task cuts its read (`_on_worker`). `_for_client` in `server.py` cancels it when the client disconnects, for reads made for one request; not for the plot summary rebuild, which every `/plot/channels` client shares.
   - **User patterns compile with the third-party `regex` module, never stdlib `re`.**
     - `re` holds the GIL for a whole backtrack: a 7-character pattern froze the process and the pool was decoration.
     - `regex` releases the GIL and honours `timeout=`, which `_make_regexp` turns into a per-call ceiling plus a per-query budget.

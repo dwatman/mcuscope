@@ -105,15 +105,18 @@ from .store import (
     MATCH_BUDGET_S,
     MATCH_TIMEOUT_S,
     STOP_FLUSH_S,
+    AmbiguousSession,
     CaptureLocked,
     CaptureMark,
     MatchBudgetExceeded,
     PatternTooLarge,
     ReadBudgetExceeded,
+    ReadStopped,
     Store,
     StoreError,
     compile_user_regex,
     fold_breaks,
+    session_name_refusal,
 )
 from .update_check import UpdateChecker
 
@@ -392,6 +395,12 @@ def _space_stripped(v: str) -> str:
     return v
 
 
+def _not_an_id(name: str) -> str:
+    if refusal := session_name_refusal(name):
+        raise ValueError(refusal)
+    return name
+
+
 class MarkerBody(_Body):
     port: str | None = None
     # Bounded like SessionBody.note. Unbounded, a handful of loopback requests could write
@@ -405,7 +414,8 @@ class MarkerBody(_Body):
 class SessionBody(_Body):
     # min_length judges the name before it is stripped, so "   " passed and was stored as
     # an empty name. Stripped here, with str.strip, the same whitespace the store sees.
-    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped)]
+    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped),
+                    AfterValidator(_not_an_id)]
     note: str = Field(default="", max_length=1024)
 
 
@@ -719,11 +729,20 @@ def create_app(
         # A failed capture (file replaced, lock lost) refuses every read with its cause:
         # a 503 the client can act on, not a traceback per request. Sent inside the app
         # middleware, which adds the version and framing headers (class 87).
-        if isinstance(exc, CaptureLocked):
+        # A read cut short says why: the daemon is stopping, or the capture failed.
+        if isinstance(exc, (CaptureLocked, ReadStopped)):
             return JSONResponse(status_code=503, content={"error": str(exc)})
         if request.app.state.store.capture_error is None:
             raise exc   # a real fault: ServerErrorMiddleware logs it and answers 500
         return JSONResponse(status_code=503, content={"error": str(exc)})
+
+    @app.exception_handler(AmbiguousSession)
+    async def _ambiguous_session(request: Request, exc: AmbiguousSession):
+        return _bad_request(str(exc))
+
+    @app.exception_handler(ClientLeft)
+    async def _client_left_error(request: Request, exc: ClientLeft):
+        return _client_gone()
 
     _register_routes(app)
     _mount_webui(app)
@@ -1377,6 +1396,20 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         ports = _ports(request)
         cfg: Config = request.app.state.config
+        read_error = None
+
+        def reading(read: Callable[[], Any], failed: Any) -> Any:
+            """`read()`, or `failed` when the capture cannot be read: the health surface has
+            to answer then of all times, with every field that needs no read."""
+            nonlocal read_error
+            try:
+                return read()
+            except sqlite3.Error as exc:
+                read_error = str(exc) or type(exc).__name__
+                return failed
+
+        content_bytes = reading(store.content_bytes, 0)
+        session = reading(store.active_session, None)
         return {
             "version": __version__,
             # The serving process itself. The pid file can name a launcher shim instead
@@ -1402,7 +1435,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # was enforcing correctly read as broken: 24 MB against a 2 MiB cap, while the
             # enforced figure sat at 2.0 MB the whole time. db_content_bytes excludes the
             # freelist, which is what the trim converges on.
-            "db_content_bytes": store.content_bytes(),
+            "db_content_bytes": content_bytes,
             # The cap the store is enforcing, not the one config asked for: they are set
             # together today, but a health surface must report what is applied.
             "db_max_bytes": store.max_db_bytes(),
@@ -1414,6 +1447,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Why the store stopped writing (the capture file replaced or its lock lost),
             # null while it writes.
             "capture_error": store.capture_error,
+            # Why SQLite refused this request's own reads (db_content_bytes and session are
+            # then 0 and null), null when it answered them.
+            "db_read_error": read_error,
             # Lines the capture was handed and could not store. Non-zero means received
             # lines were lost, which no other field on this response reveals.
             "write_errors": store.write_errors,
@@ -1428,7 +1464,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Identity of the capture's id space (SPEC 3.4): a client compares it to decide
             # whether the ids it holds still name the same rows.
             "capture": store.capture_id,
-            "session": store.active_session(),
+            "session": session,
             # Starts a release check if one is owed (SPEC 3.6); it runs detached, so this
             # response carries the previous answer, not this request's. That is why the
             # field is null on a fresh daemon's first status and populated on the next.
@@ -1807,8 +1843,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if name is not None:
             # One indexed lookup (idx_sessions_name), so a client resolving a reference does
             # not have to page the list and hope the session is on the page it asked for.
-            # `name` is a session ref, resolved like `session=` everywhere else: a numeric
-            # id first, then the newest session of that name.
+            # `name` is a session ref, resolved like `session=` everywhere else
+            # (Store.resolve_session).
             session = store.resolve_session(name)
             sessions = []
             if session is not None:
@@ -1819,7 +1855,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # Off the loop: the per-session count steps every id in that session's range, so the
         # cost follows the capture and `limit` reaches 1000.
         return {
-            "sessions": await store.list_sessions_safe(limit),
+            "sessions": await _for_client(request, store.list_sessions_safe(limit)),
             "active": store.active_session(),
         }
 
@@ -2223,10 +2259,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_lines_safe(
+            rows, truncated = await _for_client(request, store.query_lines_safe(
                 port=port, chans=chan, match=match, since_id=since_id, limit=limit,
                 order=order, data=data, context=context, **win.scope,
-            )
+            ))
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
         body = {"lines": rows, "truncated": truncated}
@@ -2331,7 +2367,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 media_type="text/csv",
                 headers=_attachment(export_filename("can", win.name, win.lo, win.hi, "csv")),
             )
-        rows, truncated, next_since_id = await store.can_frames_page_safe(limit=limit, **window)
+        rows, truncated, next_since_id = await _for_client(
+            request, store.can_frames_page_safe(limit=limit, **window))
         return {"frames": rows, "truncated": truncated, "next_since_id": next_since_id}
 
     @app.get("/can/ids")
@@ -2353,9 +2390,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_can_ids_safe(
+            rows, truncated = await _for_client(request, store.query_can_ids_safe(
                 port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
-            )
+            ))
         except ReadBudgetExceeded as exc:
             return _bad_request(str(exc))
         return {"ids": rows, "truncated": truncated}
@@ -2445,10 +2482,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return bad
         span = _session_range(_store(request), session)
         id_from, id_to = span.id_from, _upper_bound(span.id_to, id_to)
-        points = await _store(request).query_plot_series_safe(
+        points = await _for_client(request, _store(request).query_plot_series_safe(
             name=name, port=port, last_ms=last_ms, since_id=since_id,
             id_from=id_from, id_to=id_to, limit=limit, decimate=decimate,
-        )
+        ))
         return {"name": name, "port": port, "points": points}
 
     @app.get("/plot/history")
@@ -3674,6 +3711,32 @@ async def _client_left(request: Request) -> None:
     """Return once the client has disconnected (a GET has no body to lose)."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
+
+
+class ClientLeft(Exception):
+    """The client disconnected before its answer; nobody reads the 499 this becomes."""
+
+
+async def _for_client(request: Request, read: Awaitable[Any]) -> Any:
+    """Await a stored read, stopping it (the store does, on a cancel) if the client leaves
+    first: uvicorn does not cancel the handler, and each scan holds one of a few workers.
+
+    For a read made for this request alone. /plot/channels is not one: its rebuild is shared,
+    and one cut by every impatient client would never finish.
+    """
+    work = asyncio.ensure_future(read)
+    gone = asyncio.ensure_future(_client_left(request))
+    try:
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            raise ClientLeft
+        return work.result()
+    finally:
+        gone.cancel()
+        if not work.done():
+            work.cancel()
+        elif not work.cancelled():
+            work.exception()   # retrieved, also when this was cancelled as `work` failed
 
 
 def _client_gone() -> JSONResponse:

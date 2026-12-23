@@ -246,7 +246,7 @@ async def test_cached_read_conn_survives_a_query_error_and_is_closed_at_stop(tmp
         await store.query_lines_safe(match=r"(?:a{1,3}){2,40}b", limit=10)
     rows, _ = await store.query_lines_safe(match=r"^a{60}$", limit=10)
     assert len(rows) == 3
-    assert store._read_conns, "match_executor workers should now hold cached connections"
+    assert store._read_conns, "the pool workers should now hold cached connections"
     held = list(store._read_conns)
     await store.stop()
     assert not store._read_conns
@@ -453,31 +453,5 @@ async def test_a_full_queue_makes_the_port_wait_for_room_and_lose_nothing(tmp_pa
         assert sorted(r["raw"] for r in rows) == lines, "a QueueFull must not lose the line"
         assert calls["slow"] == 3 and calls["nowait"] == 6
         assert port.rx_dropped == 0
-    finally:
-        await store.stop()
-
-
-async def test_a_read_retried_once_when_stop_closed_the_cached_handle(tmp_path) -> None:
-    """The epoch check and the query are not atomic against stop(): a worker holding a
-    handle stop() just closed retries on a fresh one instead of failing the request."""
-    store = Store(str(tmp_path / "retry.db"))
-    await store.start()
-    try:
-        await _add(store, "A", raw="hello")
-        rows, _ = await store.query_lines_safe(match="hello", limit=10)
-        assert len(rows) == 1
-        real = store._read_conn
-        raced = []
-
-        def racy():
-            conn = real()
-            if not raced:
-                raced.append(1)
-                store._close_read_conns()   # stop() lands between the check and the query
-            return conn
-
-        store._read_conn = racy
-        rows, _ = await store.query_lines_safe(match="hello", limit=10)
-        assert len(rows) == 1 and raced, "the read must recover on a fresh handle"
     finally:
         await store.stop()

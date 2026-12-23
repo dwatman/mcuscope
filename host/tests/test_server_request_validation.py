@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from mcuscope.config import Config, ServerConfig, StorageConfig
 from mcuscope.server import MAX_DEVICE_LEN, MAX_SERIAL_LEN, MIN_LINE_ID, create_app
-from tests.support import UNOPENABLE, Stack, mk_app, stack_client
+from tests.support import UNOPENABLE, Stack, mk_app, on_loop, stack_client
 
 
 @pytest.fixture
@@ -347,6 +347,33 @@ def test_session_names_still_strip_every_whitespace(client) -> None:
     assert r.status_code == 200, r.text
     assert r.json()["session"]["name"] == "bench"
     assert client.post("/sessions", json={"name": "\t\n"}).status_code == 422
+
+
+def test_a_session_name_that_reads_as_an_id_is_refused(client) -> None:
+    for name in ("2041", " 2041 ", "id:3"):
+        r = client.post("/sessions", json={"name": name})
+        assert r.status_code == 422 and "would read as a session id" in _error(r), (name, r.text)
+
+
+def test_an_ambiguous_session_reference_is_a_400_wherever_one_is_taken(client) -> None:
+    store = client.app.state.store
+    first = client.post("/sessions", json={"name": "gap"}).json()["session"]["id"]
+    on_loop(client, store.start_session(str(first)))   # a name only an older capture holds
+    for ref, status in ((str(first), 400), (f"id:{first}", 200), (str(2**63), None)):
+        answers = [
+            client.get("/lines", params={"session": ref}),
+            client.get("/can/ids", params={"session": ref}),
+            client.get("/plot/series", params={"session": ref, "name": "x"}),
+            client.get(f"/sessions/{ref}/export", params={"check": 1}),
+            client.post("/purge", json={"session": ref, "dry_run": True}),
+            client.post("/assert", json={"session": ref, "forbid": ["x"]}),
+        ]
+        assert {r.status_code for r in answers} == {status or 400}, (ref, answers)
+        if status != 200:
+            what = "is ambiguous" if status else "no such session"
+            assert all(what in _error(r) for r in answers), [r.text for r in answers]
+        listed = client.get("/sessions", params={"name": ref})
+        assert listed.status_code == (status or 200), listed.text
 
 
 def test_send_mode_without_send_is_refused_on_wait_and_assert(c) -> None:

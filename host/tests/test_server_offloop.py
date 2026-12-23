@@ -4,11 +4,16 @@ counts and time-bounded reads (SPEC 3.4)."""
 from __future__ import annotations
 
 import asyncio
+import signal
+import socket
+import sqlite3
 import threading
 import time
 
+import pytest
+
 from mcuscope.store import Store
-from tests.support import mk_app, on_loop, on_subscribe
+from tests.support import Stack, mk_app, on_loop, on_subscribe, until
 from tests.test_export_lines_can import T0, _add
 
 # -- regex isolation and /ws keepalive -------------------------------------------------
@@ -97,7 +102,7 @@ def _count_thread_spy(monkeypatch) -> dict[str, str]:
 
 async def test_purge_dry_run_counts_off_the_loop(tmp_path, monkeypatch) -> None:
     # The dry-run count reads the whole selected range (44 ms at 1M rows, 230 ms at 3M):
-    # it belongs on the match pool with the other whole-capture reads, not on the loop.
+    # it belongs on the read pool with the other whole-capture reads, not on the loop.
     from httpx import ASGITransport, AsyncClient
 
     seen = _count_thread_spy(monkeypatch)
@@ -113,7 +118,7 @@ async def test_purge_dry_run_counts_off_the_loop(tmp_path, monkeypatch) -> None:
                 )
             r = await client.post("/purge", json={"all": True, "dry_run": True})
     assert r.json()["deleted"] >= 3   # plus the daemon's own start/session rows
-    assert seen["thread"].startswith("mcu-match")
+    assert seen["thread"].startswith("mcu-read")
 
 
 async def test_assert_checked_lines_counts_off_the_loop(tmp_path, monkeypatch) -> None:
@@ -134,10 +139,14 @@ async def test_assert_checked_lines_counts_off_the_loop(tmp_path, monkeypatch) -
             r = await client.post("/assert", json={"expect": ["marco"], "timeout_ms": 0})
     body = r.json()
     assert body["status"] == "pass" and body["checked_lines"] >= 1
-    assert seen["thread"].startswith("mcu-match")
+    assert seen["thread"].startswith("mcu-read")
 
 
-def test_lines_with_until_ts_runs_off_the_loop(client, monkeypatch) -> None:
+@pytest.mark.parametrize("bound", [
+    {"until_ts": T0 + 1}, {"since_ts": T0 - 1}, {"last_ms": 10**12},
+])
+def test_lines_with_a_time_bound_runs_off_the_loop(client, monkeypatch, bound) -> None:
+    # Rows stamped ahead of a clock that stepped back are rejected one by one.
     _add(client, ts=T0, raw="line0")
 
     async def ident() -> int:
@@ -152,9 +161,72 @@ def test_lines_with_until_ts_runs_off_the_loop(client, monkeypatch) -> None:
         return real(self, **kw)
 
     monkeypatch.setattr(Store, "query_lines", spy)
-    r = client.get("/lines", params={"until_ts": T0 + 1})
-    assert [x["raw"] for x in r.json()["lines"]] == ["line0"]
-    assert threads and loop_thread not in threads, "the until_ts read ran on the loop"
+    r = client.get("/lines", params=bound)
+    assert "line0" in [x["raw"] for x in r.json()["lines"]]
+    assert threads and loop_thread not in threads, f"the {bound} read ran on the loop"
     threads.clear()
     client.get("/lines")
     assert threads == [loop_thread], "a plain poll stays inline"
+
+
+# -- a read whose client left, or that a stop finds running ----------------------------
+
+LONG_READS = [
+    ("/lines?match=x", "_read_lines"),
+    ("/lines?last_ms=1000", "_read_lines"),
+    ("/can/frames", "query_can_frames"),
+    ("/can/ids", "_can_ids_on"),
+    ("/plot/series?name=t", "query_plot_series"),
+    ("/sessions", "list_sessions"),
+]
+
+
+def _never_ends(monkeypatch, method: str) -> None:
+    """Make Store.`method` a statement that takes about a minute unless it is cut."""
+    def read(self, *args, **kwargs):
+        conn = next(a for a in (*args, *kwargs.values()) if isinstance(a, sqlite3.Connection))
+        conn.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n "
+                     "LIMIT 300000000) SELECT COUNT(*) FROM n").fetchone()
+
+    monkeypatch.setattr(Store, method, read)
+
+
+def _get(stack: Stack, path: str) -> socket.socket:
+    host, port = stack.base_url.removeprefix("http://").split(":")
+    s = socket.create_connection((host, int(port)), timeout=20)
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+    return s
+
+
+async def _running(store: Store, count: int) -> None:
+    await until(lambda: sum(c.busy for c in list(store._read_conns)) == count, 10)
+
+
+@pytest.mark.parametrize("path, method", LONG_READS)
+def test_a_read_stops_when_its_client_leaves(monkeypatch, path, method) -> None:
+    stack = Stack()
+    try:
+        _never_ends(monkeypatch, method)
+        with _get(stack, path):
+            asyncio.run(_running(stack.app.state.store, 1))
+        asyncio.run(_running(stack.app.state.store, 0))
+    finally:
+        stack.close()
+
+
+def test_a_read_still_running_at_shutdown_is_a_503(monkeypatch) -> None:
+    stack = Stack()
+    try:
+        _never_ends(monkeypatch, "_read_lines")
+        with _get(stack, "/lines?match=x") as s:
+            asyncio.run(_running(stack.app.state.store, 1))
+            loop = stack.app.state.ports._loop
+            loop.call_soon_threadsafe(stack._server.handle_exit, signal.SIGTERM, None)
+            answer = b""
+            while chunk := s.recv(4096):
+                answer += chunk
+        head, _, body = answer.partition(b"\r\n\r\n")
+        assert b" 503 " in head.splitlines()[0], answer
+        assert body == b'{"error":"daemon is shutting down; the read was cut short"}'
+    finally:
+        stack.close()
