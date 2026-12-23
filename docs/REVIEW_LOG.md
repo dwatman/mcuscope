@@ -24,6 +24,8 @@ A fresh review of the fixes found five more faults, all fixed:
 - The error strip scrolled earlier than SPEC says.
 - Six guards had no test.
 
+Firefox 162 on Linux, headless, tried for the first time: live rows, pause, history, regex, the charts' zoom and double-click, the CAN filter, the dialogs, an export, a command, copying, both themes, window widths from 1280 to 500 px, and a daemon restart. Nothing was wrong with it.
+
 What was least certain: whether the note a hung pattern leaves survives a killed tab. It does, tried with a real profile.
 What had not been thought of: the checker counted a gap divider as a line, as the footer did. A divider is not a line, so both changed.
 
