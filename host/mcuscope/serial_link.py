@@ -78,6 +78,9 @@ PRESENCE_SETTLE_S = 0.15  # grace after a device reappears, before the first ope
 # cache never hits: at 0.2 s against a 0.25 s poll, eight polls cost eight real scans.
 COMPORTS_TTL_S = 0.3      # shared cache window over list_ports.comports()
 RX_SAFETY_CAP = 4096    # drop a partial line longer than this (SPEC: 4 KB host cap)
+RX_PENDING_S = 1.0      # an unterminated line this long without a byte is not one in flight
+RX_PENDING_TEXT = 80    # how much of its end /status shows
+_PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, cursor, bell, backspace
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
@@ -479,6 +482,9 @@ class SerialPort:
         self.lines_rx = 0
         self.lines_tx = 0
         self.rx_bytes = 0            # every byte read, a line's end or not
+        self.last_rx_ts: float | None = None   # when this attachment last read one
+        self._last_rx_at = 0.0       # the same, monotonic: its age survives a clock step
+        self._rx_open = 0            # bytes read since the last LF, kept or discarded
         self.answered = False        # a well-formed monitor response has arrived this daemon run
         self.rx_dropped = 0
         self.rx_replaced = 0         # received lines with a byte above 0x7F, stored as U+FFFD
@@ -949,6 +955,7 @@ class SerialPort:
         """Drop the unterminated line in progress and return its length; the caller counts it."""
         partial = len(self._rx_bytes)
         self._rx_bytes.clear()
+        self._rx_open = 0
         self._end_discard()   # the line being discarded ended with the link
         return partial
 
@@ -1023,6 +1030,9 @@ class SerialPort:
 
     def _on_bytes(self, ts: float, data: bytes) -> None:
         self.rx_bytes += len(data)
+        self.last_rx_ts, self._last_rx_at = ts, time.monotonic()
+        end = data.rfind(b"\n")
+        self._rx_open = self._rx_open + len(data) if end < 0 else len(data) - end - 1
         if self._rx_discarding is not None:
             # The rest of a line whose head the cap dropped: counted then, never stored.
             self.discarded_at = time.monotonic()
@@ -1620,8 +1630,21 @@ class SerialPort:
                 "line_id": row["id"],
             }
 
+    def _rx_pending(self, idle: float) -> dict[str, Any] | None:
+        """What arrived since the last line ending, once it is more than a line in flight: no
+        row holds it, so a prompt or a wrong baud rate would look like silence (SPEC 3.4)."""
+        if not self._rx_open or (idle < RX_PENDING_S and self._rx_open <= p.MAX_LINE_BYTES):
+            return None
+        # Its end, where a prompt is, as a terminal would show it. None when it is not text,
+        # which is what a wrong baud rate reads as, and when the cap has dropped it.
+        tail = bytes(self._rx_bytes[-RX_PENDING_TEXT:]).decode("ascii", "replace")
+        text = _PENDING_CTL.sub("", tail).replace("\t", " ").rstrip("\r ").split("\r")[-1].strip()
+        return {"bytes": self._rx_open, "text": text if text and text.isprintable()
+                and "\ufffd" not in text else None}
+
     def status(self) -> dict[str, Any]:
         health = self._write_health   # one load; see __init__
+        idle = time.monotonic() - self._last_rx_at
         return {
             "alias": self.alias,
             # A serial_number attach reports the device it landed on once connected, which
@@ -1650,6 +1673,12 @@ class SerialPort:
             "description": self.description,
             "lines_rx": self.lines_rx,
             "lines_tx": self.lines_tx,
+            # Whether a port with no new lines is quiet: bytes read, when the last one came and
+            # how long ago (null until this attachment reads one), and text with no line ending.
+            "rx_bytes": self.rx_bytes,
+            "last_rx_ts": self.last_rx_ts,
+            "rx_idle_s": None if self.last_rx_ts is None else round(idle, 1),
+            "rx_pending": self._rx_pending(idle),
             # Consecutive failed writes, with the last error and when it happened; a port
             # that receives but cannot send shows here and nowhere else.
             "write_failures": health.failures,
@@ -1787,7 +1816,7 @@ class PortManager:
             if carried is not None:
                 (port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, health,
                  port.rx_replaced, port.plot_name_refused, port.plot_names,
-                 port.plot_undecodable, answered) = carried
+                 port.plot_undecodable, port.rx_bytes, answered) = carried
                 # The alias may name another board now, which has answered nothing yet.
                 port.answered = answered == (port.device, port.serial_number)
                 port._write_health = health
@@ -1830,7 +1859,7 @@ class PortManager:
             self._carried[alias] = (
                 port.lines_rx, port.lines_tx, port.rx_dropped, port._seq, port._write_health,
                 port.rx_replaced, port.plot_name_refused, port.plot_names,
-                port.plot_undecodable,
+                port.plot_undecodable, port.rx_bytes,
                 (port.device, port.serial_number) if port.answered else None,
             )
             del self._stopping[alias]

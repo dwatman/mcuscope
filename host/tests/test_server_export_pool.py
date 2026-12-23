@@ -101,7 +101,9 @@ def test_a_waiter_whose_client_disconnects_runs_no_build(stack: Stack, build: _B
     assert left == ["gave up"]
     # The pool is still full, so only noticing the disconnect can free the waiter's place.
     assert poll(lambda: stack.app.state.export_waiters == 0, 5), "the gone waiter still waits"
-    assert not stack.app.state.export_freed._waiters, "the gone waiter left a wait behind"
+    # Its cancelled wait leaves the event on the loop's next pass, after the count above.
+    assert poll(lambda: not stack.app.state.export_freed._waiters, 5), \
+        "the gone waiter left a wait behind"
     build.release.set()
     for t in threads:
         t.join(10)

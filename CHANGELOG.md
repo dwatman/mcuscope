@@ -39,6 +39,9 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 - `mcu release ALIAS` lends a port to another program, such as a flasher on the same UART, and `mcu reconnect ALIAS` takes it back.
 - `mcu attach --save` keeps the port in the config file, and `--no-identify` skips the `ping` sent on connect; without `--save` a note says the port is gone when the daemon stops.
 - A command that times out says what the port did meanwhile: sent nothing, sent bytes with no line ending, or sent lines but has not answered as a monitor since the daemon started (`rx_lines`, `rx_bytes`, `ever_answered` on `/cmd`).
+- A port that shows no lines says why, in `mcu status`, `mcu ports` and on its chip: how long it has been silent, a prompt still without a line ending, or a count of bytes with no line ending, which a wrong baud rate looks like (`rx_bytes`, `last_rx_ts`, `rx_idle_s`, `rx_pending` on `/status`).
+- Web UI: clicking a port's name opens its settings, so a wrong baud rate is corrected in place; the chip shows the baud rate.
+- Web UI: the attach dialog has a tick box for the `ping` sent on connect, and "Save to config" is now "Reconnect automatically when MCUscope starts".
 - Web UI: a port that would not open shows the system's error text in its hover (`disconnect_detail` on `/status`).
 - Web UI: `/` goes to a pane's regex box, `:` to the command box, and Space pauses or resumes everything while nothing has the focus.
 

@@ -98,6 +98,7 @@ from .cli_output import (
     output_failed,
     parse_clock,
     positive_option,
+    quiet_text,
     reset_output_state,
     set_json_mode,
     silence_text,
@@ -274,7 +275,7 @@ def status(ctx: typer.Context) -> None:
         state = _port_state(pt)
         print(
             f"  {pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}  "
-            f"rx={pt['lines_rx']} tx={pt['lines_tx']}{_port_losses(pt)}"
+            f"rx={pt['lines_rx']} tx={pt['lines_tx']}{_port_losses(pt)}{quiet_text(pt)}"
         )
 
 
@@ -345,7 +346,7 @@ def ports(ctx: typer.Context) -> None:
     for pt in ports:
         state = _port_state(pt)
         print(f"{pt['alias']:<10} {_port_name(pt)}  @{pt['baud']}  {state}{_port_target(pt)}"
-              f"{_port_losses(pt)}")
+              f"{_port_losses(pt)}{quiet_text(pt)}")
 
 
 @app.command(name="plotjuggler")
@@ -3610,6 +3611,13 @@ HEALTH
                                   on request), the `manual` reason below / DEGRADED: N
                                   write failures since HH:MM:SS: RX flows, writes do not) and
                                   target=<name> from the monitor's ping at connect
+    A connected port with no new lines says what it is doing (mcu ports too):
+    silent 10m                     no byte for that long (rx_idle_s, last_rx_ts)
+    nothing received               not one byte since it was attached (rx_idle_s null)
+    N bytes received with no line ending: TEXT   waiting at a prompt (rx_pending); not
+                                   captured until the line ends
+    N bytes received with no line ending (wrong baud rate?)   not readable text: attach
+                                   again with another --baud
     Shown only when non-zero or set (--json: the field names):
     trimmed= / expired=            lines deleted by the size cap / for age (lines_trimmed,
                                    lines_expired)

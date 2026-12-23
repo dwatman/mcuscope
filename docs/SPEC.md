@@ -619,7 +619,7 @@ Value rules the loader enforces:
   A relative `db_path` resolves against the directory of the config file it was read from, not the daemon's working directory, so a restart from anywhere opens the same capture; `/status` `db_path` and the startup banner report the absolute path.
   `db_path = ":memory:"` is SQLite's in-memory database: nothing is kept past exit.
 
-Ports attached/detached at runtime via `POST /ports` / `DELETE /ports/{alias}` remain ephemeral; persistence is explicit, via the config endpoints below (the UI's attach dialog offers a "save to config" option, and `mcu attach` a `--save`, that simply also updates the saved ports list).
+Ports attached/detached at runtime via `POST /ports` / `DELETE /ports/{alias}` remain ephemeral; persistence is explicit, via the config endpoints below (the UI's attach dialog offers "Reconnect automatically when MCUscope starts", and `mcu attach` a `--save`, that simply also updates the saved ports list).
 `mcu daemon restart` restores them, as it restores `--sim`: it reads the attached ports before the stop and attaches after the start those the config did not (section 4).
 A port whose device the config now attaches under another alias counts as attached by the config; one whose entry was removed from the config is attached again until it is detached.
 A crash, a reboot, or `stop` then `start` still loses them.
@@ -738,7 +738,8 @@ A long soak is watched with repeated calls rather than one held request, so a st
             "disconnect_reason": "connecting" | "manual" | "no_device" | "open_failed" | "read_error" | null,
             "disconnect_detail": "[Errno 13] ..." | null,
             "resolved_device": "/dev/ttyACM0" | null, "description": "STLINK-V3PWR" | null,
-            "lines_rx": n, "lines_tx": n, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n, "plot_undecodable": n,
+            "lines_rx": n, "lines_tx": n, "rx_bytes": n, "last_rx_ts": ts | null, "rx_idle_s": 0.4 | null,
+            "rx_pending": {"bytes": n, "text": "uart:~$" | null} | null, "rx_dropped": n, "rx_replaced": n, "plot_name_refused": n, "plot_undecodable": n,
             "write_failures": n, "last_write_error": "Write timeout" | null,
             "last_write_error_ts": ts | null, "write_failing_since": ts | null,
             "target": "charger" | null}]}
@@ -756,6 +757,11 @@ SQLite keeps freed pages for reuse rather than returning them all at once, so th
 `lines_expired` counts the lines the retention sweep deleted for age (`retention_days`).
 `db_locked_since` is when another process began holding the capture's write lock, null while none does; captured lines wait meanwhile.
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
+`rx_bytes` counts every byte a port read, ending in a line or not, and like `lines_rx` it survives a re-attach.
+`last_rx_ts` is when the last one came and `rx_idle_s` how long ago that was (measured without the wall clock), both null until this attachment reads one.
+`rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, the text after the last CR that has any, in its last 80 characters, without terminal codes, null when that is not printable ASCII or was discarded over the byte cap.
+It is not captured: no row holds it until its line ends.
+A port that shows no lines is thus quiet (`rx_idle_s` grows), at a prompt (`text`), or probably at the wrong baud rate (`bytes` without `text`).
 A port's `device` is the device string it was attached with; a port attached by `serial_number` reports the device that serial number resolved to once it has connected, and the serial number until then.
 `device` is the string the port was attached with; `resolved_device` is the port it landed on (a by-id path resolved to its `/dev/ttyACM*`, otherwise the same string) and `description` pyserial's description of it, both null until the first connect and kept across a disconnect.
 `serial_number` is the serial number a port was attached by, null for a device attach.
@@ -1332,7 +1338,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 
 | Command | Behavior |
 |---|---|
-| `mcu status` | Daemon + port health, with the capture's size on disk (`db_size_bytes`; under a size cap also `db_content_bytes` of `db_max_bytes`) and the web UI address; beside the size cap's `trimmed=` it shows, each only when non-zero or set, `expired=` (`lines_expired`), `LINES NOT SAVED: write_errors=N since the daemon started`, one `config warning: ...` line per `config_warnings` entry, `CAPTURE STOPPED: <capture_error>; restart the daemon` (`then restart` when the cause says to move the WAL aside first), `CAPTURE BLOCKED: ... since <db_locked_since>`, and per port `dropped=`, `rx_replaced=`, `plot_name_refused=` and `plot_undecodable=` (as `mcu ports` does) |
+| `mcu status` | Daemon + port health, with the capture's size on disk (`db_size_bytes`; under a size cap also `db_content_bytes` of `db_max_bytes`) and the web UI address; beside the size cap's `trimmed=` it shows, each only when non-zero or set, `expired=` (`lines_expired`), `LINES NOT SAVED: write_errors=N since the daemon started`, one `config warning: ...` line per `config_warnings` entry, `CAPTURE STOPPED: <capture_error>; restart the daemon` (`then restart` when the cause says to move the WAL aside first), `CAPTURE BLOCKED: ... since <db_locked_since>`, and per port `dropped=`, `rx_replaced=`, `plot_name_refused=` and `plot_undecodable=`, then what a connected port with no new lines is doing: `N bytes received with no line ending: <text>` (`(wrong baud rate?)` in place of text that is not readable), `nothing received`, `silent 10m` from 10 s on (as `mcu ports` does) |
 | `mcu ports` / `mcu attach (DEV \| --serial SN) [--baud N] [--alias A] [--eol none\|lf\|crlf] [--no-identify] [--save]` / `mcu detach A` | Port management; `attach` waits up to 1 s for the first open and prints its result, exit `0` either way, since attaching a board that has no power yet is supported: `attached A -> DEV (connected)`, or `attached A -> DEV, not open: <OS error>; MCUscope keeps retrying` with a hint for a permission error or a busy port (`--json`: `port.connected`, `port.disconnect_reason`, `port.disconnect_detail`, `saved`); `--no-identify` skips the connect-time ping; `--save` also writes the port to the config, replacing a saved entry of that alias, and exits `1` when that fails, the port staying attached; without it a note on stderr says what the next daemon start does; `--eol` sets what the port appends to outgoing lines (default `lf`); `--serial SN` attaches by USB serial number (3.3), re-resolved on every open so a replug under another name still attaches; a device and `--serial` together, or neither, is a usage error; re-pointing an existing alias at another target prints `note: <alias> was attached to <old>; it now names <new>` on stderr, a serial binding written `serial <SN>`; `detach` refuses an alias containing `/`; `mcu ports` shows `dropped=`, `rx_replaced=`, `plot_name_refused=` and `plot_undecodable=` per port when non-zero |
 | `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
 | `mcu cmd "i2c rd 48 2" [--timeout MS] [--retry-ms MS] [--eol E]` | Send monitor command, print response data (`ok` when it has none; ERR to stderr); no response is exit `2` with `timeout: no response to '<cmd>' [on port P] within N ms; <what the port did>; raise --timeout, or check the port with 'mcu status'`, where the middle is `the port sent nothing meanwhile`, `it sent N bytes with no line ending (wrong baud rate?)` or `it sent N other lines`, the last followed, when `ever_answered` is false, by `, but has not answered as a monitor since the daemon started; for a plain console use 'mcu send'`; `--retry-ms` retries `ERR 6 busy` until the deadline |
@@ -1793,14 +1799,20 @@ Panels:
     - Device dropdown populated from `GET /devices` (port name and description); attaches the port name as picked.
     - "Bind to this device" box, shown only when the picked device has a by-id path: attaches that path instead, so the attachment follows the device rather than the port.
     - Baud dropdown (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1M, 2M, 3M, plus a custom field).
-    - Serial number field (optional) and a line-ending select (LF, CRLF, none), both sent on the attach and written by "save to config" with the values the attach used.
+    - Serial number field (optional) and a line-ending select (LF, CRLF, none), both sent on the attach and written to the config with the values the attach used.
+    - `Identify the board (sends "ping")` box, ticked by default (`identify`).
+    - `Reconnect automatically when MCUscope starts` box: also saves the port to the config file.
     - Alias text field, prefilled from the device as `mcu attach` derives it (the path's last component, `board` for a URL) until the user types one.
+  - Clicking a port chip's name opens the same dialog filled in for that port, titled `Port <alias>`, with **Apply** in place of Attach and the alias fixed.
+    - Applying attaches the port again under its alias (`POST /ports`); nothing is attached when no attach value was changed, and a released port stays released.
+    - The reconnect box shows whether the saved config attaches the port at start; unticking it saves `autoconnect = false`.
   - A port chip shows:
     - The alias, and the board behind it (`target`, what it answered to `OK monitor`; not repeated when it equals the alias).
     - A lines/s figure in a reserved fixed-width box, derived from the `lines_rx` delta between two status polls.
-    - The short port name it landed on (`resolved_device`).
+    - The short port name it landed on (`resolved_device`) and the baud rate.
+    - What a connected port with no new lines is doing, as `mcu status` says it: `812 B, no line ending` in the warning colour, `pending: <text>`, `nothing received`, `silent 10m`.
     - Its dropped-line and `write_failures` counts (a port that receives but cannot send is critical, as `mcu status` calls it DEGRADED).
-    - In its hover: description, the requested device string when it differs, baud, `last_write_error`, and a disconnected port's `disconnect_reason` in plain English.
+    - In its hover: description, the requested device string when it differs, `last_write_error`, and a disconnected port's `disconnect_reason` in plain English.
     - Those sit in the hover so a by-id path cannot wrap the bar.
     - While disconnected, a short reason on the chip itself (`no device`, `open failed`, `link lost`, `opening`, `disconnected`), in the warning colour when it is a fault.
   - The chip's dot is the connect switch: green -> click disconnects (`POST /ports/{alias}/disconnect`, held, red); red -> click reconnects.
@@ -2041,7 +2053,7 @@ Panels:
     - Delete removes that run's lines, after a confirmation naming the run and the count.
   - Also shows the config file path, an "auth: token set / not set" indicator (read-only), and a persistent "restart daemon to apply" badge while `restart_required` is true.
   - The attach dialog opens from the click, listing "loading devices..." with Attach held until `/devices` answers; against a stalled daemon the list is filled after 2 s with the simulator and custom entries and the reason.
-  - The attach dialog gains a "save to config" checkbox that updates the saved ports list alongside the runtime attach, sending the `revision` of the config it read just before.
+  - The attach dialog gains a `Reconnect automatically when MCUscope starts` checkbox that updates the saved ports list alongside the runtime attach, sending the `revision` of the config it read just before.
 
 ### 9.2 Phase 7: realtime plotting
 
