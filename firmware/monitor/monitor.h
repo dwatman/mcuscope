@@ -81,7 +81,8 @@ typedef char mon_can_buses_range_check[(MON_CAN_BUSES >= 1 && MON_CAN_BUSES <= 9
 
 // --- port layer -----------------------------------------------------------------------
 typedef struct {
-	// Pull up to max bytes from the UART RX circular buffer. Returns bytes copied.
+	// Pull up to max bytes from the UART RX circular buffer. Returns bytes copied. A
+	// negative error code (seen as a huge size_t) reads as 0.
 	size_t   (*uart_read)(uint8_t *buf, size_t max);
 	// Push one complete line (includes trailing \n) atomically to the TX circular
 	// buffer. Returns false if it does not fit (monitor drops the line and counts it).
@@ -149,7 +150,8 @@ typedef struct {
 // once (a NULL def/body or a sid outside '0'..'9' emits "!e plot ? badarg sid" once), so
 // a stream that never appears on the host says why; later rejections of that sid are
 // silent until monitor_init(). The "!pd" definition line is re-emitted automatically
-// every 5 s while the stream is active. def->body is cached as a raw pointer,
+// every 5 s while the stream is active; one the port refuses is retried at every poll and
+// sample until it fits. def->body is cached as a raw pointer,
 // not a copy, so it must remain valid while the stream is registered (a string
 // literal or other static storage). Main-loop context only. Returns 0 or MONITOR_ERR_*.
 int monitor_plot(const mon_plot_def_t *def, uint32_t tick,

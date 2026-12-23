@@ -100,7 +100,9 @@ Clear the USART error flags (`ORE`, `FE`, `NE`, `PE`) in the same ISR, unconditi
 
 - An uncleared `ORE` latches `RXNE` off on most STM32 parts.
 - One overrun (or a BREAK, which also sets `FE`) then makes the monitor permanently deaf, while `monitor_poll` keeps running and TX keeps working.
-- Use `LL_USART_ClearFlag_ORE(USART1)` and friends, or read `ISR` then write `ICR`.
+- On a part with an `ICR` register, use `LL_USART_ClearFlag_ORE(USART1)` and friends, or write `ICR`.
+- On a part without one (F1, F2, F4, L1) those flags clear by reading `SR` and then `DR`, which is also how a byte is received, and `LL_USART_ClearFlag_ORE` does that read.
+  - Read `SR`, then `DR` once, and keep the byte if `RXNE` was set; a separate clear before the read loses it.
 
 ```c
 static size_t port_uart_read(uint8_t *buf, size_t max) {
@@ -122,12 +124,15 @@ Kick off TX (DMA or TXE IRQ) if idle.
 
 ```c
 static bool port_uart_write(const uint8_t *buf, size_t len) {
-    if (uart_tx_ring_space() < len) {
-        return false;          // do not partially enqueue
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();           // the space check and the copy are one step
+    bool fits = uart_tx_ring_space() >= len;
+    if (fits) {                // do not partially enqueue
+        uart_tx_ring_write(buf, len);
+        uart_tx_start_if_idle();
     }
-    uart_tx_ring_write(buf, len);
-    uart_tx_start_if_idle();
-    return true;
+    __set_PRIMASK(primask);
+    return fits;
 }
 ```
 
@@ -135,7 +140,8 @@ static bool port_uart_write(const uint8_t *buf, size_t len) {
 The monitor emits each response and event as one `uart_write`.
 If your application also prints debug text over the same UART, that printf must likewise enqueue whole lines atomically, or a response can end up interleaved mid-line and the daemon will misparse it.
 
-The simplest safe rule: **all writers to the debug UART push complete `\n`-terminated lines through the same ring buffer, guarding the enqueue with a short critical section** (disable the TX IRQ / `__disable_irq()` around the ring update).
+The simplest safe rule: **all writers to the debug UART push complete `\n`-terminated lines through the same ring buffer, guarding the enqueue with a short critical section** around both the space check and the copy, as above.
+Disabling only the TX IRQ is enough when every writer runs in the main loop; a `printf` from an ISR or another task needs the full guard.
 
 Application debug lines must not begin with `<` or `!` (those first characters are reserved for responses and events).
 
@@ -144,13 +150,15 @@ Application debug lines must not begin with `<` or `!` (those first characters a
 Return a free-running millisecond counter.
 It wraps at 2^32; the monitor's timers use unsigned subtraction so the wrap is handled.
 
-`tick_ms` is the one callback you may leave NULL, at a cost in three places:
+`tick_ms` is the one callback you may leave NULL, at a cost in these places:
 
 - `monitor_mark()` emits no `@tick`. The host stamps arrival time instead, and marker text starting with a tick sigil is refused.
 - The 5 s `!pd` rebroadcast falls back to re-emitting every `MON_PLOT_PD_POLLS` calls to `monitor_poll()`, which is a poll count and not a period.
-- The least time between two `!e txdrop` notices is 2000 calls to `monitor_poll()` instead of 1 s.
+- The least time between two `!e txdrop` notices, and the quiet time that ends an episode of cut events, are 2000 calls to `monitor_poll()` instead of 1 s.
+- `info` reports `up=0`.
 
-Wire up a tick unless you truly have none.
+Wire up a tick unless you truly have none, and then set `.tick_ms = NULL`.
+A callback that returns a constant is worse: the monitor takes it for a clock that never advances, so the definition is never repeated and no second `!e txdrop` goes out.
 
 ```c
 volatile uint32_t g_systick_ms;   // incremented by SysTick_Handler (declare it `extern` there if that lives in another file)
@@ -239,7 +247,7 @@ The next command is read once the handler returns.
 
 Implement only the buses your board has.
 
-- Each shim has a weak default in `monitor_cmds.c` returning `MONITOR_ERR_NOSUP`, so an unimplemented bus answers `ERR 7 nosup` with no work from you.
+- Each shim has a weak default in `monitor_cmds.c` (`mon_can_rx_pop`: `monitor.c`) returning `MONITOR_ERR_NOSUP`, so an unimplemented bus answers `ERR 7 nosup` with no work from you.
 - A `-DMON_NO_<FAMILY>` flag (section 1) gives the same answer and also leaves the family's handlers out of the build.
 
 Map your driver's errors onto the shared codes:
@@ -261,7 +269,7 @@ Providing your own `mon_can_tx` (or any other shim with a default) alongside the
 
 If you are on such a toolchain, use the `#ifdef`-selected stub alternative that SPEC 5.3 already allows instead of relying on `MON_WEAK`:
 
-- Guard the specific default definitions you need to override behind a `#ifndef MON_HAVE_<BUS>` you control in your build of `monitor_cmds.c`.
+- Guard the specific default definitions you need to override behind a `#ifndef MON_HAVE_<BUS>` you control in your build of `monitor_cmds.c` (`monitor.c` for `mon_can_rx_pop`).
 - Provide only your real implementation in `monitor_port.c`.
 
 Do this only for toolchains that cannot express weak symbols at all.
@@ -290,25 +298,23 @@ One combined write-then-read entry point covers scan, write, read, and register-
 
 Reads are capped at 64 bytes by the command layer; write payloads are bounded by the 255-byte command line (roughly 119 bytes of hex data in practice).
 
-LL sketch (blocking, polled, STM32 I2Cv2 peripheral):
+LL sketch (blocking, polled, STM32 I2Cv2 peripheral).
+Your `i2c_*` drivers return 0 or a `MONITOR_ERR_*` code, so a stuck bus is not reported as a missing device:
 
 ```c
 int mon_i2c_xfer(uint8_t addr7, const uint8_t *wr, size_t wr_len,
                  uint8_t *rd, size_t rd_len) {
     uint8_t a = (uint8_t)(addr7 << 1);
     if (wr_len == 0 && rd_len == 0) {
-        // Probe: START + address, check for ACK, STOP.
-        return i2c_probe(a) ? 0 : MONITOR_ERR_NACK;
+        // Probe: START + address, check for ACK, STOP. NACK only for a real NACK.
+        return i2c_probe(a);
     }
     if (wr_len) {
-        if (!i2c_write(a, wr, wr_len, /*stop=*/rd_len == 0)) {
-            return MONITOR_ERR_NACK;   // or TIMEOUT on a stuck bus
-        }
+        int rc = i2c_write(a, wr, wr_len, /*stop=*/rd_len == 0);
+        if (rc != 0) return rc;
     }
     if (rd_len) {
-        if (!i2c_read(a, rd, rd_len)) {
-            return MONITOR_ERR_NACK;
-        }
+        return i2c_read(a, rd, rd_len);
     }
     return 0;
 }
@@ -330,13 +336,21 @@ int mon_spi_xfer(const char *cs_name, const uint8_t *tx, uint8_t *rx, size_t len
     cs_assert(cs);
     for (size_t i = 0; i < len; i++) {
         LL_SPI_TransmitData8(SPI1, tx[i]);
-        while (!LL_SPI_IsActiveFlag_RXNE(SPI1)) { }
+        uint32_t t0 = port_tick_ms();
+        while (!LL_SPI_IsActiveFlag_RXNE(SPI1)) {
+            if (port_tick_ms() - t0 > 2) {   // never hang the superloop
+                cs_deassert(cs);
+                return MONITOR_ERR_TIMEOUT;
+            }
+        }
         rx[i] = LL_SPI_ReceiveData8(SPI1);
     }
     cs_deassert(cs);
     return 0;
 }
 ```
+
+On a part whose SPI has a FIFO (F0, F3, F7, G0, G4, L4), set `FRXTH` for 8-bit frames, or `RXNE` waits for a second byte.
 
 ### GPIO (`mon_gpio_set` / `mon_gpio_get`) and ADC (`mon_adc_read`)
 
@@ -360,6 +374,7 @@ The rule (SPEC 2.5) is that events are only ever emitted from the main loop: the
 #define CAN_RX_DEPTH 16
 static volatile mon_can_frame_t can_rx[CAN_RX_DEPTH];
 static volatile uint8_t can_rx_head, can_rx_tail;
+static volatile uint32_t can_rx_lost;   // frames that found the ring full
 // g_systick_ms is the SysTick counter from section 2, defined once in monitor_port.c.
 
 // --- IRQ context: bxCAN FIFO0 message-pending handler ---
@@ -371,6 +386,8 @@ void CAN1_RX0_IRQHandler(void) {
     if (next != can_rx_tail) {     // drop on full rather than overwrite
         can_rx[can_rx_head] = f;
         can_rx_head = next;
+    } else {
+        can_rx_lost++;
     }
     bxcan_release_fifo0();
 }
@@ -385,6 +402,10 @@ bool mon_can_rx_pop(mon_can_frame_t *f) {
     return true;
 }
 ```
+
+- The monitor cannot see a frame lost in your ring. Report the count from `mon_info_extra` (`canlost=<n>`), so a gap is not silent.
+- A ring of depth 16 holds 15 frames: size it for the longest gap between two `monitor_poll()` calls, a slow command handler included.
+- The example is C. In a C++ file `g++` refuses to copy a `volatile` struct, and an ISR needs `extern "C"` or the vector table never reaches it.
 
 #### The ring on multi-core and cached parts
 
@@ -417,6 +438,9 @@ The monitor emits the id and an RTR DLC as the shim hands them over, so the shim
 The handler above is bxCAN.
 On an FDCAN part the producer half becomes `FDCANx_IT0_IRQHandler` with the RX FIFO0 new-message interrupt enabled, or the HAL `HAL_FDCAN_RxFifo0Callback()` if you let the vendor generate the handler.
 
+One interrupt can stand for several frames: clear the flag, then read until the FIFO fill level is 0.
+A handler or callback that reads one frame leaves the rest until the next one arrives.
+
 Configure FDCAN for classic frame format: the shim carries no BRS or FD-length field, and `mon_can_tx` is defined as one classic frame.
 Everything from the ring downwards is identical either way.
 
@@ -448,9 +472,15 @@ Everything from the ring downwards is identical either way.
 Build with `-DMON_CAN_BUSES=2` (section 1) and the host addresses them as `can tx` / `can2 tx`, `!can` / `!can2` (SPEC 2.4).
 The ring above stays a single ring: each ISR tags the frame with its bus, and everything downstream routes on `f->bus`.
 
+**Give both CAN interrupts the same preemption priority.**
+The ring allows one producer at a time: if one ISR interrupts the other between writing the slot and moving `can_rx_head`, a frame is lost.
+
 bxCAN on an F4 (CAN1 plus CAN2):
 
 ```c
+static volatile uint32_t can_rx_count[2];
+static uint32_t can_tx_count[2], can_err_count[2];   // index bus-1; count errors from your error IRQ or ESR
+
 // One ring for both controllers; the frame carries the bus it arrived on.
 static void can_rx_push(uint8_t bus, CAN_TypeDef *can) {
     mon_can_frame_t f = {0};
@@ -461,14 +491,16 @@ static void can_rx_push(uint8_t bus, CAN_TypeDef *can) {
     if (next != can_rx_tail) {
         can_rx[can_rx_head] = f;
         can_rx_head = next;
+    } else {
+        can_rx_lost++;
     }
+    can_rx_count[bus - 1]++;
     bxcan_release_fifo0(can);
 }
 void CAN1_RX0_IRQHandler(void) { can_rx_push(1, CAN1); }
 void CAN2_RX0_IRQHandler(void) { can_rx_push(2, CAN2); }
 
 static CAN_TypeDef *can_of(uint8_t bus) { return bus == 2 ? CAN2 : CAN1; }
-static uint32_t can_rx_count[2], can_tx_count[2], can_err_count[2];   // index bus-1
 
 int mon_can_tx(const mon_can_frame_t *f) {
     int rc = bxcan_send(can_of(f->bus), f);   // ERR_BUSY on no free mailbox, ERR_BUSERR on fault
@@ -485,11 +517,14 @@ int mon_can_stat(uint8_t bus, uint32_t *rx, uint32_t *tx, uint32_t *err, const c
 Two bxCAN traps read as "CAN2 is dead":
 
 - CAN2 is the slave controller and uses CAN1's SRAM, so CAN1's clock must be enabled (and CAN1 initialised first) even if CAN1 is otherwise unused.
-- With `CAN2SB` left at its reset value CAN2 sees no filter banks at all, so it accepts nothing.
-  - CAN1 owns banks 0 to `CAN2SB`-1, CAN2 the rest (`SlaveStartFilterBank` in HAL).
+- CAN2 accepts nothing until a filter in one of its own banks is active, and those are set through CAN1's registers.
+  - CAN1 owns banks 0 to `CAN2SB`-1, CAN2 the rest. The reset value is 14.
+  - HAL writes the split from `SlaveStartFilterBank` on every `HAL_CAN_ConfigFilter` call: left at 0 it gives every bank to CAN2, and CAN1 goes deaf.
 
-On an FDCAN part (a C0 or G0 with two instances) the shape is the same with `FDCAN1_IT0_IRQHandler` and `FDCAN2_IT0_IRQHandler` as the two producers, or `HAL_FDCAN_RxFifo0Callback(hfdcan, ...)` with `hfdcan->Instance` deciding the bus.
-Each FDCAN instance has its own message RAM and filter list, so there is no shared-bank split to configure.
+On an FDCAN part with two instances the shape is the same with `FDCAN1_IT0_IRQHandler` and `FDCAN2_IT0_IRQHandler` as the two producers, or `HAL_FDCAN_RxFifo0Callback(hfdcan, ...)` with `hfdcan->Instance` deciding the bus.
+
+- On a G0 both arrive on one vector, `TIM16_FDCAN_IT0_IRQHandler`: check both instances in it.
+- On an H7 the instances share one message RAM: give each its own range with `Init.MessageRAMOffset`. On a G0 or G4 each has its own, with nothing to split.
 
 A target with one controller changes nothing: leave `MON_CAN_BUSES` at 1, never set `f->bus`, and ignore the `bus` argument.
 
@@ -594,8 +629,10 @@ Registration happens implicitly on the first `monitor_plot` call for a sid, and 
   - A NULL body or a sid outside `'0'..'9'` gives `!e plot ? badarg sid`.
   - A stream that never appears on the host therefore says why (`mcu lines --match "^!e"`); check the return value anyway.
 - Channel names and bit-lane names share one namespace per stream: `vbat:u2 io:u1:/vbat,relay` is rejected (`def`).
+  - Keep names different across streams and `!p` lines too: nothing rejects a repeat there, and the host merges the two into one channel.
 - The `!pd` definition line is emitted together with the first valid sample, then re-emitted every 5 s while the stream stays registered.
   - A daemon that connects late can then still decode the stream.
+  - A definition the TX ring refuses is retried at every poll and sample until it fits.
 - `def->body` is cached **by pointer, not copied**.
   - It must stay valid for the life of the stream: a string literal or other static storage, never a stack buffer.
 - Re-registering a sid with a **different** body is `MONITOR_ERR_BADARG`; calling again with the same body is the normal streaming case.
@@ -613,7 +650,7 @@ The `<unit>` slot after the second `:` may instead carry a `<kind>` sigil (SPEC 
 No firmware code change is needed to use either kind, but the body is not passed through blind.
 
 - The monitor validates the whole field, tail included: scale, unit charset, enum items, bit lanes, and name uniqueness across channels and lanes.
-- `monitor_plot` returns `MONITOR_ERR_BADARG` for anything the host's definition parser would refuse.
+- `monitor_plot` returns `MONITOR_ERR_BADARG` for anything the host's definition parser would refuse, except a scale too large for a float (`*1e999`).
 - A mistyped label, a 17-character name, a `*scale` on an enum channel, or a 9th lane on a `u1` therefore fails at the first call.
 
 **Enum/state**: `=<v>=<label>,<v>=<label>,...` maps each raw decoded integer to a label for display, e.g. a one-byte state field.
@@ -696,12 +733,13 @@ Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-s
 | `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
 | plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
 
-The flash figures predate release 0.6.0, whose `info` additions (`mon=`, `txdrop=`) cost about 80 bytes more, and whose `!e txdrop` notice costs about 260 (430 at -O2) and 10 bytes of RAM.
+The flash figures predate release 0.6.0, which adds about 0.4 KB to the first row and 0.5 KB to the second (0.55 and 0.75 KB at -O2), and 12 bytes of RAM.
+A build that calls `monitor_plot` but neither `monitor_mark` nor `monitor_eventf` is about 0.9 KB smaller than the second row.
 
 RAM:
 
 - 968 bytes, or 1132 once `monitor_plot` is called, plus 12 per extra CAN bus. Your CAN RX ring is on top.
-- The plot registry and the over-long-event notice link only into a build that calls `monitor_plot`, `monitor_mark` or `monitor_eventf`.
+- The plot registry links only into a build that calls `monitor_plot`, and the over-long-event notice only into one that calls `monitor_mark` or `monitor_eventf`.
 
 printf and libc:
 
@@ -741,6 +779,7 @@ Two tasks that call it at the same time mix their lines, and the host has no way
 - Give `monitor_poll` its own task. Other tasks call the emit functions directly, through wrappers like the one below.
 - Never call the monitor from an ISR, with or without the mutex. Hand the event to a task, as the CAN ring in section 4 does.
 - Register commands before the tasks start.
+- The bus shims run in the monitor's task, and this mutex does not cover your drivers. If another task uses the same bus, take the driver's own lock in the shim, and return `MONITOR_ERR_BUSY` when it is not free.
 - Text your application prints on the same UART does not go through the mutex, so it must still enter the TX ring as whole lines (section 2).
 
 With FreeRTOS (`configUSE_RECURSIVE_MUTEXES` set to 1):
@@ -776,6 +815,7 @@ void app_start(void) {
 - Size `MONITOR_TASK_STACK` from the stack figures in [Footprint](#7-footprint), plus your deepest shim or handler. FreeRTOS counts it in words, ESP-IDF in bytes.
 - Make the RX ring at least 256 bytes, so that it holds a whole command line.
   - A poll reads at most 64 bytes. At a 100 Hz tick and 115200 baud about 115 bytes arrive between two polls, so a long command waits in the ring while it is read.
+- Size the CAN RX ring for the time between polls too: at a 100 Hz tick that is 10 ms, about 80 frames on a full 1 Mbit/s bus.
 - A command handler holds the mutex until it returns, so a slow one also delays every task that emits. It must not wait for a task that is itself waiting to emit.
 
 What to expect in each environment:

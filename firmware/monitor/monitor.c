@@ -82,6 +82,7 @@ typedef struct {
 	const char *body;
 	uint8_t     widths[MON_PLOT_MAX_FIELDS];
 	uint8_t     nfields;
+	bool        pd_pending;   // a due "!pd" the port has not taken yet
 	uint16_t    total;
 	uint32_t    last_pd_ms;
 } plot_stream_t;
@@ -279,7 +280,8 @@ static const char *err_name(int code) {
 	}
 }
 
-static void write_line(char *buf, size_t len) {
+// Send one line; false if uart_write refused it, which the caller counts or retries.
+static bool send_line(char *buf, size_t len) {
 	// Enforce 7-bit printable ASCII on the way out: an application string reaching a
 	// %s in monitor_eventf() or an OK payload could otherwise put a bare LF on the
 	// wire and forge a second protocol line. Everything is emitted through here, so
@@ -293,10 +295,17 @@ static void write_line(char *buf, size_t len) {
 		}
 	}
 	if (g_port && g_port->uart_write) {
-		if (!g_port->uart_write((const uint8_t *)buf, len)) {
-			g_tx_dropped++;   // a rejected line is dropped and counted
-		}
+		return g_port->uart_write((const uint8_t *)buf, len);
 	}
+	return true;   // no port to refuse it
+}
+
+static bool write_line(char *buf, size_t len) {
+	bool sent = send_line(buf, len);
+	if (!sent) {
+		g_tx_dropped++;   // a rejected line is dropped and counted
+	}
+	return sent;
 }
 
 // Announce the lines dropped since the last notice. Called at the start of a poll, so the
@@ -356,24 +365,28 @@ static void emit_err(uint32_t seq, int code) {
 }
 
 static void emit_ok(uint32_t seq, const char *resp) {
+	// The scan is bounded: a handler may leave resp unterminated despite the contract in
+	// monitor.h.
+	size_t n = 0;
+	while (n <= MON_OK_PAYLOAD_MAX && resp[n]) {
+		n++;
+	}
+	if (n > MON_OK_PAYLOAD_MAX) {
+		// Never send a truncated payload (it could cut a hex pair in half). Judged by the
+		// longest seq, so the same payload gets the same answer at every seq.
+		emit_err(seq, MONITOR_ERR_OVERFLOW);
+		return;
+	}
 	mon_buf_t b;
 	mon_buf_init(&b, g_out, sizeof g_out);
 	mon_put_ch(&b, '<');
 	mon_put_u32(&b, seq);
 	mon_put_str(&b, " OK");
-	if (resp && resp[0]) {
-		// Bound the read at the buffer size: a handler may leave resp unterminated
-		// despite the contract in monitor.h.
+	if (n != 0) {
 		mon_put_ch(&b, ' ');
-		mon_put_strn(&b, resp, sizeof g_resp);
+		mon_put_strn(&b, resp, n);
 	}
 	mon_put_ch(&b, '\n');
-	if (b.over) {
-		// The OK payload would blow the line limit. Never send a truncated payload
-		// (it could cut a hex pair in half); answer overflow.
-		emit_err(seq, MONITOR_ERR_OVERFLOW);
-		return;
-	}
 	write_line(g_out, (size_t)(b.p - g_out));
 }
 
@@ -397,8 +410,9 @@ static void event_type(char type[17], size_t end) {
 }
 
 // "!e event <type> overflow", with " cut=<n>" when an episode of n cut events ends. Built
-// in its own buffer: g_out may still hold the event line that triggered it.
-static void overflow_notice(const char *type, uint32_t count) {
+// in its own buffer: g_out may still hold the event line that triggered it. False if the
+// port refused it.
+static bool overflow_notice(const char *type, uint32_t count) {
 	char line[56];   // "!e event " + 16 + " overflow cut=" + 10 digits + "\n", and a NUL
 	mon_buf_t b;
 	mon_buf_init(&b, line, sizeof line);
@@ -410,12 +424,13 @@ static void overflow_notice(const char *type, uint32_t count) {
 		mon_put_u32(&b, count);
 	}
 	mon_put_ch(&b, '\n');
-	write_line(line, (size_t)(b.p - line));
+	return send_line(line, (size_t)(b.p - line));
 }
 
+// Close the open episode with its count. If the port refuses the notice the episode stays
+// open, so the count goes out at a later end instead of being lost.
 static void overflow_end(void) {
-	if (g_ovf_count != 0) {
-		overflow_notice(g_ovf_type, g_ovf_count);
+	if (g_ovf_count != 0 && overflow_notice(g_ovf_type, g_ovf_count)) {
 		g_ovf_count = 0;
 	}
 }
@@ -456,11 +471,12 @@ static void event_begin(mon_buf_t *b) {
 // Send the whole event line of `len` bytes (LF included) that sits in g_out. Every whole
 // event goes out through here, so one of the open episode's type ends it (SPEC 2.3), the
 // notice with the count first.
-static void event_send(size_t len) {
+// False if the port refused the line, which is then counted.
+static bool event_send(size_t len) {
 	if (g_ovf_send_hook) {
 		g_ovf_send_hook(len);
 	}
-	write_line(g_out, len);
+	return write_line(g_out, len);
 }
 
 // Send the event line of `len` bytes (no LF yet) that sits in g_out. An over-long line
@@ -508,6 +524,9 @@ static void event_end(size_t len) {
 	bool same = g_ovf_count != 0 && strcmp(type, g_ovf_type) == 0;
 	if (!same) {
 		overflow_end();   // a cut of another type ends the open episode first
+		if (g_ovf_count != 0) {
+			g_tx_dropped++;   // refused, and the new episode takes its place
+		}
 	}
 	if (i < cut) {   // cut ends on a non-space, so a token remains past i
 		g_out[cut] = '\n';
@@ -518,7 +537,9 @@ static void event_end(size_t len) {
 			g_ovf_count++;
 		}
 	} else {
-		overflow_notice(type, 0);
+		if (!overflow_notice(type, 0)) {
+			g_tx_dropped++;
+		}
 		memcpy(g_ovf_type, type, sizeof g_ovf_type);
 		g_ovf_count = 1;
 	}
@@ -870,7 +891,8 @@ static int parse_plot_body(const char *body, uint8_t *widths, uint8_t *nfields,
 	return 0;
 }
 
-static void emit_pd(const plot_stream_t *s) {
+// False if the port refused the line, which is not counted here: it stays pending.
+static bool emit_pd(const plot_stream_t *s) {
 	mon_buf_t b;
 	mon_buf_init(&b, g_out, sizeof g_out);
 	mon_put_str(&b, "!pd ");
@@ -878,17 +900,31 @@ static void emit_pd(const plot_stream_t *s) {
 	mon_put_ch(&b, ' ');
 	mon_put_str(&b, s->body);
 	mon_put_ch(&b, '\n');
-	if (!b.over) {
-		event_send((size_t)(b.p - g_out));
+	if (b.over) {
+		return true;   // the application rewrote its body too long: nothing to send or retry
 	}
+	size_t len = (size_t)(b.p - g_out);
+	if (g_ovf_send_hook) {
+		g_ovf_send_hook(len);
+	}
+	return send_line(g_out, len);
 }
 
-// Rebroadcast the definition (every 5 s) if at least PD_PERIOD has elapsed. Cheap when
-// not due.
-static void plot_rebroadcast(plot_stream_t *s, uint32_t now) {
-	if ((uint32_t)(now - s->last_pd_ms) >= MON_PLOT_PD_PERIOD_MS) {
-		emit_pd(s);
+// Send the definition when `force` is set or PD_PERIOD has elapsed. One the port refuses is
+// retried at every poll and sample until it fits: no sample decodes without it, and several
+// streams fall due in the same poll, so a TX ring too small for all of them would refuse the
+// same ones each time. One still unsent when the next falls due is counted as dropped.
+// Cheap when not due.
+static void plot_rebroadcast(plot_stream_t *s, uint32_t now, bool force) {
+	if (force || (uint32_t)(now - s->last_pd_ms) >= MON_PLOT_PD_PERIOD_MS) {
+		if (s->pd_pending) {
+			g_tx_dropped++;
+		}
+		s->pd_pending = true;
 		s->last_pd_ms = now;
+	}
+	if (s->pd_pending && emit_pd(s)) {
+		s->pd_pending = false;
 	}
 }
 
@@ -914,6 +950,7 @@ static plot_stream_t *plot_alloc(const mon_plot_def_t *def, uint32_t now) {
 			s->sid = def->sid;
 			s->body = def->body;
 			s->last_pd_ms = now;
+			s->pd_pending = false;
 			return s;
 		}
 	}
@@ -921,20 +958,23 @@ static plot_stream_t *plot_alloc(const mon_plot_def_t *def, uint32_t now) {
 }
 
 // A rejected stream is otherwise invisible: applications ignore monitor_plot's return
-// value and the stream simply never appears on the host. Say why, once per sid.
+// value and the stream simply never appears on the host. Say why, once per sid; a notice the
+// port refused is tried again at the next rejection.
 // sid '?' is the nameless case (no def, no body, or a sid outside '0'..'9'), latched on
 // its own bit since there is no stream to key it by.
 static int plot_reject(char sid, const char *why) {
 	uint16_t bit = (sid >= '0' && sid <= '9') ? (uint16_t)(1u << (sid - '0')) : (uint16_t)(1u << 10);
 	if (!(g_plot_rejected & bit)) {
-		g_plot_rejected |= bit;
-		mon_buf_t b;
+		mon_buf_t b;   // short and fixed: never cut, so no event_end
 		event_begin(&b);
 		mon_put_str(&b, "e plot ");
 		mon_put_ch(&b, sid);
 		mon_put_str(&b, " badarg ");
 		mon_put_str(&b, why);
-		event_end((size_t)(b.p - g_out));
+		mon_put_ch(&b, '\n');
+		if (event_send((size_t)(b.p - g_out))) {
+			g_plot_rejected |= bit;
+		}
 	}
 	return MONITOR_ERR_BADARG;
 }
@@ -956,11 +996,7 @@ static void plot_poll(uint32_t now) {
 	}
 	for (int i = 0; i < MON_PLOT_MAX_STREAMS; i++) {
 		if (g_plots[i].used) {
-			if (force_pd) {
-				emit_pd(&g_plots[i]);
-			} else {
-				plot_rebroadcast(&g_plots[i], now);
-			}
+			plot_rebroadcast(&g_plots[i], now, force_pd);
 		}
 	}
 }
@@ -1001,11 +1037,7 @@ int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
 		}
 		return plot_reject(def->sid, "len");
 	}
-	if (is_new) {
-		emit_pd(s);            // announce the definition now that the sample is valid
-	} else {
-		plot_rebroadcast(s, now);
-	}
+	plot_rebroadcast(s, now, is_new);   // a new stream announces its definition first
 
 	// Hot path: length check done, now nibble-LUT hex into g_out, one uart_write.
 	const uint8_t *d = (const uint8_t *)data;
@@ -1165,15 +1197,15 @@ static void drain_can(void) {
 		}
 		if (f.bus > MON_CAN_BUSES) {
 			// A bus this target did not declare: dropped, never emitted under it, and
-			// announced once per init (latched, so a stuck field cannot flood the link).
+			// announced once per init (latched, so a stuck field cannot flood the link; not
+			// latched while the port refuses the notice).
 			if (!g_can_bus_noted) {
-				g_can_bus_noted = true;
 				mon_buf_t b;   // short and fixed: never cut, so no event_end
 				mon_buf_init(&b, g_out, sizeof g_out);
 				mon_put_str(&b, "!e can bus ");
 				mon_put_u32(&b, f.bus);
 				mon_put_str(&b, " dropped\n");
-				event_send((size_t)(b.p - g_out));
+				g_can_bus_noted = event_send((size_t)(b.p - g_out));
 			}
 			continue;
 		}
@@ -1219,13 +1251,17 @@ static int tokenize(char **tok) {
 // forbidden byte): parse g_line's first token as a seq so the error can still be
 // addressed. g_line must already be NUL-terminated. Returns false if no valid seq.
 static bool recover_seq(uint32_t *seq) {
-	char *end = (char *)&g_line[1];
+	char *start = (char *)&g_line[1];
+	while (*start == ' ') {
+		start++;   // as tokenize does
+	}
+	char *end = start;
 	while (*end && *end != ' ') {
 		end++;
 	}
 	char saved = *end;
 	*end = '\0';
-	bool ok = (mon_parse_dec_u32((char *)&g_line[1], seq) == 0 &&
+	bool ok = (mon_parse_dec_u32(start, seq) == 0 &&
 			   *seq >= 1 && *seq <= 65535);
 	*end = saved;
 	return ok;
@@ -1345,15 +1381,23 @@ void monitor_poll(void) {
 	if (!g_in_dispatch) {
 		if (g_stage_pos >= g_stage_len) {
 			g_stage_len = g_port->uart_read ? g_port->uart_read(g_stage, sizeof g_stage) : 0;
-			// Clamp what the port shim claims to have written: a bad return (avail
-			// instead of copied, or -1 as SIZE_MAX) would walk assemble_one() off the
-			// end of this buffer and feed adjacent SRAM into the command parser.
-			if (g_stage_len > sizeof g_stage) {
+			// Check what the port shim claims to have written: a bad return would walk
+			// assemble_one() off the end of this buffer and feed adjacent SRAM into the
+			// command parser. A negative int (-1 as SIZE_MAX) is a driver's error and
+			// copied nothing, so the bytes in the buffer are old ones: clamping it would
+			// run the last command again. Anything else too large is "available" returned
+			// for "copied", and the buffer is full.
+			if (g_stage_len > SIZE_MAX / 2) {
+				g_stage_len = 0;
+			} else if (g_stage_len > sizeof g_stage) {
 				g_stage_len = sizeof g_stage;
 			}
 			g_stage_pos = 0;
 		}
 		assemble_one();
+		if (g_port == NULL) {
+			return;   // the handler called monitor_init(NULL)
+		}
 	}
 
 #ifndef MON_NO_CAN

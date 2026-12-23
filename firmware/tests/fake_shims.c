@@ -28,6 +28,7 @@ static size_t   tx_len;
 static uint32_t g_tick;
 static bool     g_led;        // GPIO fake state, reset with the rest of the fakes
 static bool     g_tx_reject;  // when true, fake_uart_write rejects every line
+static size_t   g_tx_room = SIZE_MAX;   // bytes the TX ring still takes
 static bool     g_i2c_all_ack; // when true, every address ACKs (SDA stuck low)
 static bool     g_i2c_short;   // when true, an i2c read fills one byte and still returns 0
 static int      g_spi_mode;    // 0 = nosup, 1 = full duplex echo, 2 = fills one byte only
@@ -45,6 +46,7 @@ void fake_reset(void) {
 	txbuf[0] = '\0';
 	g_led = false;
 	g_tx_reject = false;
+	g_tx_room = SIZE_MAX;
 	g_i2c_all_ack = false;
 	g_i2c_short = false;
 	g_spi_mode = 0;
@@ -118,6 +120,11 @@ void fake_tx_set_reject(bool reject) {
 	g_tx_reject = reject;
 }
 
+// The TX ring has `room` bytes free and drains only when this is called again.
+void fake_tx_set_room(size_t room) {
+	g_tx_room = room;
+}
+
 const char *fake_tx(void) {
 	return txbuf;
 }
@@ -135,9 +142,10 @@ size_t fake_uart_read(uint8_t *buf, size_t max) {
 }
 
 bool fake_uart_write(const uint8_t *buf, size_t len) {
-	if (g_tx_reject) {
+	if (g_tx_reject || len > g_tx_room) {
 		return false;   // simulate a full TX ring: whole line rejected
 	}
+	g_tx_room -= len;
 	assert(tx_len + len + 1 <= sizeof txbuf);   // +1 for the NUL below
 	memcpy(txbuf + tx_len, buf, len);
 	tx_len += len;
@@ -155,11 +163,16 @@ uint32_t fake_tick_ms(void) {
 // It fills the whole buffer it is offered with eight-byte command lines, so the number of
 // responses says exactly how many bytes the monitor consumed.
 
-static bool g_over_huge;
 static bool g_over_done;
 
-void fake_uart_read_over_config(bool huge) {
-	g_over_huge = huge;
+// An int-returning driver's error: -1 with nothing copied.
+size_t fake_uart_read_error(uint8_t *buf, size_t max) {
+	(void)buf;
+	(void)max;
+	return (size_t)-1;
+}
+
+void fake_uart_read_over_config(void) {
 	g_over_done = false;
 }
 
@@ -173,7 +186,7 @@ size_t fake_uart_read_over(uint8_t *buf, size_t max) {
 	for (size_t i = 0; i < max; i++) {
 		buf[i] = (uint8_t)((i < 8) ? first[i] : rest[i % 8]);
 	}
-	return g_over_huge ? SIZE_MAX : max + 8;
+	return max + 8;
 }
 
 // --- CAN fakes ----------------------------------------------------------------------
