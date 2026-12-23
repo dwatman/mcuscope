@@ -54,3 +54,60 @@ test("the capture-reset re-seed asks for the shift-clicked span plus the channel
   assert.equal(lastMs(), 300 * 1000 + IDLE_MS, "the re-seed asked for the default span");
   assert.equal(P.charts.get("p1|adhoc")?.window, 300, "the rebuilt chart shows another span");
 });
+
+test("under a session window the seed asks for whole ms, never less than the default span", async () => {
+  // Alone or after the test above: a page of its own, with the session span picked for every panel.
+  const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
+  buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
+  const seedWith = async (starts) => {
+    state.sessionStarts = starts;
+    state.sessionKnown = true;
+    connectWs();
+    const sock = env.sockets.at(-1);
+    state.maxId = 0;
+    P.clearAllCharts();
+    state.captureId = null;
+    const before = series.length;
+    sock.onopen();
+    await settle();
+    assert.ok(series.length > before, "no seed was asked for");
+    return new URLSearchParams(series.at(-1).split("?")[1]).get("last_ms");
+  };
+  assert.equal(await seedWith([1000 - 98.08013041]), String(98080 + IDLE_MS));
+  assert.equal(await seedWith([999.9]), String(PLOT_WINDOW_DEFAULT * 1000 + IDLE_MS), "a session just started");
+  assert.equal(await seedWith([1000 - 9000]), "9000000", "a stream that stopped within a long session is seeded");
+});
+
+test("under a session window the seed waits for the session's start", async () => {
+  const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
+  buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
+  state.sessionStarts = [];
+  state.sessionKnown = false;
+  state.maxId = 0;
+  P.clearAllCharts();
+  connectWs();
+  const before = series.length;
+  env.sockets.at(-1).onopen();
+  await settle();
+  assert.equal(series.length, before);
+  state.sessionStarts = [1000 - 9000];   // the /status answer
+  state.sessionKnown = true;
+  await tick(150);
+  await settle();
+  assert.ok(series.length > before);
+  assert.equal(lastMs(), 9000000);
+});
+
+test("with no session running the seed does not wait for one", async () => {
+  const { buildWindowButtons } = await import(webuiUrl("chrome.js"));
+  buildWindowButtons(30, () => {}).children[4].emit("click", { shiftKey: true });
+  state.sessionStarts = [];
+  state.sessionKnown = true;
+  state.maxId = 0;
+  P.clearAllCharts();
+  connectWs();
+  const before = series.length;
+  env.sockets.at(-1).onopen();
+  await settle();
+  assert.ok(series.length > before);
+});

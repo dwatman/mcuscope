@@ -171,7 +171,15 @@ function renderUpdateBadge(version) {
 
 let activeSession = null;
 
+const SESSION_STARTS_MAX = 20;
 function renderSession(session) {
+  state.sessionKnown = true;
+  const starts = state.sessionStarts;   // what a chart's session window runs from (timewindow.js)
+  if (session && Number.isFinite(session.started_ts) && !starts.includes(session.started_ts)) {
+    starts.push(session.started_ts);
+    starts.sort((x, y) => x - y);
+    if (starts.length > SESSION_STARTS_MAX) starts.shift();
+  }
   activeSession = session && !session.auto ? session : null;
   const btn = $("sessionBtn");
   if (!btn) return;

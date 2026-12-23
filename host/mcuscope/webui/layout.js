@@ -7,6 +7,7 @@ export const LAYOUT_KEY = "mcuscope.layout";
 export const TITLES_KEY = "mcuscope.plotTitles";
 export const WINDOWS_KEY = "mcuscope.plotWindows";
 export const HIDDEN_KEY = "mcuscope.hidden";
+export const SESSION_WINDOW = -1;   // the span that is a session's, not a number of seconds
 const VIEWS = ["can", "plots", "both"];
 export const SIDE_W_DEFAULT = 360;
 const SIDE_W_MIN = 300;          // the CAN table's five columns fit from here

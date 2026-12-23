@@ -2,7 +2,8 @@ import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchor
          clearPortColors, hooks } from "./state.js";
 import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
-import { widestWindow } from "./chrome.js";
+import { raiseHistoryFloor } from "./plothistory.js";
+import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
          scheduleFlush, setLineRate, refillRegexBudget, resetHistory, clearAllGen } from "./terminal.js";
@@ -357,6 +358,7 @@ async function seedPlotDefs(gen, oldestSeededId) {
 const SEED_CHANNELS = 32;
 const SEED_POINTS = 2000;
 const SEED_MAX_MS = 3600000;
+const SESSION_WAITS = 20;   // of 100 ms
 
 // The window to ask a channel for, in ms back from the anchor line's timestamp: the widest span
 // a panel is remembered with (chrome.js widestWindow), so none comes up part empty. `last_ms`
@@ -368,7 +370,10 @@ const SEED_MAX_MS = 3600000;
 function seedLastMs(lastTs, anchorTs) {
   const idle = Number.isFinite(lastTs) && Number.isFinite(anchorTs)
     ? Math.max(0, anchorTs - lastTs) * 1000 : 0;
-  return Math.min(Math.round(idle) + widestWindow() * 1000, SEED_MAX_MS);
+  // A session window can be minutes or days wide: a session just started still gets the default's
+  // span, and a stream that stopped within a long one is still seeded.
+  const wide = Math.max(PLOT_WINDOW_DEFAULT, widestWindow(state.sessionStarts, anchorTs)) * 1000;
+  return Math.round(Math.min(idle + wide, Math.max(wide, SEED_MAX_MS)));
 }
 
 // The channels to seed, one entry per (port, name). An unfiltered /plot/channels names only
@@ -428,6 +433,11 @@ async function fetchMarkers(channels, anchor) {
 async function seedPlotHistory(gen, anchor, cleared, rows) {
   try {
     const listed = await seedChannelList();
+    // A session window's length comes with the first /status answer, which the page asks for as it
+    // connects: give it a moment, or a stream that stopped early in the session is left out.
+    for (let i = 0; i < SESSION_WAITS && showsSession() && !state.sessionKnown; i++) {
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
     if (gen !== undefined && gen !== wsGen) return;
     const channels = listed
       .sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0))
@@ -663,6 +673,8 @@ async function runBackfill(gen) {
     }
     const canCleared = clears.can !== canClearGen();
     const chartsCleared = chartsToken !== plotSeedGen();
+    // A clear before the page held any line covers this history, which no id said at the time.
+    if (chartsCleared && rows.length) raiseHistoryFloor(rows[rows.length - 1].id);
     for (const row of rows) {
       if (!row || typeof row.id !== "number" || row.id <= state.maxId) continue;
       const chartsHidden = chartsCleared || row.id <= chartFloor;   // floors: see dropStaging
@@ -879,6 +891,7 @@ function dropStaging() {
   for (const [p, id] of st.floor.panes) p.clearId = Math.max(p.clearId, id);
   canFloor = Math.max(canFloor, st.floor.can);
   chartFloor = Math.max(chartFloor, st.floor.charts);
+  raiseHistoryFloor(chartFloor);
 }
 
 // A control object carrying the capture identity (SPEC 3.4): no id, so it is not a line.

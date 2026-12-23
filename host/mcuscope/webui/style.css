@@ -374,8 +374,10 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
 .plot-head .pnames { flex: 1 1 0; min-width: 4ch; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plot-head .count { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
 .plot-head .iconbtn { padding: 2px 7px; }
-.plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .plot-head .paused-tag { font-size: 10px; color: var(--warn); }
+.plot-head .history-tag { font-size: 10px; color: var(--text-dim); white-space: nowrap; }
+.plot-head .history-tag.bad { color: var(--warn); }
 .plot-win { display: inline-flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
 .plot-win button { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); background: var(--panel); border: none; border-right: 1px solid var(--border); padding: 2px 6px; cursor: pointer; }
 .plot-win button.zoom { color: #04222a; background: var(--accent); white-space: nowrap; }

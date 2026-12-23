@@ -9,8 +9,8 @@ import { initSettings } from "./settings.js";
 import { connectWs, setAuthFailed } from "./api.js";
 import { canRows, canVisible, renderCan, initCan, setPaneFilter } from "./can.js";
 import { initCmdBar } from "./cmdbar.js";
-import { initPlots, resizePlots, scheduleResizeRedraw, applyHoverCursor } from "./plots.js";
-import { filterPaneTo, focusFilter, initTerminal } from "./terminal.js";
+import { initPlots, resizePlots, scheduleResizeRedraw, applyHoverCursor, fillPlotMarkers } from "./plots.js";
+import { filterPaneTo, focusFilter, initTerminal, showMoment } from "./terminal.js";
 import { initExportDialog } from "./exportdlg.js";
 import {
   CAN_CAP_DEFAULT, LAYOUT_KEY, SIDE_W_DEFAULT, clampSideW, nudgeCanCap, nudgeSideW, parseLayout, sideWidthFor,
@@ -19,6 +19,8 @@ import { setRadios, rovingRadios } from "./chrome.js";
 
 // ---- cross-module hook wiring (breaks the plots<->digital and *->terminal cycles) ----
 hooks.reapplyCursor = applyHoverCursor;   // digital panel hover re-projects the shared cursor
+hooks.goToMoment = showMoment;            // a click on a chart or a lane moves the paused panes there
+hooks.fillMarkers = fillPlotMarkers;       // a lane window reaching back needs the markers there too
 hooks.authFailed = setAuthFailed;         // token prompt cancelled/exhausted: say so in the stream chip
 hooks.reportError = flashDaemonError;     // e.g. a failed CSV export: flash the chip, reason in the strip
 // Clicking a CAN id narrows a terminal pane to that id's raw frames. The hook goes this way

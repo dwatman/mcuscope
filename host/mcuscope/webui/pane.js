@@ -58,7 +58,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     historyGen: 0,        // bumped when the rows are replaced; a page fetched before that is dropped
     historyMiss: 0,       // lines the walk has read since a page last landed a row (paneHint)
     seek: null,           // the jump the pane is showing, not its own newest lines (terminal.js seekPane)
-    markId: null,         // the line a jump landed on, drawn highlighted
+    markId: null,         // the line a jump or a chart click landed on, drawn highlighted
     canFilter: null,      // the pattern a CAN id click applied (terminal.js filterPaneTo)
     canFilterPort: null,  // the port it applied
     canFilterPrev: null,  // {regex, port, event, data} it replaced, which unfilter puts back
@@ -368,6 +368,24 @@ export function planHistoryPage({ lines, truncated, served, loaded, oldestServed
 //
 // A jump (terminal.js seekPane) replaces a paused pane's rows with a page of the capture either
 // side of one line, and pages on from there both ways. These are its decisions.
+
+// The index of the pane's row nearest host time `ts` (epoch seconds), or -1 where the rows loaded do
+// not reach it: past either end while the capture may hold more, or inside a gap's divider. `maxId`
+// is the newest line there is. By distance, not by search: a clock step takes `ts` back.
+export function nearestRow(pane, ts, maxId) {
+  let at = -1, first = null, last = null;
+  pane.rows.forEach((r, i) => {
+    if (!isLine(r)) return;
+    if (first === null) first = r;
+    last = r;
+    if (at < 0 || Math.abs(r.ts - ts) < Math.abs(pane.rows[at].ts - ts)) at = i;
+  });
+  if (at < 0) return -1;
+  if (ts < first.ts && historyIdTo(pane) !== null) return -1;
+  if (ts > last.ts && (pane.seek ? pane.seek.newerNext !== null || maxId > pane.frozenId : maxId > pane.frozenId)) return -1;
+  const beyond = pane.rows[ts > pane.rows[at].ts ? at + 1 : at - 1];
+  return beyond && !isLine(beyond) ? -1 : at;
+}
 
 // planHistoryPage for the way down: `lines` as served (oldest first) after the pane's own filter,
 // `newestServedId` the largest id served. `nextSinceId` is the next page's lower bound

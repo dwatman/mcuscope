@@ -308,6 +308,12 @@ _RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")
 # (0.2 ms per 1000 rows at 6M lines, so at most about 30 ms at the writer's rate).
 WINDOW_TS_SLACK_S = 10.0
 
+# One page of query_plot_history: how long it may scan, and how many samples it may return.
+PLOT_HISTORY_BUDGET_S = 0.4
+PLOT_HISTORY_ROWS = 20000
+PLOT_HISTORY_STEP_S = 300.0   # how far past a window's start a step back over it is looked for
+PLOT_HISTORY_SEEK_LINES = 20000   # lines searched for the newest sample between budget checks
+
 
 # /can/ids (SPEC 3.4): most ids one answer lists, and how many of an id's newest gaps its
 # period is taken over.
@@ -3616,6 +3622,166 @@ class Store:
         The window-function scan can touch up to 100k rows of the matching set.
         """
         return await self._offload(self.query_plot_series, **kwargs)
+
+    def query_plot_history(
+        self,
+        *,
+        names: list[str],
+        port: str,
+        id_from: int | None = None,
+        id_to: int | None = None,
+        from_ts: float | None = None,
+        bucket_ms: int = 0,
+        budget_s: float = PLOT_HISTORY_BUDGET_S,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, Any]:
+        """A long window of one port's channels, as whole samples on one set of lines.
+
+        `query_plot_series` reduces each channel alone, so two channels of a stream come back
+        on different lines, which one x axis draws as gaps, and an enum or 0/1 lane loses its
+        edges. Here the window is cut into buckets of `bucket_ms`; every channel names its
+        first, last, lowest and highest sample of each, and every line named comes back with
+        the value of every channel on it. A bucket of 0 keeps every sample.
+
+        Newest bucket first, until the window is read, `budget_s` is spent or the page is full:
+        a session can hold more points than one request should scan. `more` says the read
+        stopped short, and `from_id` is the lowest line it covers, so the next page is
+        `id_to = from_id - 1`.
+        """
+        c = conn if conn is not None else self._conn
+        assert c is not None
+        floor = max(1, id_from or 1)
+        if from_ts is not None:
+            floor = max(floor, self._capture_floor(c, from_ts))
+        hi = self._next_id - 1 if id_to is None else id_to
+        width = bucket_ms / 1000.0
+        # CROSS JOIN as in query_plot_series: plot_points outermost, its port off the line.
+        src = (
+            "FROM plot_points pp CROSS JOIN lines l ON l.id = pp.line_id "
+            "WHERE pp.name = ? AND pp.line_id >= ? AND pp.line_id <= ? AND l.port = ?"
+        )
+        deadline = time.monotonic() + budget_s
+        picked: set[int] = set()
+        more = True
+        sought = False
+        while True:
+            # `src` walks every port's points of a name, so the port's own newest line bounds it
+            # first, and then the search goes in steps: another board can hold most of them.
+            line = c.execute(
+                "SELECT MAX(id) FROM lines WHERE port = ? AND id <= ?", (port, hi),
+            ).fetchone()[0]
+            if line is None or line < floor:
+                more, hi = False, floor - 1
+                break
+            if sought and (time.monotonic() >= deadline or len(picked) >= PLOT_HISTORY_ROWS):
+                break
+            sought = True
+            hi = int(line)
+            low = max(floor, hi - PLOT_HISTORY_SEEK_LINES + 1)
+            newest = None
+            for name in names:
+                row = c.execute(
+                    f"SELECT pp.line_id, l.ts {src} ORDER BY pp.line_id DESC LIMIT 1",
+                    (name, low if newest is None else newest[0] + 1, hi, port),
+                ).fetchone()
+                newest = newest if row is None else row
+            if newest is None:
+                hi = low - 1
+                continue
+            top = int(newest[0])
+            lo = max(floor, self._bucket_start(c, port, top, newest[1], width))
+            for name in names:
+                args = (name, lo, top, port)
+                for pick in (
+                    f"SELECT MIN(pp.line_id), 0 {src}", f"SELECT MAX(pp.line_id), 0 {src}",
+                    f"SELECT pp.line_id, MIN(pp.value) {src}",
+                    f"SELECT pp.line_id, MAX(pp.value) {src}",
+                ):
+                    got = c.execute(pick, args).fetchone()[0]
+                    if got is None:
+                        break   # none of this channel here
+                    picked.add(got)
+            hi = lo - 1
+        rows: dict[int, list[Any]] = {}
+        column = {name: i for i, name in enumerate(names)}
+        ids = sorted(picked)
+        for at in range(0, len(ids), 500):
+            part = ids[at:at + 500]
+            for line_id, ts, tick, name, value in c.execute(
+                "SELECT pp.line_id, l.ts, pp.tick_ms, pp.name, pp.value "
+                "FROM plot_points pp JOIN lines l ON l.id = pp.line_id "
+                f"WHERE pp.line_id IN ({','.join('?' * len(part))}) ORDER BY pp.line_id",
+                part,
+            ):
+                if name not in column:
+                    continue
+                row = rows.setdefault(line_id, [line_id, ts, tick, [None] * len(names)])
+                row[3][column[name]] = value
+        return {"rows": list(rows.values()), "from_id": hi + 1, "more": more}
+
+    def _capture_floor(self, c: sqlite3.Connection, from_ts: float) -> int:
+        """The first line of a window from `from_ts`, in capture order.
+
+        `_window_id_floor` takes the newest row stamped before the window. Where the clock
+        stepped back over `from_ts`, that can be a row from after the step, and the rows from
+        before the step are in the window too: they are the lower ids stamped just past
+        `from_ts`, so the floor belongs below them.
+        """
+        floor = self._window_id_floor(from_ts, c)
+        while floor > 1:
+            earlier = c.execute(
+                "SELECT id FROM lines WHERE ts >= ? AND ts < ? AND id < ? ORDER BY ts LIMIT 1",
+                (from_ts, from_ts + PLOT_HISTORY_STEP_S, floor - 1),
+            ).fetchone()
+            if earlier is None:
+                break
+            row = c.execute(
+                "SELECT id FROM lines WHERE ts < ? AND id < ? ORDER BY ts DESC LIMIT 1",
+                (from_ts - WINDOW_TS_SLACK_S, earlier[0]),
+            ).fetchone()
+            floor = 1 if row is None else int(row[0]) + 1
+        return floor
+
+    @staticmethod
+    def _bucket_start(
+        c: sqlite3.Connection, port: str, top: int, ts: float, width: float,
+    ) -> int:
+        """The first line of the `width`-second bucket the sample at line `top` is in.
+
+        A bucket is a run of ids, so a row stamped a little out of order stays with its
+        neighbours. It is searched for down from `top` and not through the `ts` index: where the
+        clock stepped back, the index also finds lines of the same times from the other side of
+        the step, and one bucket would take in everything between. Only `port`'s lines are
+        looked at: another port's can be stamped behind them.
+        """
+        if width <= 0:
+            return top
+        start = math.floor(ts / width) * width
+        end = start + width + WINDOW_TS_SLACK_S
+
+        def inside(line_id: int) -> bool:
+            at = c.execute(
+                "SELECT ts FROM lines WHERE port = ? AND id >= ? ORDER BY id LIMIT 1",
+                (port, line_id),
+            ).fetchone()
+            return start <= at[0] <= end
+
+        hi, stride = top, 1   # inside(hi)
+        while True:
+            if hi == 1:
+                return 1
+            lo = max(1, top - stride)
+            if not inside(lo):
+                break
+            hi, stride = lo, stride * 2
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (lo, mid) if inside(mid) else (mid, hi)
+        return hi
+
+    async def query_plot_history_safe(self, **kwargs: Any) -> dict[str, Any]:
+        """query_plot_history, off the loop (see _offload)."""
+        return await self._offload(self.query_plot_history, **kwargs)
 
     def plot_streams(
         self, *, id_from: int, id_to: int, conn: sqlite3.Connection | None = None,
