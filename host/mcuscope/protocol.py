@@ -1115,24 +1115,29 @@ class PlotDecoder:
         Iteration is in learn order (see learn), so where two streams share a channel name
         the most recently declared one wins, as SPEC 2.5 requires.
         """
-        meta: dict[str, dict[str, Any]] = {}
+        return {name: meta for (_sid, name), meta in self.stream_meta().items()}
+
+    def stream_meta(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """(sid, channel name) -> render metadata, for a caller that has a sample's own stream:
+        unlike channel_meta it keeps a name two streams share apart."""
+        meta: dict[tuple[str, str], dict[str, Any]] = {}
         for sid, definition in self._defs.items():
             for chan in definition.channels:
                 if chan.kind == "bits":
                     for i, lane in enumerate(chan.lanes or ()):
                         if lane is not None:
-                            meta[lane] = {
+                            meta[sid, lane] = {
                                 "sid": sid, "type": "u1", "scale": None, "unit": None,
                                 "kind": "bit", "group": chan.name, "bit": i,
                             }
                 elif chan.kind == "enum":
-                    meta[chan.name] = {
+                    meta[sid, chan.name] = {
                         "sid": sid, "type": chan.type, "scale": None, "unit": None,
                         "kind": "enum",
                         "labels": [list(pair) for pair in (chan.labels or ())],
                     }
                 else:
-                    meta[chan.name] = {
+                    meta[sid, chan.name] = {
                         "sid": sid, "type": chan.type, "scale": chan.scale,
                         "unit": chan.unit, "kind": "analog",
                     }

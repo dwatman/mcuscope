@@ -2112,7 +2112,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             declared: _Declared = {}
             if first_id is not None:
                 decs, defs, header = await _plot_export_defs(
-                    store, port=port, names=names, first_id=first_id, id_to=hi
+                    store, port=port, names=names, first_id=first_id, id_to=hi, sid=sid
                 )
             plots.append(_PlotMember(
                 f"{stem}{_safe_download_stem(sid)}.csv", port, sid, names, header, declared))
@@ -2652,13 +2652,15 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     for n in await store.export_names_safe(port=port, sid=sid, **win.scope)}
             if here and (stray := [n for n in bands if n not in here]):
                 return _bad_request(f"deadband names no exported channel: {_excerpt(stray[0])}")
+        stream: str | None = None   # the one a wide file is of
         if format == "wide":
             sids = await store.export_sids_safe(names=wanted, port=port, **win.scope)
             if len(sids) > 1:
                 return _bad_request("wide export requires all channels to share one stream")
+            stream = sids[0] if sids else None
             if wanted is None:
                 name_list = await store.export_names_safe(
-                    port=port, sid=sids[0], **win.scope) if sids else []
+                    port=port, sid=stream, **win.scope) if sids else []
         # Every requested name is checked on every path, not only when the selection is
         # empty: the summary lookup is cheap. A name with no points in this window is still
         # known, so an empty window remains a header-only 200.
@@ -2677,7 +2679,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # `long` carries each channel's unit, which only its definition says.
         if (decode or format == "long") and first_id is not None:
             decs, defs, labels = await _plot_export_defs(
-                store, port=port, names=name_list, first_id=first_id, id_to=id_to
+                store, port=port, names=name_list, first_id=first_id, id_to=id_to,
+                sid=stream,
             )
             header = labels if decode else name_list
             # Judged over the window's own definitions too: a channel first declared inside
@@ -5155,48 +5158,45 @@ def _renders_as_label(decs: Iterable[p.PlotDecoder], name: str) -> bool:
     and `_changed` never consults the band. A deadband on either is silently inert, which
     is why both are refused rather than one.
 
-    Keyed on every declaration of the name, not the last: `_render` labels only the rows
-    of the stream that declared last (SPEC 2.5), so a name another stream declares as a
-    number still has rows the band applies to, and refusing it would be a false 400.
+    Keyed on every declaration of the name: a row is labelled by its own stream (SPEC 9.2),
+    so a name one stream declares as a number still has rows the band applies to, and
+    refusing it would be a false 400.
     """
     kinds = [k for dec in decs for k in dec.declared_kinds(name)]
     return bool(kinds) and all(k in ("enum", "bit") for k in kinds)
 
 
-# column name, sid, enum labels
-_Decoded = tuple[str, Any, dict[int, str] | None]
+# column name, enum labels
+_Decoded = tuple[str, dict[int, str] | None]
+# By stream as well as name: a name two streams share keeps each one's own (SPEC 9.2).
+_DecodeMap = dict[tuple[str | None, str], _Decoded]
 
 
-def _decode_map(dec: p.PlotDecoder) -> dict[str, _Decoded]:
-    """Stored channel name -> its _Decoded entry, for every declared stream.
+def _decode_map(dec: p.PlotDecoder) -> _DecodeMap:
+    """(sid, stored channel name) -> its _Decoded entry, for every declared stream.
 
     A bits channel is split into one stored point per lane at ingest, so decoding a lane is
     the rename to `<channel>.<lane>`; an enum stores its raw integer and renders as a label;
     an analog value is scaled at ingest and passes through.
     """
-    out: dict[str, _Decoded] = {}
-    for name, meta in dec.channel_meta().items():
+    out: _DecodeMap = {}
+    for (sid, name), meta in dec.stream_meta().items():
         if meta["kind"] == "bit":
             # Labels, not values: a lane reads 0/1 in the CSV, never 0.0/1.0.
-            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"})
+            out[sid, name] = (f"{meta['group']}.{name}", {0: "0", 1: "1"})
         elif meta["kind"] == "enum":
-            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]})
+            out[sid, name] = (name, {int(v): lab for v, lab in meta["labels"]})
         else:
-            out[name] = (name, meta["sid"], None)
+            out[sid, name] = (name, None)
     return out
 
 
 def _render(
-    row: dict[str, Any], dmap: dict[str, _Decoded], decode: bool, unit: str | None
+    row: dict[str, Any], dmap: _DecodeMap, decode: bool, unit: str | None
 ) -> dict[str, Any]:
     """`row` plus `out_name`, `cell` (CSV-ready), `num` (None where the cell is a label) and
     `unit`. Without `decode` the name and the value stay as stored."""
-    entry = dmap.get(row["name"])
-    if entry is None or entry[1] != row["sid"]:
-        # channel_meta keys by name across streams (SPEC 2.5, last declaration wins), so a
-        # name another sid declared must not relabel this row.
-        entry = (row["name"], row["sid"], None)
-    out_name, _sid, labels = entry
+    out_name, labels = dmap.get((row["sid"], row["name"]), (row["name"], None))
     if not decode:
         out_name, labels = row["name"], None
     if labels is None:
@@ -5277,9 +5277,11 @@ def _changes_long(rows: Iterable[dict[str, Any]], bands: dict[str, float]):
 
 
 async def _plot_export_defs(
-    store: Store, *, port: str | None, names: list[str], first_id: int, id_to: int | None
+    store: Store, *, port: str | None, names: list[str], first_id: int, id_to: int | None,
+    sid: str | None,
 ) -> tuple[dict[str, p.PlotDecoder], list[tuple[int, str, str]], list[str]]:
-    """Decoders per port primed at the window's first row, the window's `!pd` rows, a header.
+    """Decoders per port primed at the window's first row, the window's `!pd` rows, and the
+    header of a wide file of stream `sid`.
 
     The definition describing a window's samples is normally declared before it (firmware
     rebroadcasts every few seconds), so priming reads from `first_id - PLOT_DEF_LOOKBACK`,
@@ -5306,16 +5308,17 @@ async def _plot_export_defs(
     decs: dict[str, p.PlotDecoder] = {}
     for row in primed:
         decs.setdefault(row["port"], p.PlotDecoder()).learn(row["raw"], keep_existing=True)
-    return decs, defs, _wide_header(names, primed, defs)
+    return decs, defs, _wide_header(names, sid, primed, defs)
 
 
 def _wide_header(
-    names: list[str], primed: list[dict[str, Any]], defs: list[tuple[int, str, str]]
+    names: list[str], sid: str | None, primed: list[dict[str, Any]],
+    defs: list[tuple[int, str, str]],
 ) -> list[str]:
-    """Decoded column labels, fixed for the whole file: a CSV header cannot be rewritten.
+    """Decoded column labels of stream `sid`, fixed for the file: a CSV header cannot be rewritten.
 
-    Each column takes the first definition that names it, starting from the one in force at
-    the window's first row, so a stream first declared *inside* the window still gets its
+    Each column takes the stream's first definition that names it, starting from the one in
+    force at the window's first row, so a stream first declared *inside* the window still gets its
     lane names while a later redefinition does not rename a column mid-file. Without `port=`
     two boards can name a lane's group differently; the port with the newest definition
     before the window labels the column, and every cell still renders from its own port.
@@ -5324,16 +5327,20 @@ def _wide_header(
     for row in primed:   # newest first
         scans.setdefault(row["port"], p.PlotDecoder()).learn(row["raw"], keep_existing=True)
     labels: dict[str, str] = {}
+
+    def label(scan: p.PlotDecoder) -> None:
+        for (stream, name), entry in _decode_map(scan).items():
+            if stream == sid:
+                labels.setdefault(name, entry[0])
+
     for scan in scans.values():
-        for n, entry in _decode_map(scan).items():
-            labels.setdefault(n, entry[0])
+        label(scan)
     for _id, port, raw in defs:
         if all(n in labels for n in names):
             break
         scan = scans.setdefault(port, p.PlotDecoder())
         if scan.learn(raw):
-            for n, entry in _decode_map(scan).items():
-                labels.setdefault(n, entry[0])
+            label(scan)
     return [labels.get(n, n) for n in names]
 
 

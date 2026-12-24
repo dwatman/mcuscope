@@ -344,6 +344,7 @@ Typed streams (definition plus samples):
   - Without the bound, a capture holding few or no `!pd` rows makes each scan a regex walk of the whole table.
 - Channel `<name>`: `[A-Za-z_][A-Za-z0-9_.]*`, at most 16 chars, and must be unique across all streams and ad-hoc names (the host keys channels by name alone).
   - Nothing enforces this: a duplicate name merges the two channels into one series and the last definition seen wins for render metadata, with no error on either side.
+    An export and `mcu --decode` read each sample through its own stream's definition instead (9.2, 4).
   - Within one line, names must be unique.
     - A `!p` naming the same field twice, or a `!pd` whose channel and lane names collide, is malformed: the sample is stored as a generic event, the definition is rejected.
     Two writers for one name in one sample cannot be stored or charted coherently.
@@ -2295,7 +2296,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - `port` is the board the row came from, so without `port=` two boards that share a channel name stay apart.
     - `unit` is the one the port's `!pd` in force at that row declares, empty for an ad-hoc channel; it does not depend on `decode`. Two streams that share a channel name each keep their own.
   - There is no row cap: every matching row is streamed, because a cap can only truncate a response whose headers have already gone out, which is byte-indistinguishable from a complete CSV.
-  - `decode=1` renders each value through its own port's `!pd` definition in force at that row.
+  - `decode=1` renders each value through its own port's and stream's `!pd` definition in force at that row, so two streams that share a channel name each keep their own labels, and a `wide` file is headed by its own stream's.
     - That definition is primed from before the window's first row and relearned at every `!pd` inside it.
     - An enum emits its label, or its raw integer when none matches, and a bits lane emits 0 or 1 under `<channel>.<lane>`.
     - Analog values are scaled at ingest and unchanged.
