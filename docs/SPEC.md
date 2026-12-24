@@ -756,7 +756,8 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
 - **403**: the Host and same-origin guards and the loopback-only endpoints.
 - **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), or the daemon is shutting down.
-  A read of stored lines still running when the last two happen is cut short and answers so too.
+  A read of stored lines still running when the last two happen is cut short and answers so too, and so does a session export or bundle still waiting or being built when the daemon stops.
+  An export already streaming (`/lines/export`, `/can/frames`, `/plot/export`) has sent its 200: its connection closes without the final chunk, so the client sees a broken download and not a short file.
 - **500**: an unhandled fault.
 
 400 and 422 are distinct classes and a client may branch on them: a 422 is never a request the daemon could serve later.

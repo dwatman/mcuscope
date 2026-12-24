@@ -175,3 +175,49 @@ async def test_a_read_without_a_pattern_does_not_queue_behind_regex_scans(tmp_pa
         for f in busy:
             f.result(5)
         await store.stop()
+
+
+# -- streaming exports ------------------------------------------------------------------------
+
+
+async def test_a_stop_cuts_a_page_of_an_export_being_read(tmp_path) -> None:
+    store = await started_store(tmp_path / "c.db")
+    conn = store._open_export_conn()
+
+    def page() -> None:
+        with store._export_read(conn):
+            endless(conn)
+
+    read = asyncio.create_task(asyncio.to_thread(page))
+    await until(lambda: _busy(store))
+    store.stop_subscribers()
+    with pytest.raises(ReadStopped, match="^daemon is shutting down"):
+        await read
+    assert not store._read_conns   # its generator closes it, not the store
+    conn.close()
+    await store.stop()
+    assert not (tmp_path / "c.db-wal").exists()
+
+
+@pytest.mark.parametrize("read", ["iter_lines_export", "iter_can_export", "iter_plot_export"])
+async def test_an_export_reads_no_page_after_a_stop(tmp_path, monkeypatch, read) -> None:
+    monkeypatch.setattr(store_mod, "_EXPORT_PAGE", 2)
+    monkeypatch.setattr(store_mod, "_EXPORT_CHUNK", 2)
+    store = await started_store(tmp_path / "c.db")
+    for i in range(6):
+        await store.add_line(
+            ts=1000.0 + i, port="p", dir="rx", chan="event", seq=None, raw=f"x{i}",
+            can={"tick_ms": i, "bus": 1, "can_id": 1, "ext": False, "rtr": False, "dlc": 0,
+                 "data": b""},
+            plot=[(i, None, "v", 1.0)])
+    kwargs = {"names": None} if read == "iter_plot_export" else {}
+    assert len(list(getattr(store, read)(**kwargs))) >= 6   # positive control
+    rows, late = getattr(store, read)(**kwargs), getattr(store, read)(**kwargs)
+    next(rows)
+    store.stop_subscribers()
+    with pytest.raises(ReadStopped, match="^daemon is shutting down"):
+        list(rows)
+    with pytest.raises(ReadStopped, match="^daemon is shutting down"):
+        next(late)   # one not started opens no connection
+    await store.stop()
+    assert not (tmp_path / "c.db-wal").exists()
