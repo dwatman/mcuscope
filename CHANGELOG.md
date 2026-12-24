@@ -187,6 +187,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: a disconnected port's hover card was hidden behind the toolbar; it shows, and the chip itself carries a short reason (`no device`, `open failed`).
 - Web UI: clicking a CAN id gave an empty pane when the pane showed another port or had events off; the click now sets both, and `unfilter` puts them back.
 - `mcu plot export --decode` and the session bundle: where two streams of a board use one channel name, each keeps its own labels and column name. One of them got the other's column name, or numbers instead of its labels.
+- `mcu session export`: the exported database decodes its samples from the first one; until the board repeated its definitions, it showed raw lines and numbers without labels or units.
 - `mcu session export --bundle`: `manifest.json` says when the run's oldest lines were already deleted (`trimmed`), and its `lost` also names a loss that has no `sys` row yet. Such a run looked whole.
 - Simulator: a refused `can filter` or `sim fail` no longer changes the filter, or the failure, already in force.
 

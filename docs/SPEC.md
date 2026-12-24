@@ -1138,6 +1138,8 @@ A purge cut short answers `purge stopped after deleting <n> lines: <reason>`, 50
 
 `GET /sessions/{id|name}/export` : Download one session as a **standalone capture database**: same schema, ids preserved, the session row carried across.
 The archive of a run is therefore queryable with exactly the same tools as the live capture instead of being a dead format.
+It also carries the `!pd` rows in force as the session starts, the newest per port and sid within the 20000 line ids before it (2.5) for each port with a line in the session, so its first samples decode as they do in the capture.
+Those rows keep their ids and lie before the session: a read of the session, its `lines` and its `trimmed` are the capture's, and only an unscoped read of the copy shows them. A daemon serving the copy expires them by age, as any line outside a protected session (3.2).
 Built into a temp file with the live capture ATTACHed and read via `INSERT ... SELECT`, streamed, then removed - removed whether or not the download completed, since a cancelled one used to leave the copy behind.
 Builds run on a pool of their own (2 at once, 2 more waiting); a request past that is a 503 `too many session exports in progress; try again shortly`, so a burst of downloads cannot hold up device writes or fill the disk with copies.
 With `?wait=1` (on `/export` and `/bundle`) the request waits for a slot instead of the 503, with at most 8 waiting (4 per export worker); past that it is refused 503 `too many session exports waiting for a slot; try again shortly`.
@@ -1156,7 +1158,7 @@ The response is an `application/vnd.sqlite3` attachment named after the session,
 A loss with no sys row yet (its episode is still open, or the row is on its way) is listed with `notices` 0 and a `first` that says so.
 `<port>` is the alias with anything outside `[A-Za-z0-9._-]` replaced by `_`, since a sid is unique only within a port (2.5).
 Two ports that sanitise to the same text get `-2`, `-3` appended in the order the bundle meets them, so no two boards share a member name; the manifest lists the names as written.
-The CSVs cover the session's whole id span.
+The CSVs cover the session's whole id span; beyond it, `capture.db` holds only the definitions `/export` adds.
 `manifest.json` also carries `from_id`/`to_id`, the id span **every** member covers: for a session still running that is narrower than the session, and is otherwise unrecoverable from the zip.
 `trimmed` is the `/sessions` value: true when retention, the size cap or a purge took the session's oldest lines, so every member starts later than `from_id`, which stays the session's first id.
 Every member covers that one span, and a purge or a retention sweep of it waits for a bundle in progress: the members are drained at different moments, so a delete landing between two of them would leave the zip disagreeing with itself.

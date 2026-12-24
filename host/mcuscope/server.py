@@ -2008,6 +2008,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 id_to=session["end_id"],
                 session=session,
                 on_open=job.on_open,
+                def_lookback=PLOT_DEF_LOOKBACK,
             )
             return tmp_path
 
@@ -2152,7 +2153,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 # thread, seconds after every other member froze its span. The copied
                 # session row keeps end_id NULL - the session is still open in the copy.
                 store.export_session_db(
-                    db_path, id_from=lo, id_to=hi, session=session, on_open=job.on_open
+                    db_path, id_from=lo, id_to=hi, session=session, on_open=job.on_open,
+                    def_lookback=PLOT_DEF_LOOKBACK,
                 )
                 with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     written = ["capture.db"]

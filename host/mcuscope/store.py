@@ -2750,7 +2750,7 @@ class Store:
 
     def export_session_db(
         self, dest_path: str, *, id_from: int, id_to: int | None, session: dict[str, Any],
-        on_open: Callable[[sqlite3.Connection], None] | None = None,
+        on_open: Callable[[sqlite3.Connection], None] | None = None, def_lookback: int = 0,
     ) -> int:
         """Copy one session's span into a standalone capture database. Returns line count.
 
@@ -2766,6 +2766,11 @@ class Store:
         `mcuscoped --config` at it (or open it with any SQLite tool) and every query works
         unchanged. The session row is carried across with its ids intact, so `--session`
         still scopes correctly inside the copy.
+
+        The `!pd` rows in force as the span starts, at most `def_lookback` ids before it, come
+        too: a definition is declared before the session as often as in it, and without it the
+        copy decodes nothing until the next rebroadcast. They lie outside the session, so no
+        read of it shows or counts them, and they are not in the count returned.
 
         `on_open` receives the copy's connection before any SQL, so a caller that abandons
         the export can stop it from another thread (the copy then raises). A progress
@@ -2800,6 +2805,7 @@ class Store:
                     (id_from, hi),
                 )
                 copied = cur.rowcount
+                self._copy_plot_defs(conn, id_from, def_lookback)
                 conn.execute(
                     "INSERT INTO can_frames(line_id, tick_ms, bus, can_id, ext, rtr, dlc, data) "
                     "SELECT line_id, tick_ms, bus, can_id, ext, rtr, dlc, data "
@@ -2832,6 +2838,22 @@ class Store:
             return max(0, copied)
         finally:
             conn.close()
+
+    @staticmethod
+    def _copy_plot_defs(conn: sqlite3.Connection, id_from: int, lookback: int) -> None:
+        """export_session_db's definitions: the newest valid `!pd` per (port, sid) before the
+        span, of the ports with a line in it (another would read as a board of the run)."""
+        decs: dict[str, p.PlotDecoder] = {}
+        rows = conn.execute(
+            "SELECT l.id, l.port, l.raw FROM src.lines l WHERE l.id >= ? AND l.id < ? "
+            "AND l.chan = 'event' AND l.raw GLOB '!pd *' "
+            "AND EXISTS (SELECT 1 FROM main.lines m WHERE m.port = l.port AND m.id >= ?) "
+            "ORDER BY l.id DESC", (id_from - lookback, id_from, id_from)).fetchall()
+        in_force = [line_id for line_id, port, raw in rows
+                    if decs.setdefault(port, p.PlotDecoder()).learn(raw, keep_existing=True)]
+        conn.executemany(
+            "INSERT INTO lines SELECT id, ts, port, dir, chan, seq, raw FROM src.lines "
+            "WHERE id = ?", [(line_id,) for line_id in in_force])
 
     # -- reads ------------------------------------------------------------------------
 
