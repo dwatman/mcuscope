@@ -2335,7 +2335,7 @@ class PortManager:
         was_held = replaces is not None and replaces.held
         validate_device(device)  # reject file-write/SSRF device gadgets before opening anything
         # Cheap pre-checks, so the (unlocked) prime below is not what N concurrent attaches
-        # spend a match budget on before the cap refuses them, and so an attach landing in
+        # each read the store for before the cap refuses them, and so an attach landing in
         # the shutdown window answers PortError/400 rather than the AssertionError/500 that
         # store.max_id() raises on a closed connection. Both are re-checked authoritatively
         # under the lock, which is the only place they can be true when the port starts.
@@ -2348,12 +2348,11 @@ class PortManager:
             open_link_fn=self._open_link_fn, pj=self._pj, identify=identify, eol=eol,
         )
         # Prime before the manager lock is taken, and so before the old port is torn down.
-        # Before the lock: this is a match query carrying the full 30 s budget, and holding
-        # the lock across it queued every attach, detach and stop_all (lifespan shutdown)
-        # behind hostile /lines?match= traffic. Before the detach: a StoreError here would
-        # otherwise answer 500 *and* leave the alias attached to nothing, the one outcome
-        # `POST /ports/{alias}/reconnect` must not produce. Constructing the port is inert;
-        # nothing starts until start() below.
+        # Before the lock: it reads the store, and holding the lock across that queued every
+        # attach, detach and stop_all (lifespan shutdown) behind it. Before the detach: a
+        # StoreError here would otherwise answer 500 *and* leave the alias attached to
+        # nothing, the one outcome `POST /ports/{alias}/reconnect` must not produce.
+        # Constructing the port is inert; nothing starts until start() below.
         await port.prime_plot_defs()  # recover typed-stream defs (SPEC 9.2)
         # Off the loop and before the lock, as the prime is: it can enumerate the ports. An
         # alias attached or moved meanwhile is compared by name only, and the open refuses the

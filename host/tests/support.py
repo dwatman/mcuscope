@@ -570,7 +570,7 @@ def captured_plan(store: Store, run, keyword: str = "SELECT") -> list[str]:
     build that says "SCAN TABLE lines AS l" instead, which is how it read before 3.36.
 
     The LAST matching statement, not the first: a read carrying `last_ms` resolves its
-    window bounds with anchor SELECTs first (`_window_floor`, `_window_id_floor`), and
+    window bounds with anchor SELECTs first (`_window_anchor`, `_window_id_floor`), and
     explaining one of those pins nothing about the query under test. `keyword` chooses the
     statement kind, so the retention sweep's DELETE can be pinned the same way.
     """

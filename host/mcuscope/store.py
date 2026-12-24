@@ -2986,10 +2986,9 @@ class Store:
         end_id = session["end_id"]
         return session["start_id"], self.max_id(conn) if end_id is None else end_id
 
-    def _window_floor(
-        self, last_ms: float, id_to: int | None, conn: sqlite3.Connection | None = None
-    ) -> float:
-        """The ts a `last_ms` window is measured back from.
+    def _window_anchor(self, id_to: int | None, conn: sqlite3.Connection | None = None) -> float:
+        """The `ts` a time-floored window ends at, and a `last_ms` one is measured back from:
+        that of the newest line at or below `id_to`, else now.
 
         Normally now. But when an upper id bound is in force - a paused surface exporting
         what it shows, or a session that has ended - "the last 30 seconds" means the 30
@@ -3000,14 +2999,10 @@ class Store:
         One primary-key seek (`SEARCH lines USING INTEGER PRIMARY KEY (rowid<?)`), so it
         costs nothing on the hot path. A bound below every stored id leaves the window
         empty either way, since no row satisfies the id filter.
-        """
-        return self._window_anchor(id_to, conn) - last_ms / 1000.0
 
-    def _window_anchor(self, id_to: int | None, conn: sqlite3.Connection | None = None) -> float:
-        """The `ts` a time-floored window ends at: that of the newest line at or below
-        `id_to`, else now. `_window_terms` caps the window at this plus
-        WINDOW_TS_SLACK_S, so rows stamped ahead of it (a clock stepped back since) are not
-        "the last N ms"."""
+        `_window_terms` caps the window at this plus WINDOW_TS_SLACK_S, so rows stamped
+        ahead of it (a clock stepped back since) are not "the last N ms".
+        """
         anchor = None if id_to is None else self.newest_ts_at_or_below(id_to, conn)
         return time.time() if anchor is None else anchor
 
@@ -3045,7 +3040,7 @@ class Store:
 
         Parameterised by column because the same window is expressed against `lines`
         (`id`, `port`, `ts`) and against a join (`cf.line_id`, `l.port`, `l.ts`). Five
-        reads share it, and share with it that `last_ms` is anchored through `_window_floor`
+        reads share it, and share with it that `last_ms` is anchored through `_window_anchor`
         rather than at `now`: forgetting that is silent, since the query still runs and just
         returns almost nothing whenever an upper id bound is in force.
 
@@ -4793,8 +4788,11 @@ class Store:
         """Live-apply the session retention floor (SPEC 3.3.1); 0 disables it."""
         self._min_sessions = max(0, int(count))
 
-    def retention_floor_id(self) -> int | None:
-        """Lowest line id protected from age expiry, or None when nothing is protected.
+    def retention_span(self) -> tuple[int, int] | None:
+        """Inclusive (lowest, highest) line ids protected from expiry, or None.
+
+        From the oldest of the newest `min_sessions` ended sessions to the end of the newest
+        ended one: the running session and anything after the last ended one age out.
 
         Age alone is a poor measure of what is worth keeping: a board captured over a quiet
         fortnight would otherwise lose its only recorded run to the calendar. The newest
@@ -4802,20 +4800,11 @@ class Store:
         while there is little of it and only expires once newer runs have accumulated.
 
         With fewer than `min_sessions` sessions recorded, every session is protected. Lines
-        captured while no session was running are not protected by this floor - only the
-        span from the oldest protected session onwards is.
+        captured while no session was running are not protected, unless they lie inside the
+        span.
 
         Only ended sessions count: a daemon left running is one automatic session, and
-        protecting it would bound the capture by nothing. `retention_span` adds the top end.
-        """
-        span = self.retention_span()
-        return None if span is None else span[0]
-
-    def retention_span(self) -> tuple[int, int] | None:
-        """Inclusive (lowest, highest) line ids protected from expiry, or None.
-
-        From the oldest of the newest `min_sessions` ended sessions to the end of the newest
-        ended one: the running session and anything after the last ended one age out.
+        protecting it would bound the capture by nothing.
         """
         assert self._conn is not None
         if self._min_sessions <= 0:

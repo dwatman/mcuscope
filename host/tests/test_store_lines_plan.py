@@ -636,7 +636,7 @@ def test_the_age_sweep_does_not_read_the_table_when_nothing_has_expired(tmp_path
             store._last_age_sweep = None   # aged behind the writer, which resets it on an old row
             assert await store._sweep_retention_async() > 0
             rows, _ = store.query_lines(limit=1000, order="asc")
-            assert rows and min(r["id"] for r in rows) >= store.retention_floor_id()
+            assert rows and min(r["id"] for r in rows) >= store.retention_span()[0]
         finally:
             await store.stop()
 
