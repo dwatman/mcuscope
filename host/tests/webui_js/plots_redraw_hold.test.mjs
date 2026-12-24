@@ -82,6 +82,7 @@ test("between draws a chip shows what a draw would, for a channel silent longer 
 });
 
 test("a change of the user's is drawn at once, and a pause draws what it freezes", () => {
+  chart.window = 300;
   chart.dirty = true;
   assert.equal(pass(1), 1);
   sample(5);

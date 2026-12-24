@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import threading
 import time
 
 import httpx
@@ -90,6 +91,33 @@ def test_a_command_still_queued_is_not_sent_for_a_client_that_left(
     assert not [w for w in stack.sim.written if b"gpio" in w]
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/cmd", {"cmd": "gpio set PA5 1"}),
+    ("/send", {"line": "gpio set PA5 1"}),
+    ("/wait", {"match": "NEVER", "send": "gpio set PA5 1"})])
+def test_a_command_its_client_gave_up_on_while_the_daemon_was_frozen_is_not_sent(
+    stack, path, body
+) -> None:
+    loop = stack.app.state.ports._loop
+    frozen, thaw = threading.Event(), threading.Event()
+
+    def freeze() -> None:       # as a suspended machine: the request and its end both wait
+        frozen.set()
+        thaw.wait(10)
+
+    loop.call_soon_threadsafe(freeze)
+    assert frozen.wait(10)
+    try:
+        _send(stack, _request(path, **body)).close()
+    finally:
+        thaw.set()
+    # Positive control: the next client's is.
+    r = httpx.post(f"{stack.base_url}/send", json={"line": "after"})
+    assert r.json()["ok"] is True
+    _until(lambda: b"after\n" in stack.sim.written)
+    assert not [w for w in stack.sim.written if b"gpio" in w]
+
+
 def test_a_client_that_sent_its_whole_body_is_still_there(stack) -> None:
     """Keep-alive with the next request already sent: neither is a client leaving."""
     one = _request("/wait", match="NEVER", timeout_ms=150)
@@ -110,12 +138,14 @@ async def test_a_line_on_the_wire_is_seen_through() -> None:
     """Cut off, the line would go out with no tx row, or its answer meet the next command."""
     class Left:
         async def receive(self) -> dict:
+            await left.wait()
             return {"type": "http.disconnect"}
 
-    quiet, log = server_mod._quiet(), []
+    quiet, log, left = server_mod._quiet(), [], asyncio.Event()
 
     async def work() -> None:
         quiet.clear()
+        left.set()
         try:
             for _ in range(5):
                 await asyncio.sleep(0)

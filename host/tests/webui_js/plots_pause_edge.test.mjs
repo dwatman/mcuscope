@@ -166,3 +166,30 @@ test("under the tick base a hovered line with no tick of its own drives the curs
     env.document.elementFromPoint = () => null;
   }
 });
+
+test("clear-all leaves a chart paused by its own button paused, and a live one live", () => {
+  resetAll();
+  const feed = (sid, ts) => { row(`!pd ${sid} c${sid}:u2`, ts); row(`!ps ${sid} 1 0001`, ts + 0.1); };
+  feed(5, 400);
+  feed(6, 401);
+  P.setChartPaused(P.charts.get("p1|s5"), true);
+  P.clearAllCharts();
+  P.clearAllCharts();   // twice before the stream speaks again
+  feed(5, 402);
+  feed(6, 403);
+  const c = P.charts.get("p1|s5");
+  assert.equal(c.paused, true, "clearing resumed the chart");
+  assert.equal(c.pauseBtn.textContent, "resume");
+  assert.equal(P.charts.get("p1|s6").paused, false);
+
+  // Its own resume is the last word, and so is a resume-all while it is off the screen.
+  P.setChartPaused(c, false);
+  P.clearAllCharts();
+  feed(5, 404);
+  assert.equal(P.charts.get("p1|s5").paused, false);
+  P.setChartPaused(P.charts.get("p1|s5"), true);
+  P.clearAllCharts();
+  F.pauseAll(false);
+  feed(5, 405);
+  assert.equal(P.charts.get("p1|s5").paused, false);
+});

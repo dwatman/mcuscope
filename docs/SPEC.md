@@ -1,6 +1,6 @@
 # MCUscope System Specification
 
-Version 1.1, tracking the shipped 0.2.x behaviour (first drafted 2026-07-03 as the pre-implementation design).
+Version 1.1, describing the source tree it is in (first drafted 2026-07-03 as the pre-implementation design).
 
 This document is the authoritative contract.
 Where the implementation plan and this document disagree, this document wins.
@@ -345,6 +345,7 @@ Typed streams (definition plus samples):
   - Without the bound, a capture holding few or no `!pd` rows makes each scan a regex walk of the whole table.
 - Channel `<name>`: `[A-Za-z_][A-Za-z0-9_.]*`, at most 16 chars, and must be unique across all streams and ad-hoc names (the host keys channels by name alone).
   - Nothing enforces this: a duplicate name merges the two channels into one series and the last definition seen wins for render metadata, with no error on either side.
+    An export and `mcu --decode` read each sample through its own stream's definition instead (9.2, 4).
   - Within one line, names must be unique.
     - A `!p` naming the same field twice, or a `!pd` whose channel and lane names collide, is malformed: the sample is stored as a generic event, the definition is rejected.
     Two writers for one name in one sample cannot be stored or charted coherently.
@@ -404,7 +405,7 @@ This keeps IRQ context out of the monitor entirely.
   - The package version is single-sourced from `mcuscope/__init__.py` (hatchling dynamic version).
   - Provides three console scripts: `mcuscoped` (daemon), `mcu` (CLI) and `mcu-sim` (simulator).
 - Dependencies (keep to exactly these plus their transitive deps): `pyserial`, `fastapi`, `uvicorn`, `typer`, `httpx`, `platformdirs`, `websockets`, `tomlkit`, `regex`, `pydantic`.
-  - `pydantic` is fastapi's own, named to pin it to v2 (`>=2.0.2,<3`): the server uses v2 names.
+  - `pydantic` is fastapi's own, named to pin it to v2 (`>=2.1,<3`): the server uses v2 names.
   - `websockets` is the CLI's WS client, and what uvicorn selects for the server side.
   - `regex` is mandatory, for the pattern-matching rules below.
   - `sqlite3` from stdlib.
@@ -463,7 +464,7 @@ This keeps IRQ context out of the monitor entirely.
       Either alone has a hole: a per-call limit is unbounded across millions of rows, and a query budget alone lets one row spend all of it.
     - Exceeding either budget returns **400** with the standard `{"error": ...}` envelope.
       It is deliberately not a timeout result: `mcu wait` exit 2 already means "pattern valid, nothing matched in the window", and `mcu assert` never exits 2 at all, so a killed pattern must reach the caller as an error (exit 1).
-      `/lines/export` runs its first page before sending headers, so a trip there is that 400 too; a trip on a later page can only cut the stream.
+      `/lines/export` runs its first page before sending headers, so a trip there is that 400 too; a trip on a later page can only cut the stream. The CLI exits `1` for a stream cut by a daemon that still answers `/status`, and `3` when it is gone.
     - The pool is separate from the default executor deliberately.
     - That one also joins the serial reader thread on detach and shutdown, and regex work sharing it would let a burst of slow patterns delay a detach.
     - `MAX_MATCH_LEN` bounds pattern length as a first gate only; it is not a defence, since 7 characters suffice to write a hostile pattern.
@@ -601,7 +602,7 @@ Config lives at `platformdirs.user_config_dir("mcuscope")/config.toml` (`~/.conf
 `MCUSCOPE_CONFIG_DIR`, `MCUSCOPE_DATA_DIR` and `MCUSCOPE_CACHE_DIR` each name that directory outright when set to a non-empty value, ahead of platformdirs and on every platform.
 `mcuscoped --config PATH` (or env `MCUSCOPED_CONFIG`) selects a different file, which is how multiple setups are kept; the flag wins over the variable.
 `--host ADDR` and `--port N` override `server.host` and `server.port` for one run without touching the file, which is what a systemd unit or a second bench daemon uses.
-`--open` opens the web UI in the default browser once the server is up, `--sim` runs the bundled simulator in-process (section 8), and `--version` prints the version and the interpreter.
+`--open` opens the web UI in the default browser once the server is up, `--sim` runs the bundled simulator in-process (section 7), and `--version` prints the version and the interpreter.
 On the client side, `mcu daemon start` waits up to 20 s for the daemon to answer; `MCUSCOPE_START_TIMEOUT` (seconds, floored at 0.5) overrides that for a cold or network filesystem.
 
 A named file (`--config` or `MCUSCOPED_CONFIG`) that does not exist is refused, so a mistyped name cannot run silently on the defaults and the user's real capture: `mcuscoped` prints `mcuscoped: no such config file: <path>` on stderr and exits 1, and `mcu daemon start` refuses the same way before spawning anything.
@@ -677,7 +678,7 @@ Value rules the loader enforces:
   `db_path = ":memory:"` is SQLite's in-memory database: nothing is kept past exit.
 
 Ports attached/detached at runtime via `POST /ports` / `DELETE /ports/{alias}` remain ephemeral; persistence is explicit, via the config endpoints below (the UI's attach dialog offers "Reconnect automatically when MCUscope starts", and `mcu attach` a `--save`, that simply also updates the saved ports list).
-Both turn `autoconnect` off on every other saved alias of the same device (by-id links and serial numbers looked up in `GET /devices`, URLs not compared), since the start attaches the first of two and refuses the rest.
+Both turn `autoconnect` off on every other saved alias of the same device (by-id links and serial numbers looked up in `GET /devices`, URLs not compared; the CLI also resolves any other link, a by-path or udev one, when the daemon is on its machine), since the start attaches the first of two and refuses the rest.
 `mcu daemon restart` restores them, as it restores `--sim`: it reads the attached ports before the stop and attaches after the start those the config did not (section 4).
 A port whose device the config now attaches under another alias counts as attached by the config; one whose entry was removed from the config is attached again until it is detached.
 A crash, a reboot, or `stop` then `start` still loses them.
@@ -703,7 +704,7 @@ The daemon can edit its own config file so the whole setup is drivable from the 
     - `host` 1..255 characters, `db_path` at most 1024, `plotjuggler.dest` 1..255.
     - `baud` 1..100000000.
     - `eol` one of `none`, `lf`, `crlf`; anything else is a 422, where the loader warns and defaults.
-    - At most 64 ports; a port's `device` at most 512 characters and `serial_number` at most 128 (422), the bounds `POST /ports` applies too.
+    - At most 64 saved ports, of which the daemon attaches at most 32 at once (3.4 `POST /ports`); a port's `device` at most 512 characters and `serial_number` at most 128 (422), the bounds `POST /ports` applies too.
     - A character below 0x20 in `db_path`, a port's `device` or its `serial_number` is a 400: tomlkit would write it as an escape no TOML 1.0 reader accepts.
   - Every other integer parameter of the API, query or body, carries an upper bound too, and an out-of-range value is a 422: id-like fields at 2^63-1 (the SQLite INTEGER range), millisecond windows at 10^15, `decimate` at 10^9.
     `since_id`, a cursor that may sit below every row, is bounded below at -2^63 as well.
@@ -762,8 +763,8 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 - **401** / **429**: the token guard.
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
 - **403**: the Host and same-origin guards and the loopback-only endpoints.
-- **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), or the daemon is shutting down.
-  A read of stored lines still running when the last two happen is cut short and answers so too, and so does a session export or bundle still waiting or being built when the daemon stops.
+- **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), another process holds its write lock and the request would send to a board, or the daemon is shutting down.
+  A read of stored lines still running when the capture fails or the daemon shuts down is cut short and answers so too, and so does a session export or bundle still waiting or being built when the daemon stops.
   An export already streaming (`/lines/export`, `/can/frames`, `/plot/export`) has sent its 200: its connection closes without the final chunk, so the client sees a broken download and not a short file.
 - **500**: an unhandled fault.
 
@@ -853,7 +854,7 @@ A port whose RX keeps flowing while every write times out (an ST-LINK VCP after 
 `target` is the `<name>` from the `OK monitor 1 <name>` answer to the one `ping` the daemon sends on every connect, null until it answers or when the firmware is not a monitor.
 A port configured with `identify = false` is never pinged (the raw escape hatch of 3.4 for firmware that speaks something else); the ping holds the port's command lock for at most 1 s, so a command issued at the moment of a reconnect waits that long.
 The probe names the board behind a debugger that moves between boards; the exchange is captured as ordinary `cmd`/`resp` rows and a `sys` row `port <alias> target: monitor 1 <name>`.
-`write_errors` counts that last case from the store's side across every port, so one failure moves both counters and they must not be summed.
+`write_errors` counts the lines the store refused (one of the cases in `rx_dropped`) from the store's side across every port, so one failure moves both counters and they must not be summed.
 `write_error_detail` is why the last of them failed (`commit failed: database or disk is full`), null while there is none.
 Either non-zero means the capture has holes.
 `writer_alive` is false when the store's single writer task has exited: nothing is being captured at all and every write now fails immediately, which no counter shows.
@@ -880,11 +881,12 @@ One of `device` or `serial_number` is required (400 otherwise); `serial_number` 
 `alias` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`, and `baud` is 1..100000000, `device` at most 512 characters and `serial_number` at most 128 - the bounds `PUT /config/ports` enforces (3.3.1), so an entry the config loader would reject cannot be attached live either.
 Any bound violated is a 422; a character below 0x20 in `device` or `serial_number` is a 400, as on `PUT /config/ports`.
 Attaching with an existing alias replaces that attachment (this is how a baud change is done).
+At most 32 ports are attached at once, released ones included; a new alias past that is a 400 `too many ports attached (max 32)`, and at startup a `sys` row and a log line for each configured port past it.
 A device already attached under another alias, a released one included, is a 400 naming that alias, and changes nothing.
 By-id links, serial numbers and the case of a COM name are resolved first; URLs are not compared.
 An attach or reconnect that keeps the alias's own device is never refused for this: two aliases can come to mean one device after a replug, and then the second to open reports `open_failed` and retries.
 The config's ports at startup are compared as written for the same reason; `mcu daemon restart` attaches the others through this endpoint, so of two such aliases it reports the second as failed.
-The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts.
+The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts; it is `[]` while the capture cannot be read, so the attached ports are listed all the same.
 `identify: false` skips the connect-time `ping` (3.2), as in the config.
 `held: true` attaches without opening the device even once, the state `POST /ports/{alias}/disconnect` leaves; `mcu daemon restart` uses it for a released port, which a flasher may be using.
 Attach returns `{"port": {...}}` before the first open attempt has resolved (`disconnect_reason` `connecting`); detach returns `{"ok": true}`, or 400 for an unknown alias.
@@ -906,6 +908,8 @@ Feeds the UI attach dialog and future CLI completion.
 
 `POST /send {port, line, eol=null}` : Write one raw line with no seq management, logged as chan `cmd`, seq null.
 Returns `{"ok": true, "line_id": n}`, the id of that stored row: the `since_id` anchor for reading what the board answered.
+A line that went out but whose row was refused, or is not stored within 1 s, answers `line_id` null and `not_recorded`, the reason: the board has it, so it is not to be sent again. The row is still stored if the capture recovers.
+While another process holds the capture's write lock (`db_locked_since`), `/send`, `/break`, `/cmd` and the `send` of `/wait` and `/assert` answer `503 {"error": "the capture is locked by another process since HH:MM:SS; nothing was sent"}`; `repeat_ms` alone goes on writing.
 This is the escape hatch for non-monitor firmware.
 
 `port` may be omitted on a write (`/send`, `/break`, `/cmd`, and the `send` of `/wait` and `/assert`) only when exactly one port is attached, connected or not.
@@ -934,8 +938,11 @@ Returns:
    "err_code": 5, "err_name": "nack", "err_detail": "...",   // when err
    "latency_ms": 12.3,
    "line_id": 12345,                            // lines.id of the response row, null on timeout
-   "rx_lines": 12, "rx_bytes": 340, "ever_answered": false}   // when timeout
+   "rx_lines": 12, "rx_bytes": 340, "ever_answered": false,   // when timeout
+   "not_recorded": "the capture is locked ..."}  // only when the command or its answer has no row (yet)
   ```
+The answer is returned whether or not the capture could store it; `line_id` is null when the response row is the one missing.
+A lock taken after the command went out can keep the lines received since from being read: at the timeout that is a 503 saying the command was sent and its answer cannot be read.
 One command is in flight per port. A command waits up to 4 s for the one before it and is then refused unsent: `400 {"error": "port <alias> is busy with another command; nothing was sent"}`.
 `latency_ms` runs from the write to the arrival of the response line, and on a timeout to the timeout; the time the row took to commit is not in it.
 On a timeout, `rx_lines` and `rx_bytes` count what the port sent while the command waited, and `ever_answered` says whether a well-formed response has arrived on it since the daemon started or the alias was attached to another device.
@@ -1005,7 +1012,7 @@ Past it the most recently sampled stay, still in name order, and `truncated` is 
 A mistyped alias would otherwise scope the answer to nothing, which reads like a quiet board; a detached board's history stays addressable.
 An empty `port=` on these names the daemon's own port `""` (its sys and marker rows), not every port.
 A `port=` filter on a read also returns the daemon's own rows (port `""`); `/wait` and `/assert` judge only the named port's rows.
-While the capture has failed (status `capture_error` set), a read that reaches the store answers 503 with the cause.
+While the capture has failed (status `capture_error` set), a read that reaches the store answers 503 with the cause (`GET /ports` excepted).
 
 `POST /wait {port, match, timeout_ms=2000, send=null, eol=null, chan=null, since="now", since_id=null, repeat_ms=null}` : The key AI primitive.
 Optionally send `send` first: if `send` looks like a monitor command (client sets `send_mode`: `"cmd"` or `"raw"`, default `"cmd"`), route it through the seq machinery.
@@ -1016,21 +1023,23 @@ The host's own rows (tx rows, and the `-` rows: markers the host wrote and sys n
 The same rule decides what `/assert` judges and counts, live and retrospective.
 Returns `{"status": "match" | "timeout" | "send_failed", "line": {...} | null, "waited_ms": ..., "cmd_result": {...} | null, "dropped": n, "trimmed": bool, "sends": n, "send_failures": m}`.
 A `cmd`-mode `send` that waited behind another client's command (see `/cmd`) starts the window when it gets its turn, so `timeout_ms` counts from there and what was received while it waited is no candidate (same for `timeout_ms` and `min_window_ms` on a live `/assert`); refused as busy, it is the same 400 and nothing was sent.
-A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_failed`, `line` null and the answer in `cmd_result`: the stimulus never happened, so a match would answer a question nobody asked.
+A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_failed`, `line` null and the answer in `cmd_result` (`{"status": "disconnected"}` when the port disconnected before it): the stimulus never happened, so a match would answer a question nobody asked.
 `sends` and `send_failures` are always present: writes that succeeded, and writes that failed, on this call's send path (0 and 0 when nothing was sent).
 `eol` and `send_mode` apply to `send`; either given without it is a 400 (`eol applies to send; set send too`, `send_mode applies to send; set send too`) rather than a setting silently unused (same on `/assert`).
 A daemon that stops while the call is parked answers `503 {"error": "daemon is shutting down; the wait was cut short"}` (same on `/assert`), which the CLI maps to exit 3; any other 503 (the subscriber cap) exits 1.
+One that is parked when the capture fails ends with a 503 of the `capture_error` (same on `/assert`).
 A call arriving after shutdown began answers `503 {"error": "daemon is shutting down; no new watch can start"}`; a match committed before shutdown began is still answered `match`.
 Not a 200 timeout: the window was never run to its end, and "the board stayed silent" is a different verdict from "nobody was listening".
 
-A client that disconnects ends the call, here and on `/assert` and `/cmd`: `repeat_ms` stops writing, a command still waiting for another one's answer is not sent, and a command already sent is seen through to its answer or timeout.
+A client that disconnects ends the call, here and on `/assert`, `/cmd` and `/send`: nothing is sent for one already gone when the daemon gets to its request, `repeat_ms` stops writing, a command still waiting for another one's answer is not sent, and a command already sent is seen through to its answer or timeout.
 Closing only the sending half of the connection counts as disconnecting.
 
   `repeat_ms` resends `send` every N ms until the match arrives or the window expires, for intercepting a bootloader's short autoboot window.
   It requires `send` and `send_mode: "raw"` (400 otherwise: a monitor command carries a seq and is not something to spray), and 10 <= `repeat_ms` <= `timeout_ms` (400 naming the bound).
   The match watch is armed before the first write, as it is without it.
   A failed write is **not** fatal: the call is normally started before the target is powered, so "port is not connected" and write timeouts are counted in `send_failures` and the loop continues to the next tick.
-  Only the first write that succeeds is stored as a tx row (chan `cmd`, seq null); the rest would bury the capture the wait exists to read.
+  Only the first write that succeeds is stored as a tx row (chan `cmd`, seq null), or the next if the capture refuses that row; the rest would bury the capture the wait exists to read.
+  A write counts in `sends` once it is written, whether or not the row could be stored, and the repeats do not wait for the row.
   A `send` the port cannot encode (embedded newline, non-ASCII, over the line limit) is the same 400 it is without `repeat_ms`, checked before the first write rather than counted as a full window of failures.
   Concurrent repeats on one port are not serialized against each other beyond the port's write lock: each writes at its own period, and the interleaving on the wire is the caller's to arrange.
 `since` has exactly one defined value, `"now"`; any other value is a 400 rather than a silently different window.
@@ -1047,6 +1056,8 @@ Closing only the sending half of the connection counts as disconnecting.
   The scan happens off the loop, so the capture keeps broadcasting during it, and a burst past the subscriber queue drops the oldest, which can be the very line being waited for.
   A non-zero `dropped` means the window has holes: a `timeout`, or a `forbid` that did not match, has not been judged over what it claims to cover, and the caller should retry rather than treat it as a negative result.
   `/wait` judges what had been received by its timeout, as a live `/assert` does (see its `gaps`), and counts the lines not stored within 500 ms of it in `dropped`.
+  A `/wait` that ends as `timeout` also counts there the received lines its window lost before storage (`rx_dropped`'s causes, in the named port or in any without one, `chan` `cmd` and `sys` exempt), and with `since_id` each notice of such a loss after that line.
+  Not a partial line that a disconnect cut off, which every reset can leave.
   A row stored while its port still held lines received before the window opened cannot be placed yet; one still in that state when the call answers is counted in `dropped` as well (both endpoints).
   A scan still running 1 s past the window's end is abandoned and its rows are counted in `dropped` too, so a call answers near its own deadline however busy the matcher is.
 
@@ -1082,7 +1093,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
     Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
     A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
-    A stored verdict covers what had been stored or lost when the call was made: a line still queued then is in neither.
+    A stored verdict covers what had been stored or lost when the call was made. In a window up to the newest line, lines received and not stored yet are a gap (`port X: N lines received in the window not stored in time to be judged (<why>)`) while another process holds the capture's write lock, or once the first of them has waited over 500 ms; a line on its way for less, as on any busy port, is in neither.
     A live one covers what was received from when it opened (without `since_id`), and one that ends by the clock what had been received by then: it waits up to 500 ms for the lines still on their way to the capture, and a line received later is not judged. Lines not stored in that time (`port X: N lines received in the window not stored in time to be judged (<why>)`) are in `gaps`.
     One that ends at its last `expect` covers what was stored then.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
@@ -1128,10 +1139,12 @@ A non-finite `before_ts` (JSON `NaN`, `Infinity`, `-Infinity`) is a 400 saying `
 `id_from`/`id_to` report the lowest and highest id among them, and the delete takes no row above that `id_to`, so a line committed during the purge is not deleted outside the span reported.
 Returns `{"deleted":, "id_from":, "id_to":, "dry_run":}`.
 Deleting is chunked and commits per chunk, and freed pages are returned to the filesystem where the database was created with incremental auto-vacuum.
-A purge cut short (another process's write lock, a full disk) answers 500 `purge stopped after deleting <n> lines: <reason>`; the chunks before it stay deleted.
+A purge cut short answers `purge stopped after deleting <n> lines: <reason>`, 503 for another process's write lock and 500 for the rest (a full disk); the chunks before it stay deleted.
 
 `GET /sessions/{id|name}/export` : Download one session as a **standalone capture database**: same schema, ids preserved, the session row carried across.
 The archive of a run is therefore queryable with exactly the same tools as the live capture instead of being a dead format.
+It also carries the `!pd` rows in force as the session starts, the newest per port and sid within the 20000 line ids before it (2.5) for each port with a line in the session, so its first samples decode as they do in the capture.
+Those rows keep their ids and lie before the session: a read of the session, its `lines` and its `trimmed` are the capture's, and only an unscoped read of the copy shows them. A daemon serving the copy expires them by age, as any line outside a protected session (3.2).
 Built into a temp file with the live capture ATTACHed and read via `INSERT ... SELECT`, streamed, then removed - removed whether or not the download completed, since a cancelled one used to leave the copy behind.
 Builds run on a pool of their own (2 at once, 2 more waiting); a request past that is a 503 `too many session exports in progress; try again shortly`, so a burst of downloads cannot hold up device writes or fill the disk with copies.
 With `?wait=1` (on `/export` and `/bundle`) the request waits for a slot instead of the 503, with at most 8 waiting (4 per export worker); past that it is refused 503 `too many session exports waiting for a slot; try again shortly`.
@@ -1144,13 +1157,15 @@ A build whose request was cancelled removes its copy when it finishes, a daemon 
 `{id|name}` resolves as elsewhere (a name takes the newest match); an unknown reference, or a build that fails, is a 400.
 The response is an `application/vnd.sqlite3` attachment named after the session, sanitized to a filename valid on every supported OS (Windows reserved device names included).
 
-`GET /sessions/{id|name}/bundle` : Download one session as a **zip** (deflated): `capture.db` (the export above), `lines.txt` (the `/lines/export` text rendering, undecoded), one `plot_<port>_<sid>.csv` per port and stream in the session (wide, decoded through that port's definitions, every channel of that stream in definition order) plus `plot_<port>_adhoc.csv` in long format per port that sent ad-hoc points, `can.csv` when it carried frames, with a `can_<port>.log` (`format=candump`) per port that sent any, and `manifest.json` `{session, id, from_ts, to_ts, daemon_version, lost, plots, files}`, `files` listing exactly the zip's entries.
+`GET /sessions/{id|name}/bundle` : Download one session as a **zip** (deflated): `capture.db` (the export above), `lines.txt` (the `/lines/export` text rendering, undecoded), one `plot_<port>_<sid>.csv` per port and stream in the session (wide, decoded through that port's definitions, every channel of that stream in definition order) plus `plot_<port>_adhoc.csv` in long format per port that sent ad-hoc points, `can.csv` when it carried frames, with a `can_<port>.log` (`format=candump`) per port that sent any, and `manifest.json` `{session, id, from_ts, to_ts, from_id, to_id, trimmed, daemon_version, lost, plots, files}`, `files` listing exactly the zip's entries.
 `plots` describes each plot CSV: `{"file", "port", "sid", "channels": [{"name", "column", "type", "unit"}, ...]}`, a channel redefined during the session by its last definition; the wide CSV itself has no place for a unit.
 `lost` is `{"<port>": {"notices": n, "first": "<sys row>"}}` for each port with received lines lost inside the session, and `{}` when there are none. Such a row can be stored after the session's end marker (2.2), where no other member shows it.
+A loss with no sys row yet (its episode is still open, or the row is on its way) is listed with `notices` 0 and a `first` that says so.
 `<port>` is the alias with anything outside `[A-Za-z0-9._-]` replaced by `_`, since a sid is unique only within a port (2.5).
 Two ports that sanitise to the same text get `-2`, `-3` appended in the order the bundle meets them, so no two boards share a member name; the manifest lists the names as written.
-The CSVs cover the session's whole id span.
+The CSVs cover the session's whole id span; beyond it, `capture.db` holds only the definitions `/export` adds.
 `manifest.json` also carries `from_id`/`to_id`, the id span **every** member covers: for a session still running that is narrower than the session, and is otherwise unrecoverable from the zip.
+`trimmed` is the `/sessions` value: true when retention, the size cap or a purge took the session's oldest lines, so every member starts later than `from_id`, which stays the session's first id.
 Every member covers that one span, and a purge or a retention sweep of it waits for a bundle in progress: the members are drained at different moments, so a delete landing between two of them would leave the zip disagreeing with itself.
 A bundle joins those deletes only once it holds a build slot, so retention never waits behind a bundle queued for one.
 Built into a temp file and streamed under the same rules as `/export` (the export pool and its 503, beside the capture, removed whether or not the download completed); an unknown reference is the same 400.
@@ -1244,6 +1259,7 @@ The daemon offers permessage-deflate only on a non-loopback bind: on loopback it
   At shutdown, rows queued before it are sent, then the socket closes.
   The unattached-alias refusal is `/ws` alone: it is live-only, so no row can ever carry that alias, where `/lines` and its siblings still hold the detached port's history.
   1013 is a capacity refusal and not an auth one, so a client retries rather than re-prompting for a token.
+  When the capture fails for good, every open socket is closed with **1011** and the `capture_error` as the reason, after the rows stored before it: no row will come again. A new connection is still accepted.
   `/wait` and a live `/assert` answer that same cap with **503**.
 
   After 20 s with no rows the daemon sends an **empty array** as a keepalive.
@@ -1337,7 +1353,7 @@ Port `''` rows are context for every board: a `port=` read returns them beside t
 
 A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure and its reason (`port X: !can decode failure: id "800" does not fit 11 bits`) once per episode, not per line: a new row after 10 s without such a line or after a reconnect, as for an undecodable plot line (2.5). Every one is counted in `can_undecodable` on `/status`.
 
-A fourth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
+A fifth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
 
 **Connection PRAGMAs**, set in this order on open: `auto_vacuum=INCREMENTAL`, `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`.
 The order is load-bearing: `journal_mode=WAL` materialises the database header, after which `auto_vacuum` can no longer be changed.
@@ -1421,10 +1437,19 @@ State is one daemon-wide pair `(enabled, dest)`, default disabled with dest `127
 ## 4. CLI: `mcu`
 
 Thin HTTP client of the daemon.
-Global options: `--json` (machine output), `--port/-p ALIAS`, `--url` / env `MCUSCOPE_URL`, `--token` / env `MCUSCOPE_TOKEN` (3.3), and `--version` (prints the client version and the interpreter; honours `--json`).
+Global options: `--json` (machine output), `--port/-p ALIAS`, `--url` / env `MCUSCOPE_URL`, `--token` / env `MCUSCOPE_TOKEN` (3.1), and `--version` (prints the client version and the interpreter; honours `--json`).
 Every command, `mcu daemon start` included, finds the daemon at `--url`, else `MCUSCOPE_URL`, else the config's `[server]` host and port (3.3: the default config, or `MCUSCOPED_CONFIG`; for `daemon start`/`restart`, their `--config`), else `127.0.0.1:8558`; a `0.0.0.0` (`::`) host is reached on `127.0.0.1` (`::1`).
 `mcu daemon start` passes `--host`/`--port` to the daemon only for an address from `--url` or `MCUSCOPE_URL`; otherwise the config's `[server]` stands, a wildcard bind included, and the pid record is keyed by that bind host.
 A config file the CLI cannot read is a stderr warning, and the default address applies; `daemon start`/`restart` resolving their address from it refuse it instead (exit `1`, the config's error), before probing any address.
+When the address came from the config (or is the default) and nothing answers there, `[server]` may have been changed since the daemon started, so the live pid records of the data dir are asked for the daemon:
+- A daemon counts only when the address in its record's name answers as mcuscoped and its `/status` names the recorded pid. The question carries the token, so only an address of this machine is asked, and never through a proxy.
+- It is this config's when its `config_path` is the config file above and that file was changed after the daemon started. Without such a change its address differs because it was given a `--port` or `--host` by hand, and it is only named. Any write of the file counts as a change, `attach --save` and the settings dialog included.
+- `restart --config X`, with nothing at the address found without `--config`, looks for X's daemon and never acts on the default config's. A daemon already at the address X has now is left running, and the start is refused (exit `1`).
+- `daemon stop` and `restart` act on this config's daemon, with a stderr note of its address, and `restart` starts it on the address the config has now, after checking that it can be bound.
+- With two on this config, one started with an address given by hand, or one that does not answer its `/status`, they stop nothing, name what runs and exit `1`. So does `stop` with only daemons of other configs, and `restart` when one of those has this config's capture open.
+- The "daemon unreachable" message, and `daemon status`, name what runs and where: `--json daemon status` prints `{"running": false, "elsewhere": [{"url", "pid", "config_path"}]}`, the list empty when nothing runs, `config_path` null when the daemon did not report an absolute one.
+- None of this applies to an address from `--url` or `MCUSCOPE_URL`; `--json daemon status` then has no `elsewhere`.
+
 A command that writes to a board (`cmd`, `send`, `break`, `sysrq`, the bus sugar, `wait`/`assert --send`) needs `-p` whenever more than one port is attached, whatever their state: without it the daemon refuses (exit `1`) and the CLI lists the aliases. With one port attached, that port is the default.
 A read without `-p` spans every port; its text rows then carry a `[port]` column after the time whenever more than one board can appear: the attached ports, the ports with stored rows (`GET /ports` `stored`) and the result's own rows counted as one set, the rule the daemon's text export applies, so the shape of a finished result does not depend on which boards it happened to hold.
 The daemon's own rows (port `""`) show `[-]`, which no alias can spell.
@@ -1453,6 +1478,7 @@ Exit codes (contract for AI use): `0` success/match, `1` error (bus ERR, HTTP er
 
 With `--json`, a fatal error is the object `{"error", "kind", "exit_code"}`: `error` is the message without the human `error: ` prefix, and `kind` is one of a fixed vocabulary, so a caller picks its next step without parsing prose:
 `ambiguous_port`, `no_such_port`, `port_disconnected`, `no_such_session`, `bad_regex`, `usage` (anything the CLI refused or failed at itself, an interrupt (`interrupted`, `aborted`) included, and a request the daemon refused as malformed: 400, 413, 422), `unreachable` (exit `3`), `daemon_error` (anything else the daemon failed or refused).
+A 400 whose request was right has the kind of its cause: `port X disconnected` (also `during the reconnect`) is `port_disconnected`, and a port that is busy, detached, re-attached during the reconnect or failed the write or the break, and a failed export, are `daemon_error`.
 A 422 names the CLI's flags rather than the daemon's fields (`--timeout`, not `timeout_ms`).
 
 `mcu assert` reads `1` as **assertion failed** rather than "could not answer": a window that closes with an expectation unmet is a verdict, not an inability to reach one, so it never exits `2`.
@@ -1465,7 +1491,7 @@ The one exception is the daemon `start` has just spawned itself: a refusal from 
 A daemon that accepts a request or a WebSocket connection but never answers (no response within the request's timeout) is exit `1` on every command, `tail -f` and `can dump -f` included, with a message saying the daemon stopped answering: exit `2` is kept for a timeout the daemon reported (a command the board never answered, a wait that matched nothing).
 A request carrying a `--match` pattern (and a retrospective `mcu assert`, per pattern) waits longer than the daemon's per-query match budget, so the daemon's own answer arrives.
 A daemon at its subscriber cap is running, so the cap is exit `1` on every command: the 503 on `mcu wait`/`mcu assert` and the close 1013 on a WebSocket follow (`mcu tail -f`) alike, both naming "too many subscribers".
-A follow still exits `3` when the stream ends with no close code, or with 1001 at shutdown; one whose keepalive goes unanswered is a daemon that stopped answering, exit `1`.
+A follow still exits `3` when the stream ends with no close code, or with 1001 at shutdown; one whose keepalive goes unanswered is a daemon that stopped answering, exit `1`, and one closed because the capture failed (1011 with a reason) prints that reason, exit `1`.
 `mcu can dump -f` gives up after 30 s of failed polls: exit `3` when the daemon cannot be reached, `1` when it kept answering with an error or accepted the request and stopped answering; the first poll that cannot connect says so at once on stderr (`warning: daemon unreachable at URL: ...; retrying for 30s`).
 A closed or full stdout or stderr never changes the exit code a command reached; output that could not be written turns a `0` into `1` with `cannot write output` on stderr, and a closed stdout ends a `-f` follow with `0`.
 A stdout already closed when `mcu` starts (POSIX, `>&-`) is output that cannot be written: exit `1`, and a `-f` follow ends at once.
@@ -1480,7 +1506,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 | `mcu ports` / `mcu attach (DEV \| --serial SN) [--baud N] [--alias A] [--eol none\|lf\|crlf] [--no-identify] [--save]` / `mcu detach A` | Port management; `attach` waits up to 1 s for the first open and prints its result, exit `0` either way, since attaching a board that has no power yet is supported: `attached A -> DEV (connected)`, or `attached A -> DEV, not open: <OS error>; MCUscope keeps retrying` with a hint for a permission error or a busy port (`--json`: `port.connected`, `port.disconnect_reason`, `port.disconnect_detail`, `saved`); `--no-identify` skips the connect-time ping; `--save` also writes the port to the config, replacing a saved entry of that alias, and exits `1` when that fails, the port staying attached; without it a note on stderr says what the next daemon start does; `--eol` sets what the port appends to outgoing lines (default `lf`); `--serial SN` attaches by USB serial number (3.3), re-resolved on every open so a replug under another name still attaches; a device and `--serial` together, or neither, is a usage error; re-pointing an existing alias at another target prints `note: <alias> was attached to <old>; it now names <new>` on stderr, a serial binding written `serial <SN>`; `detach` refuses an alias containing `/`; `mcu ports` shows `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=` and `resets=` per port when non-zero |
 | `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back; a waiting alias of the same device is released with it and named (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
 | `mcu cmd "i2c rd 48 2" [--timeout MS] [--retry-ms MS] [--eol E]` | Send monitor command, print response data (`ok` when it has none; ERR to stderr, after `ERR 1 badcmd` with a `note:` that the firmware has no such command); no response is exit `2` with `timeout: no response to '<cmd>' [on port P] within N ms; <what the port did>; raise --timeout, or check the port with 'mcu status'`, where the middle is `the port sent nothing meanwhile`, `it sent N bytes with no line ending (wrong baud rate?)` or `it sent N other lines`, the last followed, when `ever_answered` is false, by `, but has not answered as a monitor since the daemon started; for a plain console use 'mcu send'`; `--retry-ms` retries `ERR 6 busy` until the deadline |
-| `mcu send "raw text" [--eol E]` | Raw line, no seq, no response wait (a monitor ignores it); `--eol none` appends nothing, for a bare control character; a text starting with `-` is sent as it is unless it reads as a global option (`--json`, `-pNAME`: put `--` first), and a lone `-` is refused (it is not stdin); `--json` prints `{"ok", "line_id"}`, the stored tx row to read on from with `--since-id` |
+| `mcu send "raw text" [--eol E]` | Raw line, no seq, no response wait (a monitor ignores it); `--eol none` appends nothing, for a bare control character; a text starting with `-` is sent as it is unless it reads as a global option (`--json`, `-pNAME`: put `--` first), and a lone `-` is refused (it is not stdin); `--json` prints `{"ok", "line_id"}`, the stored tx row to read on from with `--since-id`; a line sent but not recorded (`not_recorded`, 3.4; `mcu cmd` too) is a warning on stderr, exit `0` |
 | `mcu break [--ms N]` | Serial break, 1..2000 ms (default 250) |
 | `mcu sysrq CHAR [--ms N]` | Break, then one printable ASCII character with no terminator: Linux magic SysRq (`b` reboot, `t` tasks, `w` blocked tasks); any other character is a usage error, refused before the break. On a port that also runs the monitor, follow it with `mcu send ""` so the next command is not read as part of the line |
 | `mcu tail [-n N] [-f] [--chan C]... [--match RE] [--no-data] [--decode] [--changes] [--names A,B] [--deadband N=V,...]` | Recent lines / follow via WS; human format `HH:MM:SS.mmm chan| raw` (`HH:MM:SS.mmm [port] chan| raw` across boards); `-n 0 -f` follows only. Text output prints no truncation note, the last N being what was asked for; `--json` keeps it, `-n 0` excepted |
@@ -1502,7 +1528,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 | `mcu mark "text"` | Insert marker |
 | `mcu log export [--last-ms MS] [--from T] [--to T] [--chan C]... [--match RE] [-n/--limit N] [--session S] [-o FILE] [--csv] [--no-data] [--decode] [--changes] [--names A,B] [--deadband N=V,...]` | Dump matching lines as text, JSONL (`--json`) or CSV (`--csv`); every row by default (`--limit 0`) |
 | `mcu plot channels [--active S]` (scoped to one board by `-p`) / `mcu plot export [--names A,B] [--session S] [--last-ms MS] [--from T] [--to T] [--wide] [-o FILE] [--decode] [--changes] [--deadband N=V,...]` | List channels with the age of their last sample (`--active S` hides stale ones); export history as CSV (9.2), every channel without `--names`, scoped to one board by the global `-p`; `--decode`/`--changes`/`--deadband` are passed through to `/plot/export` (9.2); `plot channels` notes on stderr when the daemon's 1000-channel list is `truncated`; `plot export --json` without `-o` prints `{"names", "format", "rows"}` (`names` null when none were given), each row an object keyed by the CSV header (a decimal cell a number, an empty one `null`, an enum label and `name`, `port`, `time` and `unit` strings, except that a label which is itself a decimal number, such as `9600`, is a number; in a wide export a channel called `port` or `time` takes that key, with a note on stderr, and one called `ts` or `tick_ms` is refused, exit `1`) |
-| `mcu daemon start [--config FILE] [--sim] [--timeout S] [--open]` / `stop` / `status` / `restart [start options]` | Convenience: spawn/kill mcuscoped as a detached process, cross-platform (start_new_session on POSIX, DETACHED_PROCESS on Windows); `start` prints `started mcuscoped (pid N)` naming the serving process (`/status` `pid`), `(pid N; launcher M)` when the spawned process is a launcher (a Windows venv), with `--json` `pid` and `launcher_pid`, and the web UI URL (`--open` launches the browser; against a daemon already running it opens that one's page and exits `0`, or `1` when `--sim` or a config was asked for and the daemon runs without it) and appends the daemon's stderr to `<data dir>/mcuscoped-<host>-<port>.err` (never truncating it: two starts racing for one host:port share it), whose lines appended since this start began are shown when the start fails (the file is shared, so another start's lines can be among them); a start whose daemon's stderr announces an index build (`building index <names>`, 3.2) is not stopped at `--timeout`: it prints `mcuscoped is building index <names> on an older capture (one time); waiting. Ctrl-C leaves it building (pid N)` once on stderr, waits for `built index`, then allows one more `--timeout`; past 600 s of building it exits 1 with `mcuscoped is still building index <names> after 600s; left running (pid N)` and leaves the daemon running (stopping it would restart the build); the notices are matched only as the store's whole log lines (`capture <path>: building index ...`), so a path quoting the words is not a build; `start` hands its child a fresh random id (`MCUSCOPED_START_ID`, 3.4) and takes an answer, a guard refusal included, as its own daemon only when it carries that id in `X-Mcuscope-Start-Id`, whatever launcher sits between them; any other answer fails the start (exit 1, `another daemon is already serving at <url>`, with ` (pid N)` when `/status` names one), which then stops its own child at once if it is still running (inside the capture lock's retry it would otherwise take the lock and the port as soon as the winner stops; a child still running 15 s after the terminate is killed), removes a pid record that names that child, and shows this start's stderr lines; a child that cannot be stopped keeps its record and is named (`this start's own process (pid N) is still running and could not be stopped (pid file P)`, then its stderr lines); a child that exits just after answering with the id is a failed start (exit 1, `mcuscoped exited with status N just after answering at <url>`); Ctrl-C after the spawn exits 1 and names the spawned process if it still runs (`this start's own process (pid N) is still running`), or removes its record if it has exited; `stop` asks `POST /shutdown` and signals a pid only when the local pid record for that host:port names the process `/status` reports (its `pid`, or on Windows its `ppid`, the venv launcher `start` recorded; a `ppid` match is judged on `/status` going quiet and signalled only if `/status` still names it after the grace, and `restart` waits for that launcher to exit before starting), so neither a daemon on another machine (a remote `--url`, a tunnelled port) nor a process that inherited a stale record's pid is signalled; otherwise success is `/status` going quiet; `restart` is stop-if-running then start, and puts the attached ports back (3.3): it prints one line per port that was attached (`--json`: `ports`, each `{"alias", "device", "result"}` with `result` `attached`, `released` (attached, not opened, 3.4), `config` (the config attached it, and wins where it differs, with `was` and `now`), `renamed` (the config attached its device under another alias, `now_alias`, with `held`), `new` (attached by the new daemon, not attached before) or `failed` with `error`) and exits `1`, with `ok` false, when one could not be attached; a restart that fails, is interrupted or could not attach a port prints on stderr the `mcu attach` line of each port it failed on or had not reached; a `--config` (or `MCUSCOPED_CONFIG`) naming a file that does not exist is refused with exit 1 and `no such config file: <path>` before anything is stopped or spawned (`~` and a relative path are resolved first, and the resolved path is what the daemon is given), while a missing default config still means defaults, which `restart` keeps by not forwarding a running daemon's default `config_path`; a non-default `config_path` a running daemon reports is checked the same way before the stop (the daemon reports it absolute, resolved at its own startup, so the check holds from any directory); the global `--token` both forwards to the spawned daemon and authenticates this CLI, and a readiness probe that `start`'s own daemon refuses (401/403/429, carrying the id) is a started daemon: exit 0, with a stderr note that later commands need `--token` or `MCUSCOPE_TOKEN`; once an answer carries the id, `start` makes the local pid record name its own spawned process, replacing a record that names another pid (a racing loser's that landed last; stderr `note: <pid file> named pid N; it now names this start's pid M`), unless it already names that process or the serving daemon; a start's first write never replaces a live record, and takes a stale one only while it still names the dead pid (a live one gets stderr `warning: <pid file> names another process; replaced only if this start's daemon answers`); a losing start removes only a record that names its own child, and every such removal (the CLI's, the daemon's on exit, a stale record's by `claim` or `stop`) puts back a record written between its read and the removal, so `stop` finding a stale record changed meanwhile leaves it (`... changed or could not be moved, so it was left as it is`, exit 1); a put-back that fails keeps the copy beside the record and says `could not put back <pid file>, which names pid N: <error>; it is kept as <file>` (`names no readable pid` for an unreadable copy) (after `warning: ` from `mcu`, `mcuscoped: ` from the daemon); `stop`, `status` and the pid record do not use the id itself; a systemd user unit is also provided as a Linux convenience |
+| `mcu daemon start [--config FILE] [--sim] [--timeout S] [--open]` / `stop` / `status` / `restart [start options]` | Convenience: spawn/kill mcuscoped as a detached process, cross-platform (start_new_session on POSIX, DETACHED_PROCESS on Windows); `start` prints `started mcuscoped (pid N)` naming the serving process (`/status` `pid`), `(pid N; launcher M)` when the spawned process is a launcher (a Windows venv), with `--json` `pid` and `launcher_pid`, and the web UI URL (`--open` launches the browser; against a daemon already running it opens that one's page and exits `0`, or `1` when `--sim` or a config was asked for and the daemon runs without it) and appends the daemon's stderr to `<data dir>/mcuscoped-<host>-<port>.err` (never truncating it: two starts racing for one host:port share it), whose lines appended since this start began are shown when the start fails (the file is shared, so another start's lines can be among them), or, when there are none and its disk is full, that and what to do; a start whose daemon's stderr announces an index build (`building index <names>`, 3.2) is not stopped at `--timeout`: it prints `mcuscoped is building index <names> on an older capture (one time); waiting. Ctrl-C leaves it building (pid N)` once on stderr, waits for `built index`, then allows one more `--timeout`; past 600 s of building it exits 1 with `mcuscoped is still building index <names> after 600s; left running (pid N)` and leaves the daemon running (stopping it would restart the build); the notices are matched only as the store's whole log lines (`capture <path>: building index ...`), so a path quoting the words is not a build; `start` hands its child a fresh random id (`MCUSCOPED_START_ID`, 3.4) and takes an answer, a guard refusal included, as its own daemon only when it carries that id in `X-Mcuscope-Start-Id`, whatever launcher sits between them; any other answer fails the start (exit 1, `another daemon is already serving at <url>`, with ` (pid N)` when `/status` names one), which then stops its own child at once if it is still running (inside the capture lock's retry it would otherwise take the lock and the port as soon as the winner stops; a child still running 15 s after the terminate is killed), removes a pid record that names that child, and shows this start's stderr lines; a child that cannot be stopped keeps its record and is named (`this start's own process (pid N) is still running and could not be stopped (pid file P)`, then its stderr lines); a child that exits just after answering with the id is a failed start (exit 1, `mcuscoped exited with status N just after answering at <url>`); Ctrl-C after the spawn exits 1 and names the spawned process if it still runs (`this start's own process (pid N) is still running`), or removes its record if it has exited; `stop` asks `POST /shutdown` and signals a pid only when the local pid record for that host:port names the process `/status` reports (its `pid`, or on Windows its `ppid`, the venv launcher `start` recorded; a `ppid` match is judged on `/status` going quiet and signalled only if `/status` still names it after the grace, and `restart` waits for that launcher to exit before starting), so neither a daemon on another machine (a remote `--url`, a tunnelled port) nor a process that inherited a stale record's pid is signalled; otherwise success is `/status` going quiet; `restart` is stop-if-running then start, and puts the attached ports back (3.3): it prints one line per port that was attached (`--json`: `ports`, each `{"alias", "device", "result"}` with `result` `attached`, `released` (attached, not opened, 3.4), `config` (the config attached it, and wins where it differs, with `was` and `now`), `renamed` (the config attached its device under another alias, `now_alias`, with `held`), `new` (attached by the new daemon, not attached before) or `failed` with `error`) and exits `1`, with `ok` false, when one could not be attached; a restart that fails, is interrupted or could not attach a port prints on stderr the `mcu attach` line of each port it failed on or had not reached; a `--config` (or `MCUSCOPED_CONFIG`) naming a file that does not exist is refused with exit 1 and `no such config file: <path>` before anything is stopped or spawned (`~` and a relative path are resolved first, and the resolved path is what the daemon is given), while a missing default config still means defaults, which `restart` keeps by not forwarding a running daemon's default `config_path`; a non-default `config_path` a running daemon reports is checked the same way before the stop (the daemon reports it absolute, resolved at its own startup, so the check holds from any directory); the global `--token` both forwards to the spawned daemon and authenticates this CLI, and a readiness probe that `start`'s own daemon refuses (401/403/429, carrying the id) is a started daemon: exit 0, with a stderr note that later commands need `--token` or `MCUSCOPE_TOKEN`; once an answer carries the id, `start` makes the local pid record name its own spawned process, replacing a record that names another pid (a racing loser's that landed last; stderr `note: <pid file> named pid N; it now names this start's pid M`), unless it already names that process or the serving daemon; a start's first write never replaces a live record, and takes a stale one only while it still names the dead pid (a live one gets stderr `warning: <pid file> names another process; replaced only if this start's daemon answers`); a losing start removes only a record that names its own child, and every such removal (the CLI's, the daemon's on exit, a stale record's by `claim` or `stop`) puts back a record written between its read and the removal, so `stop` finding a stale record changed meanwhile leaves it (`... changed or could not be moved, so it was left as it is`, exit 1); a put-back that fails keeps the copy beside the record and says `could not put back <pid file>, which names pid N: <error>; it is kept as <file>` (`names no readable pid` for an unreadable copy) (after `warning: ` from `mcu`, `mcuscoped: ` from the daemon); `stop`, `status` and the pid record do not use the id itself; a systemd user unit is also provided as a Linux convenience |
 | `mcu config path` | Print the default `config.toml` location (3.3) |
 | `mcu ai-guide [TOPIC]...` | Print a usage guide written for an AI agent (see 6): the start page, or the page of each topic named, or `all`. An unknown topic is a usage error that lists them. `--json` prints `{"guide", "topics"}` |
 
@@ -1511,7 +1537,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 
 `--from`/`--to` take `[YYYY-MM-DDT]HH:MM[:SS[.fff]]`, local time, today unless a date is given (an overnight window needs the date form); `--from` after `--to` is a usage error.
 Rows print their time cut to the millisecond, so a `--to` with three fraction digits includes the whole of that millisecond, and with it the row it was copied from.
-`--from` maps to `since_ts` and `--to` to `until_ts`, both applied by the daemon (3.4); `--last-ms` is converted to one absolute `since_ts` before paging, counted back from the daemon's clock (`/status` `now`) or an ended `--session`'s newest line, so a walk that takes time does not slide its old edge; that anchor plus the 10 s window slack becomes its `until_ts` (the smaller of it and `--to`), the ceiling the daemon gives a `last_ms` window (3.4).
+`--from` maps to `since_ts` and `--to` to `until_ts`, both applied by the daemon (3.4); `--last-ms` is converted to one absolute `since_ts` before paging, counted back from the daemon's clock (`/status` `now`) or an ended `--session`'s newest line, so a walk that takes time does not slide its old edge (`purge --before-days`, `plot channels --active` and every printed age use that clock too); that anchor plus the 10 s window slack becomes its `until_ts` (the smaller of it and `--to`), the ceiling the daemon gives a `last_ms` window (3.4).
 `--last-ms` takes 0 to 10^15 (1 to 10^15 on `mcu assert`, whose daemon refuses an empty retrospective window); outside that range it is a usage error.
 The bounds are not alternatives: every one given is applied, so `--session`, `--last-ms`, `--from` and `--to` intersect rather than replace one another (9.2), on `mcu lines`, `mcu log export`, `mcu can dump`, `mcu can ids` and `mcu plot export` alike.
 `--decode` renders `!ps` rows as `s<sid> name=value ...` from the stream's `!pd`: enum labels, bit lanes joined by `|` (`-` when none set), unit appended (`vbat=25.54V`); an ad-hoc `!p` row renders as `p:<names> name=value ...`.
@@ -1882,7 +1908,7 @@ The `host/tests/` suite, roughly 3 minutes with `-n 4`, no hardware and no daemo
   - It then exercises the REST API and WS end to end.
   Covered: cmd ok/err/timeout paths, wait with and without send, lines queries, can dump, marker, WS tail, sim fault flags.
   No subprocess, so it runs identically on Linux and Windows.
-- `host/tests/test_cli.py` is the CLI tier and the only one that spawns a subprocess: it runs the **installed `mcu` console script**.
+- `host/tests/test_cli.py` is the CLI tier: it spawns the **installed `mcu` console script**.
   - `python -m mcuscope.cli` is not the artifact a user runs (different program name in every message, CWD on `sys.path`).
   A declared but missing console script fails `test_scaffold.py` rather than skipping.
 - `host/tests/test_reconnect.py` covers the port going away and returning.
@@ -1914,9 +1940,9 @@ It is purely another client of the REST/WS API and must not add any code paths t
 Technology constraints: static files in `host/mcuscope/webui/` mounted by FastAPI at `/ui` (redirect `/` to `/ui`).
 `index.html` is served with the daemon's version in `<meta name="mcuscope-version">` (its `__MCUSCOPE_VERSION__` placeholder) and an ETag of the stamped page, so a page restored from cache knows which build it is.
 **No build step, no npm, no CDN or network fetches** (must work offline): one `index.html`, one `style.css`, and vanilla-JS ES modules split by panel.
-The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `plothistory.js` for the stored samples behind the ones the page holds, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
+The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `plothistory.js` for the stored samples behind the ones the page holds, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `markers.js` for the marker lines on the charts and lanes, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
 No framework.
-Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `plothistory.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
+Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `markers.js`, `plothistory.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
 The original "roughly 1200 lines total" guidance has been overtaken by the digital/enum panel and the plot work; treat the no-build-step, no-network rule as the hard constraint and the size as advisory.
 Dark theme default (it is a terminal, after all).
 In both themes hint text (`--text-faint`) meets WCAG AA (4.5:1) on every surface it sits on and stays quieter than label text (`--text-dim`).
@@ -1985,6 +2011,7 @@ Panels:
 - **Terminal view**: one or more independently-filtered terminal panes laid out side by side.
   - Add a pane or close one at any time (minimum one pane), so the operator can watch, say, "board-a CAN events" next to "sim debug" next to "everything".
   - Each pane owns its filter controls (port selector, channel chips, the DATA chip, client-side regex match) and its autoscroll state.
+    - A pane set to one port also shows the daemon's own rows (port `""`), as a `port=` read returns them (3.4), so the pane and its export hold the same lines.
     - Each channel chip's tooltip gives its full name and what the channel holds.
     - DATA shows the plot and CAN data lines (3.4 `data`), which are part of the event channel.
       It is off in a new layout, and in one stored before the chip existed: the charts and the CAN table show those lines decoded, and at a sensor's rate they push the text off the screen.
@@ -2069,6 +2096,7 @@ Panels:
   - It governs surfaces created *after* it too: a pane added, or a chart built for a stream that first appears, while the UI is frozen comes up frozen.
   - Its label follows the surfaces, so it cannot read "resume all" while anything is live; resuming one surface on its own is enough to change it back.
   - Clear-all empties the views without resuming them. Pause is intent, and clearing is not a request to start moving again.
+    A chart paused by its own button comes back paused when its stream next speaks, unless everything was resumed meanwhile.
     A pane added after clear-all starts at its point too, holding none of the lines it cleared (a pane's own clear stays its own).
     It also re-zeros the shared relative-time and tick anchor at that instant.
     The only other thing that moves that zero is a change of capture identity (3.4): the ids and history the old zero was read against are gone, so the UI re-anchors as part of the same reset.
@@ -2096,7 +2124,7 @@ Panels:
   - A size cap is therefore set against a real number rather than a guess.
   - Once the cap has trimmed lines the size shows in the bar itself as a warning.
   - `rx_dropped` surfaces as a warning on the port chip, since a capture with holes otherwise looks clean.
-  - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two.
+  - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two; its hover gives `write_error_detail`.
 - **Capture fault**: a badge in the critical colour, `capture stopped: <capture_error>`, `capture unreadable: <db_read_error>` or `capture blocked: locked by another program` (`db_locked_since`), while `/status` reports one.
   - Last of them, in the warning colour, `disk filling up: full in about <time>` (`disk_full_in_s`), with the free space in its hover.
   - The first of those that holds is the text; the hover lists each with what it means.
@@ -2172,6 +2200,7 @@ Panels:
       The CAN table sends `since_id` one below its oldest shown row's last frame; its freeze watermark is the upper bound.
       A terminal pane sends its host-time edges and `since_id` one below its first row's id.
   - The chosen range is remembered across panels and page loads, saved on Export and not on Cancel.
+    - The open run is remembered as "the open session", not by its id, so the choice moves on with it.
     - It is kept in localStorage, validated on read so a hand-edited value cannot export a span nobody picked.
     - Ending a named run from the status bar points it at that run, and starting one points it back at the open session, so Export never lands on the automatic session that follows a run.
       A run started by any other client counts too, once a status poll shows it.
@@ -2198,6 +2227,7 @@ Panels:
       The ids field is disabled while the snapshot is picked, since the snapshot ignores it.
       Paused, the shown-window mode covers the span the rows the frozen table shows under its id filter came from.
     - The sessions list in Settings keeps its own `.db` export, which is a whole capture database rather than a range, and a bundle (zip) of the same run.
+      After a capture reset (3.4) its `export`, `bundle` and `delete` send nothing for a row listed before it: they say so and read the list again, since ids restart.
 - **Marker**: text field plus button posting to `POST /marker`, acknowledged in the command result strip; markers render as distinct divider lines in the terminal view.
   Firmware markers (`!m`, section 2.5) render identically, with their `!m [@<tick>] ` wire prefix stripped for display and their tick feeding the shared time base like any other event's.
 - **Session control**: a `session` button in the status bar starts and stops a named session.
@@ -2205,6 +2235,8 @@ Panels:
   The daemon's automatic session does not read as "running" here: it was not started by anyone, it covers the whole daemon run, and treating it as running would leave the button permanently offering "stop" with no way to name a run.
   - The running session's name on the button is clipped to one row.
   - Ending a named run from the button shows `<name> ended, N lines` on a line of its own, with a `download bundle` button for the run's zip.
+  - While the start dialog is open, a status poll that shows a named run puts a warning in it that Start ends that run.
+    A start that ended one (`closed`, 3.4) shows the same line for it; Export stays on the run just started.
     It stays until dismissed or downloaded, another run starts, or the capture is reset.
   - Session names and notes, and device strings and descriptions, are shown with every default-ignorable code point and bidi control written out as `<U+XXXX>` (an emoji presentation selector right after a non-ASCII emoji excepted), and bidi-isolated.
   - Marker texts and sys rows are shown in a pane and on the charts with those written out too, without the isolation.
@@ -2293,7 +2325,7 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - `port` is the board the row came from, so without `port=` two boards that share a channel name stay apart.
     - `unit` is the one the port's `!pd` in force at that row declares, empty for an ad-hoc channel; it does not depend on `decode`. Two streams that share a channel name each keep their own.
   - There is no row cap: every matching row is streamed, because a cap can only truncate a response whose headers have already gone out, which is byte-indistinguishable from a complete CSV.
-  - `decode=1` renders each value through its own port's `!pd` definition in force at that row.
+  - `decode=1` renders each value through its own port's and stream's `!pd` definition in force at that row, so two streams that share a channel name each keep their own labels, and a `wide` file is headed by its own stream's.
     - That definition is primed from before the window's first row and relearned at every `!pd` inside it.
     - An enum emits its label, or its raw integer when none matches, and a bits lane emits 0 or 1 under `<channel>.<lane>`.
     - Analog values are scaled at ingest and unchanged.

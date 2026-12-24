@@ -40,7 +40,7 @@ CHANNELS = {"channels": [
 
 
 def test_plot_channels_renders_the_last_value_readably(monkeypatch, capsys) -> None:
-    recorder(monkeypatch, plot_channels=CHANNELS)
+    recorder(monkeypatch, status={**STATUS, "now": 2.0}, plot_channels=CHANNELS)
     assert cli.main(["plot", "channels", *UNREACHABLE]) == 0
     out = capsys.readouterr().out
     assert "last=0.140901 V" in out, out

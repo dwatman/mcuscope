@@ -3,7 +3,7 @@
 // classes). Also owns the persistent "restart daemon to apply" badge in the status bar,
 // since restart_required is carried on every /config response.
 
-import { $, api, hooks, intField, getToken, setToken, resetTokenPrompt, downloadPath, navigates,
+import { $, api, hooks, state, intField, getToken, setToken, resetTokenPrompt, downloadPath, navigates,
          MAX_BAUD, isEol, fillEolOptions, DEFAULT_EOL, userText, offlineText } from "./state.js";
 import { reconnectStream } from "./api.js";
 import { fmtBytes, STATUS_TIMEOUT_MS } from "./statusbar.js";
@@ -374,7 +374,8 @@ function holdPath(path, end, view) {
   syncHold(path);
 }
 
-function sessionRow(sess) {
+// `capture` is the state.captureGen the row was listed under (refuseStale).
+function sessionRow(sess, capture) {
   const tr = document.createElement("tr");
   const running = sess.ended_ts === null;
 
@@ -410,6 +411,7 @@ function sessionRow(sess) {
   // by path from the click: a re-render during the preflight must not hand back a live button.
   const download = (btn, path, name, label) => btn.addEventListener("click", async () => {
     if (busy(btn)) return;   // a row rendered during a hold or a fetch is busy too (holdPath, joinFetch)
+    if (refuseStale(capture)) return;
     setBusy(btn, true);
     const nav = navigates(path);   // before the call, which decides in this same tick
     // Provisional, the longest the preflight can take plus the hold; made exact below.
@@ -443,16 +445,28 @@ function sessionRow(sess) {
   const delBtn = document.createElement("button");
   delBtn.type = "button"; delBtn.className = "iconbtn"; delBtn.textContent = "delete";
   delBtn.title = "delete this run's captured lines (not recoverable)";
-  delBtn.addEventListener("click", () => deleteSession(sess));
+  delBtn.addEventListener("click", () => deleteSession(sess, capture));
 
   actTd.append(exportBtn, bundleBtn, delBtn, note);
   tr.append(nameTd, whenTd, linesTd, actTd);
   return tr;
 }
 
+// A capture reset restarts the session ids, so a row listed before it would act on another run:
+// nothing is sent, and the list is read again.
+function refuseStale(capture) {
+  if (capture === state.captureGen) return false;
+  renderSessions().then(() => {
+    const err = $("cfgSessionsErr");
+    if (!err.textContent) err.textContent = "the capture was reset since this list was read; nothing was done, and the list is now current";
+  });
+  return true;
+}
+
 // Deleting the data is destructive and irreversible, so the confirm names the run and the
 // number of lines rather than asking a generic "are you sure?".
-async function deleteSession(sess) {
+async function deleteSession(sess, capture) {
+  if (refuseStale(capture)) return;
   const err = $("cfgSessionsErr");
   err.textContent = "";
   if (!window.confirm(`Delete "${userText(sess.name)}" and its ${sess.lines} captured lines?\n\nThis cannot be undone.`)) return;
@@ -470,7 +484,7 @@ let sessionsGen = 0;   // only the newest of overlapping fills writes the table
 async function renderSessions() {
   const tbody = $("cfgSessionsBody");
   if (!tbody) return;
-  const gen = ++sessionsGen;
+  const gen = ++sessionsGen, capture = state.captureGen;   // before the request: see refuseStale
   tbody.textContent = "";
   $("cfgSessionsErr").textContent = "";
   let sessions = [];
@@ -489,7 +503,7 @@ async function renderSessions() {
     tr.appendChild(td); tbody.appendChild(tr);
     return;
   }
-  for (const sess of sessions) tbody.appendChild(sessionRow(sess));
+  for (const sess of sessions) tbody.appendChild(sessionRow(sess, capture));
 }
 
 // One <select> per ports-table row, same idiom as the attach dialog's device dropdown:
@@ -876,12 +890,6 @@ export function initSettings() {
   refreshConfig();   // prime the restart badge before the dialog is ever opened
 }
 
-// Called by the attach dialog's "reconnect automatically" checkbox after a successful runtime
-// attach: merge (replace-by-alias) the newly attached port into the saved ports list and
-// write it back. Best-effort: a failure here does not undo the runtime attach, it just
-// means the config file was not updated, surfaced via the existing daemon-chip flash
-// rather than a dedicated UI (this is a side effect of attach, not the primary action).
-// `autoconnect` false is the box unticked on a port the file had it ticked for.
 // Turn off, in `ports`, the reconnect of every other alias of `entry`'s device: at start the daemon
 // attaches the first of two and refuses the rest, so a renamed port came back under its old name.
 async function yieldTwins(ports, entry) {
@@ -900,6 +908,12 @@ async function yieldTwins(ports, entry) {
   });
 }
 
+// Called by the attach dialog's "reconnect automatically" checkbox after a successful runtime
+// attach: merge (replace-by-alias) the newly attached port into the saved ports list and
+// write it back. Best-effort: a failure here does not undo the runtime attach, it just
+// means the config file was not updated, surfaced via the existing daemon-chip flash
+// rather than a dedicated UI (this is a side effect of attach, not the primary action).
+// `autoconnect` false is the box unticked on a port the file had it ticked for.
 export async function saveAttachedPortToConfig(alias, device, baud, eol, serialNumber,
                                                identify = true, autoconnect = true) {
   try {

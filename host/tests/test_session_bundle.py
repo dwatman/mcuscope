@@ -197,6 +197,24 @@ def test_a_wide_decoded_csv_per_stream_and_a_long_one_for_adhoc(
     assert len(adhoc) == 2
 
 
+def test_two_streams_that_share_a_name_each_head_their_own_csv(
+    make_stack: Callable[..., Stack],
+) -> None:
+    stack = make_stack()
+    with stack_client(stack) as c:
+        sid = c.post("/sessions", json={"name": "shared"}).json()["session"]["id"]
+        feed(stack, "!pd 1 motor:u1:/run,err", "!pd 2 pump:u1:/run,leak",
+             "!ps 1 1 01", "!ps 2 1 01")
+        c.post("/sessions/stop")
+    _r, zf = bundle(stack, sid)
+    heads = {n: zf.read(n).decode().splitlines()[0].split(",")[3:-1]
+             for n in ("plot_board_1.csv", "plot_board_2.csv")}
+    assert heads == {"plot_board_1.csv": ["motor.run", "motor.err"],
+                     "plot_board_2.csv": ["pump.run", "pump.leak"]}
+    plots = json.loads(zf.read("manifest.json"))["plots"]
+    assert [[ch["column"] for ch in m["channels"]] for m in plots] == list(heads.values())
+
+
 def test_can_csv_only_when_the_session_carried_frames(
     make_stack: Callable[..., Stack],
 ) -> None:

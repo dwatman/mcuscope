@@ -53,9 +53,9 @@ function resetTokenPrompt() {
 // HTTP 401 (authFetch, below), so concurrent refusals never double the prompt budget.
 //
 // `failedToken` is the token the caller's failed request actually carried (possibly null).
-// The HTTP 401 fetch and the WS handshake can both fail at once for the very same missing
-// token; without this check each would prompt in turn. If the stored token has already
-// moved on from `failedToken` - because the other path just supplied one - that newer token
+// Two HTTP requests can both be refused at once for the very same missing token (a refused WS
+// handshake never prompts); without this check each would prompt in turn. If the stored token has already
+// moved on from `failedToken` - because the other request just supplied one - that newer token
 // is returned immediately, no prompt and no budget spent; the caller simply retries with it.
 function promptForToken(failedToken) {
   if (authToken !== failedToken) return authToken;
@@ -205,16 +205,16 @@ function writtenOut(s) {
 // Bounds the daemon enforces on the values these dialogs send, mirrored client-side so the
 // refusal is the dialog's own wording rather than a 422 after a round trip. Kept here, the
 // shared leaf, so settings.js and statusbar.js cannot drift from each other.
-// Mirrors server.MAX_BAUD and server.MAX_TIMEOUT_MS.
+// Mirrors config.MAX_BAUD and protocol.MAX_TIMEOUT_MS.
 export const MAX_BAUD = 100_000_000;
 export const MAX_TIMEOUT_MS = 300_000;
 
-// The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
 // How long a streamed export may take to send its headers. The daemon first looks through the
 // range for what the file needs (a chart's definitions, a filter's first match), which takes
 // seconds on a capture of millions of lines. It stops a filter at 30 s of that filter's own
 // scanning, and four scans take turns (store.MATCH_WORKERS), so its answer can take 2 minutes.
 export const EXPORT_TIMEOUT_MS = 150000;
+// The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
 export const STATUS_TIMEOUT_MS = 2000;   // the page is served by the daemon it asks: 2 s is a stall
 
 const PORT_COLORS = ["#46c8d8", "#e0a458", "#b48ce8", "#5bd18b", "#ef7a5e", "#6fb2ff"];

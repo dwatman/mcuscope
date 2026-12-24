@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
@@ -58,6 +58,7 @@ from starlette.staticfiles import NotModifiedResponse
 from . import __version__, disconnects, pjstream
 from . import protocol as p
 from .config import (
+    ALIAS_RE,
     MAX_BAUD,
     MAX_DB_BYTES_MAX,
     MAX_DEVICE_LEN,
@@ -87,9 +88,11 @@ from .config import (
 )
 from .disconnects import Disconnect, LinkDown
 from .link import Link
+from .protocol import MAX_MATCH_LEN, MAX_MS, MAX_TIMEOUT_MS
 from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
+    CaptureHeld,
     PortDropped,
     PortError,
     PortManager,
@@ -127,16 +130,6 @@ from .update_check import UpdateChecker, in_daemon_thread
 
 log = logging.getLogger("mcuscope.server")
 
-# Longest user-supplied regex accepted on /lines and /wait. A first gate only: it is not a
-# ReDoS defence, and never was - 7 characters are enough to write a catastrophic pattern.
-# The real bound is the per-call timeout and per-query budget in store._make_regexp,
-# which the `regex` engine can enforce because it releases the GIL and can be interrupted.
-MAX_MATCH_LEN = 200
-
-# Bounds for client-supplied command/wait timeouts. A huge timeout would hold the
-# port's command lock (or a fan-out subscriber queue) hostage for its whole duration.
-MAX_TIMEOUT_MS = 300_000
-
 # Most patterns accepted on one /assert call. Each pattern costs a query (retrospective)
 # or a per-line search (live), so the count is bounded like the pattern length is.
 MAX_ASSERT_PATTERNS = 16
@@ -147,11 +140,9 @@ PLOT_CHANNELS_MAX = 1000
 # Ceilings for every integer parameter that is not clamped (SPEC 3.3.1). A Python int is
 # arbitrary precision, so an unbounded one reached either a float conversion or a SQLite
 # bind and raised OverflowError there: a 500 with a traceback for the caller's own bad
-# input. Ids are the SQLite INTEGER range; the ms ceiling is far past any real window and
-# still converts to float.
+# input. Ids are the SQLite INTEGER range; the ms ceiling is protocol.MAX_MS.
 MAX_LINE_ID = 2**63 - 1
 MIN_LINE_ID = -(2**63)   # `since_id` is a cursor, so below every row is legal down to here
-MAX_MS = 10**15
 # What the web UI draws of one kind, charts or lanes (SPEC 9.2), so what one request may ask for.
 MAX_HISTORY_NAMES = 64
 MAX_DECIMATE = 10**9
@@ -229,9 +220,6 @@ TOKEN_FAIL_WINDOW_S = 60.0
 TOKEN_LOCKOUT_S = 60.0
 TOKEN_FAIL_TABLE_MAX = 1024  # prune stale per-address records past this many entries
 
-# Same alias grammar as config.ALIAS_RE (see there for the rationale).
-_ALIAS_RE = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
-
 # -- request bodies -------------------------------------------------------------------
 
 
@@ -292,7 +280,7 @@ Eol = Literal["none", "lf", "crlf"]
 
 
 class PortAttach(_Body):
-    alias: str = Field(pattern=_ALIAS_RE)
+    alias: str = Field(pattern=ALIAS_RE.pattern)
     device: str | None = Field(default=None, max_length=MAX_DEVICE_LEN)
     serial_number: str | None = Field(default=None, max_length=MAX_SERIAL_LEN)
     baud: int = Field(default=115200, gt=0, le=MAX_BAUD)
@@ -465,7 +453,7 @@ class ConfigPlotJugglerBody(_Body):
 
 
 class ConfigPortEntry(_Body):
-    alias: str = Field(pattern=_ALIAS_RE)
+    alias: str = Field(pattern=ALIAS_RE.pattern)
     device: str | None = Field(default=None, max_length=MAX_DEVICE_LEN)
     serial_number: str | None = Field(default=None, max_length=MAX_SERIAL_LEN)
     baud: int = Field(default=115200, gt=0, le=MAX_BAUD)
@@ -1544,12 +1532,16 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.get("/ports")
     async def get_ports(request: Request) -> dict[str, Any]:
-        return {
-            "ports": [pt.status() for pt in _ports(request).list()],
+        store = _store(request)
+        try:
             # Every port with stored rows, attached or not: a detached board's history
             # stays addressable with `port=`.
-            "stored": _store(request).stored_ports(),
-        }
+            stored = store.stored_ports()
+        except (StoreError, sqlite3.Error):
+            # /status says why. The ports still answer: `mcu daemon restart`, the way out of
+            # a failed capture, attaches again the ones listed here.
+            stored = []
+        return {"ports": [pt.status() for pt in _ports(request).list()], "stored": stored}
 
     @app.post("/ports")
     async def attach_port(request: Request, body: PortAttach):
@@ -2003,6 +1995,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 id_to=session["end_id"],
                 session=session,
                 on_open=job.on_open,
+                def_lookback=PLOT_DEF_LOOKBACK,
             )
             return tmp_path
 
@@ -2107,7 +2100,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             declared: _Declared = {}
             if first_id is not None:
                 decs, defs, header = await _plot_export_defs(
-                    store, port=port, names=names, first_id=first_id, id_to=hi
+                    store, port=port, names=names, first_id=first_id, id_to=hi, sid=sid
                 )
             plots.append(_PlotMember(
                 f"{stem}{_safe_download_stem(sid)}.csv", port, sid, names, header, declared))
@@ -2129,8 +2122,14 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 f"can_{_port_stem(stems, port)}.log",
                 _candump_lines(await store.open_can_export(port=port, id_from=lo, id_to=hi)),
             ))
-        lost, _lo, _hi = await store.rx_loss_safe(
+        # Before the query, as in _stored_gaps: a row committing in between is seen by one.
+        pending = _ports(request).unrecorded_loss()
+        found, first, last = await store.rx_loss_safe(
             port=None, ended=session["end_id"] is not None, id_from=lo, id_to=hi, floor_ts=None)
+        lost = {port: {"notices": n, "first": raw} for port, (raw, n) in found.items()}
+        lost.update((port, {"notices": 0, "first": text})
+                    for port, text in _loss_without_row(pending, found, first, last).items())
+        trimmed = store.session_trimmed(session)
 
         def build(job: _ExportJob) -> str:
             tmp_path = job.mkstemp("bundle", ".zip")
@@ -2141,7 +2140,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 # thread, seconds after every other member froze its span. The copied
                 # session row keeps end_id NULL - the session is still open in the copy.
                 store.export_session_db(
-                    db_path, id_from=lo, id_to=hi, session=session, on_open=job.on_open
+                    db_path, id_from=lo, id_to=hi, session=session, on_open=job.on_open,
+                    def_lookback=PLOT_DEF_LOOKBACK,
                 )
                 with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     written = ["capture.db"]
@@ -2162,14 +2162,15 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                         "to_ts": session["ended_ts"],
                         # The id span every member covers, which for an open session is
                         # narrower than the session itself and is otherwise unrecoverable
-                        # from the zip.
+                        # from the zip. Not the first line still stored: that would make a
+                        # trimmed run read as a whole, shorter one; `trimmed` says so.
                         "from_id": lo,
                         "to_id": hi,
+                        "trimmed": trimmed,
                         "daemon_version": __version__,
                         # Notices of lost lines, by port. One can be stored after the session
                         # ended, and then no other member of the zip shows it.
-                        "lost": {port: {"notices": n, "first": raw}
-                                 for port, (raw, n) in lost.items()},
+                        "lost": lost,
                         # After the members are written, so the decoders have learned every
                         # definition in the span.
                         "plots": [m.manifest() for m in plots],
@@ -2251,12 +2252,17 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
+        quiet = _quiet()
         try:
-            row = await port.send_raw(body.line, body.eol)
+            row = await _while_client(
+                request, quiet, _send_raw(_store(request), port, body.line, body.eol, quiet))
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
+        if isinstance(row, JSONResponse):
+            return row
         # The tx row's id: a `since_id` anchor for reading what the board answered.
-        return {"ok": True, "line_id": row["id"]}
+        out = {"ok": True, "line_id": row["id"]}
+        return {**out, "not_recorded": row["not_recorded"]} if "not_recorded" in row else out
 
     @app.post("/break")
     async def send_break(request: Request, body: BreakBody):
@@ -2265,9 +2271,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         except PortError as exc:
             return _bad_request(str(exc))
         try:
+            _refuse_if_locked(_store(request))
             await port.send_break(body.ms)
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
         return {"ok": True}
 
     @app.post("/cmd")
@@ -2276,15 +2283,17 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
-        quiet = _quiet()
+        quiet, store = _quiet(), _store(request)
+
+        async def run() -> dict[str, Any]:
+            return await _until_stopped(
+                store, _send_cmd(store, port, body.cmd, body.timeout_ms, body.eol, quiet),
+                _CMD_SHUTDOWN_MSG)
+
         try:
-            return await _while_client(request, quiet, _until_stopped(
-                _store(request),
-                _send_cmd(port, body.cmd, body.timeout_ms, body.eol, quiet),
-                _CMD_SHUTDOWN_MSG,
-            ))
+            return await _while_client(request, quiet, run())
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
         except CaptureStopped:
             return JSONResponse(status_code=503, content={"error": _CMD_SHUTDOWN_MSG})
 
@@ -2640,6 +2649,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     for n in await store.export_names_safe(port=port, sid=sid, **win.scope)}
             if here and (stray := [n for n in bands if n not in here]):
                 return _bad_request(f"deadband names no exported channel: {_excerpt(stray[0])}")
+        stream: str | None = None   # the one a wide file is of
         if format == "wide":
             sids = await store.export_sids_safe(names=wanted, port=port, **win.scope)
             if len(sids) > 1:
@@ -2648,9 +2658,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     for sid in sids]
                 return _bad_request("wide export requires all channels to share one stream; "
                                     + "; ".join(parts))
+            stream = sids[0] if sids else None
             if wanted is None:
                 name_list = await store.export_names_safe(
-                    port=port, sid=sids[0], **win.scope) if sids else []
+                    port=port, sid=stream, **win.scope) if sids else []
         # Every requested name is checked on every path, not only when the selection is
         # empty: the summary lookup is cheap. A name with no points in this window is still
         # known, so an empty window remains a header-only 200.
@@ -2669,7 +2680,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # `long` carries each channel's unit, which only its definition says.
         if (decode or format == "long") and first_id is not None:
             decs, defs, labels = await _plot_export_defs(
-                store, port=port, names=name_list, first_id=first_id, id_to=id_to
+                store, port=port, names=name_list, first_id=first_id, id_to=id_to,
+                sid=stream,
             )
             header = labels if decode else name_list
             # Judged over the window's own definitions too: a channel first declared inside
@@ -2713,7 +2725,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # port is stored verbatim on the row, so a 100k-char or control-byte port writes
         # exactly the garbage into the capture that bounding `text` exists to keep out.
         # Empty or omitted stays legal, a marker need not name a port (SPEC 3.5).
-        if body.port and not re.fullmatch(_ALIAS_RE, body.port):
+        if body.port and not ALIAS_RE.fullmatch(body.port):
             return _bad_request(f"invalid port: {body.port[:64]!r}")
         if bad := _unknown_port(request, body.port or None):
             return bad
@@ -2835,7 +2847,12 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     await task
             store.unsubscribe(q)
             with suppress(Exception):
-                await websocket.close()
+                if store.capture_error and not store.subscribers_closed:
+                    # No row will come again. A client that connects anew is let in: the web
+                    # UI does, and shows why the capture stopped.
+                    await websocket.close(code=1011, reason=_ws_reason(store.capture_error))
+                else:
+                    await websocket.close()
 
 
 class _ClosingStream(StreamingResponse):
@@ -3084,32 +3101,63 @@ def _quiet() -> asyncio.Event:
     return quiet
 
 
-async def _while_client(request: Request, quiet: asyncio.Event, aw: Awaitable[Any]) -> Any:
+_LEFT_PASSES = 5
+
+
+async def _while_client(
+    request: Request, quiet: asyncio.Event, aw: Coroutine[Any, Any, Any]
+) -> Any:
     """Await `aw`, cancelling it once the client has left: uvicorn does not, and a request
     nobody waits for would go on writing to the board and holding its subscriber slot.
 
     Not while `quiet` is clear: a write cut off would leave a line on the wire with no tx row,
     and a command cut off would let the next one overlap its answer.
     """
-    work = asyncio.ensure_future(aw)
     gone = asyncio.ensure_future(_client_left(request))
+    work: asyncio.Future | None = None
     try:
+        # A daemon that was suspended finds the request and its client's leaving together, and
+        # the leaving is read a pass or two later: looked for first, or a command nobody waits
+        # for any more would go out.
+        for _ in range(_LEFT_PASSES):
+            await asyncio.sleep(0)
+        if gone.done():
+            return _client_gone()
+        work = asyncio.ensure_future(aw)
         await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
         if not work.done():
             await quiet.wait()   # set again however the send ends
     finally:
         gone.cancel()
-        await _end_work(work)
+        if work is None:
+            aw.close()
+        else:
+            await _end_work(work)
     return _client_gone() if work.cancelled() else work.result()
 
 
+def _refuse_if_locked(store: Store) -> None:
+    """Refuse a send the capture could not record, nor its answer, while another process
+    holds the write lock."""
+    if why := store.still_locked():
+        raise CaptureHeld(f"{why}; nothing was sent")
+
+
+def _send_refused(exc: PortError) -> JSONResponse:
+    """A send's failure: a 503 when the capture is what failed it, else the request's 400."""
+    if isinstance(exc, CaptureHeld):
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    return _bad_request(str(exc))
+
+
 async def _send_cmd(
-    port: SerialPort, cmd: str, timeout_ms: int, eol: str | None, quiet: asyncio.Event,
-    window: list[float] | None = None, watch: CaptureWatch | None = None,
+    store: Store, port: SerialPort, cmd: str, timeout_ms: int, eol: str | None,
+    quiet: asyncio.Event, window: list[float] | None = None, watch: CaptureWatch | None = None,
 ) -> dict[str, Any]:
     """send_command, with `quiet` clear from when it goes out until it is over, and that
     moment appended to `window`, where `watch` opens again."""
     def locked() -> None:
+        _refuse_if_locked(store)
         quiet.clear()
         if window is not None:
             window.append(asyncio.get_running_loop().time())
@@ -3123,12 +3171,15 @@ async def _send_cmd(
 
 
 async def _send_raw(
-    port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event, log: bool = True
-) -> dict[str, Any] | None:
+    store: Store, port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event,
+) -> dict[str, Any]:
     """send_raw, with `quiet` clear throughout: it waits for nothing longer than a write."""
+    _refuse_if_locked(store)
     quiet.clear()
     try:
-        return await port.send_raw(line, eol, log=log)
+        row = await port.send_raw(line, eol)
+        assert row is not None
+        return row
     finally:
         quiet.set()
 
@@ -3145,14 +3196,16 @@ async def _judge(
         # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
         # and conflating a killed pattern with a real timeout would corrupt scripted flows.
         return _bad_request(str(exc))
-    except CaptureStopped:
-        return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+    except CaptureStopped as exc:
+        store = _store(request)
+        why = None if store.subscribers_closed else store.capture_error
+        return JSONResponse(status_code=503, content={"error": why or str(exc)})
     finally:
         watch.close()
 
 
 class CaptureStopped(Exception):
-    """The capture closed under a long poll (store.stop()); the window was cut short."""
+    """The capture closed (store.stop()) or failed under a long poll, cutting its window short."""
 
 
 def _verdict_rows(chan: str | None) -> dict[str, Any]:
@@ -3218,6 +3271,15 @@ class _WindowEnd(NamedTuple):
         return not self.queued.done() or row["id"] <= self.queued.result()
 
 
+# The channels that hold rows the host writes, and those only it writes.
+_HOST_CHANS = ("cmd", "sys", "marker")
+
+
+def _judges_board(chan: str | None) -> bool:
+    """Whether a line lost on its way from the board can be missing from a verdict on `chan`."""
+    return chan not in ("cmd", "sys")
+
+
 class CaptureWatch:
     """A live view of the rows committed after the watch opened, for /wait and /assert.
 
@@ -3268,6 +3330,8 @@ class CaptureWatch:
         # Read the watermark BEFORE subscribing: subscribe can only enqueue newer ids, so a
         # line committed between the two calls is still delivered. The other order could
         # enqueue a row and then read a max_id that already covers it, dropping a real match.
+        if self._store.capture_error:       # failing just now: its feeds have been ended
+            raise StoreError(self._store.capture_error)
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
         self._store.watching += 1
@@ -3339,6 +3403,11 @@ class CaptureWatch:
         await done(max(since_id, top) + 1, self._start_id)
         return self._start_id
 
+    @property
+    def opened_at(self) -> int:
+        """The newest stored line when it opened: the live rows are the ones above."""
+        return self._start_id
+
     def close(self) -> None:
         if self._q is not None:
             self._store.unsubscribe(self._q)
@@ -3366,8 +3435,8 @@ class CaptureWatch:
         if self.end is not None:    # once: the handler can get here ahead of the timer
             return
         chans = self._rows["chans"] or ()
-        host = any(c in ("cmd", "sys", "marker") for c in chans)
-        board = self._ports is not None and not any(c in ("cmd", "sys") for c in chans)
+        host = any(c in _HOST_CHANS for c in chans)
+        board = self._ports is not None and all(_judges_board(c) for c in chans)
         self.end = _WindowEnd(
             # A store that has stopped writing holds nothing back.
             self._store.max_queued_id() if self._store.writer_alive else MAX_LINE_ID,
@@ -3500,8 +3569,8 @@ async def _repeat_send(
     autoboot window and starts the wait *before* powering the target, so "port is not
     connected" is the expected state for the first few ticks (SPEC 3.4).
 
-    Only the first write that succeeds is stored as a tx row: at 20 Hz for 30 s the rest
-    would bury the capture the wait exists to read.
+    Only the first write that succeeds is stored as a tx row (see SerialPort.send_repeat).
+    It counts when it is written: a capture that cannot store the row is not a failed write.
 
     The port is looked up by alias every tick, not captured once: an attach (which is what
     `POST /ports/{alias}/reconnect` performs) replaces the SerialPort object, and a
@@ -3509,16 +3578,20 @@ async def _repeat_send(
     """
     loop = asyncio.get_running_loop()
     next_at = loop.time()
+    row: asyncio.Future | None = None
     while True:
         port = ports.get(alias)
         try:
             if port is None:   # detached mid-wait
                 raise PortError(f"no such port: {alias}")
-            await _send_raw(port, line, eol, quiet, log=tally.sends == 0)
+            quiet.clear()
+            try:
+                row = await port.send_repeat(line, eol, row)
+            finally:
+                quiet.set()
         except Exception as exc:
-            # Not PortError alone: send_raw reaches store.add_line, whose StoreError is a
-            # plain RuntimeError. A write that fails is this tick's failure, not the loop's
-            # end. Logged once per task, so a dead writer does not fill the log at 100 Hz.
+            # A write that fails is this tick's failure, not the loop's end, whatever it
+            # raises. Logged once per task, so a dead port does not fill the log at 100 Hz.
             if tally.failures == 0:
                 log.warning("repeat send on %s failed: %s", alias, exc)
             tally.failures += 1
@@ -3572,10 +3645,49 @@ async def _stored_match(
     return found[0] if found else None
 
 
+class _Losses:
+    """The received lines a live window lost, per port: rx_dropped's rise. Made before the
+    watch opens, with its port set."""
+
+    def __init__(self, ports: PortManager, watch: CaptureWatch) -> None:
+        self._ports, self._watch = ports, watch
+        self._before = ports.rx_dropped_before(watch.port)
+        self._opened = time.monotonic()
+        self._watched = [pt for pt in ports.list() if watch.port in (None, pt.alias)]
+
+    def _at_start(self) -> dict[str, int]:
+        """rx_dropped per port without the window's own losses. A window that opened at the
+        call has a mark per port, which also follows the lines received before it."""
+        start = self._watch.start
+        marks = start.marks if start is not None else {}
+        return {**self._before, **{alias: mark.dropped for alias, mark in marks.items()}}
+
+    def lost(self) -> dict[str, int]:
+        """Per now."""
+        before = self._at_start()
+        lost = {alias: n - before.get(alias, 0)
+                for alias, n in self._ports.rx_dropped(self._watch.port).items()}
+        for pt in self._watched:   # a line counted before the window, still arriving inside it
+            if pt.discarded_at >= self._opened:
+                lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
+        return lost
+
+    def at_end(self, seen: dict[str, int] | None = None) -> dict[str, int]:
+        """As the window ended (`seen`, by default what the watch noted then), and what was
+        lost since of the lines it had."""
+        end = self._watch.end
+        if end is None:
+            return self.lost()
+        before, seen = self._at_start(), end.seen if seen is None else seen
+        return {**seen, **{alias: max(seen.get(alias, 0), mark.dropped - before.get(alias, 0))
+                           for alias, mark in end.marks.items()}}
+
+
 async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any:
     store = _store(request)
     ports = _ports(request)
     loop = asyncio.get_running_loop()
+    from_board = _judges_board(body.chan)
 
     port_obj = None
     if body.port is not None or body.send is not None:
@@ -3604,6 +3716,17 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
 
     started = loop.time()
     trimmed = False
+    losses = _Losses(ports, watch)
+    cuts_before = ports.cuts(watch.port, before=True)
+    stored_lost = 0
+
+    def counted() -> tuple[dict[str, int], dict[str, int]]:
+        """Per now: the lines lost, and those of them that a disconnect cut off part way. A
+        reset does that, and a line that never ended is no reason to doubt a timeout."""
+        cuts = cuts_before if watch.start is None else watch.start.cuts
+        return losses.lost(), {alias: n - cuts.get(alias, 0)
+                               for alias, n in ports.cuts(watch.port).items()}
+
     try:
         if body.since_id is None:
             watch.open()
@@ -3620,6 +3743,10 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
             }
         else:
             trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
+            if from_board:
+                _, stored_lost = await _losses_in(store, ports, watch.port, {
+                    "id_from": body.since_id, "id_to": watch.opened_at, "floor_ts": None,
+                    "ceil_ts": None}, skip_cut=True)
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
         raise
     except StoreError as exc:
@@ -3650,15 +3777,17 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                 try:
                     if body.send_mode == "raw":
                         await watch.until_stopped(
-                            _send_raw(port_obj, body.send, body.eol, watch.quiet))
+                            _send_raw(store, port_obj, body.send, body.eol, watch.quiet))
                     else:
                         # The window counts from the command's turn, not from a wait
                         # behind another client's command.
                         cmd_result = await watch.until_stopped(_send_cmd(
-                            port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                            store, port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
                             window, watch))
+                except PortDropped:     # sent, and the link went before the answer
+                    cmd_result = {"status": "disconnected"}
                 except PortError as exc:
-                    return _bad_request(str(exc))
+                    return _send_refused(exc)
                 tally.sends = 1
                 if cmd_result is not None and cmd_result["status"] != "ok":
                     # The stimulus was refused or unanswered: a match now would answer a
@@ -3675,6 +3804,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
 
         deadline = window[-1] + body.timeout_ms / 1000.0
+        watch.on_end = counted
         watch.end_at(deadline)
         unjudged = 0
         while True:
@@ -3703,12 +3833,16 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
             if remaining <= 0:
                 break
+        lost = stored_lost
+        if from_board:
+            seen, cut = watch.end.seen if watch.end is not None else counted()
+            lost += sum(max(0, n - cut.get(alias, 0)) for alias, n in losses.at_end(seen).items())
         return {
             "status": "timeout",
             "line": None,
             "waited_ms": (loop.time() - started) * 1000.0,
             "cmd_result": cmd_result,
-            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()),
+            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()) + lost,
             "trimmed": trimmed,
             "sends": tally.sends,
             "send_failures": tally.failures,
@@ -3789,10 +3923,11 @@ def _sweep_export_orphans(db_path: str, key: str) -> None:
 class _ExportJob:
     """The temp files of one session export or bundle build, until a response owns them.
 
-    A build cannot be stopped mid-copy, so a handler cancelled under it (client gone, the
-    graceful-shutdown cap) abandons the job and whichever of the two finishes second removes
-    the files. Every file is listed in `live` (app.state.export_files) until removed, which is
-    what the lifespan's finaliser clears on a stop.
+    A build stops soon after an abandon, not at once, so a handler cancelled under it
+    (client gone, the graceful-shutdown cap) abandons the job and whichever of the two
+    finishes second removes the files. Every file is listed in `live`
+    (app.state.export_files) until removed, which is what the lifespan's finaliser clears on
+    a stop.
     """
 
     def __init__(self, live: set[str], db_path: str, key: str) -> None:
@@ -4225,8 +4360,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         # containment that looking at them was given.
         return await store.count_lines_safe(**scope)
 
-    # A lost line came from the board, so it cannot have been a row only the host writes.
-    from_board = body.chan not in ("cmd", "sys")
+    from_board = _judges_board(body.chan)
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
@@ -4234,6 +4368,9 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         # now: each is a query of its own, and lines go on being stored between them.
         win = await _resolve_window(
             store, body.session, None, None, None, body.last_ms, freeze=True)
+        # In the same step as the window's end: a line is either stored below it or held.
+        held = {} if _ended_session(store, body, win) else _held_back(
+            store, _ports(request), body.port, body.chan, win.scope["floor_ts"])
         id_from, id_to, floor_ts, ceil_ts = (
             win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")
         )
@@ -4254,13 +4391,14 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         down = await _stored_disconnects(store, body, win, downs) if from_board else []
         # A line the accepted reset cut off is part of it.
         gaps = await _stored_gaps(request, body, win, from_board, skip_cut=accepts(down))
+        gaps += _late_texts(store, held)
         resets = await store.tick_resets_safe(
             port=body.port, id_from=id_from, id_to=id_to, floor_ts=floor_ts, ceil_ts=ceil_ts)
         return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets,
                        down=down)
 
-    # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
-    # the two calls is judged rather than missed.
+    # Live: same watermark-before-subscribe ordering as /wait (see CaptureWatch.open), so a line
+    # committed between the two calls is judged rather than missed.
     ports = _ports(request)
     loop = asyncio.get_running_loop()
     port_obj = None
@@ -4272,11 +4410,11 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         except PortError as exc:
             return _bad_request(str(exc))
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
-    lost_before = ports.rx_dropped_before(port_filter)
+    losses = _Losses(ports, watch)
     cuts_before = ports.cuts(port_filter, before=True)
     resets_before = ports.resets_before(port_filter)
     stored_resets = 0
-    opened, opened_pc = time.monotonic(), time.perf_counter()
+    opened_pc = time.perf_counter()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
     started = loop.time()
     checked = 0
@@ -4333,21 +4471,10 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
 
-    def lost_at_start() -> dict[str, int]:
-        """rx_dropped per port without the window's own losses. A window that opened at the
-        call has a mark per port, which also follows the lines received before it."""
-        marks = watch.start.marks if watch.start is not None else {}
-        return {**lost_before, **{alias: mark.dropped for alias, mark in marks.items()}}
-
     def counted() -> tuple[list[Disconnect], dict[str, int], dict[str, int]]:
         """Per now: the window's disconnects, and the lines lost and cut off per port."""
-        before, cuts = lost_at_start(), cuts_before if watch.start is None else watch.start.cuts
-        lost = {alias: n - before.get(alias, 0)
-                for alias, n in ports.rx_dropped(port_filter).items()}
-        for pt in watched:   # a line counted before the window, still arriving inside it
-            if pt.discarded_at >= opened:
-                lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
-        return down_now(), lost, {alias: n - cuts.get(alias, 0)
+        cuts = cuts_before if watch.start is None else watch.start.cuts
+        return down_now(), losses.lost(), {alias: n - cuts.get(alias, 0)
                                   for alias, n in ports.cuts(port_filter).items()}
 
     def live_gaps(seen: tuple[list[Disconnect], dict[str, int], dict[str, int]]) -> list[str]:
@@ -4361,13 +4488,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             gaps = [*gaps, *(
                 f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
                 "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
-        why = ("another process holds the capture's write lock"
-               if store.db_locked_since is not None
-               else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
-        late = [f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
-                else "rows the host wrote" for alias, n in watch.unsettled.items()]
-        return [*gaps, *(f"{what} in the window not stored in time to be judged ({why})"
-                         for what in late)]
+        return [*gaps, *_late_texts(store, watch.unsettled)]
 
     unjudged = 0
     cmd_result = None
@@ -4379,12 +4500,12 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             try:
                 if body.send_mode == "raw":
                     await watch.until_stopped(
-                        _send_raw(port_obj, body.send, body.eol, watch.quiet))
+                        _send_raw(store, port_obj, body.send, body.eol, watch.quiet))
                 else:
                     # The window counts from the command's turn, not from a wait behind
                     # another client's command.
                     cmd_result = await watch.until_stopped(_send_cmd(
-                        port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                        store, port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
                         window, watch))
             except PortDropped as exc:
                 if not from_board:    # rows of the host's own say nothing of what came of it
@@ -4393,7 +4514,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
                 # what came of it, and the disconnect is in it.
                 cmd_result = {"status": "disconnected"}
             except PortError as exc:
-                return _bad_request(str(exc))
+                return _send_refused(exc)
             if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
                 seen = counted()
                 return verdict(
@@ -4472,10 +4593,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             seen = counted()
         else:       # as the window ended, and what was lost since of the lines it had
             seen = watch.end.seen
-            before = lost_at_start()
-            seen[1].update({alias: max(seen[1].get(alias, 0),
-                                       mark.dropped - before.get(alias, 0))
-                            for alias, mark in watch.end.marks.items()})
+            seen[1].update(losses.at_end(seen[1]))
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
             cmd_result, live_gaps(seen), reset_count(), seen[0],
@@ -4545,20 +4663,67 @@ async def _stored_gaps(
             gaps.append(f"the lines after line {body.since_id} were lost to retention or a purge")
     if not from_board:
         return gaps
+    return gaps + (await _losses_in(store, ports, body.port, window, ended, skip_cut))[0]
+
+
+async def _losses_in(
+    store: Store, ports: PortManager, port: str | None, window: dict[str, Any],
+    ended: bool = False, skip_cut: bool = False,
+) -> tuple[list[str], int]:
+    """The received lines lost inside a stored window (`id_from`, `id_to`, `floor_ts`,
+    `ceil_ts`), one text per port and cause, and how many notices that is."""
     # After the window is frozen and before the query: a row committing in between is then
     # seen by at least one of them.
-    pending = ports.unrecorded_loss(body.port)
-    floor_ts = win.scope["floor_ts"]
+    pending = ports.unrecorded_loss(port)
+    floor_ts = window["floor_ts"]
     found, lo, hi = await store.rx_loss_safe(
-        port=body.port, ended=ended, skip_cut=skip_cut, **window)
-    gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
+        port=port, ended=ended, skip_cut=skip_cut, **window)
+    texts = [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
-    gaps += [f"port {alias} lost received lines not yet in a sys row"
-             for alias, losses in pending.items()
-             if alias not in found and any(
-                 not (skip_cut and x.n == x.cut) and x.first_id <= hi and x.last_id >= lo
-                 and (floor_ts is None or x.last_ts >= floor_ts) for x in losses)]
-    return gaps
+    late = list(_loss_without_row(
+        {alias: [x for x in losses if not (skip_cut and x.n == x.cut)
+                 and (floor_ts is None or x.last_ts >= floor_ts)]
+         for alias, losses in pending.items()}, found, lo, hi).values())
+    return texts + late, sum(n for _, n in found.values()) + len(late)
+
+
+def _held_back(
+    store: Store, ports: PortManager, port: str | None, chan: str | None,
+    floor_ts: float | None,
+) -> dict[str, int]:
+    """What a stored window up to the newest line lacks because it is not stored yet, as
+    CaptureWatch.unsettled. Only what a write lock holds up, or anything else for longer than
+    a live window would wait: every busy port holds a line for a commit's length."""
+    locked = store.db_locked_since is not None
+    out = {}
+    if _judges_board(chan):
+        old = time.time() - WINDOW_SETTLE_S
+        out = {alias: n for alias, (n, first, last) in ports.held_rx(port).items()
+               if (locked or first < old) and (floor_ts is None or last >= floor_ts)}
+    if locked and chan in _HOST_CHANS and store.max_queued_id() > store.max_id():
+        out[""] = 1
+    return out
+
+
+def _late_texts(store: Store, late: dict[str, int]) -> list[str]:
+    """The gaps for `late`, as CaptureWatch.unsettled."""
+    why = ("another process holds the capture's write lock"
+           if store.db_locked_since is not None
+           else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
+    return [(f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
+             else "rows the host wrote")
+            + f" in the window not stored in time to be judged ({why})"
+            for alias, n in late.items()]
+
+
+def _loss_without_row(
+    pending: dict[str, list[Any]], found: Container[str], lo: int, hi: float,
+) -> dict[str, str]:
+    """The ports whose only record of a loss inside `lo`..`hi` (Store.rx_loss's window) is
+    not a stored row yet, and the text for each. `found`: the ports with a row."""
+    return {alias: f"port {alias} lost received lines not yet in a sys row"
+            for alias, losses in pending.items()
+            if alias not in found and any(x.first_id <= hi and x.last_id >= lo for x in losses)}
 
 
 def _send_failure(cmd_result: dict[str, Any], timeout_ms: int) -> str:
@@ -5017,48 +5182,45 @@ def _renders_as_label(decs: Iterable[p.PlotDecoder], name: str) -> bool:
     and `_changed` never consults the band. A deadband on either is silently inert, which
     is why both are refused rather than one.
 
-    Keyed on every declaration of the name, not the last: `_render` labels only the rows
-    of the stream that declared last (SPEC 2.5), so a name another stream declares as a
-    number still has rows the band applies to, and refusing it would be a false 400.
+    Keyed on every declaration of the name: a row is labelled by its own stream (SPEC 9.2),
+    so a name one stream declares as a number still has rows the band applies to, and
+    refusing it would be a false 400.
     """
     kinds = [k for dec in decs for k in dec.declared_kinds(name)]
     return bool(kinds) and all(k in ("enum", "bit") for k in kinds)
 
 
-# column name, sid, enum labels
-_Decoded = tuple[str, Any, dict[int, str] | None]
+# column name, enum labels
+_Decoded = tuple[str, dict[int, str] | None]
+# By stream as well as name: a name two streams share keeps each one's own (SPEC 9.2).
+_DecodeMap = dict[tuple[str | None, str], _Decoded]
 
 
-def _decode_map(dec: p.PlotDecoder) -> dict[str, _Decoded]:
-    """Stored channel name -> its _Decoded entry, for every declared stream.
+def _decode_map(dec: p.PlotDecoder) -> _DecodeMap:
+    """(sid, stored channel name) -> its _Decoded entry, for every declared stream.
 
     A bits channel is split into one stored point per lane at ingest, so decoding a lane is
     the rename to `<channel>.<lane>`; an enum stores its raw integer and renders as a label;
     an analog value is scaled at ingest and passes through.
     """
-    out: dict[str, _Decoded] = {}
-    for name, meta in dec.channel_meta().items():
+    out: _DecodeMap = {}
+    for (sid, name), meta in dec.stream_meta().items():
         if meta["kind"] == "bit":
             # Labels, not values: a lane reads 0/1 in the CSV, never 0.0/1.0.
-            out[name] = (f"{meta['group']}.{name}", meta["sid"], {0: "0", 1: "1"})
+            out[sid, name] = (f"{meta['group']}.{name}", {0: "0", 1: "1"})
         elif meta["kind"] == "enum":
-            out[name] = (name, meta["sid"], {int(v): lab for v, lab in meta["labels"]})
+            out[sid, name] = (name, {int(v): lab for v, lab in meta["labels"]})
         else:
-            out[name] = (name, meta["sid"], None)
+            out[sid, name] = (name, None)
     return out
 
 
 def _render(
-    row: dict[str, Any], dmap: dict[str, _Decoded], decode: bool, unit: str | None
+    row: dict[str, Any], dmap: _DecodeMap, decode: bool, unit: str | None
 ) -> dict[str, Any]:
     """`row` plus `out_name`, `cell` (CSV-ready), `num` (None where the cell is a label) and
     `unit`. Without `decode` the name and the value stay as stored."""
-    entry = dmap.get(row["name"])
-    if entry is None or entry[1] != row["sid"]:
-        # channel_meta keys by name across streams (SPEC 2.5, last declaration wins), so a
-        # name another sid declared must not relabel this row.
-        entry = (row["name"], row["sid"], None)
-    out_name, _sid, labels = entry
+    out_name, labels = dmap.get((row["sid"], row["name"]), (row["name"], None))
     if not decode:
         out_name, labels = row["name"], None
     if labels is None:
@@ -5139,9 +5301,11 @@ def _changes_long(rows: Iterable[dict[str, Any]], bands: dict[str, float]):
 
 
 async def _plot_export_defs(
-    store: Store, *, port: str | None, names: list[str], first_id: int, id_to: int | None
+    store: Store, *, port: str | None, names: list[str], first_id: int, id_to: int | None,
+    sid: str | None,
 ) -> tuple[dict[str, p.PlotDecoder], list[tuple[int, str, str]], list[str]]:
-    """Decoders per port primed at the window's first row, the window's `!pd` rows, a header.
+    """Decoders per port primed at the window's first row, the window's `!pd` rows, and the
+    header of a wide file of stream `sid`.
 
     The definition describing a window's samples is normally declared before it (firmware
     rebroadcasts every few seconds), so priming reads from `first_id - PLOT_DEF_LOOKBACK`,
@@ -5168,16 +5332,17 @@ async def _plot_export_defs(
     decs: dict[str, p.PlotDecoder] = {}
     for row in primed:
         decs.setdefault(row["port"], p.PlotDecoder()).learn(row["raw"], keep_existing=True)
-    return decs, defs, _wide_header(names, primed, defs)
+    return decs, defs, _wide_header(names, sid, primed, defs)
 
 
 def _wide_header(
-    names: list[str], primed: list[dict[str, Any]], defs: list[tuple[int, str, str]]
+    names: list[str], sid: str | None, primed: list[dict[str, Any]],
+    defs: list[tuple[int, str, str]],
 ) -> list[str]:
-    """Decoded column labels, fixed for the whole file: a CSV header cannot be rewritten.
+    """Decoded column labels of stream `sid`, fixed for the file: a CSV header cannot be rewritten.
 
-    Each column takes the first definition that names it, starting from the one in force at
-    the window's first row, so a stream first declared *inside* the window still gets its
+    Each column takes the stream's first definition that names it, starting from the one in
+    force at the window's first row, so a stream first declared *inside* the window still gets its
     lane names while a later redefinition does not rename a column mid-file. Without `port=`
     two boards can name a lane's group differently; the port with the newest definition
     before the window labels the column, and every cell still renders from its own port.
@@ -5186,16 +5351,20 @@ def _wide_header(
     for row in primed:   # newest first
         scans.setdefault(row["port"], p.PlotDecoder()).learn(row["raw"], keep_existing=True)
     labels: dict[str, str] = {}
+
+    def label(scan: p.PlotDecoder) -> None:
+        for (stream, name), entry in _decode_map(scan).items():
+            if stream == sid:
+                labels.setdefault(name, entry[0])
+
     for scan in scans.values():
-        for n, entry in _decode_map(scan).items():
-            labels.setdefault(n, entry[0])
+        label(scan)
     for _id, port, raw in defs:
         if all(n in labels for n in names):
             break
         scan = scans.setdefault(port, p.PlotDecoder())
         if scan.learn(raw):
-            for n, entry in _decode_map(scan).items():
-                labels.setdefault(n, entry[0])
+            label(scan)
     return [labels.get(n, n) for n in names]
 
 

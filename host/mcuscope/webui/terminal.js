@@ -92,8 +92,10 @@ function inScope(pane, row) {
   return onChannels(pane, row) && (pane.data || !isDataRow(row));
 }
 
+// Port "" is the daemon's own rows, which its `port=` returns with any port's (SPEC 3.4), so the
+// pane shows what its export holds.
 function onChannels(pane, row) {
-  if (pane.port !== "all" && row.port !== pane.port) return false;
+  if (pane.port !== "all" && row.port !== pane.port && row.port !== "") return false;
   return pane.channels.has(row.chan);
 }
 
@@ -557,10 +559,10 @@ onFreezeChanged(updateShared);
 //
 // A paused pane is frozen at the rows it held when it was paused (pane.frozenId), so
 // re-filtering still applies while paused but the row set can never grow. Without that bound
-// the two sibling callers that rebuild every pane unconditionally - the end of every
-// runBackfill (so every WS open and reconnect) and the high-rate release - folded in
-// everything that had arrived since, i.e. the pane un-paused itself while the pill still read
-// "paused". plots.js snapshots into chart.frozen for the same reason.
+// a filter change folded in everything that had arrived since, i.e. the pane un-paused itself
+// while the pill still read "paused". (The end of a runBackfill and the high-rate release do not
+// come here: they call `refresh`, which leaves a paused pane's rows alone.)
+// plots.js snapshots into chart.frozen for the same reason.
 // A frozen pane's "N new" backlog, re-derived from the shared buffer instead of trusted as a
 // running total. Two things put that total wrong, and both end in a rebuild:
 //  - a filter change: the increments were counted against the OLD filter, while everything

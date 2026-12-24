@@ -14,13 +14,21 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from . import __version__
-from .cli_output import AtomicOut, daemon_error_kind, die, die_daemon, err
+from .cli_output import (
+    FAILED_NOT_REFUSED,
+    AtomicOut,
+    daemon_error_kind,
+    die,
+    die_daemon,
+    err,
+)
 
 if TYPE_CHECKING:
     import httpx
@@ -62,6 +70,9 @@ class Settings:
     # The config's [server] host when `url` came from it: `0.0.0.0` is connected to on
     # 127.0.0.1 but keys the daemon's pid record by the host it binds.
     bind_host: str | None = None
+    # Never through a proxy: a daemon of this machine, reached at an address that is not
+    # loopback (cli_daemonctl._running_daemons).
+    direct: bool = False
 
     def headers(self) -> dict[str, str]:
         if self.token:
@@ -89,6 +100,23 @@ def bypasses_proxy(url: str) -> bool:
 _CONNECT_HOST = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+def server_url(host: str, port: int) -> str:
+    """The url that reaches a daemon bound to host:port."""
+    connect = _CONNECT_HOST.get(host, host)
+    if ":" in connect:
+        connect = f"[{connect}]"   # an IPv6 literal
+    return f"http://{connect}:{port}"
+
+
+def config_file(config_path: str | None = None) -> str:
+    """The config file a daemon started here with `config_path` runs on: it, else
+    MCUSCOPED_CONFIG, else the default one."""
+    from .dirs import user_dir
+
+    return os.path.expanduser(config_path or os.environ.get("MCUSCOPED_CONFIG") or os.path.join(
+        user_dir("config"), "config.toml"))
+
+
 def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str] | None:
     """`(url, bind host)` from a config's [server] table, or None with no config file.
 
@@ -96,11 +124,7 @@ def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str]
     read is warned about and skipped, or refused when `strict` (a start that would run on
     it): skipping probed the default address, where another daemon could answer.
     """
-    from .dirs import user_dir
-
-    path = config_path or os.environ.get("MCUSCOPED_CONFIG") or os.path.join(
-        user_dir("config"), "config.toml")
-    path = os.path.expanduser(path)
+    path = config_file(config_path)
     if not os.path.isfile(path):
         return None
     from .config import ConfigError, load_config
@@ -112,11 +136,7 @@ def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str]
             die(f"error: {exc}", 1)
         err(f"warning: {exc}; using {DEFAULT_URL}")
         return None
-    host, port = server.host, server.port
-    connect = _CONNECT_HOST.get(host, host)
-    if ":" in connect:
-        connect = f"[{connect}]"   # an IPv6 literal
-    return f"http://{connect}:{port}", host
+    return server_url(server.host, server.port), server.host
 
 
 def resolve_url(
@@ -155,6 +175,15 @@ def start_hint(s: Settings) -> str:
     """
     if s.url_from not in ("config", "default"):
         return ""
+    from .cli_daemonctl import running_elsewhere
+
+    elsewhere = running_elsewhere(s)
+    if elsewhere.ours is not None:
+        return (f"; the daemon on this config is running at {elsewhere.ours.named()}: "
+                "'mcu daemon restart' brings it to the address the config has now")
+    if elsewhere.found:
+        return (f"; running elsewhere: {elsewhere.named()}. Reach one with --url, or start this "
+                "config's with 'mcu daemon start'")
     return "; start it with 'mcu daemon start' (or run 'mcuscoped')"
 
 
@@ -178,6 +207,12 @@ _CLI_FLAGS = {
     "serial_number": "--serial", "names": "--names", "bus": "--bus", "id": "--id",
     "deadband": "--deadband", "note": "--note", "before_ts": "--before-days",
     "id_from": "--id-from", "id_to": "--id-to", "dest": "DEST",
+}
+# Words of the daemon's other refusals that name its REST API, as the CLI has them.
+_CLI_WORDS = {
+    "see /plot/channels": "see 'mcu plot channels'",
+    "format=candump has": "--candump has",
+    "choose one with port=": "choose one with -p",
 }
 # `field: ...` or `field.3: ...` at the start of each `; `-joined part of a 422's text.
 _FIELD_RE = re.compile(r"(^|; )([a-z_]+)((?:\.[0-9]+)?): ")
@@ -226,10 +261,12 @@ def check_daemon_version(url: str, headers: Any) -> None:
 
 
 @contextlib.contextmanager
-def _daemon_errors(s: Settings):
+def _daemon_errors(s: Settings, still_up: Callable[[], bool] | None = None):
     """Map the transport failures of one daemon call onto the SPEC 4 exit codes.
 
     This mapping IS the exit-code contract, so it is stated once, for every request policy.
+    `still_up` is for a streamed body, which a running daemon can only cut short to report a
+    failure past the 200: it asks whether the daemon is still there.
     """
     import httpx
 
@@ -247,6 +284,10 @@ def _daemon_errors(s: Settings):
         # every neighbouring bad-url form was handled.
         die_bad_url(url, exc)
     except httpx.HTTPError as exc:
+        if still_up is not None and still_up():
+            die_daemon(f"the daemon at {url} is running but broke off its answer part way "
+                       f"({exc}); see its log or 'mcu status' for the reason. A slow --match "
+                       "pattern can do this")
         die(f"daemon unreachable at {url}: {exc}{start_hint(s)}", 3)
     except ValueError as exc:
         # Not every failure of a request is an HTTPError: httpx raises UnicodeEncodeError
@@ -288,7 +329,7 @@ class Client:
             return httpx.Client(
                 transport=self._transport, event_hooks={"response": [check]},
                 verify=verify if verify is not None else httpx.create_ssl_context(),
-                trust_env=not bypasses_proxy(self.s.url))
+                trust_env=not (self.s.direct or bypasses_proxy(self.s.url)))
         except (ImportError, OSError, ValueError) as exc:
             # A SOCKS proxy without its package, an unreadable SSL_CERT_FILE, a malformed
             # proxy url: the environment's fault, and no daemon was asked.
@@ -347,10 +388,22 @@ class Client:
         except (httpx.InvalidURL, httpx.HTTPError, json.JSONDecodeError, ValueError):
             return 0, None, {}
 
+    def _still_up(self) -> bool:
+        """Whether the daemon is there after it cut a stream. Asked twice: one that is stopping
+        ends its exports up to 0.1 s before it stops accepting (server._ClosingStream)."""
+        for pause in (0.0, 0.5):
+            time.sleep(pause)
+            code, _, headers = self.probe_status("GET", "/status")
+            if code != HUNG and VERSION_HEADER not in headers:
+                return False
+        return True
+
     def fail(self, resp: httpx.Response) -> NoReturn:
         """Exit 1 with the daemon's error."""
-        # The daemon names its REST route; a CLI user's way to the same list is the command.
-        msg = error_text(resp).replace("see /plot/channels", "see 'mcu plot channels'")
+        # The daemon names its REST routes and parameters; a CLI user has commands and flags.
+        msg = error_text(resp)
+        for rest, flag in _CLI_WORDS.items():
+            msg = msg.replace(rest, flag)
         if resp.status_code == 503 and msg.startswith(SHUTDOWN_PREFIX):
             # A daemon shutting down under a long poll (/wait, /assert) answers 503 rather
             # than letting uvicorn cancel the handler into a generic 500. From the caller's
@@ -361,7 +414,8 @@ class Client:
             # A body or query the daemon's validation refused: named by the CLI's flags.
             die(f"error: {cli_field_names(msg)}", 1, "usage")
         kind = daemon_error_kind(msg)
-        if kind == "daemon_error" and resp.status_code in (400, 413):
+        if (kind == "daemon_error" and resp.status_code in (400, 413)
+                and not FAILED_NOT_REFUSED.match(msg)):
             kind = "usage"                 # a request the daemon refused as malformed
         if kind == "ambiguous_port":
             msg += " (with -p)"            # the daemon lists the aliases itself
@@ -398,7 +452,7 @@ class Client:
         """
         out: AtomicOut | None = None
         try:
-            with _daemon_errors(self.s), self.open() as http, http.stream(
+            with _daemon_errors(self.s, self._still_up), self.open() as http, http.stream(
                 "GET", self.s.url + path, timeout=timeout, headers=self.s.headers(), **kw
             ) as resp:
                 if resp.status_code >= 400:
@@ -432,7 +486,7 @@ class Client:
         the write-error message.
         """
         try:
-            with _daemon_errors(self.s), self.open() as http, http.stream(
+            with _daemon_errors(self.s, self._still_up), self.open() as http, http.stream(
                 "GET", self.s.url + path, timeout=timeout, headers=self.s.headers(), **kw
             ) as resp:
                 if resp.status_code >= 400:

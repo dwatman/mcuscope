@@ -65,11 +65,11 @@ def test_size_cap_trims_into_protected_sessions_rather_than_being_ignored(tmp_pa
         await store.start(retention_days=7, max_db_bytes=0, min_sessions=5)
         try:
             # One session holding everything, and fewer sessions than the floor, so
-            # retention_floor_id protects every line in the capture.
+            # retention_span protects every line in the capture.
             await store.start_session("the-only-run")
             await _fill(store, 4000, "x" * 200)
             await store.stop_session()   # only an ended session is protected
-            assert store.retention_floor_id() is not None
+            assert store.retention_span() is not None
             cap = store.content_bytes() // 2
             store.set_max_db_bytes(cap)
 
@@ -111,7 +111,7 @@ def test_size_cap_spends_unprotected_lines_first_and_forces_only_the_remainder(
             protected_from = store.max_id()
             await _fill(store, 1500, "x" * 200, prefix="protected")
             await store.stop_session()   # only an ended session is protected
-            assert store.retention_floor_id() is not None
+            assert store.retention_span() is not None
 
             used = store.content_bytes()
             store.set_max_db_bytes(used // 2)   # more than the 500 ambient lines can pay

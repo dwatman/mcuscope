@@ -7,11 +7,14 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import io
 import json
 import os
 import socket
+import sqlite3
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -660,3 +663,68 @@ def test_export_tmp_dir_for_a_memory_capture_is_the_system_temp() -> None:
     assert server._export_dir(":memory:") is None
     got = server._export_dir("relative.db")
     assert got == "."   # a relative capture really lives in the CWD, so that is correct
+
+
+# -- the definitions in force as the session starts -----------------------------------
+
+
+def _board_line(c: TestClient, raw: str, port: str = "a", plot=None) -> int:
+    return on_loop(c, c.app.state.store.add_line(
+        ts=time.time(), port=port, dir="rx", chan="event", seq=None, raw=raw, plot=plot))["id"]
+
+
+def test_a_session_archive_decodes_from_its_first_sample(tmp_path, monkeypatch) -> None:
+    """A definition declared before the session left the archive's samples undecoded until
+    the next rebroadcast. Everything the archive says of the session is as in the capture."""
+    monkeypatch.setattr(server_mod, "PLOT_DEF_LOOKBACK", 10)
+    (tmp_path / "live").mkdir()
+    (tmp_path / "copy").mkdir()
+
+    def reads(c: TestClient) -> dict:
+        scope = {"session": "run"}
+        row = c.get("/sessions", params={"name": "run"}).json()["sessions"][0]
+        verdict = c.post("/assert", json={**scope, "forbid": ["PANIC"]}).json()
+        del verdict["elapsed_ms"]
+        return {
+            "csv": c.get("/plot/export", params={**scope, "decode": 1}).text,
+            "wide": c.get("/plot/export", params={
+                **scope, "decode": 1, "format": "wide", "names": "mode,on"}).text,
+            "lines": c.get("/lines", params={**scope, "limit": 1000}).json()["lines"],
+            "text": c.get("/lines/export", params={**scope, "format": "csv"}).text,
+            "session": {k: row[k] for k in ("id", "lines", "trimmed", "start_id", "end_id")},
+            "assert": verdict,
+        }
+
+    with _client(_app(tmp_path / "live")) as c:
+        _board_line(c, "!pd 2 far:u1")                       # past the lookback
+        for _ in range(9):
+            _board_line(c, "!e filler")
+        old = _board_line(c, "!pd 1 mode:u1:=0=OLD")
+        _board_line(c, "!pd 1 gone:u1", port="b")           # no line in the session
+        want = _board_line(c, "!pd 1 mode:u1:=0=IDLE,1=RUN io:u1:/on")
+        _board_line(c, "!pd 1 mode:zz")                      # not a definition: hides nothing
+        sid = c.post("/sessions", json={"name": "run"}).json()["session"]["id"]
+        _board_line(c, "!ps 1 5 01,01", plot=[(5, "1", "mode", 1.0), (5, "1", "on", 1.0)])
+        end = c.post("/sessions/stop").json()["session"]["end_id"]
+        assert old < want < end
+        live = reads(c)
+        r = c.get(f"/sessions/{sid}/export")
+        zf = zipfile.ZipFile(io.BytesIO(c.get(f"/sessions/{sid}/bundle").content))
+    assert ",RUN," in live["csv"] and "io.on" in live["wide"], "the capture itself decodes"
+
+    for i, blob in enumerate((r.content, zf.read("capture.db"))):
+        db = tmp_path / "copy" / f"{i}.db"
+        db.write_bytes(blob)
+        conn = sqlite3.connect(db)
+        try:
+            ids = [x[0] for x in conn.execute("SELECT id FROM lines ORDER BY id")]
+        finally:
+            conn.close()
+        assert ids[0] == want and ids[1] == live["session"]["start_id"], "one row, the newest"
+        assert ids[-1] == end
+        app = create_app(Config(server=ServerConfig(host="127.0.0.1", port=0),
+                                storage=StorageConfig(db_path=str(db))),
+                         config_path=tmp_path / "config.toml")
+        with _client(app) as c:
+            assert reads(c) == live
+    assert len(zf.read("lines.txt").decode().splitlines()) == live["session"]["lines"]

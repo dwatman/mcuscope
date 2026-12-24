@@ -168,7 +168,7 @@ def test_purge_dry_run_omits_the_id_range_when_nothing_matched(monkeypatch, caps
     rc, out, _ = run_mcu_canned(
         monkeypatch, capsys,
         lambda request: httpx.Response(200, json={"deleted": 0, "id_from": None, "id_to": None}),
-        "purge", "--before-days", "999", "--dry-run",
+        "purge", "--id-from", "999", "--dry-run",
     )
     assert rc == 0
     assert out.strip() == "would delete 0 lines"
@@ -178,7 +178,7 @@ def test_purge_dry_run_keeps_the_id_range_when_there_is_one(monkeypatch, capsys)
     rc, out, _ = run_mcu_canned(
         monkeypatch, capsys,
         lambda request: httpx.Response(200, json={"deleted": 3, "id_from": 1, "id_to": 9}),
-        "purge", "--before-days", "1", "--dry-run",
+        "purge", "--id-to", "9", "--dry-run",
     )
     assert rc == 0 and out.strip() == "would delete 3 lines (ids 1-9)"
 

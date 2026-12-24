@@ -111,6 +111,24 @@ def test_spawn_stop_is_idempotent() -> None:
     sim.stop()
 
 
+def test_a_stop_before_the_serving_thread_runs_ends_it_quietly() -> None:
+    """SimHandle.stop() can close the socket before the thread's first line."""
+    srv = mcu_sim.open_tcp_listener(0)
+    stop = threading.Event()
+    stop.set()
+    srv.close()
+    mcu_sim.serve_listener(mcu_sim.build_parser().parse_args([]), srv, stop)   # raised EBADF
+
+
+def test_a_listener_wakes_to_look_at_stop() -> None:
+    """The accept timeout: with none, a stop event alone never ends the loop."""
+    srv = mcu_sim.open_tcp_listener(0)
+    try:
+        assert srv.gettimeout() == 0.5
+    finally:
+        srv.close()
+
+
 def test_spawn_reports_a_device_string_a_port_can_use() -> None:
     sim = mcu_sim.spawn()
     try:

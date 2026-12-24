@@ -113,3 +113,15 @@ test("pause-all leaves a pane already paused at its own freeze point and count",
   assert.equal(pane.rows.at(-1).id, 10, "the rows after its own pause folded into its frozen view");
   pauseAll(false);
 });
+
+test("the daemon's own rows reach a port's pane live, and count as new while it is paused", async () => {
+  await stream();
+  pane.port = "p1";
+  send([makeRow(1), makeRow(2, { port: "", chan: "marker", raw: "session start: r1" }), makeRow(3, { port: "p2" })]);
+  await flushed();
+  assert.deepEqual(ids(), [1, 2]);
+  setAutoscroll(pane, false);
+  send([makeRow(4, { port: "", chan: "sys", raw: "daemon stop" }), makeRow(5, { port: "p2" })]);
+  await flushed();
+  assert.equal(pane.pending, 1);
+});

@@ -62,6 +62,7 @@ class Disconnect:
     before: bool = False          # already down when the window opened
     daemon: bool = False          # the daemon was not running
     row_id: int | None = None
+    detached: bool = False        # it began with a detach, which is its reason
 
     @property
     def whole_window(self) -> bool:
@@ -214,7 +215,7 @@ def _text(port: str, ds: list[Disconnect]) -> str:
         back = "" if ds[-1].end_ts is not None else ", and was not back when it ended"
         return f"port {port} was disconnected {len(ds)} times in the window{total}{back}"
     (d,) = ds
-    why = " because the daemon was not running" if d.daemon else ""
+    why = " because the daemon was not running" if d.daemon and not d.detached else ""
     if d.whole_window:
         return f"port {port} was disconnected for the whole window"
     if d.before:

@@ -23,7 +23,7 @@ from mcuscope import serial_link
 from mcuscope import sim as mcu_sim
 from mcuscope.link import BurstThenError, Link, SourceLink
 from mcuscope.serial_link import BACKOFF_MIN, JOIN_TIMEOUT, PortError, SerialPort
-from mcuscope.store import Store
+from mcuscope.store import Store, StoreError
 from tests.support import UNOPENABLE, UNOPENABLE_ALT, Scripted, SimEndpoint, SpyLink
 
 # `threading.Event.wait(t)` can return marginally before t: on Windows the wait is
@@ -1199,8 +1199,9 @@ async def test_one_unstorable_line_settles_the_rest_and_resolves_its_command(
 
         assert _raws(store, ["debug"]) == _GOOD + _MORE, "the burst stopped at the bad line"
         assert port.rx_dropped == 1
-        with pytest.raises(PortError):
-            await asyncio.wait_for(waiting, timeout=1)
+        resp, row = await asyncio.wait_for(waiting, timeout=1)
+        assert (resp.ok, resp.data) == (True, "done"), "the board did answer"
+        assert (row["id"], row["not_recorded"]) == (None, "the row never landed")
     finally:
         await store.stop()
 
@@ -1323,13 +1324,24 @@ def test_the_harness_simulator_only_answers_for_a_sim_device() -> None:
 class _NoStore:
     """Stands in for the Store: send_command's tx-row insert, and nothing else."""
 
+    capture_error = None
+
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
 
-    async def add_line(self, **kw):
+    def submit_line_nowait(self, **kw):
+        fut = asyncio.get_running_loop().create_future()
         if self.fail:
-            raise RuntimeError("the row never landed")
-        return {"id": 1}
+            fut.set_exception(StoreError("the row never landed"))
+        else:
+            fut.set_result({"id": 1})
+        return fut
+
+    def hurry(self) -> None:
+        pass
+
+    def lock_text(self) -> None:
+        return None
 
     no_hold = staticmethod(contextlib.nullcontext)
 
@@ -1395,7 +1407,7 @@ async def test_a_disconnect_during_a_command_leaves_no_unretrieved_future() -> N
 
         port._write_bytes = write
         with _Unretrieved(loop) as watch:
-            with pytest.raises((PortError, RuntimeError)):
+            with pytest.raises(PortError):
                 await port.send_command("ping", 5000)
             assert not port._pending
             assert await watch.collect() == [], f"{scenario}: the future was left unretrieved"

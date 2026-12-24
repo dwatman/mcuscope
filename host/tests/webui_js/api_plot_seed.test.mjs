@@ -18,8 +18,7 @@ import { installDom, webuiUrl, tick } from "./dom_stub.mjs";
 const env = installDom();
 
 // The whole fixture runs on the daemon's timeline, because the seed does: the newest row
-// the backfill fetched (line 15, below) is the anchor every window is measured back from.
-const ANCHOR_TS = 1000.5;
+// the backfill fetched (line 15, at 1000.5) is the anchor every window is measured back from.
 
 // One typed stream (analog + enum + packed bit), one ad-hoc channel, one channel that
 // stopped emitting ten minutes ago, and enough filler to overrun the channel cap.

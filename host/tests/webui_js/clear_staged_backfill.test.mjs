@@ -5,20 +5,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { installDom, webuiUrl, makeRow, FakeEl, tick } from "./dom_stub.mjs";
+import { installDom, installPaneTpl, webuiUrl, makeRow, tick } from "./dom_stub.mjs";
 import { ALL_CHANS } from "../../mcuscope/webui/pane.js";
 
 const env = installDom();
-const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
-  .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
-const tplRoot = new FakeEl("div");
-for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
-  const el = new FakeEl(m[1]);
-  el.className = m[2];
-  tplRoot.appendChild(el);
-}
-env.byId("paneTpl").content.appendChild(tplRoot);
+installPaneTpl(env);
 
 // The daemon. `stored` is the lines table; each route can be held to put a click inside its
 // round trip. The seed channels are typed stream 0 (an analog and an enum channel).

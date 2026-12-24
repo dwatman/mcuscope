@@ -28,8 +28,9 @@ function setStreamOnline(online) {
   if (w) { w.hidden = online; if (online) w.textContent = STREAM_WARN_DEFAULT; }
 }
 
-// The token prompt was cancelled or exhausted its retries (see state.js promptForToken):
-// stop reconnecting and say so in the existing stream-health chip, rather than looping.
+// The token prompt was cancelled or exhausted its retries (see state.js promptForToken): say so
+// in the existing stream-health chip. The stream's reconnect backoff goes on, which is what
+// brings it back once a click on the token badge has supplied a token.
 function setAuthFailed() {
   streamOnline = false;
   document.body.classList.add("stream-down");
@@ -429,7 +430,7 @@ async function fetchMarkers(channels, anchor) {
 //
 // `anchor` is the newest row the backfill just fetched. Its id goes out as `id_to` on every
 // request, which pins all of them to the same line: the daemon then measures each window
-// back from that line's timestamp (store._window_floor) instead of from the instant each
+// back from that line's timestamp (store._window_anchor) instead of from the instant each
 // request happens to reach it. Without it the channels of one chart disagreed by a sample
 // about each edge of the window, and a chart keeps one x array for all of its channels, so
 // every disagreement became a null gap in a trace. It also keeps the browser's clock out of

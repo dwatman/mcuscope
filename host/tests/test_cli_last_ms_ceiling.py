@@ -116,10 +116,6 @@ def test_an_earlier_to_still_bounds_a_last_ms_window(tc, monkeypatch, capsys) ->
     assert got == ["old"], got
 
 
-def test_the_cli_slack_is_the_daemons() -> None:
-    assert cli.WINDOW_TS_SLACK_S == store.WINDOW_TS_SLACK_S
-
-
 def _clock(offset_s: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() + offset_s))
 

@@ -9,6 +9,7 @@ recovery, exact decimation) without depending on wall-clock timing in the simula
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 
@@ -16,7 +17,7 @@ import httpx
 
 from mcuscope import serial_link
 from mcuscope.serial_link import PortManager, SerialPort
-from mcuscope.store import Store
+from mcuscope.store import MATCH_WORKERS, Store, match_executor
 from tests.support import Stack, stack_client
 from tests.test_store_plot_summary import query_plot_channels
 
@@ -239,6 +240,23 @@ async def test_a_restart_gives_a_shared_name_to_the_last_stream_declared(tmp_pat
         # And each sid has its newest stored definition, not its first.
         assert restarted.plot_decoder.definition("0") == live.plot_decoder.definition("0")
     finally:
+        await store.stop()
+
+
+async def test_priming_does_not_wait_for_the_users_searches(tmp_path) -> None:
+    store = await _fresh_store(tmp_path)
+    release = threading.Event()
+    try:
+        live = SerialPort(store, asyncio.get_running_loop(), "board")
+        # More than a page of rebroadcasts behind the only definition of stream 1.
+        await _feed(live, "!pd 1 b:u1", *["!pd 0 a:s2"] * 1001)
+        searches = [match_executor().submit(release.wait, 30) for _ in range(MATCH_WORKERS)]
+        restarted = SerialPort(store, asyncio.get_running_loop(), "board")
+        await asyncio.wait_for(restarted.prime_plot_defs(), 10)
+        assert not any(f.done() for f in searches), "precondition: the pool stayed busy"
+        assert set(restarted.plot_decoder.channel_meta()) == {"a", "b"}
+    finally:
+        release.set()
         await store.stop()
 
 

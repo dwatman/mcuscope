@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from mcuscope.lockfile import CaptureLock
 from mcuscope.server import PLOT_CHANNELS_MAX
 from mcuscope.store import Store
-from tests.support import Stack, mk_app, on_loop, stack_client
+from tests.support import Stack, attach_quiet, mk_app, on_loop, stack_client
 
 
 def test_status_reports_the_store_health_fields_as_the_store_holds_them(tmp_path) -> None:
@@ -27,6 +27,18 @@ def test_status_reports_the_store_health_fields_as_the_store_holds_them(tmp_path
         body = c.get("/status").json()
         assert (body["lines_expired"], body["db_locked_since"], body["capture_error"]) == (
             7, 1234.5, "capture file replaced")
+
+
+def test_the_ports_are_listed_after_a_capture_failure(tmp_path) -> None:
+    """`mcu daemon restart` attaches again the ports listed here, and is the way out of it."""
+    with TestClient(mk_app(tmp_path), base_url="http://127.0.0.1") as c:
+        attach_quiet(c, "b")
+        assert c.get("/ports").json()["stored"] == ["b"]    # positive control
+        on_loop(c, c.app.state.store._fail_capture("the capture was replaced"))
+        r = c.get("/ports")
+        assert r.status_code == 200, r.text
+        assert [pt["alias"] for pt in r.json()["ports"]] == ["b"]
+        assert r.json()["stored"] == []
 
 
 def test_status_passes_each_ports_counters_through(stack: Stack) -> None:

@@ -277,7 +277,18 @@ test("a store-wide write error is surfaced on every port chip", async () => {
 
   status.write_errors = 1;
   await refreshStatus();
+  const errTitle = () => env.byId("ports").children[0].children
+    .find((c) => /write error/.test(c.textContent)).title;
   assert.match(env.byId("ports").children[0].textContent, /1 write error(?!s)/);
+  assert.match(errTitle(), /disk full/, "an older daemon gives no reason");
+
+  // The daemon's reason, as `mcu status` prints it; it can change while the count stands.
+  for (const why of ["commit failed: database is locked", "commit failed: disk I/O error"]) {
+    status.write_error_detail = why;
+    await refreshStatus();
+    assert.ok(errTitle().includes(why), errTitle());
+    assert.doesNotMatch(errTitle(), /disk full/);
+  }
 });
 
 test("a dead store writer is a broken state on every port chip", async () => {

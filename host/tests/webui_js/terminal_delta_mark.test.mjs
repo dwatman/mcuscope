@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installDom, webuiUrl, makePane, makeRow } from "./dom_stub.mjs";
+import { installDom, webuiUrl, makePane, makeRow, withSlowRegex } from "./dom_stub.mjs";
 
 installDom();
 globalThis.fetch = async () => { throw new Error("offline in tests"); };
@@ -102,7 +102,7 @@ test("the mark is charged to the same budget as the filter, and a render refills
   const evil = makePane();
   applyRegex(evil, "(a+)+$");
   evil.rows = [makeRow(1, { raw: "a".repeat(26) + "b" })];
-  render(evil);
+  assert.equal(withSlowRegex("(a+)+$", 300, () => render(evil)), 1);
   assert.equal(evil.regex, null, "a backtracking pattern must be dropped by the mark path too");
   assert.equal(evil.matchInput.classList.contains("invalid"), true);
   refillRegexBudget(evil);

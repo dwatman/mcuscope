@@ -554,6 +554,16 @@ def test_a_daemon_stop_during_the_disconnect_is_not_a_planned_reset(c) -> None:
     assert out["status"] == "incomplete" and "the daemon was not running" in out["reason"], out
 
 
+def test_a_port_detached_before_the_daemon_stopped_is_not_blamed_on_the_stop(c) -> None:
+    now = time.time() - 100
+    on_loop(c, _rows(c.app.state.store, (now, "old", "port old connected: /dev/x"),
+                     (now + 1, "old", "hello"), (now + 2, "old", "port old detached"),
+                     (now + 3, "", DAEMON_STOP_ROW), (now + 4, "", DAEMON_START_ROW)))
+    out = _assert(c, port="old", expect_reset=True)
+    assert out["status"] == "incomplete" and "was not back" in out["reason"], out
+    assert "the daemon was not running" not in out["reason"], out
+
+
 def test_a_restart_and_a_port_not_open_yet_are_one_gap(c) -> None:
     store, ports, now = c.app.state.store, c.app.state.ports, time.time() - 100
     mark = _mark(c)

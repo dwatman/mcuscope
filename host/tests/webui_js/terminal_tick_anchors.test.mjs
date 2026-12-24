@@ -66,6 +66,8 @@ test("a page without its data lines still estimates the ticks, across a reset to
 test("nothing is looked up in another time base, live, or with the data lines there", async () => {
   await page("host");
   assert.equal(probes.length, 0);
+  await page("tick", { autoscroll: true });
+  assert.equal(probes.length, 0);
   await page("tick", { data: true });
   assert.equal(probes.length, 0);
 });

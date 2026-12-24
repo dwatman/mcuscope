@@ -3,7 +3,7 @@ the daemon deletes, judges or drives, and nothing on the screen says so."""
 
 from __future__ import annotations
 
-import time
+import json
 
 import httpx
 import pytest
@@ -24,10 +24,20 @@ def _purge(monkeypatch, capsys, *argv: str) -> dict:
 
 
 def test_purge_before_days_counts_in_days(monkeypatch, capsys) -> None:
-    """A cutoff in a smaller unit deletes the recent capture it was asked to keep."""
-    began = time.time()
-    body = _purge(monkeypatch, capsys, "--before-days", "2")
-    assert began - 2 * 86400 <= body["before_ts"] <= time.time() - 2 * 86400
+    """A cutoff in a smaller unit, or by a client clock that runs ahead of the daemon's,
+    deletes the recent capture it was asked to keep."""
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/status":
+            return httpx.Response(200, json={"now": 1_000_000.0})
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=NOTHING_TO_DELETE)
+
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler,
+                                "purge", "--before-days", "2", "--dry-run")
+    assert rc == 0, err
+    assert [body["before_ts"] for body in sent] == [1_000_000.0 - 2 * 86400]
 
 
 def test_purge_sends_both_ends_of_an_id_range(monkeypatch, capsys) -> None:

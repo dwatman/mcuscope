@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 
 import httpx
@@ -15,11 +16,14 @@ from mcuscope.serial_link import SerialPort
 from tests.support import (
     UNREACHABLE,
     Stack,
+    canned,
+    dead_pid,
     record_params,
     record_requests,
     recorder,
     stack_client,
     started_store,
+    symlink_or_skip,
     until,
 )
 from tests.test_cli import run_mcu_canned
@@ -376,6 +380,37 @@ def test_save_under_a_new_alias_stops_the_old_one_attaching(monkeypatch, capsys)
                                 "attach", "socket://h:1", "--alias", "b", "--save")
     assert rc == 0 and all(pt["autoconnect"] for pt in puts[1] if pt["alias"] in ("s", "old"))
     assert "same device" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a port has no links on Windows")
+@pytest.mark.parametrize(("where", "stopped"), [("here", ["old"]), ("tunnel", []), ("url", [])])
+def test_save_finds_the_old_entry_by_any_link_of_the_device(
+    monkeypatch, capsys, tmp_path, where, stopped,
+) -> None:
+    """/devices lists one link; a by-path or udev one is resolved here, if the daemon is here."""
+    tty, other, link = tmp_path / "ttyACM0", tmp_path / "ttyACM1", tmp_path / "by-path"
+    tty.touch()
+    other.touch()
+    symlink_or_skip(link, tty)
+    pid = dead_pid() if where == "tunnel" else os.getpid()
+    saved = [{"alias": a, "device": str(d), "serial_number": None, "baud": 9600, "eol": "lf",
+              "autoconnect": True, "identify": True} for a, d in (("old", link), ("z", other))]
+    puts: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            puts.append(json.loads(request.content)["ports"])
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={
+            "/status": {"pid": pid}, "/config": {"revision": "r", "ports": saved},
+            "/devices": {"devices": [{"device": str(tty), "by_id": None, "serial_number": None}]},
+        }.get(request.url.path, {"port": {"alias": "b", "connected": True}, "ports": []}))
+
+    canned(monkeypatch, handler)
+    url = "http://bench.invalid:1" if where == "url" else UNREACHABLE[1]
+    assert cli.main(["attach", str(tty), "--alias", "b", "--save", "--url", url]) == 0
+    assert [pt["alias"] for pt in puts[0] if not pt["autoconnect"]] == stopped, \
+        capsys.readouterr().err
 
 
 def test_com_names_are_the_same_device_however_they_are_spelled() -> None:
