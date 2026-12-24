@@ -293,6 +293,32 @@ def test_a_stop_interrupts_a_copy_in_flight(tmp_path, slow) -> None:
     assert _temp_copies(tmp_path) == []
 
 
+def test_a_build_and_its_waiter_answer_503_at_a_stop(tmp_path, slow, monkeypatch) -> None:
+    """The stop ends them at once: left to the graceful wait, each held it for its whole length
+    and was then cancelled into a 500."""
+    monkeypatch.setattr(server, "EXPORT_WORKERS", 1)
+    monkeypatch.setattr(server, "EXPORT_QUEUE_MAX", 0)
+    with _client(_app(tmp_path)) as c:
+        _seed(c, 3000)
+        url = f"/sessions/{_session_id(c)}/bundle"
+        ac = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=c.app, client=("127.0.0.1", 1)),
+            base_url="http://127.0.0.1",
+        )
+        loop, state = c.app.state.ports._loop, c.app.state
+        built = asyncio.run_coroutine_threadsafe(ac.get(url), loop)
+        assert slow.started.wait(30)
+        waiting = asyncio.run_coroutine_threadsafe(ac.get(f"{url}?wait=1"), loop)
+        assert poll(lambda: state.export_waiters == 1, 10)
+        loop.call_soon_threadsafe(state.store.stop_subscribers)
+        for fut in (built, waiting):
+            r = fut.result(20)
+            assert r.status_code == 503, r.text
+            assert r.json()["error"] == "daemon is shutting down; the read was cut short"
+        assert poll(lambda: bool(slow.outcome), 10), "the stop left the copy running"
+        assert "interrupted" in slow.outcome[0], slow.outcome
+
+
 def test_an_abandon_between_open_and_the_first_statement_stops_the_copy(tmp_path) -> None:
     """The copy has its connection but has run no SQL when the abandon lands: an
     interrupt() then was lost, and the copy ran to the end."""

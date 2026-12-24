@@ -35,6 +35,7 @@ from urllib.parse import parse_qs
 
 # Third-party `regex`, not stdlib `re`, for every user-supplied pattern: it releases the
 # GIL while matching and honours a timeout. See store._make_regexp.
+import anyio
 import regex
 from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi import Path as PathParam  # aliased: `Path` here is pathlib's
@@ -104,6 +105,7 @@ from .store import (
     DAEMON_STOP_ROW,
     MATCH_BUDGET_S,
     MATCH_TIMEOUT_S,
+    READ_STOPPED_MSG,
     STOP_FLUSH_S,
     AmbiguousSession,
     CaptureLocked,
@@ -2366,6 +2368,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             out = render(pulled)
         return _ClosingStream(
             _chunked(out),
+            store=store,
             source=rows,
             media_type=media,
             headers=_attachment(export_filename("lines", win.name, win.lo, win.hi, ext)),
@@ -2417,6 +2420,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             render, media, ext = _CAN_EXPORT[format]
             return _ClosingStream(
                 _chunked(render(frames)),
+                store=store,
                 source=frames,
                 media_type=media,
                 headers=_attachment(export_filename("can", win.name, win.lo, win.hi, ext)),
@@ -2672,6 +2676,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             lines = _csv_long(_changes_long(rendered, bands) if changes else rendered)
         return _ClosingStream(
             _chunked(lines),
+            store=store,
             source=rows,
             media_type="text/csv",
             headers=_attachment(export_filename("plot", win.name, win.lo, win.hi, "csv")),
@@ -2824,16 +2829,28 @@ class _ClosingStream(StreamingResponse):
     A client that leaves mid-stream, or the web UI's preflight (headers, then abort), left
     the source generator suspended until collected, holding a read snapshot that stops every
     WAL checkpoint meanwhile. `source` is the store's generator under the rendering chain.
+
+    It also ends when the daemon stops, without the final chunk, so the client sees a broken
+    download. A long export would only be cut later, at the end of the graceful wait.
     """
 
-    def __init__(self, content: Iterable[str], *, source: Any = None, **kwargs: Any) -> None:
+    def __init__(
+        self, content: Iterable[str], *, store: Store, source: Any, **kwargs: Any
+    ) -> None:
         super().__init__(content, **kwargs)
         self._source = source
+        self._stopped = store._subscribers_stopped
 
     async def __call__(self, scope, receive, send) -> None:
+        # anyio's cancel, not the task's own: it waits for a page being read on a worker.
+        body = anyio.CancelScope()
+        stop = asyncio.ensure_future(self._stopped.wait())
+        stop.add_done_callback(lambda f: None if f.cancelled() else body.cancel())
         try:
-            await super().__call__(scope, receive, send)
+            with body, suppress(ReadStopped):   # the page the stop cut, before the cancel
+                await super().__call__(scope, receive, send)
         finally:
+            stop.cancel()
             # No worker is inside next() here: starlette's threadpool hop is not abandoned
             # on cancellation, so the page in progress has returned before this runs.
             close = getattr(self._source, "close", None)   # a list (in-memory) has none
@@ -3851,16 +3868,16 @@ async def _run_export(
     browser `<a download>` cannot show a refusal.
     uvicorn does not cancel a handler whose client left, so the wait and the build both
     race a watcher for `http.disconnect`: a waiter that loses its client starts no build,
-    and a build that loses it is abandoned.
+    and a build that loses it is abandoned. The daemon stopping ends both the same way.
     Admission is counted until the build itself returns, not the handler: a cancelled
     handler leaves its build running, and freeing its slot early would let builds pile up.
     `prepare` (instead of `build`) makes the builder once the slot is held, under `lock` if
     given: a bundle takes store._sweep_lock only then, so retention never waits on a bundle
     that is itself waiting for a slot.
     """
-    gone = asyncio.ensure_future(_client_left(request))
+    over = asyncio.ensure_future(_export_over(request))
     try:
-        if (refused := await _admit(request, wait, gone)) is not None:
+        if (refused := await _admit(request, wait, over)) is not None:
             return refused
         state, held = request.app.state, True
         try:
@@ -3872,13 +3889,13 @@ async def _run_export(
                     build = made
                 assert build is not None
                 held = False   # _build_admitted owns the slot from its first statement
-                return await _build_admitted(request, build, gone)
+                return await _build_admitted(request, build, over)
         finally:
             if held:
                 state.export_builds -= 1
                 state.export_freed.set()
     finally:
-        gone.cancel()
+        over.cancel()
 
 
 def _admission_refusal(state: Any, wait: bool) -> JSONResponse | None:
@@ -3893,7 +3910,7 @@ def _admission_refusal(state: Any, wait: bool) -> JSONResponse | None:
     return None
 
 
-async def _admit(request: Request, wait: bool, gone: asyncio.Future) -> JSONResponse | None:
+async def _admit(request: Request, wait: bool, over: asyncio.Future) -> JSONResponse | None:
     """Claim an export slot (waiting for one with `wait`), or return the refusal."""
     state = request.app.state
     while state.export_builds >= EXPORT_WORKERS + EXPORT_QUEUE_MAX:
@@ -3904,12 +3921,12 @@ async def _admit(request: Request, wait: bool, gone: asyncio.Future) -> JSONResp
         state.export_waiters += 1
         freed = asyncio.ensure_future(state.export_freed.wait())
         try:
-            await asyncio.wait((freed, gone), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((freed, over), return_when=asyncio.FIRST_COMPLETED)
         finally:
             state.export_waiters -= 1
             freed.cancel()
-        if gone.done():
-            return _client_gone()
+        if over.done():
+            return over.result()
     state.export_builds += 1
     return None
 
@@ -3918,6 +3935,16 @@ async def _client_left(request: Request) -> None:
     """Return once the client has disconnected (a GET has no body to lose)."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
+
+
+async def _export_over(request: Request) -> JSONResponse:
+    """What an export still waiting or building answers, once its client has left or the
+    daemon is stopping."""
+    try:
+        await _until_stopped(_store(request), _client_left(request), READ_STOPPED_MSG)
+    except CaptureStopped as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    return _client_gone()
 
 
 class ClientLeft(Exception):
@@ -3951,7 +3978,7 @@ def _client_gone() -> JSONResponse:
 
 
 async def _build_admitted(
-    request: Request, build: Callable[[_ExportJob], str], gone: asyncio.Future
+    request: Request, build: Callable[[_ExportJob], str], over: asyncio.Future
 ) -> str | JSONResponse:
     """Run `build` on the slot `_admit` claimed, which the build's end releases."""
     state = request.app.state
@@ -3969,7 +3996,7 @@ async def _build_admitted(
     cf.add_done_callback(release)
     built = asyncio.wrap_future(cf)
     try:
-        await asyncio.wait((built, gone), return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait((built, over), return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
         # A build still queued in the pool never starts. On a build that already failed,
         # cancel() is a no-op that also marks its exception retrieved, so nothing is logged.
@@ -3979,7 +4006,7 @@ async def _build_admitted(
     if not built.done():
         built.cancel()
         job.abandon()
-        return _client_gone()
+        return over.result()
     return built.result()
 
 

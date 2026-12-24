@@ -4540,11 +4540,12 @@ class Store:
         conn = self._open_export_conn() if private else self._conn
         assert conn is not None
         try:
-            where, params = self._export_where(
-                names, last_ms, id_from, id_to, conn, port, until_ts, since_ts, floor_ts,
-                ceil_ts,
-            )
-            top = conn.execute("SELECT MAX(line_id) FROM plot_points").fetchone()[0] or 0
+            with self._export_read(conn):
+                where, params = self._export_where(
+                    names, last_ms, id_from, id_to, conn, port, until_ts, since_ts, floor_ts,
+                    ceil_ts,
+                )
+                top = conn.execute("SELECT MAX(line_id) FROM plot_points").fetchone()[0] or 0
             sql = (
                 "SELECT pp.line_id, l.ts, l.port, pp.tick_ms, pp.sid, pp.name, pp.value "
                 "FROM plot_points pp INDEXED BY idx_plot_line "
@@ -4554,7 +4555,8 @@ class Store:
             )
             after, limit = 0, _EXPORT_CHUNK
             while True:
-                rows = conn.execute(sql, (*params, after, top, limit)).fetchall()
+                with self._export_read(conn):
+                    rows = conn.execute(sql, (*params, after, top, limit)).fetchall()
                 if not rows:
                     return
                 if len(rows) == limit:
@@ -4599,12 +4601,13 @@ class Store:
         inside the 1000-row clamp the underlying reads apply anyway.
         """
         private = self._db_path not in (":memory:", "")
-        conn = self._open_read_conn() if private else self._conn
+        conn = self._open_export_conn() if private else self._conn
         assert conn is not None
         try:
             since_id = start_id
             while True:
-                rows = page(conn, since_id)
+                with self._export_read(conn):
+                    rows = page(conn, since_id)
                 if not rows:
                     return
                 yield from rows
@@ -4647,16 +4650,47 @@ class Store:
             return list(self.iter_can_export(**kwargs))
         return self.iter_can_export(**kwargs)
 
-    def _open_export_conn(self) -> sqlite3.Connection:
-        """A private read connection for streaming export.
+    def _open_export_conn(self) -> _ReadConn:
+        """A private read connection for one streaming export, not one of `_read_conns`
+        except while a page is read (see _export_read).
 
-        `check_same_thread=False` is safe here: StreamingResponse's threadpool advances the
-        generator one `next()` at a time, so the connection is never touched concurrently.
+        Its use across threads is safe: StreamingResponse's threadpool advances the generator
+        one `next()` at a time, so the connection is never touched concurrently.
         """
-        self._check_path()
-        conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
+        if self._reads_over is not None:
+            raise ReadStopped(self._reads_over)
+        return self._open_read_conn()
+
+    @contextlib.contextmanager
+    def _export_read(self, conn: sqlite3.Connection) -> Iterator[None]:
+        """One page of a streaming export, which the loop can cut like any read on a worker
+        (_cut_reads): it then raises ReadStopped, as does a page asked for afterwards.
+
+        Listed only for the page: between two, the generator is suspended for as long as the
+        client takes, and the stop must not wait for it.
+        """
+        if not isinstance(conn, _ReadConn):   # in memory: the loop connection, on the loop
+            yield
+            return
+        with self._read_conns_lock:
+            if self._reads_over is not None:
+                raise ReadStopped(self._reads_over)
+            conn.busy = True
+            self._read_conns.add(conn)
+        try:
+            conn.set_progress_handler(lambda: conn.cut, _READ_CHECK_STEPS)
+            yield
+        except Exception:
+            if conn.cut:
+                raise ReadStopped(self._reads_over or "read stopped") from None
+            raise
+        finally:
+            with self._read_conns_lock:
+                if conn.cut:   # as in _on_read_conn: the close to come needs it cleared
+                    conn.cut = False
+                    conn.execute("SELECT 1").fetchone()
+                conn.busy = False
+                self._read_conns.discard(conn)
 
     # -- retention --------------------------------------------------------------------
 

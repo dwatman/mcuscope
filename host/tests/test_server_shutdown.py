@@ -367,3 +367,62 @@ def test_a_cmd_that_completes_is_unchanged(stack) -> None:
         r = c.post("/cmd", json={"cmd": "ping", "timeout_ms": 5_000})
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "ok", r.text
+
+
+@pytest.mark.parametrize(("opener", "path"), [
+    ("open_lines_export", "/lines/export"),
+    ("open_can_export", "/can/frames?format=csv"),
+    ("open_plot_export", "/plot/export"),
+])
+def test_an_export_streaming_at_shutdown_is_cut_and_not_complete(
+        stack: Stack, monkeypatch, caplog, opener, path) -> None:
+    """Only the stop can end this export. The client must see a broken download: a normal end
+    would make the short file read as a whole one."""
+    store = stack.app.state.store
+    row = {**_row(1, "x"), "line_id": 1, "tick_ms": 1, "bus": 1, "can_id": 1, "ext": 0, "rtr": 0,
+           "dlc": 0, "data_hex": "", "sid": None, "name": "v", "value": 1.0}
+    closed = threading.Event()
+
+    def endless():
+        try:
+            while True:
+                yield row
+        finally:
+            closed.set()
+
+    async def opened(**_kwargs):
+        return endless()
+
+    monkeypatch.setattr(store, opener, opened)
+    with httpx.Client(base_url=stack.base_url, timeout=30.0) as c, c.stream("GET", path) as r:
+        assert r.status_code == 200
+        body = r.iter_bytes()
+        assert next(body)
+        _call_on_loop(stack, store.stop_subscribers)
+        with pytest.raises(httpx.RemoteProtocolError, match="incomplete chunked read"):
+            for _ in body:
+                pass
+    assert closed.wait(10), "the row source was left open"
+    assert "Traceback" not in caplog.text
+
+
+def test_an_export_scanning_for_its_first_row_at_shutdown_answers_503(
+        stack: Stack, monkeypatch) -> None:
+    store = stack.app.state.store
+    scanning = threading.Event()
+
+    def page(conn, **_kwargs):
+        scanning.set()
+        return conn.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) "
+                            "SELECT COUNT(*) FROM n").fetchall()
+
+    monkeypatch.setattr(store, "_query_lines_on", page)
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(
+        httpx.get(f"{stack.base_url}/lines/export", timeout=30.0)), daemon=True)
+    t.start()
+    assert scanning.wait(10)
+    _call_on_loop(stack, store.stop_subscribers)
+    t.join(15)
+    assert out and out[0].status_code == 503, out
+    assert out[0].json()["error"] == "daemon is shutting down; the read was cut short"
