@@ -146,15 +146,19 @@ function noteDaemonNow(ts) {
 //
 // A port that is new, or was quiet before the step, cannot prove it, so its rows can be here on
 // the new clock already: stored after the newest row, and no later than `ts`. They stay. The
-// slack is for rows of two ports read together.
-const STEPPED_SLACK_S = 1;
+// slack is for ports stored out of order under load and for the age of a /status reading; more
+// would take in rows of the old clock, since a step can be as small as HOST_STEP_S.
+const STEPPED_SLACK_S = 3;
 function hostStepBack(ts) {
   const step = liveNow() - ts, edge = newestRowId;
   const moved = (was, id) => (id > edge && was <= ts + STEPPED_SLACK_S ? was : was - step);
   for (const e of canRows.values()) if (e.lastTs !== null) e.lastTs = moved(e.lastTs, e.lastId);
   for (const was of newestPortTs.values()) was.ts = moved(was.ts, was.id);
   if (newestRowTs !== null) newestRowTs -= step;
-  tsAnchor = { ts, at: performance.now() };
+  for (const { ts: at, id } of newestPortTs.values()) {
+    if (at >= newestRowTs) { newestRowTs = at; newestRowId = id; }
+  }
+  tsAnchor = { ts: Math.max(ts, newestRowTs ?? ts), at: performance.now() };
   canDirty = true;
 }
 
@@ -172,8 +176,7 @@ function noteRowTs(id, ts, port) {
   const newest = port === null ? newestRowTs : newestPortTs.get(port)?.ts ?? null;
   if (newest !== null && ts < newest - HOST_STEP_S) {
     hostStepBack(ts);
-    newestRowTs = ts;
-    newestRowId = id;
+    if (ts >= newestRowTs) { newestRowTs = ts; newestRowId = id; }
     if (port !== null) newestPortTs.set(port, { ts, id });
   } else {
     if (newestRowTs === null || ts > newestRowTs) { newestRowTs = ts; newestRowId = id; }

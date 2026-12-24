@@ -850,3 +850,21 @@ async def test_a_board_silent_in_mid_episode_has_its_losses_recorded(tmp_path, m
         assert port._oversized.triggered and port.unrecorded_loss() == []
     finally:
         await store.stop()
+
+
+async def test_a_refused_loss_row_is_tried_again_while_the_board_is_silent(
+        tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "LOSS_ROW_EVERY_S", 0.2)
+    store, port = await _port(tmp_path)
+    conn = store._conn = _FailingCommits(store._conn)
+    too_long = b"x" * (serial_link.RX_SAFETY_CAP + 1) + b"\n"
+    try:
+        for _ in range(4):
+            await _ingest(port, too_long)
+        conn.failing = True
+        await until(lambda: store.write_errors > 0)
+        conn.failing = False
+        await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
+        assert port.unrecorded_loss() == []
+    finally:
+        await store.stop()

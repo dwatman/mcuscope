@@ -137,3 +137,16 @@ test("a port that cannot prove a step keeps its stamps when /status proves it", 
   can("b", now + 2, 3000);
   assert.ok(Math.abs(entry("b").period - 100) < 5, `period ${entry("b").period} ms`);
 });
+
+test("a port's rows a little ahead of the row that proves the step are on the new clock too", () => {
+  for (const proof of ["row", "status"]) {
+    C.clearAllCan();
+    const can = (port, ts) => C.canIngest({ id: ++id, ts, port, chan: "event", raw: `!can 0 - 300 0${id % 10}` });
+    const entry = (port) => [...C.canRows.values()].find((e) => e.port === port);
+    can("a", T);
+    can("b", T - 3600 + 1.5);
+    if (proof === "row") can("a", T - 3600); else C.noteDaemonNow(T - 3600);
+    const age = C.canNow() - entry("b").lastTs;
+    assert.ok(age >= 0 && age < 0.5, `${proof}: b's age ${age}`);
+  }
+});

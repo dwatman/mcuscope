@@ -1131,9 +1131,13 @@ class SerialPort:
                 f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
                 f"{'s' if loss.n != 1 else ''} between {loss.times()}{loss.where()}",
                 loss, stopping)
-        elif self.ledger.lost is not None and self._loss_timer is None:
-            # A board that goes silent mid-episode sends nothing more to come here by.
-            self._loss_timer = self._loop.call_later(LOSS_ROW_EVERY_S, self._loss_row_due)
+        if (self.ledger.lost is not None or self.ledger.rows) and self._loss_timer is None \
+                and not self._stop.is_set():
+            # A board that goes silent mid-episode sends nothing more to come here by, for the
+            # count or for a row the store refuses.
+            wait = self._loss_row_at + LOSS_ROW_EVERY_S - time.monotonic()
+            self._loss_timer = self._loop.call_later(
+                wait if wait > 0 else LOSS_ROW_EVERY_S, self._loss_row_due)
 
     def _loss_row_due(self) -> None:
         self._loss_timer = None

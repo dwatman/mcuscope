@@ -70,7 +70,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 - Web UI: after the computer was suspended, or another program held the capture locked for more than 10 s, with two or more boards attached, the time axis of every chart could run ahead by the length of the pause until the page was reloaded. The ages in the CAN table jumped for a moment too.
 - Web UI: after another program held the capture locked for more than 10 s, the CAN table could show every id's age too old by the length of the lock.
-- A daemon killed while a port was sending faster than it could store lost the count of the lines dropped so far, up to the whole flood; the count is now stored every 5 s, not only when the flood ends.
+- A daemon killed while a port was sending faster than it could store lost the count of the lines dropped so far, up to the whole flood; the count is now stored every 5 s, not only when the flood ends, also when the board goes silent in the middle of one.
 - A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503, unless the client has stopped reading or a finished session file is being sent.
 - Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
