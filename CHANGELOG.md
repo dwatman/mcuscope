@@ -67,7 +67,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
-- A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503.
+- A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503, unless the client has stopped reading or a finished session file is being sent.
 - Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
 - `mcu log export`, `can dump` and `plot export` refuse `-o DIR/` and an empty `-o`, as `session export` did; `-o DIR/` with no such directory wrote a file called `DIR`.

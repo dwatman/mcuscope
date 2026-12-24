@@ -2002,6 +2002,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
         try:
             built = await _run_export(request, build, wait)
+        except ReadStopped:
+            raise   # a 503, not a fault of this export (_store_error)
         except Exception as exc:
             log.error("session export failed: %s", exc)
             return _bad_request(f"export failed: {exc}")
@@ -2051,6 +2053,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         try:
             built = await _run_export(request, wait=wait, lock=store._sweep_lock,
                                       prepare=prepare)
+        except ReadStopped:
+            raise   # a 503, not a fault of this export (_store_error)
         except Exception as exc:
             log.error("session bundle failed: %s", exc)
             return _bad_request(f"export failed: {exc}")
@@ -2831,7 +2835,8 @@ class _ClosingStream(StreamingResponse):
     WAL checkpoint meanwhile. `source` is the store's generator under the rendering chain.
 
     It also ends when the daemon stops, without the final chunk, so the client sees a broken
-    download. A long export would only be cut later, at the end of the graceful wait.
+    download. A long export would only be cut later, at the end of the graceful wait. With a
+    client that has stopped reading it still is: uvicorn waits for what was sent to drain.
     """
 
     def __init__(
