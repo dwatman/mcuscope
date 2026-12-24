@@ -628,6 +628,7 @@ class SerialPort:
         self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
         self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
         self._burst_lost = 0                                 # of them, in rx_dropped so far
+        self._burst_ts = (0.0, 0.0)                          # when its lines came, first and last
         self._shed_in_pass = False     # the rx queue overflowed since this pass took its batch
         self._queue_overflow = _EpisodeNotice()
         self._bg_tasks: set[asyncio.Task] = set()
@@ -1411,6 +1412,17 @@ class SerialPort:
             self._marks.append(mark)
         return mark
 
+    def held_rx(self) -> tuple[int, float, float] | None:
+        """How many lines received are not stored yet, and when the first and last came."""
+        queued = self._rx_lines
+        burst = self._rx_in - self._rx_out - len(queued) \
+            - sum(f is None or f.done() for f in self._burst)
+        if burst <= 0 and not queued:
+            return None
+        return (max(burst, 0) + len(queued),
+                self._burst_ts[0] if burst > 0 else queued[0][0],
+                queued[-1][0] if queued else self._burst_ts[1])
+
     def _reach_marks(self, first: int, before: int) -> None:
         """Settle the marks inside the burst just finished. `first` lines had left the queue
         ahead of it, and `before` was the newest stored line then.
@@ -1454,6 +1466,7 @@ class SerialPort:
         if ends is not None:        # not past the lines a link row waits for
             take = min(take, max(1, ends - first))
         batch = [queue.popleft() for _ in range(take)]
+        self._burst_ts = (batch[0][0], batch[-1][0])
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
         try:
@@ -2498,6 +2511,19 @@ class PortManager:
         """SerialPort.mark_rx of every port (just `alias` when given), one stopping included."""
         return {a: pt.mark_rx() for a, pt in (*self._stopping.items(), *self._ports.items())
                 if alias in (None, a)}
+
+    def held_rx(self, alias: str | None = None) -> dict[str, tuple[int, float, float]]:
+        """SerialPort.held_rx of the ports that hold any (just `alias` when given), and what
+        a port that has stopped left with the store, taken as received now."""
+        now, out = time.time(), {}
+        for a, ledger in self._all_ledgers().items():
+            if owed := sum(not f.done() for f in ledger.owed):
+                out[a] = (owed, now, now)
+        for a, pt in (*self._stopping.items(), *self._ports.items()):
+            if held := pt.held_rx():
+                was = out.get(a, (0, now, now))
+                out[a] = (held[0] + was[0], held[1], max(held[2], was[2] if was[0] else 0.0))
+        return {a: held for a, held in out.items() if alias in (None, a)}
 
     def resets(self, alias: str | None = None) -> int:
         """Times a tick went back so far, on `alias` or on every port, detached ones included."""

@@ -2843,7 +2843,12 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     await task
             store.unsubscribe(q)
             with suppress(Exception):
-                await websocket.close()
+                if store.capture_error and not store.subscribers_closed:
+                    # No row will come again. A client that connects anew is let in: the web
+                    # UI does, and shows why the capture stopped.
+                    await websocket.close(code=1011, reason=_ws_reason(store.capture_error))
+                else:
+                    await websocket.close()
 
 
 class _ClosingStream(StreamingResponse):
@@ -3184,14 +3189,16 @@ async def _judge(
         # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
         # and conflating a killed pattern with a real timeout would corrupt scripted flows.
         return _bad_request(str(exc))
-    except CaptureStopped:
-        return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+    except CaptureStopped as exc:
+        store = _store(request)
+        why = None if store.subscribers_closed else store.capture_error
+        return JSONResponse(status_code=503, content={"error": why or str(exc)})
     finally:
         watch.close()
 
 
 class CaptureStopped(Exception):
-    """The capture closed under a long poll (store.stop()); the window was cut short."""
+    """The capture closed (store.stop()) or failed under a long poll, cutting its window short."""
 
 
 def _verdict_rows(chan: str | None) -> dict[str, Any]:
@@ -3257,6 +3264,15 @@ class _WindowEnd(NamedTuple):
         return not self.queued.done() or row["id"] <= self.queued.result()
 
 
+# The channels that hold rows the host writes, and those only it writes.
+_HOST_CHANS = ("cmd", "sys", "marker")
+
+
+def _judges_board(chan: str | None) -> bool:
+    """Whether a line lost on its way from the board can be missing from a verdict on `chan`."""
+    return chan not in ("cmd", "sys")
+
+
 class CaptureWatch:
     """A live view of the rows committed after the watch opened, for /wait and /assert.
 
@@ -3307,6 +3323,8 @@ class CaptureWatch:
         # Read the watermark BEFORE subscribing: subscribe can only enqueue newer ids, so a
         # line committed between the two calls is still delivered. The other order could
         # enqueue a row and then read a max_id that already covers it, dropping a real match.
+        if self._store.capture_error:       # failing just now: its feeds have been ended
+            raise StoreError(self._store.capture_error)
         self._start_id = self._store.max_id()
         self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
         self._store.watching += 1
@@ -3378,6 +3396,11 @@ class CaptureWatch:
         await done(max(since_id, top) + 1, self._start_id)
         return self._start_id
 
+    @property
+    def opened_at(self) -> int:
+        """The newest stored line when it opened: the live rows are the ones above."""
+        return self._start_id
+
     def close(self) -> None:
         if self._q is not None:
             self._store.unsubscribe(self._q)
@@ -3405,8 +3428,8 @@ class CaptureWatch:
         if self.end is not None:    # once: the handler can get here ahead of the timer
             return
         chans = self._rows["chans"] or ()
-        host = any(c in ("cmd", "sys", "marker") for c in chans)
-        board = self._ports is not None and not any(c in ("cmd", "sys") for c in chans)
+        host = any(c in _HOST_CHANS for c in chans)
+        board = self._ports is not None and all(_judges_board(c) for c in chans)
         self.end = _WindowEnd(
             # A store that has stopped writing holds nothing back.
             self._store.max_queued_id() if self._store.writer_alive else MAX_LINE_ID,
@@ -3615,10 +3638,49 @@ async def _stored_match(
     return found[0] if found else None
 
 
+class _Losses:
+    """The received lines a live window lost, per port: rx_dropped's rise. Made before the
+    watch opens, with its port set."""
+
+    def __init__(self, ports: PortManager, watch: CaptureWatch) -> None:
+        self._ports, self._watch = ports, watch
+        self._before = ports.rx_dropped_before(watch.port)
+        self._opened = time.monotonic()
+        self._watched = [pt for pt in ports.list() if watch.port in (None, pt.alias)]
+
+    def _at_start(self) -> dict[str, int]:
+        """rx_dropped per port without the window's own losses. A window that opened at the
+        call has a mark per port, which also follows the lines received before it."""
+        start = self._watch.start
+        marks = start.marks if start is not None else {}
+        return {**self._before, **{alias: mark.dropped for alias, mark in marks.items()}}
+
+    def lost(self) -> dict[str, int]:
+        """Per now."""
+        before = self._at_start()
+        lost = {alias: n - before.get(alias, 0)
+                for alias, n in self._ports.rx_dropped(self._watch.port).items()}
+        for pt in self._watched:   # a line counted before the window, still arriving inside it
+            if pt.discarded_at >= self._opened:
+                lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
+        return lost
+
+    def at_end(self, seen: dict[str, int] | None = None) -> dict[str, int]:
+        """As the window ended (`seen`, by default what the watch noted then), and what was
+        lost since of the lines it had."""
+        end = self._watch.end
+        if end is None:
+            return self.lost()
+        before, seen = self._at_start(), end.seen if seen is None else seen
+        return {**seen, **{alias: max(seen.get(alias, 0), mark.dropped - before.get(alias, 0))
+                           for alias, mark in end.marks.items()}}
+
+
 async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any:
     store = _store(request)
     ports = _ports(request)
     loop = asyncio.get_running_loop()
+    from_board = _judges_board(body.chan)
 
     port_obj = None
     if body.port is not None or body.send is not None:
@@ -3647,6 +3709,8 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
 
     started = loop.time()
     trimmed = False
+    losses = _Losses(ports, watch)
+    stored_lost = 0
     try:
         if body.since_id is None:
             watch.open()
@@ -3663,6 +3727,10 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
             }
         else:
             trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
+            if from_board:
+                _, stored_lost = await _losses_in(store, ports, watch.port, {
+                    "id_from": body.since_id, "id_to": watch.opened_at, "floor_ts": None,
+                    "ceil_ts": None})
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
         raise
     except StoreError as exc:
@@ -3720,6 +3788,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
 
         deadline = window[-1] + body.timeout_ms / 1000.0
+        watch.on_end = losses.lost
         watch.end_at(deadline)
         unjudged = 0
         while True:
@@ -3748,12 +3817,15 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
             if remaining <= 0:
                 break
+        lost = stored_lost
+        if from_board:
+            lost += sum(n for n in losses.at_end().values() if n > 0)
         return {
             "status": "timeout",
             "line": None,
             "waited_ms": (loop.time() - started) * 1000.0,
             "cmd_result": cmd_result,
-            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()),
+            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()) + lost,
             "trimmed": trimmed,
             "sends": tally.sends,
             "send_failures": tally.failures,
@@ -4270,8 +4342,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         # containment that looking at them was given.
         return await store.count_lines_safe(**scope)
 
-    # A lost line came from the board, so it cannot have been a row only the host writes.
-    from_board = body.chan not in ("cmd", "sys")
+    from_board = _judges_board(body.chan)
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
@@ -4279,6 +4350,9 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         # now: each is a query of its own, and lines go on being stored between them.
         win = await _resolve_window(
             store, body.session, None, None, None, body.last_ms, freeze=True)
+        # In the same step as the window's end: a line is either stored below it or held.
+        held = {} if _ended_session(store, body, win) else _held_back(
+            store, _ports(request), body.port, body.chan, win.scope["floor_ts"])
         id_from, id_to, floor_ts, ceil_ts = (
             win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")
         )
@@ -4299,6 +4373,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         down = await _stored_disconnects(store, body, win, downs) if from_board else []
         # A line the accepted reset cut off is part of it.
         gaps = await _stored_gaps(request, body, win, from_board, skip_cut=accepts(down))
+        gaps += _late_texts(store, held)
         resets = await store.tick_resets_safe(
             port=body.port, id_from=id_from, id_to=id_to, floor_ts=floor_ts, ceil_ts=ceil_ts)
         return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets,
@@ -4317,11 +4392,11 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         except PortError as exc:
             return _bad_request(str(exc))
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
-    lost_before = ports.rx_dropped_before(port_filter)
+    losses = _Losses(ports, watch)
     cuts_before = ports.cuts(port_filter, before=True)
     resets_before = ports.resets_before(port_filter)
     stored_resets = 0
-    opened, opened_pc = time.monotonic(), time.perf_counter()
+    opened_pc = time.perf_counter()
     watched = [pt for pt in ports.list() if port_filter in (None, pt.alias)]
     started = loop.time()
     checked = 0
@@ -4378,21 +4453,10 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
     except StoreError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
 
-    def lost_at_start() -> dict[str, int]:
-        """rx_dropped per port without the window's own losses. A window that opened at the
-        call has a mark per port, which also follows the lines received before it."""
-        marks = watch.start.marks if watch.start is not None else {}
-        return {**lost_before, **{alias: mark.dropped for alias, mark in marks.items()}}
-
     def counted() -> tuple[list[Disconnect], dict[str, int], dict[str, int]]:
         """Per now: the window's disconnects, and the lines lost and cut off per port."""
-        before, cuts = lost_at_start(), cuts_before if watch.start is None else watch.start.cuts
-        lost = {alias: n - before.get(alias, 0)
-                for alias, n in ports.rx_dropped(port_filter).items()}
-        for pt in watched:   # a line counted before the window, still arriving inside it
-            if pt.discarded_at >= opened:
-                lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
-        return down_now(), lost, {alias: n - cuts.get(alias, 0)
+        cuts = cuts_before if watch.start is None else watch.start.cuts
+        return down_now(), losses.lost(), {alias: n - cuts.get(alias, 0)
                                   for alias, n in ports.cuts(port_filter).items()}
 
     def live_gaps(seen: tuple[list[Disconnect], dict[str, int], dict[str, int]]) -> list[str]:
@@ -4406,13 +4470,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             gaps = [*gaps, *(
                 f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
                 "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
-        why = ("another process holds the capture's write lock"
-               if store.db_locked_since is not None
-               else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
-        late = [f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
-                else "rows the host wrote" for alias, n in watch.unsettled.items()]
-        return [*gaps, *(f"{what} in the window not stored in time to be judged ({why})"
-                         for what in late)]
+        return [*gaps, *_late_texts(store, watch.unsettled)]
 
     unjudged = 0
     cmd_result = None
@@ -4517,10 +4575,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             seen = counted()
         else:       # as the window ended, and what was lost since of the lines it had
             seen = watch.end.seen
-            before = lost_at_start()
-            seen[1].update({alias: max(seen[1].get(alias, 0),
-                                       mark.dropped - before.get(alias, 0))
-                            for alias, mark in watch.end.marks.items()})
+            seen[1].update(losses.at_end(seen[1]))
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
             cmd_result, live_gaps(seen), reset_count(), seen[0],
@@ -4590,20 +4645,58 @@ async def _stored_gaps(
             gaps.append(f"the lines after line {body.since_id} were lost to retention or a purge")
     if not from_board:
         return gaps
+    return gaps + (await _losses_in(store, ports, body.port, window, ended, skip_cut))[0]
+
+
+async def _losses_in(
+    store: Store, ports: PortManager, port: str | None, window: dict[str, Any],
+    ended: bool = False, skip_cut: bool = False,
+) -> tuple[list[str], int]:
+    """The received lines lost inside a stored window (`id_from`, `id_to`, `floor_ts`,
+    `ceil_ts`), one text per port and cause, and how many notices that is."""
     # After the window is frozen and before the query: a row committing in between is then
     # seen by at least one of them.
-    pending = ports.unrecorded_loss(body.port)
-    floor_ts = win.scope["floor_ts"]
+    pending = ports.unrecorded_loss(port)
+    floor_ts = window["floor_ts"]
     found, lo, hi = await store.rx_loss_safe(
-        port=body.port, ended=ended, skip_cut=skip_cut, **window)
-    gaps += [raw + (f" (the first of {n} such notices)" if n > 1 else "")
+        port=port, ended=ended, skip_cut=skip_cut, **window)
+    texts = [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
-    gaps += [f"port {alias} lost received lines not yet in a sys row"
+    late = [f"port {alias} lost received lines not yet in a sys row"
              for alias, losses in pending.items()
              if alias not in found and any(
                  not (skip_cut and x.n == x.cut) and x.first_id <= hi and x.last_id >= lo
                  and (floor_ts is None or x.last_ts >= floor_ts) for x in losses)]
-    return gaps
+    return texts + late, sum(n for _, n in found.values()) + len(late)
+
+
+def _held_back(
+    store: Store, ports: PortManager, port: str | None, chan: str | None,
+    floor_ts: float | None,
+) -> dict[str, int]:
+    """What a stored window up to the newest line lacks because it is not stored yet, as
+    CaptureWatch.unsettled. Only what a write lock holds up, or anything else for longer than
+    a live window would wait: every busy port holds a line for a commit's length."""
+    locked = store.db_locked_since is not None
+    out = {}
+    if _judges_board(chan):
+        old = time.time() - WINDOW_SETTLE_S
+        out = {alias: n for alias, (n, first, last) in ports.held_rx(port).items()
+               if (locked or first < old) and (floor_ts is None or last >= floor_ts)}
+    if locked and chan in _HOST_CHANS and store.max_queued_id() > store.max_id():
+        out[""] = 1
+    return out
+
+
+def _late_texts(store: Store, late: dict[str, int]) -> list[str]:
+    """The gaps for `late`, as CaptureWatch.unsettled."""
+    why = ("another process holds the capture's write lock"
+           if store.db_locked_since is not None
+           else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
+    return [(f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
+             else "rows the host wrote")
+            + f" in the window not stored in time to be judged ({why})"
+            for alias, n in late.items()]
 
 
 def _send_failure(cmd_result: dict[str, Any], timeout_ms: int) -> str:

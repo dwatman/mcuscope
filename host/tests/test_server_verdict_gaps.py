@@ -703,3 +703,35 @@ def test_an_evicted_alias_keeps_the_losses_of_its_attached_port(c, monkeypatch) 
     on_loop(c, ports.attach("b", "sim://x", identify=False))
     on_loop(c, _bytes(c, b"hello\n"))
     assert _assert(c, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+# -- /wait counts what the capture lost in `dropped` ---------------------------------------
+
+
+def _wait(c: TestClient, monkeypatch, data: bytes, alias: str = "b", **body) -> dict:
+    fed = on_subscribe(monkeypatch, lambda: _bytes(c, data, alias))
+    r = c.post("/wait", json={"match": "NEVER", "timeout_ms": 300, **body})
+    fed.result(5)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_wait_that_lost_received_lines_is_no_clean_timeout(c, monkeypatch) -> None:
+    out = _wait(c, monkeypatch, b"hello\n" + LONG, port="b")
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out
+    # Another port's loss is not in it, nor one on a channel only the host writes.
+    assert _wait(c, monkeypatch, LONG, alias="other", port="b")["dropped"] == 0
+    assert _wait(c, monkeypatch, LONG, alias="other")["dropped"] == 1
+    assert _wait(c, monkeypatch, LONG, port="b", chan="cmd")["dropped"] == 0
+    # The next window lost nothing.
+    assert _wait(c, monkeypatch, b"hello\n", port="b")["dropped"] == 0
+
+
+def test_a_wait_from_a_stored_line_counts_what_was_lost_since_it(c, monkeypatch) -> None:
+    on_loop(c, _bytes(c, b"one\n"))
+    since = c.get("/lines", params={"limit": 1}).json()["lines"][0]["id"]
+    on_loop(c, _bytes(c, LONG + b"two\n"))
+    later = c.get("/lines", params={"limit": 1}).json()["lines"][0]["id"]
+    out = _wait(c, monkeypatch, b"hello\n", port="b", since_id=since)
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out
+    assert _wait(c, monkeypatch, b"hello\n", port="b", since_id=later)["dropped"] == 0

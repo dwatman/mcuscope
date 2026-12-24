@@ -1022,6 +1022,7 @@ A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_
 `sends` and `send_failures` are always present: writes that succeeded, and writes that failed, on this call's send path (0 and 0 when nothing was sent).
 `eol` and `send_mode` apply to `send`; either given without it is a 400 (`eol applies to send; set send too`, `send_mode applies to send; set send too`) rather than a setting silently unused (same on `/assert`).
 A daemon that stops while the call is parked answers `503 {"error": "daemon is shutting down; the wait was cut short"}` (same on `/assert`), which the CLI maps to exit 3; any other 503 (the subscriber cap) exits 1.
+One that is parked when the capture fails ends with a 503 of the `capture_error` (same on `/assert`).
 A call arriving after shutdown began answers `503 {"error": "daemon is shutting down; no new watch can start"}`; a match committed before shutdown began is still answered `match`.
 Not a 200 timeout: the window was never run to its end, and "the board stayed silent" is a different verdict from "nobody was listening".
 
@@ -1050,6 +1051,7 @@ Closing only the sending half of the connection counts as disconnecting.
   The scan happens off the loop, so the capture keeps broadcasting during it, and a burst past the subscriber queue drops the oldest, which can be the very line being waited for.
   A non-zero `dropped` means the window has holes: a `timeout`, or a `forbid` that did not match, has not been judged over what it claims to cover, and the caller should retry rather than treat it as a negative result.
   `/wait` judges what had been received by its timeout, as a live `/assert` does (see its `gaps`), and counts the lines not stored within 500 ms of it in `dropped`.
+  A `/wait` that ends as `timeout` also counts there the received lines its window lost before storage (`rx_dropped`'s causes, in the named port or in any without one, `chan` `cmd` and `sys` exempt), and with `since_id` each notice of such a loss after that line.
   A row stored while its port still held lines received before the window opened cannot be placed yet; one still in that state when the call answers is counted in `dropped` as well (both endpoints).
   A scan still running 1 s past the window's end is abandoned and its rows are counted in `dropped` too, so a call answers near its own deadline however busy the matcher is.
 
@@ -1085,7 +1087,7 @@ It is a total because each pattern costs one query retrospectively, or one searc
   - Received lines dropped before storage inside it (`rx_dropped`'s causes), in the named port or in any port without one.
     Live, the counters are compared across the window. A stored window reads the drop sys rows (2.2), placed by the line ids they name (by its own id, a row from before they named any), and the losses no row records yet.
     A loss between a session's end and the next one's start is in neither. An episode counts for every session it spans, whichever of its lines were lost.
-    A stored verdict covers what had been stored or lost when the call was made: a line still queued then is in neither.
+    A stored verdict covers what had been stored or lost when the call was made. In a window up to the newest line, lines received and not stored yet are a gap (`port X: N lines received in the window not stored in time to be judged (<why>)`) while another process holds the capture's write lock, or once the first of them has waited over 500 ms; a line on its way for less, as on any busy port, is in neither.
     A live one covers what was received from when it opened (without `since_id`), and one that ends by the clock what had been received by then: it waits up to 500 ms for the lines still on their way to the capture, and a line received later is not judged. Lines not stored in that time (`port X: N lines received in the window not stored in time to be judged (<why>)`) are in `gaps`.
     One that ends at its last `expect` covers what was stored then.
     `chan` `cmd` and `sys` are exempt: only the host writes those rows.
@@ -1247,6 +1249,7 @@ The daemon offers permessage-deflate only on a non-loopback bind: on loopback it
   At shutdown, rows queued before it are sent, then the socket closes.
   The unattached-alias refusal is `/ws` alone: it is live-only, so no row can ever carry that alias, where `/lines` and its siblings still hold the detached port's history.
   1013 is a capacity refusal and not an auth one, so a client retries rather than re-prompting for a token.
+  When the capture fails for good, every open socket is closed with **1011** and the `capture_error` as the reason, after the rows stored before it: no row will come again. A new connection is still accepted.
   `/wait` and a live `/assert` answer that same cap with **503**.
 
   After 20 s with no rows the daemon sends an **empty array** as a keepalive.
@@ -1468,7 +1471,7 @@ The one exception is the daemon `start` has just spawned itself: a refusal from 
 A daemon that accepts a request or a WebSocket connection but never answers (no response within the request's timeout) is exit `1` on every command, `tail -f` and `can dump -f` included, with a message saying the daemon stopped answering: exit `2` is kept for a timeout the daemon reported (a command the board never answered, a wait that matched nothing).
 A request carrying a `--match` pattern (and a retrospective `mcu assert`, per pattern) waits longer than the daemon's per-query match budget, so the daemon's own answer arrives.
 A daemon at its subscriber cap is running, so the cap is exit `1` on every command: the 503 on `mcu wait`/`mcu assert` and the close 1013 on a WebSocket follow (`mcu tail -f`) alike, both naming "too many subscribers".
-A follow still exits `3` when the stream ends with no close code, or with 1001 at shutdown; one whose keepalive goes unanswered is a daemon that stopped answering, exit `1`.
+A follow still exits `3` when the stream ends with no close code, or with 1001 at shutdown; one whose keepalive goes unanswered is a daemon that stopped answering, exit `1`, and one closed because the capture failed (1011 with a reason) prints that reason, exit `1`.
 `mcu can dump -f` gives up after 30 s of failed polls: exit `3` when the daemon cannot be reached, `1` when it kept answering with an error or accepted the request and stopped answering; the first poll that cannot connect says so at once on stderr (`warning: daemon unreachable at URL: ...; retrying for 30s`).
 A closed or full stdout or stderr never changes the exit code a command reached; output that could not be written turns a `0` into `1` with `cannot write output` on stderr, and a closed stdout ends a `-f` follow with `0`.
 A stdout already closed when `mcu` starts (POSIX, `>&-`) is output that cannot be written: exit `1`, and a `-f` follow ends at once.

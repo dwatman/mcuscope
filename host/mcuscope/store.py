@@ -1244,6 +1244,7 @@ class Store:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._fail_queued(reason)
+        self._end_feeds()    # nothing more will come; a feed that stayed would look quiet
         self._cut_reads(reason)
         if self._conn is not None:
             # SQLite skips its checkpoint on close once the main file has moved, so the
@@ -1641,6 +1642,10 @@ class Store:
         self._cut_reads(READ_STOPPED_MSG)
         self._subscribers_closed = True
         self._subscribers_stopped.set()
+        self._end_feeds()
+
+    def _end_feeds(self) -> None:
+        """The `None` sentinel for every subscriber there is."""
         for q in self._subscribers:
             if q.full():
                 # Counted like the fan-out's shed, so /ws still announces the gap.

@@ -1925,6 +1925,9 @@ def _follow_ws(
                 # and /assert. The close carries no reason, so the CLI names the cap.
                 die_daemon("error: too many subscribers (the daemon's subscriber cap is reached); "
                            "try again later")
+            if exc.rcvd is not None and exc.rcvd.code == 1011 and exc.rcvd.reason:
+                # The capture stopped; the daemon still answers.
+                die_daemon(f"error: {exc.rcvd.reason}")
             if exc.rcvd is None and exc.sent is not None and exc.sent.code == 1011:
                 # The library's own keepalive gave up: the peer is there and silent.
                 die_daemon(f"the daemon at {s.url} stopped answering during the follow")
@@ -2012,7 +2015,7 @@ def wait(
     # A wait whose feed shed rows has not seen the whole window, so a "timeout" from it is
     # not a clean negative. Always to stderr, so --json stdout stays one document (SPEC 4).
     if res.get("dropped"):
-        err(f"warning: {res['dropped']} lines were shed or not stored in time; "
+        err(f"warning: {res['dropped']} lines were shed, lost or not stored in time; "
             "the result may be a false negative, so retry rather than trust it")
     if res.get("trimmed"):
         err(f"warning: the lines after line {since_id} were lost to retention or a purge; "

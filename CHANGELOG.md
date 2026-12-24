@@ -68,6 +68,9 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
+- `mcu wait` timed out as if the board had been silent when received lines were lost before they were stored. They count in `dropped`, with the warning to retry.
+- A running `mcu wait`, live `mcu assert` or `mcu tail -f` went on in silence after the capture had stopped for good. It ends at once with the reason, exit 1.
 - **Upgrade:** `mcu cmd`, `send`, `break` and `--send` hung while another program held a write lock on the capture, and the command had gone out. They are now refused at once, naming the lock, with nothing sent (a 503).
 - `mcu cmd` and `send` reported a failure, on a full disk or a stopped capture, for a line the board had received and answered. The answer is now shown, with a warning that it is not recorded (`not_recorded` on `/cmd` and `/send`).
 - `mcu wait --repeat-ms` stopped sending, or counted its sends as failed, while the capture was locked or its disk was full.

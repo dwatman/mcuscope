@@ -66,7 +66,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Each worker of those two pools keeps one read connection per store (`_ReadConn`, in a `threading.local`); the regex budget is still re-armed per query.
     - A connection is never closed while its worker runs a statement on it: that is a use after free inside `sqlite3`, not an exception. The loop closes idle ones only; a busy one is marked `retired` and its worker closes it.
     - A read is stopped by its connection's `cut` flag (looked at by a progress handler and by the REGEXP callback) together with `interrupt()`, which alone is lost between two statements. It then raises `ReadStopped`, a 503.
-    - `stop_subscribers()` and `_fail_capture` cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
+    - `stop_subscribers()` and `_fail_capture` end every feed (a `None` in its queue), cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
     - Cancelling the awaiting task cuts its read (`_on_worker`). `_for_client` in `server.py` cancels it when the client disconnects, for reads made for one request; not for the plot summary rebuild, which every `/plot/channels` client shares.
   - **User patterns compile with the third-party `regex` module, never stdlib `re`.**
     - `re` holds the GIL for a whole backtrack: a 7-character pattern froze the process and the pool was decoration.
