@@ -95,12 +95,12 @@ def test_plot_export_long_and_wide(make_stack: Callable[..., Stack]) -> None:
         wide = c.get("/plot/export", params={"names": "tri,ramp,ftest", "format": "wide"})
     assert "text/csv" in long.headers["content-type"]
     long_lines = long.text.strip().splitlines()
-    assert long_lines[0] == "ts,tick_ms,sid,name,value"
-    assert long_lines[1].split(",")[3] == "tri"
+    assert long_lines[0] == "time,ts,tick_ms,sid,name,value,port,unit"
+    assert long_lines[1].split(",")[4] == "tri"
 
     wide_lines = wide.text.strip().splitlines()
-    assert wide_lines[0] == "ts,tick_ms,tri,ramp,ftest"
-    assert len(wide_lines[1].split(",")) == 5  # ts, tick, 3 channels
+    assert wide_lines[0] == "time,ts,tick_ms,tri,ramp,ftest,port"
+    assert len(wide_lines[1].split(",")) == 7  # time, ts, tick, 3 channels, port
 
 
 def test_plot_export_wide_rejects_mixed_streams(make_stack: Callable[..., Stack]) -> None:

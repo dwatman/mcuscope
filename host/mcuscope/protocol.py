@@ -1140,6 +1140,20 @@ class PlotDecoder:
         return meta
 
 
+    def types_and_units(self) -> dict[tuple[str, str], tuple[str, str | None]]:
+        """(sid, channel name) -> its type and unit. Keyed by stream, unlike channel_meta: two
+        streams of a board can declare one name, each with its own unit."""
+        out: dict[tuple[str, str], tuple[str, str | None]] = {}
+        for sid, definition in self._defs.items():
+            for chan in definition.channels:
+                if chan.kind == "bits":
+                    out.update(((sid, lane), ("u1", None))
+                               for lane in chan.lanes or () if lane is not None)
+                else:
+                    out[sid, chan.name] = (chan.type, chan.unit)
+        return out
+
+
 # --- markers (SPEC 2.5) --------------------------------------------------------------
 
 # The optional tick carries an explicit '@' sigil, in the sigil style SPEC 2.5 already uses

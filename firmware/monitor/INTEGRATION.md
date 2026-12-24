@@ -58,7 +58,7 @@ All optional (in CMake, `target_compile_definitions(... MON_CAN_BUSES=2)`):
 
 Prefer the flags over editing `monitor.h`, so the copied files stay identical to upstream and a later re-copy is a plain overwrite.
 
-The module costs about 4.4 KB of flash and 1 KB of RAM at minimum: see [Footprint](#7-footprint).
+The module costs about 4.8 KB of flash and 1 KB of RAM at minimum: see [Footprint](#7-footprint).
 
 ## 2. The three port callbacks
 
@@ -114,6 +114,8 @@ static size_t port_uart_read(uint8_t *buf, size_t max) {
 
 Enqueue `len` bytes (one complete line, including the trailing `\n`) into your TX ring **atomically**: either the whole line goes in or none of it does.
 Return `false` if it does not fit right now; the monitor drops that line and counts it.
+A command's reply is the exception: it is held for up to 250 ms and tried again at every poll.
+No other command is read meanwhile, and after 50 ms the monitor refuses its own plot and event lines (counted) until the reply is out.
 Once there is room again it sends `!e txdrop <n>`, the number of lines lost since the last such notice.
 Notices are at least 1 s apart, and up to 16 s while lines keep being lost.
 The notice needs up to 21 bytes of the ring itself, so leave at least that much room beyond what one loop pass sends; without it, each notice can cost another line.
@@ -153,8 +155,9 @@ It wraps at 2^32; the monitor's timers use unsigned subtraction so the wrap is h
 `tick_ms` is the one callback you may leave NULL, at a cost in these places:
 
 - `monitor_mark()` emits no `@tick`. The host stamps arrival time instead, and marker text starting with a tick sigil is refused.
-- The 5 s `!pd` rebroadcast falls back to re-emitting every `MON_PLOT_PD_POLLS` calls to `monitor_poll()`, which is a poll count and not a period.
+- The 5 s `!pd` rebroadcast falls back to re-emitting every 10000 calls to `monitor_poll()`, which is a poll count and not a period.
 - The least time between two `!e txdrop` notices, and the quiet time that ends an episode of cut events, are 2000 calls to `monitor_poll()` instead of 1 s.
+- A refused reply is held for 500 calls to `monitor_poll()` instead of 250 ms, and no command is read meanwhile: at one poll every 10 ms that is 5 s.
 - `info` reports `up=0`.
 
 Wire up a tick unless you truly have none, and then set `.tick_ms = NULL`.
@@ -216,9 +219,10 @@ int main(void) {
 
 If `main` is C++ and `monitor_port.c` is C, declare it as `extern "C" void monitor_port_init(void);`.
 
-`monitor_poll()` does four things per call:
+`monitor_poll()` does five things per call:
 
 - announces lines dropped since the last notice (`!e txdrop <n>`), once that fits;
+- retries a command's reply that `uart_write` refused;
 - drains some RX and dispatches at most one command;
 - drains the CAN RX queue into `!can` events (up to 64 frames per poll);
 - rebroadcasts any active plot definitions when 5 s have elapsed.
@@ -726,25 +730,25 @@ monitor_mark("calibration start");      // -> "!m @<tick> calibration start"
 
 ## 7. Footprint
 
-Measured with the STM32CubeIDE toolchain (arm-none-eabi-gcc 13.3), `-ffunction-sections -fdata-sections` and `-Wl,--gc-sections`:
+Measured for release 0.6.0 with arm-none-eabi-gcc 13.2 and newlib-nano, `-ffunction-sections -fdata-sections` and `-Wl,--gc-sections`, as what the monitor adds to an otherwise empty program:
 
 | Calls used | M0+ -Os | M4F -Os | M0+ -O2 |
 |---|---|---|---|
-| `monitor_init`, `monitor_poll` | 4.4 KB | 4.5 KB | 6.0 KB |
-| plus `monitor_plot`, `monitor_mark` | 7.3 KB | 7.4 KB | 10.3 KB |
+| `monitor_init`, `monitor_poll` | 4.8 KB | 4.8 KB | 6.6 KB |
+| plus `monitor_plot` | 6.7 KB | 6.7 KB | 9.6 KB |
+| plus `monitor_mark` | 7.6 KB | 7.6 KB | 11.2 KB |
 
-The flash figures predate release 0.6.0, which adds about 0.5 KB to the first row and 0.55 KB to the second (0.6 and 0.8 KB at -O2), and 12 bytes of RAM.
-A build that calls `monitor_plot` but neither `monitor_mark` nor `monitor_eventf` is about 0.9 KB smaller than the second row.
+From the C library the monitor's own code needs only `memset`.
 
 RAM:
 
-- 968 bytes, or 1132 once `monitor_plot` is called, plus 12 per extra CAN bus. Your CAN RX ring is on top.
+- 996 bytes, 1128 once `monitor_plot` is called and 1152 with `monitor_mark` too, plus 12 per extra CAN bus. Your CAN RX ring is on top.
 - The plot registry links only into a build that calls `monitor_plot`, and the over-long-event notice only into one that calls `monitor_mark` or `monitor_eventf`.
 
 printf and libc:
 
 - The monitor calls no printf, so these figures hold whether or not your firmware links one.
-- `monitor_eventf` is the one call that uses `vsnprintf`. On a board with no printf elsewhere it adds about 2.8 KB of flash and 0.4 KB of stdio RAM.
+- `monitor_eventf` is the one call that uses `vsnprintf`. On a board with no printf elsewhere it adds about 3.9 KB of flash and 0.4 KB of stdio RAM.
 - Link with newlib-nano (`--specs=nano.specs`), which CubeIDE selects and a hand-written Makefile or CMake project may not.
   - Against standard newlib, `vsnprintf` brings in float printf, soft-double and malloc.
   - A build that calls `monitor_eventf` then takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano.
@@ -752,7 +756,7 @@ printf and libc:
 
 Optimisation and stack:
 
-- Build the two monitor files at `-Os` if the rest of the firmware uses `-O2`: nothing in them is speed-critical, and it saves 1.6 to 2.6 KB.
+- Build the two monitor files at `-Os` if the rest of the firmware uses `-O2`: nothing in them is speed-critical, and it saves 1.9 to 3.6 KB.
 - The plot hot path (`monitor_plot` after its first call per stream) uses no printf and no division.
 - Stack: budget about 0.35 KB below `monitor_poll` (M0+ -Os), plus the deepest of your shims and registered handlers, plus exception frames.
   - `monitor_eventf` needs about 0.45 KB below its caller, more if a handler calls it mid-dispatch.
@@ -762,12 +766,12 @@ Each `-DMON_NO_<FAMILY>` switch saves this much on a one-bus build with `monitor
 
 | Switch | M0+ -Os | M0+ -O2 |
 |---|---|---|
-| `MON_NO_CAN` | 1136 B flash, 20 B RAM | 1736 B, 20 B |
-| `MON_NO_I2C` | 480 B | 536 B |
-| `MON_NO_GPIO` | 152 B | 140 B |
-| `MON_NO_ADC` | 148 B | 176 B |
-| `MON_NO_SPI` | 108 B | 120 B |
-| all five | 2324 B, 20 B | 3156 B, 20 B |
+| `MON_NO_CAN` | 1188 B flash, 20 B RAM | 1664 B, 20 B |
+| `MON_NO_I2C` | 428 B | 568 B |
+| `MON_NO_GPIO` | 144 B | 160 B |
+| `MON_NO_ADC` | 144 B | 176 B |
+| `MON_NO_SPI` | 104 B | 120 B |
+| all five | 2276 B, 20 B | 3104 B, 20 B |
 
 ## 8. Under an RTOS
 

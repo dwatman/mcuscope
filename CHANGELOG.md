@@ -58,12 +58,29 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu assert --expect-reset` accepts the one disconnect of a planned reset, for a board whose own USB is the serial port: it must begin in the window and be over within 10 s (`expect_reset` on `/assert`). `disconnects` in the answer lists when a port was not open.
   It has been tested with a simulated port, and not yet with a real board on its own USB.
 
+- **Upgrade:** every CSV export now starts with a `time` column, the local date and time (all but the web UI's snapshot of its CAN table), so a script that finds columns by position must move one to the right. Reading them by name works as before.
+- **Upgrade:** a text export (`mcu log export`, the web UI, a bundle's `lines.txt`) that covers more than one day starts each line with the date.
+- Exports say more about each row. CAN and plot CSVs have the `port`; the long plot CSV has the `unit`; the CAN CSV has a `frame` column (`123#1E05`) that a spreadsheet does not turn into a number.
+- `mcu can dump --candump` writes the log that can-utils, python-can and SavvyCAN read (`format=candump` on `/can/frames`), and so does a choice in the web UI's CAN export.
+- `mcu plot export` without `--names` exports every channel.
+- A session bundle has a candump log per port, the unit of each plot column, and `lost`, which names received lines missing from the run (`manifest.json`).
+
 ### Fixed
 
+- Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
+- `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
+- `mcu log export`, `can dump` and `plot export` refuse `-o DIR/` and an empty `-o`, as `session export` did; `-o DIR/` with no such directory wrote a file called `DIR`.
+- `mcu --json plot export --wide` refuses a channel called `ts` or `tick_ms`, which replaced the sample's own time.
+- `mcu log export --limit N` with `--names` or `--changes` counts the lines it read in its note about older matches.
+- `mcu session export` gave up on a session that took the daemon over 5 minutes to build (a bundle of about 4 million lines).
+- A session bundle failed when one of its text files passed 2 GB.
+- Web UI: an export from a capture of millions of lines ended in `no reply from daemon` after 2 s. A decoded plot export also starts faster there.
+- The files in a session bundle were dated 1980.
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
+- Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.
 - Firmware: a `uart_read` that returns -1 no longer runs the previous command again at every poll.
 - Firmware: the `!e plot`, `!e can bus` and `cut=<n>` notices are no longer lost when the TX buffer is full, and a command response over 245 bytes answers `ERR 8` at every sequence number instead of only at large ones.
-- Firmware: a build that uses `monitor_plot` but not `monitor_mark` or `monitor_eventf` is about 0.9 KB smaller.
+- Firmware: the monitor takes less flash: on a Cortex-M4 at `-Os`, 4.8 KB with commands only and 7.6 KB with plots and markers, 1.0 KB less than 0.5.0.
 - Docs: corrected examples in the integration guide: two CAN interrupts sharing a ring, counting lost CAN frames, `i2c scan` on a stuck bus, a safe `uart_write`, and FDCAN on G0 and H7.
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
@@ -133,6 +150,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
 - `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
+- Python 3.14 is tested and listed as supported. The lowest `pydantic` accepted is 2.1.
 
 ## [0.5.0] - 2026-11-25
 

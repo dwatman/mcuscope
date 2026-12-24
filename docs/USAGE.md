@@ -176,7 +176,15 @@ mcu log export --session boot-test --csv -o run.csv
 mcu --json log export --last-ms 60000         # JSONL, one object per line
 ```
 
-`log export` takes the same filters as `lines` and writes every matching row.
+`log export` takes the filters of `lines` (`--match`, `--chan`, `--names`, `--session`, `--from`, `--to` and so on) and writes every matching row, oldest first.
+It has no `--since-id`, `-C` or `--order`.
+
+Every CSV starts with a `time` column in local time (`2026-12-23 14:05:09.123`), and `ts`, the same moment as exact seconds since 1970.
+LibreOffice keeps `time` as text unless you tick "Detect special numbers" when it opens the file.
+JSONL is the one to use when each line must be exactly as the board sent it: the CSV puts an apostrophe before text that a spreadsheet would run as a formula.
+
+Lost lines are not left out quietly: the capture holds a `sys` line for each loss, disconnect and target reset, and `log export` includes them.
+The plot and CAN files have only samples and frames, so look for those lines (`mcu log export --chan sys`) when a gap matters.
 
 ## Talking to the board
 
@@ -257,7 +265,8 @@ mcu plot export --names tri,ramp --last-ms 60000 -o run.csv
 mcu plot export --names tri,ramp --session boot-test --wide -o run.csv
 ```
 
-The default CSV has one row per value.
+Without `--names` every channel is exported.
+The default CSV has one row per value, with its unit and the board it came from.
 `--wide` writes one row per sample with a column per channel.
 `--decode` writes enum labels instead of numbers, and one column per bit lane.
 
@@ -302,8 +311,11 @@ An automatic session that captured nothing from a board is dropped from the list
 
 ```bash
 mcu session export boot-test -o boot-test.db          # a standalone capture database
-mcu session export boot-test --bundle -o run.zip      # database, lines as text, plot and CAN CSVs, manifest
+mcu session export boot-test --bundle -o run.zip      # everything about the run, for other tools
 ```
+
+The bundle is the one to hand to someone else. It holds the database, the lines as text, a CSV for each plot stream, the CAN frames as CSV and as a log for CAN tools, and `manifest.json`.
+The manifest gives the unit of each plot column, and says under `lost` whether any received lines are missing from the run.
 
 The `.db` file has the same schema as the live capture.
 

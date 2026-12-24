@@ -4,7 +4,7 @@
 
 Five readers drove the page against the simulator in Chromium, one each on the live stream and reconnects, the terminal, the charts and the CAN table, speed and memory, and accessibility and layout.
 Each fault was reproduced before it was fixed, and its test fails without the fix. No captured data was at risk in any of them: the capture held what the page did not show.
-The CHANGELOG lists the faults. New classes: 108, 109 and 110; the chart layout shift that the round below left open is class 110.
+The CHANGELOG lists the faults. New classes: 111, 112 and 113; the chart layout shift that the round below left open is class 113.
 
 Checked in Chromium after the fixes:
 

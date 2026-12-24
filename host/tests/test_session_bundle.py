@@ -140,7 +140,7 @@ def test_bundle_contents_and_manifest(make_stack: Callable[..., Stack]) -> None:
     names = zf.namelist()
     assert names == [
         "capture.db", "lines.txt", "plot_board_3.csv", "plot_board_adhoc.csv", "can.csv",
-        "manifest.json",
+        "can_board.log", "manifest.json",
     ]
     manifest = json.loads(zf.read("manifest.json"))
     assert manifest["files"] == names, "the manifest lists exactly what the zip holds"
@@ -184,16 +184,16 @@ def test_a_wide_decoded_csv_per_stream_and_a_long_one_for_adhoc(
 
     rows = zf.read("plot_board_3.csv").decode().splitlines()
     # Every channel of the stream, in definition order, with the decoded lane labels.
-    assert rows[0] == "ts,tick_ms,mode,volts,io.led,io.irq"
+    assert rows[0] == "time,ts,tick_ms,mode,volts,io.led,io.irq,port"
     # Lane values are the stored floats, as /plot/export?decode=1 renders them.
-    assert rows[1].split(",")[2:] == ["IDLE", "1.0", "1", "0"]
-    assert rows[2].split(",")[2:] == ["RUN", "2.5", "0", "1"]
+    assert rows[1].split(",")[3:7] == ["IDLE", "1.0", "1", "0"]
+    assert rows[2].split(",")[3:7] == ["RUN", "2.5", "0", "1"]
     # Only this stream's points: `changes=0`, so every sample is a row.
     assert len(rows) == 3
 
     adhoc = zf.read("plot_board_adhoc.csv").decode().splitlines()
-    assert adhoc[0] == "ts,tick_ms,sid,name,value"
-    assert adhoc[1].endswith(",3,,adhoc,1.5"), adhoc[1]
+    assert adhoc[0] == "time,ts,tick_ms,sid,name,value,port,unit"
+    assert adhoc[1].split(",")[2:7] == ["3", "", "adhoc", "1.5", "board"], adhoc[1]
     assert len(adhoc) == 2
 
 
@@ -208,7 +208,7 @@ def test_can_csv_only_when_the_session_carried_frames(
     noisy, noisy_sid = recorded(make_stack())
     _r2, zf2 = bundle(noisy, noisy_sid)
     can = zf2.read("can.csv").decode().splitlines()
-    assert can[0].startswith("id,ts,")
+    assert can[0].startswith("time,id,ts,")
     assert len(can) == 2 and "DEADBEEF" in can[1].upper()
 
 
@@ -374,8 +374,8 @@ def test_a_name_two_streams_declare_lands_in_one_member_each(
     # the other's row: the columns would be right and the values would be another board's.
     assert len(members["plot_board_3.csv"]) == 1 and len(members["plot_board_4.csv"]) == 1
     # Compare value cells, not the row text: the wall-clock ts column can contain "1.0".
-    three = members["plot_board_3.csv"][0].split(",")[2:]
-    four = members["plot_board_4.csv"][0].split(",")[2:]
+    three = members["plot_board_3.csv"][0].split(",")[3:-1]
+    four = members["plot_board_4.csv"][0].split(",")[3:-1]
     assert "1.0" in three and "30.0" not in three, three
     assert "30.0" in four and "1.0" not in four, four
 

@@ -683,7 +683,7 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 ### 43. A declared dependency floor that no install ever resolves to
 - Invariant: every `>=` in `pyproject.toml` names a version the package imports and the suite passes on; a floor is a claim, and the only install that tests it is one resolved to it.
 - Bit: 2026-08-31, `typer>=0.12` while `cli_output.py` read `typer._click` (0.26+) at module level, so `mcu` could not import at the declared floor; `uvicorn>=0.29` while the WS backpressure wiring silently returned on the `ImportError` of a 0.35+ module; `pytest-asyncio>=0.23` while 0.23.0-0.23.3 INTERNALERROR at collection on pytest 8. Every dev machine and CI leg resolved to the latest, so nothing ever ran the floor.
-- Sweep: `uv venv --python <floor> <scratch>/low && VIRTUAL_ENV=<scratch>/low uv pip install --resolution lowest-direct -e '.[dev]'`, then the full suite and `<scratch>/low/bin/ruff check .` there; each floor either passes or moves up. Also grep every `except ImportError` for a bare `return`/`pass`: an optional import that gates a documented property logs when it is missing.
+- Sweep: `uv venv --python <floor> <scratch>/low && VIRTUAL_ENV=<scratch>/low uv pip install --resolution lowest-direct -e '.[dev]'`, then the full suite and `<scratch>/low/bin/ruff check .` there; each floor either passes or moves up. CI's `oldest-deps` job runs this on every pull request, without the JS and C suites (2026-12-23, it moved pydantic from 2.0.2 to 2.1). Also grep every `except ImportError` for a bare `return`/`pass`: an optional import that gates a documented property logs when it is missing.
 
 ### 44. A relative bound re-evaluated on every page of a paged walk
 - Invariant: a client that walks a window in pages fixes every clock-relative bound (`last_ms`, "now") once, before the first page, and sends the absolute form to each.
@@ -1130,17 +1130,17 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, a drag that scrolled a terminal pane copied only the rows on screen when it ended, or nothing after a further scroll.
 - Sweep: every `replaceChildren`, `remove()` and `innerHTML`/`textContent` rebuild of rows a user can select, `grep -n "replaceChildren\|\.remove()" host/mcuscope/webui/*.js`; the terminal's rows are the only ones redrawn on scroll.
 
-### 108. A scroll event taken for a user's, or for the code's own
+### 111. A scroll event taken for a user's, or for the code's own
 - Invariant: a scroll handler tells a user's scroll from one the browser or the code made by the state it left (the measured height, the offset last drawn for), not by a flag alone; one event covers everything that moved in a frame.
 - Bit: 2026-12-23, a paused pane at its bottom resumed when the window grew, since the browser clamps the offset and fires the same event; and a wheel turn in the frame of the pane's own move was swallowed with it, leaving the pane blank.
 - Sweep: `grep -n '"scroll"\|scrollTop =\|selfScroll' host/mcuscope/webui/*.js`.
 
-### 109. A time budget checked only between units of work that can each overrun it
+### 112. A time budget checked only between units of work that can each overrun it
 - Invariant: where one unit can run without end and cannot be interrupted, the budget is backed by a record that outlives the process it hangs.
 - Bit: 2026-12-23, a pane's regex budget is read between matches, so one catastrophic match hung the page, and the saved pattern hung it again at every reload.
 - Sweep: every `performance.now()` budget in `host/mcuscope/webui/*.js`, and every loop deadline in the daemon.
 
-### 110. A state change that re-wraps the row its control is in
+### 113. A state change that re-wraps the row its control is in
 - Invariant: text or a control that appears with a state (paused, zoomed) has its space reserved, so the target under the pointer does not move between two clicks.
 - Bit: 2026-12-23, pausing or zooming a chart wrapped its head and moved the plot 56 px, and the CAN head's tag moved it 29 px more. 0.5.0 did the same.
 - Sweep: every `hidden =`, `textContent =` and class toggle inside a `flex-wrap` row; measure the element below at every sidebar width, before and after.

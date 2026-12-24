@@ -16,13 +16,13 @@ To put a source checkout on PATH the way a released install is, run `uv tool ins
 ## Tests and lint
 
 ```bash
-uv run python -m pytest             # full suite, about 4 minutes
+uv run python -m pytest -n 4 --dist worksteal   # full suite, about 3 minutes
 uv run python -m ruff check .
 ```
 
 - The suite runs the whole stack against the simulator, so it needs no hardware.
-- The web UI JavaScript tests need node 18 or newer, and the firmware tests a C compiler. Both skip cleanly without them.
-- CI runs the suite on Linux and Windows with Python 3.10 to 3.13, and the C monitor tests under AddressSanitizer and UBSan on Linux.
+- The web UI JavaScript tests need node 22 or newer, and the firmware tests a C compiler. Both skip cleanly without them.
+- CI runs the suite on Linux and Windows with Python 3.10 to 3.14, once more with the oldest dependency versions `pyproject.toml` allows, and the C monitor tests under AddressSanitizer and UBSan on Linux.
 
 `uv run` picks the venv interpreter on either OS, so the commands are the same on Linux and Windows.
 
