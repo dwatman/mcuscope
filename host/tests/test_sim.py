@@ -662,8 +662,9 @@ def test_pty_session_survives_a_failing_poll(tmp_path, monkeypatch) -> None:
     ser = None
     try:
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not symlink.is_symlink():
+        while time.monotonic() < deadline and not (failed and symlink.is_symlink()):
             time.sleep(0.02)
+        assert failed, "the injected failure never ran"
         # Without the guard the exception unwinds out of serve_pty, whose finally removes
         # the symlink and closes the pty: the session is gone rather than restarted.
         assert symlink.is_symlink(), "serve_pty did not survive the failing poll"
@@ -678,7 +679,6 @@ def test_pty_session_survives_a_failing_poll(tmp_path, monkeypatch) -> None:
                 if raw.startswith(b"<1 "):
                     line = raw.decode("ascii", "replace")
         assert line == "<1 OK monitor 1 sim"
-        assert failed, "the injected failure never ran"
     finally:
         done.set()
         if ser is not None:
