@@ -75,7 +75,7 @@ def test_since_id_at_the_last_storable_id_is_an_empty_export_not_a_500(client) -
     _plot(client, T0, 1)
     r = _export(client, since_id=MAX_LINE_ID)
     assert _ticks(r) == []
-    assert r.text.startswith("ts,"), "a header-only 200"
+    assert r.text.startswith("time,ts,"), "a header-only 200"
 
 
 def test_since_id_at_or_above_id_to_is_an_empty_export(client) -> None:
@@ -173,9 +173,9 @@ def test_decode_anchors_at_the_first_row_after_the_since_id(make_stack) -> None:
     with httpx.Client(base_url=stack.base_url, timeout=30.0) as c:
         cursor = c.get("/lines", params={"match": "^!ps 3 1 "}).json()["lines"][0]["id"]
         whole = c.get("/plot/export", params={"names": "led", "format": "wide", "decode": 1})
-        assert whole.text.splitlines()[0] == "ts,tick_ms,io.led", "positive control"
+        assert whole.text.splitlines()[0] == "time,ts,tick_ms,io.led,port", "positive control"
         r = c.get("/plot/export", params={"names": "led", "format": "wide", "decode": 1,
                                           "since_id": cursor})
     assert r.status_code == 200, r.text
-    assert r.text.splitlines()[0] == "ts,tick_ms,ob.led"
-    assert [line.split(",")[1:] for line in r.text.splitlines()[1:]] == [["2", "1"]]
+    assert r.text.splitlines()[0] == "time,ts,tick_ms,ob.led,port"
+    assert [line.split(",")[2:4] for line in r.text.splitlines()[1:]] == [["2", "1"]]

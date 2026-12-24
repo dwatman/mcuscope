@@ -6,7 +6,8 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, windowSecs, zoomFor,
-         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H } from "./timewindow.js";
+         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H,
+         redrawHold, thinSteps } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
 import { digitalIngest, digitalLanes, historyTag, laneKey, paintHistoryTag, setDigitalCursorAt, refreshDigitalReadouts,
@@ -91,7 +92,6 @@ function chartKey(port, sid) { return port + "|" + (sid === null ? "adhoc" : "s"
 // for all of them: a chart with no width is skipped by the redraw loop entirely, so a shared
 // stamp advanced while it was collapsed and it kept the old palette after expanding, until
 // some unrelated rebuild happened to come along.
-let stepPath = null;            // shared uPlot stepped-path builder (lazy: needs uPlot loaded)
 
 // -- client-side decode (mirror of protocol.py plot helpers) --
 // Plot value / scale grammar (SPEC 2.5); mirrors protocol.parse_plot_value. The exponent
@@ -488,7 +488,7 @@ function ensureChart(key, port, sid) {
     key, port, sid, xsHost: [], xsTick: [], ids: [], lastHost: null, lastTick: null, prevTick: null,
     names: [], ys: new Map(), unit: new Map(), show: new Map(), isInt: new Map(),
     window: panelWindow(key), paused: false, frozen: null, frozenMaxId: null,
-    collapsed: false, uplot: null, dirty: false, theme: null, history: newHistory(),
+    collapsed: false, uplot: null, dirty: false, fed: false, drawnAt: -Infinity, away: false, theme: null, history: newHistory(),
   };
   buildChartDom(chart);
   charts.set(key, chart);
@@ -623,7 +623,7 @@ function addSample(chart, points, x, def) {
     if (def && chart.ys.has(name)) {
       const unit = unitOf(def, name) || null;
       if (chart.unit.get(name) !== unit) { chart.unit.set(name, unit); newChannel = unitChanged = true; }
-      chart.isInt.set(name, channelIsInt(def, name));
+      if (!typeUnknown(def, name)) chart.isInt.set(name, channelIsInt(def, name));
     }
     if (!chart.ys.has(name)) {
       if (plotChannelMeta.size >= MAX_CHANNELS) {
@@ -638,9 +638,10 @@ function addSample(chart, points, x, def) {
       newChannel = true;
     }
     chart.ys.get(name).push(val);
-    // Ad-hoc channels have no declared type; treat them as integer until a fractional
-    // value proves otherwise (then stay float, so the readout does not flip per sample).
-    if (chart.sid === null && chart.isInt.get(name) && !Number.isInteger(val)) {
+    // Ad-hoc channels have no declared type, nor does the history of one whose definition the
+    // daemon no longer holds; treat them as integer until a fractional value proves otherwise
+    // (then stay float, so the readout does not flip per sample).
+    if ((chart.sid === null || typeUnknown(def, name)) && chart.isInt.get(name) && !Number.isInteger(val)) {
       chart.isInt.set(name, false);
     }
   }
@@ -667,7 +668,7 @@ function addSample(chart, points, x, def) {
   // The single-trace y axis reads its unit label at build, and the redraw loop's rebuild
   // test does not look at units.
   if (unitChanged && chart.uplot && shownCount(chart) === 1) buildUplot(chart);
-  if (!chart.paused) chart.dirty = true;   // paused charts freeze; live data still buffers
+  if (!chart.paused) chart.fed = true;   // paused charts freeze; live data still buffers
 }
 
 // One point with every channel null just past the newest sample, which uPlot draws as a gap:
@@ -707,6 +708,12 @@ function channelIsInt(def, name) {
   return c.type !== "f4" && (c.scale === null || Number.isInteger(c.scale));
 }
 
+// A definition entry with no type: /plot/channels answers that for a name outside the newest `!pd`.
+function typeUnknown(def, name) {
+  const c = def && def.byName.get(name);
+  return !!c && !c.type;
+}
+
 const plotChannelMeta = new Map();
 
 function buildChartDom(chart) {
@@ -718,10 +725,13 @@ function buildChartDom(chart) {
   const collapse = document.createElement("button");
   collapse.className = "iconbtn plot-collapse"; collapse.textContent = "▾";  // down triangle
   collapse.title = "Hide / show this chart";
+  collapse.setAttribute("aria-label", "Show this chart");
+  collapse.setAttribute("aria-expanded", "true");
   collapse.addEventListener("click", () => {
     chart.collapsed = !chart.collapsed;
     chart.bodyEl.hidden = chart.collapsed;
     collapse.textContent = chart.collapsed ? "▸" : "▾";
+    collapse.setAttribute("aria-expanded", chart.collapsed ? "false" : "true");
     syncChartTitle(chart);
     if (!chart.collapsed) { chart.dirty = true; requestAnimationFrame(resizePlots); }
   });
@@ -747,7 +757,7 @@ function buildChartDom(chart) {
                                  () => chart.paused, chart.key);   // chartZoom: only a paused chart draws it
   chart.winEl = win;
   const pause = document.createElement("button");
-  pause.className = "iconbtn"; pause.textContent = "pause";
+  pause.className = "iconbtn pausebtn"; pause.textContent = "pause";
   chart.pauseBtn = pause;
   pause.addEventListener("click", () => setChartPaused(chart, !chart.paused));
   const exp = document.createElement("button");
@@ -755,11 +765,14 @@ function buildChartDom(chart) {
   exp.addEventListener("click", () => exportChart(chart));
   chart.exportBtn = exp;
   syncExportBtn(chart);
-  const spacer = document.createElement("div"); spacer.className = "spacer";
-  // One group, so a head too narrow for one line wraps the controls together, not "export" alone.
+  // Two groups, so a head too narrow for one line wraps the controls together, not "export" alone.
+  // What comes and goes (paused, the history tag, the zoom chip) is in the first, whose share of
+  // the line is fixed (style.css .plot-id), so none of it re-wraps the head and moves the plot.
+  const id = document.createElement("div"); id.className = "plot-id";
+  id.append(title, port, names, ptag, chart.historyTag, win.zoomChip);
   const ctl = document.createElement("div"); ctl.className = "plot-ctl";
   ctl.append(win, pause, exp);
-  head.append(collapse, title, port, names, ptag, chart.historyTag, spacer, ctl);
+  head.append(collapse, id, ctl);
   syncChartTitle(chart);
 
   const body = document.createElement("div");
@@ -771,7 +784,9 @@ function buildChartDom(chart) {
   body.append(chans, canvas);
   el.append(head, body);
   $("plotCharts").appendChild(el);
-  chart.el = el; chart.bodyEl = body; chart.chansEl = chans; chart.canvasEl = canvas;
+  chart.el = el; el.__chart = chart;
+  if (inView) inView.observe(el);
+  chart.bodyEl = body; chart.chansEl = chans; chart.canvasEl = canvas;
 }
 
 // The legend was a <label> wrapping a display:none checkbox plus a click-handled <span> swatch:
@@ -873,6 +888,21 @@ function paintChanValues(chart) {
     const text = fmtPlotVal(drawnValue(chart, i, v), chart.isInt.get(name));
     if (el.textContent !== text) el.textContent = text;
   });
+}
+
+// The same readouts between two redraws of a wide window, which would hold them for up to a second.
+function paintNewestValues(chart) {
+  if (cursorIdx(chart.uplot) !== null) return;   // the value under the cursor stands
+  const xs = state.timeMode === "tick" ? chart.xsTick : chart.xsHost;
+  const left = xs[xs.length - 1] - spanFor(state.timeMode, chartSpan(chart));
+  for (const [name, el] of chart.valEls) {
+    const ys = chart.ys.get(name) || [];
+    let j = xs.length - 1;
+    while (j >= 0 && xs[j] >= left && ys[j] == null) j--;
+    if (j < 0 || xs[j] < left || ys[j] == null) continue;   // none in the window: as last drawn
+    const text = fmtPlotVal(ys[j], chart.isInt.get(name));
+    if (el.textContent !== text) el.textContent = text;
+  }
 }
 
 // The data index under a chart's cursor, null while the cursor is off the chart, or -1 where it is
@@ -1030,6 +1060,9 @@ function fmtPlotVal(v, isInt) {
 function xRangeFor(chart) {
   return (u, dmin, dmax) => {
     const z = chartZoom(chart);
+    // uPlot pads the range of a lone sample before asking, by years on a host time.
+    const xs = u.data && u.data[0];
+    if (xs && xs.length) dmax = xs[xs.length - 1];
     if (!z && !Number.isFinite(dmax)) return [0, 1];
     const w = windowFor(z, state.timeMode, chartSpan(chart), dmax);
     return [w.xmin, w.xmax];
@@ -1090,6 +1123,15 @@ function yAxisSize(u, values, axisIdx, cycleNum) {
   return Math.max(Y_AXIS_MIN_PX, Math.ceil(axis.ticks.size + axis.gap + labels));
 }
 
+// uPlot's own stepped builder adds every sample to the path, and a path of thousands of segments
+// inside a few hundred columns is most of what a live chart costs.
+function steppedPath(u, seriesIdx, i0, i1) {
+  return uPlot.orient(u, seriesIdx, (series, xs, ys, sx, sy, toX, toY, left, top, w, h) => ({
+    stroke: thinSteps(new Path2D(), xs, ys, i0, i1, (x) => toX(x, sx, w, left), (y) => toY(y, sy, h, top)),
+    fill: null, clip: null, band: null, gaps: null, flags: 1,   // as uPlot.paths.stepped returns, with nothing filled
+  }));
+}
+
 function buildUplot(chart) {
   if (chart.uplot) { chart.uplot.destroy(); chart.uplot = null; }
   const w = chart.canvasEl.clientWidth;
@@ -1100,8 +1142,7 @@ function buildUplot(chart) {
   // the others. The y axis is therefore ambiguous and left undrawn; the channel chips carry
   // the real values with units.
   // Stepped paths: hold each value constant until the next sample (no linear interpolation
-  // between points), which reads truer for slow/irregular signals.
-  if (!stepPath) stepPath = uPlot.paths.stepped({ align: 1 });
+  // between points), which reads truer for slow/irregular signals (steppedPath).
   const series = [{}];
   const scales = { x: { time: false, range: xRangeFor(chart) } };
   chart.names.forEach((name, i) => {
@@ -1115,7 +1156,7 @@ function buildUplot(chart) {
       width: 1.5,
       spanGaps: false,
       scale: skey,
-      paths: stepPath,
+      paths: steppedPath,
       value: (u, v) => fmtPlotVal(v, chart.isInt.get(name)),
     });
   });
@@ -1349,7 +1390,20 @@ function measureCharts() {
   return sized;
 }
 
-// Repaint each chart's visible window. Paused charts are not skipped: they still honour
+// A chart scrolled out of sight is built, sized and fed, but not drawn; what it missed is drawn
+// when it comes back.
+const inView = typeof IntersectionObserver !== "function" ? null : new IntersectionObserver((entries) => {
+  let due = false;
+  for (const e of entries) {
+    const chart = e.target.__chart;
+    chart.away = !e.isIntersecting;
+    due = due || (!chart.away && (chart.dirty || chart.fed));
+  }
+  if (due && plotsShown()) requestAnimationFrame(redrawTick);
+}, { rootMargin: "100px" });
+
+// Repaint each chart's visible window. `dirty` is a change to draw now; `fed` is new samples only,
+// which wait until they move the picture by a pixel (redrawHold). Paused charts are not skipped: they still honour
 // user actions (window, x-axis, pause/resume) via the dirty flag, but currentData clamps
 // them to the frozen slice so no new samples appear until resumed. Returns whether any
 // chart actually changed, so the caller can skip re-projecting the shared cursor when idle.
@@ -1368,9 +1422,15 @@ function redrawPlots() {
       chart.uplot.setSize({ width: w, height: chartH });
       chart.dirty = changed = true;
     }
-    if (chart.dirty) {
+    if (chart.away) continue;
+    const now = performance.now();
+    const held = !chart.dirty && !chart.paused
+      && now - chart.drawnAt < redrawHold(chartSpan(chart), w * (globalThis.devicePixelRatio || 1));
+    if (chart.fed && held) paintNewestValues(chart);
+    else if (chart.dirty || chart.fed) {
       chart.uplot.setData(currentData(chart, w));
-      chart.dirty = false;
+      chart.dirty = chart.fed = false;
+      chart.drawnAt = now;
       changed = true;
       paintChanValues(chart);
     }
@@ -1699,7 +1759,8 @@ export function clearAllCharts() {
     for (const chart of charts.values()) {
       if (chart.uplot) chart.uplot.destroy();
       if (chart.winEl) dropWindowButtons(chart.winEl);
-      if (chart.el) chart.el.remove();
+      if (inView) inView.unobserve(chart.el);
+      chart.el.remove();
     }
     charts.clear();
     clearMarkers();

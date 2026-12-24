@@ -281,3 +281,74 @@ def test_can_dump_ignoring_id_to_prints_no_frame_twice(monkeypatch, capsys) -> N
     assert cli.main([*UNREACHABLE, "--json", "can", "dump", "-n", "5000"]) == 0
     ids = _printed_ids(capsys.readouterr().out)
     assert len(ids) == len(set(ids)) == 1000
+
+
+# -- `--candump`: the frames for CAN tools -------------------------------------------------
+
+
+def test_can_dump_candump_writes_every_frame_and_counts_no_header(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    body = "(1.000000) can1 100#01\n(2.000000) can1 101#02\n"
+    seen = canned_text(monkeypatch, body)
+    out = tmp_path / "f.log"
+    assert cli.main(["--json", "can", "dump", "--candump", "-o", str(out), *UNREACHABLE]) == 0
+    assert dict(seen[0].url.params)["format"] == "candump"
+    assert out.read_text() == body
+    assert json.loads(capsys.readouterr().out)["frames"] == 2
+
+
+def test_can_dump_candump_refuses_what_it_cannot_do(capsys) -> None:
+    for extra, words in ((["--csv"], "--csv and --candump"), (["-f"], "--candump does not follow"),
+                         (["--json"], "--candump and --json")):
+        assert cli.main(["can", "dump", "--candump", *extra, *UNREACHABLE]) == 1
+        assert words in capsys.readouterr().err
+
+
+def canned_text(monkeypatch, body: str) -> list[httpx.Request]:
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text=body)
+
+    canned(monkeypatch, answer)
+    return seen
+
+
+# -- the hand-over from the backfill to the follow ------------------------------------------
+
+
+def test_a_frame_stored_between_the_backfill_and_the_follow_is_printed(
+    monkeypatch, capsys,
+) -> None:
+    """The follow asked again for "the newest frame" and started there, so a frame that
+    arrived after the backfill was never shown and nothing said so."""
+    frame = {"ts": 1.0, "can_id": 0x100, "dlc": 1, "data_hex": "00", "rtr": False, "ext": False,
+             "port": "p", "bus": 1, "tick_ms": 1}
+    stored = [1, 2, 3]
+    answered = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/status":
+            return httpx.Response(200, json={**STATUS, "capture": "c1"})
+        q = request.url.params
+        if len(answered) > 3:
+            raise KeyboardInterrupt
+        rows = [i for i in stored if i > int(q.get("since_id", 0))]
+        page = rows[::-1][: int(q["limit"])]
+        answered.append([dict(q), page])
+        mark = max(stored)
+        stored.append(mark + 1)          # one more arrives after every answer
+        return httpx.Response(200, json={
+            "frames": [{**frame, "line_id": i} for i in page],
+            "truncated": len(rows) > len(page), "next_since_id": mark})
+
+    canned(monkeypatch, handler)
+    monkeypatch.setattr(cli, "FOLLOW_POLL_S", 0.0)
+    for n, first in ((2, 2), (0, 4)):
+        stored[:] = [1, 2, 3]
+        answered.clear()
+        assert cli.main(["can", "dump", "-n", str(n), "-f", "--json", *UNREACHABLE]) == 0
+        ids = [json.loads(line)["line_id"] for line in capsys.readouterr().out.splitlines()]
+        assert ids == list(range(first, max(ids) + 1)) and max(ids) >= 5, (n, ids, answered)

@@ -52,7 +52,7 @@ function drag(chart) {
 }
 
 const heads = () => [...[...charts.values()].map((c) => c.winEl), env.byId("digitalHead").querySelector(".plot-win")];
-const chipOf = (win) => win.children.find((b) => b.className === "zoom");
+const chipOf = (win) => win.zoomChip;
 const lit = (win) => win.children.filter((b) => b.className !== "zoom" && b.classList.contains("on")).map((b) => b.textContent);
 
 test("a zoom names its span on every head and unlights every window button", () => {

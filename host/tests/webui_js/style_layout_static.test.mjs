@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { webuiDir } from "./dom_stub.mjs";
 
 const css = readFileSync(join(webuiDir(), "style.css"), "utf8");
+const html = readFileSync(join(webuiDir(), "index.html"), "utf8");
 
 // The body of `@media <query> {`, braces matched.
 function mediaBody(query) {
@@ -79,5 +80,49 @@ test("a disconnected chip is not faded: opacity would trap its hover card under 
   for (const [sel, decl] of rules(css)) {
     if (!/\.chip(?![\w-])/.test(sel) || /::|button/.test(sel)) continue;
     assert.doesNotMatch(decl, /(?:^|[;\s])(?:opacity|filter|transform|isolation)\s*:/, sel);
+  }
+});
+
+const declOf = (sel, text = css) => {
+  const r = rules(text).find(([s]) => s === sel);
+  assert.ok(r, `no rule for ${sel}`);
+  return r[1];
+};
+
+// Measured in Chromium: at the 360 px default, pausing or zooming wrapped a head and moved the
+// plot 56 px, so the second click of a double-click missed it.
+test("what a pause or a zoom shows cannot re-wrap a chart's head or the CAN head", () => {
+  const id = declOf(".plot-head .plot-id");
+  assert.match(id, /flex\s*:\s*1 1 \d+px/, "a basis from its content moves with the content");
+  assert.match(id, /min-width\s*:\s*0/);
+  assert.match(id, /overflow\s*:\s*hidden/);
+  assert.match(declOf(".can-head .can-id"), /flex\s*:\s*1 1 \d+px/);
+  for (const sel of [".plot-head .pausebtn", ".can-head .pausebtn"]) {
+    assert.match(declOf(sel), /min-width\s*:\s*\d+px/, "resume is wider than pause");
+  }
+  const head = html.match(/<div class="sub-head can-head">([\s\S]*?)<\/div>/)[1];
+  assert.match(head, /^<div class="can-id">.*id="canPausedTag"/, "the paused tag sits in the fixed part");
+});
+
+test("no line of text can make the page wider than the window", () => {
+  assert.match(declOf(".app"), /grid-template-columns\s*:\s*minmax\(0, 1fr\)/);
+  const [a, b] = mediaBody("(max-width: 860px)");
+  assert.match(declOf(".workspace", css.slice(a, b)), /minmax\(0, 1fr\) !important/);
+  assert.match(declOf(".action-err #actionErrText"), /overflow-wrap\s*:\s*anywhere/, "a failure's reason is shown nowhere else");
+});
+
+test("a window too short for the panels scrolls instead of giving them no height", () => {
+  const [a, b] = mediaBody("(max-height: 560px), (max-width: 600px) and (max-height: 900px)");
+  const body = css.slice(a, b);
+  assert.match(declOf("body", body), /overflow-y\s*:\s*auto/);
+  assert.match(declOf(".workspace", body), /height\s*:\s*\d+px/);
+});
+
+test("a forced palette keeps the state and the trace colours drawn as a background", () => {
+  const [a, b] = mediaBody("(forced-colors: active)");
+  const body = css.slice(a, b);
+  for (const sel of [".dot", ".swatch", ".dlane .gut .sw", ".plot-win button.on", ".seg button.on"]) {
+    assert.ok(rules(body).some(([s, d]) => s.split(",").map((x) => x.trim()).includes(sel)
+      && /forced-color-adjust\s*:\s*none/.test(d)), `${sel} vanishes under a contrast theme`);
   }
 });

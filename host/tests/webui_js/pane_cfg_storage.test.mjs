@@ -7,10 +7,10 @@ import { paneCfgFromStorage, ALL_CHANS } from "../../mcuscope/webui/pane.js";
 
 test("paneCfgFromStorage keeps a well-typed config as it is", () => {
   assert.deepEqual(paneCfgFromStorage({ port: "sim", channels: ["cmd", "resp"], data: true, regex: "ERR" }),
-    { port: "sim", channels: ["cmd", "resp"], data: true, regex: "ERR", can: null });
-  assert.deepEqual(paneCfgFromStorage("x"), { port: "all", channels: ALL_CHANS, data: false, regex: "", can: null });
+    { port: "sim", channels: ["cmd", "resp"], data: true, regex: "ERR", slow: false, can: null });
+  assert.deepEqual(paneCfgFromStorage("x"), { port: "all", channels: ALL_CHANS, data: false, regex: "", slow: false, can: null });
   assert.deepEqual(paneCfgFromStorage({ port: "", channels: [1, "sys"], data: "yes", regex: 5 }),
-    { port: "all", channels: ["sys"], data: false, regex: "", can: null });
+    { port: "all", channels: ["sys"], data: false, regex: "", slow: false, can: null });
 });
 
 test("a CAN id click's stash is kept only beside the pattern it applied, each field checked", () => {

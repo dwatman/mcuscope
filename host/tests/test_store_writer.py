@@ -202,7 +202,11 @@ def test_failed_child_insert_leaves_no_orphan_line(tmp_path) -> None:
                     ts=time.time(), port="t", dir="rx", chan="event", seq=None,
                     raw="!can bad", can=bad_can,
                 )
-            assert store.max_id() == 0  # the line row was rolled back with its child
+            await add_sys(store, "next")
+            # The line row was rolled back with its child: asked of the table, since the id
+            # counter is kept in memory and never saw the row.
+            rows = store._conn.execute("SELECT raw FROM lines").fetchall()
+            assert [r[0] for r in rows] == ["next"]
         finally:
             await store.stop()
 

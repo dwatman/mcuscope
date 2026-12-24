@@ -32,7 +32,8 @@ test("a non-space byte before the tick word makes it text, as the daemon reads i
   for (const ws of NON_SPACE_WS) {
     const raw = `!m ${ws}@5 hi`;
     assert.equal(tick(raw), null, JSON.stringify(raw));
-    assert.equal(divider(raw), `marker: ${ws}@5 hi`, "the divider must not strip a tick the line has not got");
+    const shown = ws === "\uFEFF" ? "<U+FEFF>" : ws;   // the one of them that does not show
+    assert.equal(divider(raw), `marker: ${shown}@5 hi`, "the divider must not strip a tick the line has not got");
   }
   assert.equal(tick("!m   @5   hi"), 5, "positive control: spaces around the tick");
   assert.equal(divider("!m   @5   hi"), "marker: hi");

@@ -67,10 +67,7 @@ function validate(p, spec) {
       });
       continue;
     }
-    if (!all.length) {
-      if (lim.required) errs.push(`${name}: Field required`);
-      continue;
-    }
+    if (!all.length) continue;
     const raw = all.at(-1);
     if (!GRAMMAR[type]) continue;
     const [rx, what] = GRAMMAR[type];
@@ -95,7 +92,7 @@ const CAN_SPEC = [
   ["id_to", "uint", { le: MAX_LINE_ID }], ["limit", "uint"],
 ];
 const PLOT_SPEC = [
-  ["names", "str", { required: true }], ["last_ms", "uint", { le: MAX_MS }],
+  ["last_ms", "uint", { le: MAX_MS }],
   ["since_id", "int", { ge: MIN_LINE_ID, le: MAX_LINE_ID }], ["since_ts", "float"],
   ["until_ts", "float"], ["id_to", "uint", { le: MAX_LINE_ID }], ["decode", "bool"],
   ["changes", "bool"],
@@ -166,7 +163,10 @@ export function refuse(url, known = {}) {
   if (path === "/can/frames") {
     const bad = validate(p, CAN_SPEC);
     if (bad) return bad;
-    if (!["json", "csv"].includes(last("format") ?? "json")) return "format must be 'json' or 'csv'";
+    // Not modelled: candump without a port= is refused when several ports hold rows.
+    if (!["json", "csv", "candump"].includes(last("format") ?? "json")) {
+      return "format must be 'json', 'csv' or 'candump'";
+    }
     const w = window() || port();
     if (w) return w;
     const ids = last("id");
@@ -182,8 +182,10 @@ export function refuse(url, known = {}) {
   if (path === "/plot/export") {
     const bad = validate(p, PLOT_SPEC);
     if (bad) return bad;
-    const names = last("names").split(",").filter(Boolean);
-    if (!names.length) return "names is required";
+    // Without names= every channel is exported.
+    const names = p.has("names") ? last("names").split(",").filter(Boolean)
+      : (channels ?? []).map((c) => c.name);
+    if (p.has("names") && !names.length) return "names is required";
     const twice = names.find((n, i) => names.indexOf(n) < i);
     if (twice !== undefined) return `names lists ${twice} twice`;
     if (!["long", "wide"].includes(last("format") ?? "long")) return "format must be 'long' or 'wide'";

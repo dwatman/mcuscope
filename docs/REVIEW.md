@@ -683,7 +683,7 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 ### 43. A declared dependency floor that no install ever resolves to
 - Invariant: every `>=` in `pyproject.toml` names a version the package imports and the suite passes on; a floor is a claim, and the only install that tests it is one resolved to it.
 - Bit: 2026-08-31, `typer>=0.12` while `cli_output.py` read `typer._click` (0.26+) at module level, so `mcu` could not import at the declared floor; `uvicorn>=0.29` while the WS backpressure wiring silently returned on the `ImportError` of a 0.35+ module; `pytest-asyncio>=0.23` while 0.23.0-0.23.3 INTERNALERROR at collection on pytest 8. Every dev machine and CI leg resolved to the latest, so nothing ever ran the floor.
-- Sweep: `uv venv --python <floor> <scratch>/low && VIRTUAL_ENV=<scratch>/low uv pip install --resolution lowest-direct -e '.[dev]'`, then the full suite and `<scratch>/low/bin/ruff check .` there; each floor either passes or moves up. Also grep every `except ImportError` for a bare `return`/`pass`: an optional import that gates a documented property logs when it is missing.
+- Sweep: `uv venv --python <floor> <scratch>/low && VIRTUAL_ENV=<scratch>/low uv pip install --resolution lowest-direct -e '.[dev]'`, then the full suite and `<scratch>/low/bin/ruff check .` there; each floor either passes or moves up. CI's `oldest-deps` job runs this on every pull request, without the JS and C suites (2026-12-23, it moved pydantic from 2.0.2 to 2.1). Also grep every `except ImportError` for a bare `return`/`pass`: an optional import that gates a documented property logs when it is missing.
 
 ### 44. A relative bound re-evaluated on every page of a paged walk
 - Invariant: a client that walks a window in pages fixes every clock-relative bound (`last_ms`, "now") once, before the first page, and sends the absolute form to each.
@@ -1130,22 +1130,52 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, a drag that scrolled a terminal pane copied only the rows on screen when it ended, or nothing after a further scroll.
 - Sweep: every `replaceChildren`, `remove()` and `innerHTML`/`textContent` rebuild of rows a user can select, `grep -n "replaceChildren\|\.remove()" host/mcuscope/webui/*.js`; the terminal's rows are the only ones redrawn on scroll.
 
-### 108. A handle closed while another thread is inside a call on it
+### 108. An unset shell variable read as an option not given
+- Invariant: a scoping or judging option given an empty text is refused; it never widens the scope or matches everything.
+- Bit: `assert --session "$RUN"` passed on an older run's line, and `--expect ""` always passed (2026-12-23).
+- Sweep: every text option in `cli.py` tested by truthiness (`grep -n "if session:\|if match:\|if from_\|if to " host/mcuscope/cli.py`, and each `typer.Option(None` of type `str`), run with `''`; rule each refused, or documented as not given.
+
+### 109. A library default that reads the environment
+- Invariant: a client library's environment settings (proxies, certificates, netrc) never decide whether a loopback daemon is reached.
+- Bit: `HTTP_PROXY` made a running daemon "not running", `HTTPS_PROXY` broke only `tail -f`, `SSL_CERT_FILE` crashed plain http (2026-12-23).
+- Sweep: each `httpx.Client`, `httpx.AsyncClient` and `websockets.connect` in `host/mcuscope`, driven with every proxy variable and `SSL_CERT_FILE` set to something dead.
+
+### 110. A follow anchored by a second read instead of the backfill's own
+- Invariant: a follow starts from the position its backfill's answer covered; a separate "newest now" request skips what arrived in between.
+- Bit: `can dump -f` (2026-12-23); `tail -f --decode` primed its definitions before its socket opened (same round).
+- Sweep: every backfill-then-follow pair in the CLI and the web UI, with a row stored after each answer; the printed ids must have no hole.
+
+### 111. A scroll event taken for a user's, or for the code's own
+- Invariant: a scroll handler tells a user's scroll from one the browser or the code made by the state it left (the measured height, the offset last drawn for), not by a flag alone; one event covers everything that moved in a frame.
+- Bit: 2026-12-23, a paused pane at its bottom resumed when the window grew, since the browser clamps the offset and fires the same event; and a wheel turn in the frame of the pane's own move was swallowed with it, leaving the pane blank.
+- Sweep: `grep -n '"scroll"\|scrollTop =\|selfScroll' host/mcuscope/webui/*.js`.
+
+### 112. A time budget checked only between units of work that can each overrun it
+- Invariant: where one unit can run without end and cannot be interrupted, the budget is backed by a record that outlives the process it hangs.
+- Bit: 2026-12-23, a pane's regex budget is read between matches, so one catastrophic match hung the page, and the saved pattern hung it again at every reload.
+- Sweep: every `performance.now()` budget in `host/mcuscope/webui/*.js`, and every loop deadline in the daemon.
+
+### 113. A state change that re-wraps the row its control is in
+- Invariant: text or a control that appears with a state (paused, zoomed) has its space reserved, so the target under the pointer does not move between two clicks.
+- Bit: 2026-12-23, pausing or zooming a chart wrapped its head and moved the plot 56 px, and the CAN head's tag moved it 29 px more. 0.5.0 did the same.
+- Sweep: every `hidden =`, `textContent =` and class toggle inside a `flex-wrap` row; measure the element below at every sidebar width, before and after.
+
+### 114. A handle closed while another thread is inside a call on it
 - Invariant: a SQLite connection, socket or port is closed only by the thread using it, or once that thread has returned; anyone else interrupts it and leaves the close to the user.
 - Bit: 2026-12-23, `Store.stop()` closed the read connections of workers still stepping a query: a use after free in CPython's `sqlite3`, exit 139 in up to 6 of 8 stops on a large capture.
 - Sweep: `grep -n "\.close()" host/mcuscope/store.py host/mcuscope/server.py host/mcuscope/link.py`; for each object shared between threads, name what proves no call is in progress.
 
-### 109. A verdict over what is stored, asked about what was received
+### 115. A verdict over what is stored, asked about what was received
 - Invariant: the ends of a live window are moments of reception. A line received before the call is outside it and one received by its end is inside it, however late either is stored; what cannot be settled in time makes the verdict say so.
 - Bit: 2026-12-23, a live `/assert` passed over a forbidden line received up to 200 ms before its end (20 of 20 on a busy port). Fixing the end alone then showed the start: with commits held at every rate, `/wait` matched a line printed before its own `--send`.
 - Sweep: every `max_id()`, `max_queued_id()` and `barrier()` in `server.py`: which moment it stands for, and what is still in a port's queue, a write batch, or a stopped port's burst then.
 
-### 110. A delay added for throughput, paid by a caller who waits
+### 116. A delay added for throughput, paid by a caller who waits
 - Invariant: a hold, batch window or back-off ends for a row somebody awaits, and is not taken while its own backlog waits elsewhere or while a stop is waiting for it.
 - Bit: 2026-12-23, the 100 ms commit hold: a command answered in 1 ms took 170 ms and timed out at 100 ms; two busy ports with lines queued behind their batches lost lines for good at a third of a core. Extending the hold to low rates then lost a printing port's last lines at every detach, and slowed `/wait` tenfold; the second review found both.
 - Sweep: list every awaiting path (command, send, marker, session change, live window at both ends, drain, stop, detach) against every deliberate delay in `store.py` and `serial_link.py`, and measure each before and after a change to one.
 
-### 111. A handler that outlives its client
+### 117. A handler that outlives its client
 - Invariant: a request that acts on the board, holds a slot or occupies a worker ends when its client disconnects; uvicorn does not cancel it.
 - Bit: 2026-12-23, Ctrl-C on `mcu wait --repeat-ms` left the daemon writing to the board for up to 5 minutes, and a queued command went out after its client had been told it failed.
 - Sweep: every `async def` endpoint that awaits longer than a read: through `_while_client`, `_for_client` or `_client_left`, or ruled short or shared.

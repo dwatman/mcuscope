@@ -64,7 +64,7 @@ test("a poisoned or hand-edited colour store cannot smuggle a non-string in", ()
 });
 
 const on = (g) => g.children.filter((b) => b.className !== "zoom").map((b) => b.classList.contains("on"));
-const chip = (g) => g.children.find((b) => b.className === "zoom");
+const chip = (g) => g.zoomChip;
 
 test("the window selector marks the current window and reports a click", () => {
   // One selector serves both the analog chart heads and the digital head; they used to

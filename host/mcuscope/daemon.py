@@ -28,12 +28,14 @@ import uvicorn
 
 from . import __version__, _stdio, pidfile, pjstream
 from .config import (
+    LOOPBACK_HOSTS,
     Config,
     ConfigError,
     HeldPorts,
     PortConfig,
     check_host,
     default_config_path,
+    exposure_warning,
     load_config,
     resolve_db_path,
 )
@@ -137,27 +139,12 @@ GRACEFUL_SHUTDOWN_S = 5  # cap on waiting out in-flight requests at shutdown
 # (`_stdio.CONSOLE_CLOSE_HOLD_S`) with time left for the lifespan finaliser.
 CONSOLE_CLOSE_GRACEFUL_S = 3
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
-
 
 def _warn_if_exposed(host: str, token: str | None) -> None:
     """Warn loudly when binding a non-loopback address without a token (SPEC 3.4)."""
-    if host in _LOOPBACK_HOSTS:
-        return
-    if token is None:
-        _stdio._say(
-            f"WARNING: binding {host} exposes the UNAUTHENTICATED mcuscope API to the network. "
-            "Anyone who can reach this address can read captured data and drive the target. "
-            "Set MCUSCOPED_TOKEN (or --token) to require an access token from network "
-            "clients; the same-origin guard blocks browsers but not direct clients. "
-            "Config editing over the API is disabled for network clients until a "
-            "token is set."
-        )
-    elif len(token) < 16:
-        _stdio._say(
-            "WARNING: the access token is shorter than 16 characters; use a longer "
-            "random token for network exposure."
-        )
+    warning = exposure_warning(host, token)
+    if warning is not None:
+        _stdio._say(warning)
 
 
 def _start_sim(config: Config):
@@ -592,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             # first. A larger frame is closed with 1009.
             ws_max_size=MAX_BODY_BYTES,
             # Compression only pays across a network; on loopback it is daemon CPU for nothing.
-            ws_per_message_deflate=config.server.host not in _LOOPBACK_HOSTS,
+            ws_per_message_deflate=config.server.host not in LOOPBACK_HOSTS,
         )
     finally:
         lock.release()

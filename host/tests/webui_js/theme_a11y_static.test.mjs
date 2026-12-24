@@ -56,9 +56,9 @@ test("the light accent passes AA as text on every surface, its own soft tint inc
 });
 
 test("a lit window button or zoom chip is dark text on the dark accent, white on the light one", () => {
-  assert.match(css, /\.plot-win button\.zoom \{ color: #04222a;/);
+  assert.match(css, /\.plot-head button\.zoom \{[^}]*color: #04222a;/);
   assert.match(css, /\.plot-win button\.on \{ background: var\(--accent\); color: #04222a; \}/);
-  assert.match(css, /:root\[data-theme="light"\] \.plot-win button\.on, :root\[data-theme="light"\] \.plot-win button\.zoom \{ color: #fff; \}/);
+  assert.match(css, /:root\[data-theme="light"\] \.plot-win button\.on, :root\[data-theme="light"\] \.plot-head button\.zoom \{ color: #fff; \}/);
   assert.ok(ratio("#04222a", themeVars("dark").accent) >= 4.5);
 });
 
@@ -134,4 +134,21 @@ test("light: every port palette colour, deepened as the stylesheet does, passes 
     assert.doesNotMatch(src, /style\.color = portColor/, `${f} sets the colour inline, past the theme rule`);
     assert.match(src, /setProperty\("--pc", portColor\(/, f);
   }
+});
+
+test("a channel chip reads at 4.5:1 on its own tint, lit or off, and so does the settings banner", () => {
+  const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const mix = (a, b, p) => "#" + rgb(a).map((x, i) => Math.round(x * p + rgb(b)[i] * (1 - p)).toString(16).padStart(2, "0")).join("");
+  assert.match(css, /\.chk:not\(\.off\) \{ background: color-mix\(in srgb, currentColor 16%, transparent\)/);
+  assert.match(css, /\.chk\.off \{ color: var\(--text-faint\); \}/, "an opacity here takes it to 2.8:1");
+  for (const theme of ["light", "dark"]) {
+    const v = themeVars(theme);
+    for (const ch of ["debug", "cmd", "ok", "event", "marker"]) {
+      const c = v["ch-" + ch], r = ratio(c, mix(c, v.panel, 0.16));
+      assert.ok(r >= 4.5, `${theme} ${ch} chip is ${r.toFixed(2)}:1`);
+    }
+  }
+  assert.ok(ratio("#04222a", themeVars("dark").warn) >= 4.5);
+  assert.ok(ratio("#ffffff", themeVars("light").warn) >= 4.5);
+  assert.match(css, /\.dlg-banner \{[^}]*color: #04222a;/);
 });

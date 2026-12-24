@@ -6,10 +6,12 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
 
 from mcuscope import cli
 from tests.support import UNREACHABLE, Stack, make_sessions, paths, recorder, stack_client
+from tests.test_cli import run_mcu_canned
 
 # -- B-9 / B-10: the session export target and path ----------------------------------------
 
@@ -206,3 +208,101 @@ def test_session_list_marks_a_trimmed_session(monkeypatch, capsys) -> None:
     assert rc == 0
     cut, whole = out.splitlines()
     assert cut.endswith("5 lines (trimmed)  n") and whole.endswith("5 lines  n"), out
+
+
+def _sessions_daemon(stored: int):
+    def handler(request: httpx.Request) -> httpx.Response:
+        n = min(int(request.url.params["limit"]), 1000, stored)
+        return httpx.Response(200, json={"active": None, "sessions": [
+            {"id": stored - i, "name": f"s{i}", "note": "", "auto": False, "started_ts": 1.0,
+             "ended_ts": 2.0, "lines": 1} for i in range(n)]})
+    return handler
+
+
+@pytest.mark.parametrize(("stored", "limit", "listed", "cut"), [
+    (3, 3, 3, False), (4, 3, 3, True), (3, 0, 0, False), (1500, 5000, 1000, True),
+])
+def test_a_cut_session_list_says_so(monkeypatch, capsys, stored, limit, listed, cut) -> None:
+    args = ("session", "list", "--limit", str(limit))
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, _sessions_daemon(stored), *args)
+    assert rc == 0 and ("sessions listed" in err) is cut, err
+    assert len(out.splitlines()) == (listed or 1)
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, _sessions_daemon(stored), "--json", *args)
+    body = json.loads(out)
+    assert (len(body["sessions"]), body["truncated"]) == (listed, cut)
+
+
+# -- text a session, a device or the server names cannot add a row --------------------------
+
+FORGED = "fake\n9     prod-run\r\x85\u2028x"
+_SESS = {"id": 3, "name": FORGED, "note": FORGED, "auto": 0, "started_ts": 1.0, "ended_ts": 2.0,
+         "start_id": 1, "end_id": 2, "lines": 9}
+_PORT = {"alias": "a", "device": FORGED, "resolved_device": None, "description": FORGED,
+         "baud": 115200, "connected": True, "target": FORGED, "lines_rx": 0, "lines_tx": 0}
+_STATUS = {"version": "1", "uptime_s": 1, "db_path": "x.db", "ports": [_PORT],
+           "session": {**_SESS, "ended_ts": None}}
+
+
+@pytest.mark.parametrize("argv, answers, rows", [
+    (["session", "list"], {"sessions": {"sessions": [_SESS]}}, 1),
+    (["session", "start", "x"], {"sessions": {"session": _SESS, "closed": _SESS}}, 2),
+    (["session", "stop"], {"sessions_stop": {"session": _SESS}}, 1),
+    (["session", "delete", "3"],
+     {"sessions": {"sessions": [_SESS]}, "sessions_3": {"lines_deleted": 0}}, 1),
+    (["ports"], {"ports": {"ports": [_PORT]}}, 1),
+    (["devices"], {"devices": {"devices": [
+        {"device": "/dev/x", "description": FORGED, "serial_number": FORGED}]}}, 2),
+    (["status"], {"status": _STATUS}, 4),
+    (["status"], {"status": {**_STATUS, "db_path": FORGED, "ports": []}}, 4),
+    (["reconnect", "a"], {"ports": {"ports": [_PORT]}, "ports_a_reconnect": {"port": _PORT}}, 1),
+    (["attach", "--serial", FORGED, "--alias", "a"], {"ports": {"ports": [_PORT],
+                                                                "port": _PORT}}, 3),
+    (["cmd", "x"], {"cmd": {"status": "ok", "data": FORGED}}, 1),
+])
+def test_a_name_with_line_breaks_stays_on_its_row(monkeypatch, capsys, argv, answers,
+                                                  rows) -> None:
+    recorder(monkeypatch, **answers)
+    rc = cli.main([*argv, *UNREACHABLE])
+    got = capsys.readouterr()
+    text = got.out + got.err
+    assert rc == 0, text
+    assert len(text.splitlines()) == rows, text
+    assert "\\x0a9     prod-run\\x0d\\x85\\u2028x" in text
+
+
+# -- a number that is not one is the server's fault, not a crash ----------------------------
+
+_FRAME = {"ts": 1.0, "can_id": 1, "ext": 0, "rtr": 0, "dlc": 0, "data_hex": "", "bus": 1,
+          "port": "a", "id": 1}
+_ID = {"can_id": 1, "ext": 0, "rtr": 0, "dlc": 0, "data_hex": "", "bus": 1, "port": "a",
+       "count": 1, "period_ms": 5, "last_ts": 1.0}
+_CHANNEL = {"name": "t", "sid": 0, "last_ts": 1.0, "last_value": 1, "count": 1}
+
+
+@pytest.mark.parametrize("argv, path, body, field", [
+    (["session", "list"], "sessions", {"sessions": [_SESS]}, "started_ts"),
+    (["can", "dump"], "can_frames", {"frames": [_FRAME]}, "ts"),
+    (["can", "dump"], "can_frames", {"frames": [_FRAME]}, "can_id"),
+    (["can", "ids"], "can_ids", {"ids": [_ID, {**_ID, "can_id": 2}]}, "can_id"),
+    (["ports"], "ports", {"ports": [{**_PORT, "rx_idle_s": 1}]}, "rx_idle_s"),
+    (["ports"], "ports", {"ports": [
+        {**_PORT, "write_failures": 1, "write_failing_since": 1.0}]}, "write_failing_since"),
+    (["plot", "channels", "--active", "1e12"], "plot_channels", {"channels": [_CHANNEL]},
+     "last_ts"),
+    (["can", "ids"], "can_ids", {"ids": [_ID], "now": 2.0}, "period_ms"),
+    (["can", "ids"], "can_ids", {"ids": [_ID], "now": 2.0}, "last_ts"),
+    (["plot", "channels"], "plot_channels", {"channels": [_CHANNEL], "now": 2.0}, "last_ts"),
+])
+@pytest.mark.parametrize("bad", ["x", [1]])
+def test_a_field_that_is_not_a_number_is_an_unexpected_response(
+    monkeypatch, capsys, argv, path, body, field, bad,
+) -> None:
+    key = next(k for k, v in body.items() if isinstance(v, list))
+    extra = {"status": {"now": 2.0, "ports": []}}
+    recorder(monkeypatch, **extra, **{path: body})
+    assert cli.main([*argv, *UNREACHABLE]) == 0, capsys.readouterr().err
+    rows = [{**body[key][0], field: bad}, *body[key][1:]]
+    recorder(monkeypatch, **extra, **{path: {**body, key: rows}})
+    assert cli.main([*argv, *UNREACHABLE]) == 1
+    assert f"unexpected response from daemon: '{field}' is not a number" \
+        in capsys.readouterr().err

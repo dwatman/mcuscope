@@ -79,6 +79,31 @@ def check_host(host: str) -> str:
     return host
 
 
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
+
+
+def exposure_warning(host: str, token: str | None) -> str | None:
+    """What to warn about when binding `host` with `token` (SPEC 3.1), None for nothing.
+
+    Shared by the daemon and `mcu daemon start`, which discards the daemon's stdout.
+    """
+    if host in LOOPBACK_HOSTS:
+        return None
+    if token is None:
+        return (
+            f"WARNING: binding {host} exposes the UNAUTHENTICATED mcuscope API to the network. "
+            "Anyone who can reach this address can read captured data and drive the target. "
+            "Set MCUSCOPED_TOKEN (or --token) to require an access token from network "
+            "clients; the same-origin guard blocks browsers but not direct clients. "
+            "Config editing over the API is disabled for network clients until a "
+            "token is set."
+        )
+    if len(token) < 16:
+        return ("WARNING: the access token is shorter than 16 characters; use a longer "
+                "random token for network exposure.")
+    return None
+
+
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"

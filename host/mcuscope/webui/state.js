@@ -24,6 +24,19 @@ function setToken(t) {
   } catch { /* private mode */ }
 }
 
+// The token the daemon last refused, and when. A background request goes without it for a minute:
+// the 5 s poll repeating a rotated token would spend the daemon's failure budget, and its lockout
+// (server.TOKEN_LOCKOUT_S) then refuses the right token too. A request with none costs nothing.
+// Tried again after that, since a daemon restarted with its old token takes it again.
+const REFUSED_HOLD_MS = 60000;
+let refusedToken = null;
+let refusedAt = 0;
+
+function backgroundToken() {
+  return authToken !== null && authToken === refusedToken
+    && performance.now() - refusedAt < REFUSED_HOLD_MS ? null : authToken;
+}
+
 const TOKEN_PROMPT_MAX = 3;   // initial + up to 2 retries
 let tokenPromptCount = 0;
 let tokenGaveUp = false;
@@ -86,9 +99,14 @@ function askForToken() {
 // gets the same auth behaviour instead of reimplementing it. `background`: see setTokenNeeded.
 async function authFetch(path, opt, background = false) {
   opt = opt || {};
-  let used = authToken;
+  let used = background ? backgroundToken() : authToken;
   if (used) opt.headers = { ...opt.headers, Authorization: "Bearer " + used };
   let r = await fetch(path, opt);
+  const noteAnswer = () => {
+    if (r.status === 401 && used) { refusedToken = used; refusedAt = performance.now(); }
+    else if (r.ok && used === refusedToken) refusedToken = null;
+  };
+  noteAnswer();
   // A missing/invalid token: prompt once, retry with the freshly entered token, and if that
   // is also rejected let the loop continue up to the shared prompt budget in promptForToken.
   // Passing `used` lets a concurrent 401 for the same missing token short-circuit here
@@ -99,6 +117,7 @@ async function authFetch(path, opt, background = false) {
     used = t;
     opt.headers = { ...opt.headers, Authorization: "Bearer " + t };
     r = await fetch(path, opt);
+    noteAnswer();
   }
   if (r.status === 401) setTokenNeeded(true);
   else if (r.ok) setTokenNeeded(false);
@@ -174,10 +193,13 @@ export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment
 // presentation selector (U+FE0E/FE0F) right after a non-ASCII emoji stays, so a name like
 // "\u2764\uFE0F" reads as written; after a letter or digit it is escaped like the rest.
 const INVISIBLE_RE = /([^\P{Emoji}\0-\x7F][\uFE0E\uFE0F])|[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]/gu;
-function userText(s) {
-  const shown = String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
+function userText(s) { return "\u2068" + writtenOut(s) + "\u2069"; }
+
+// The same without the isolate, for text that ends its line: a marker or a sys row in a pane,
+// where a selection would copy the two isolate characters too.
+function writtenOut(s) {
+  return String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
     || `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
-  return "\u2068" + shown + "\u2069";
 }
 
 // Bounds the daemon enforces on the values these dialogs send, mirrored client-side so the
@@ -188,6 +210,11 @@ export const MAX_BAUD = 100_000_000;
 export const MAX_TIMEOUT_MS = 300_000;
 
 // The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
+// How long a streamed export may take to send its headers. The daemon first looks through the
+// range for what the file needs (a chart's definitions, a filter's first match), which takes
+// seconds on a capture of millions of lines. It stops a filter at 30 s of that filter's own
+// scanning, and four scans take turns (store.MATCH_WORKERS), so its answer can take 2 minutes.
+export const EXPORT_TIMEOUT_MS = 150000;
 export const STATUS_TIMEOUT_MS = 2000;   // the page is served by the daemon it asks: 2 s is a stall
 
 const PORT_COLORS = ["#46c8d8", "#e0a458", "#b48ce8", "#5bd18b", "#ef7a5e", "#6fb2ff"];
@@ -374,7 +401,7 @@ const SESSION_DB = /^\/sessions\/([^/]+)\/export$/;
 
 // Before a navigation, which cannot see a refusal (the browser saves the 4xx body under the
 // export's name): throws the refusal, or `no reply from daemon` when no headers come within
-// STATUS_TIMEOUT_MS. A streamed export is fetched and its body aborted once the headers say
+// EXPORT_TIMEOUT_MS (STATUS_TIMEOUT_MS for a session `.db`). A streamed export is fetched and its body aborted once the headers say
 // ok. A session `.db` is not: the daemon builds the whole copy before answering, so it is
 // asked with `check=1`, which answers the refusal the navigation would get (a session since
 // deleted, or with `wait=1` a full queue) without building (SPEC 3.4).
@@ -382,7 +409,8 @@ async function preflight(path) {
   const db = SESSION_DB.test(path.split("?")[0]);
   const ac = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, STATUS_TIMEOUT_MS);
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); },
+                           db ? STATUS_TIMEOUT_MS : EXPORT_TIMEOUT_MS);
   try {
     const q = db ? path + (path.includes("?") ? "&" : "?") + "check=1&wait=1" : path;
     const r = await fetch(q, { cache: "no-store", signal: ac.signal });
@@ -514,8 +542,8 @@ function setCmdModeFor(alias, mode) {
 }
 
 export { $, api, root, sidebar, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
-         userText, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
+         userText, writtenOut, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
          BUFFER_MAX, BUFFER_SLACK, PLOT_CAP, PLOT_SLACK, downloadPath, navigates, saveBlob,
-         getToken, setToken, promptForToken, resetTokenPrompt,
+         getToken, backgroundToken, setToken, promptForToken, resetTokenPrompt,
          getEol, setEol, eolField, isEol, fillEolOptions, DEFAULT_EOL, getCmdMode, setCmdModeFor };
 

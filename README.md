@@ -151,7 +151,7 @@ An agent that can run shell commands can drive the hardware with the commands yo
 
 MCUscope is in beta (0.x) and in regular use against real hardware.
 Interfaces may still change between minor releases; the [changelog](CHANGELOG.md) flags breaking changes.
-CI runs the full test suite on Linux and Windows with Python 3.10 to 3.13.
+CI runs the full test suite on Linux and Windows with Python 3.10 to 3.14.
 
 Report problems on the [issue tracker](https://github.com/dwatman/mcuscope/issues).
 

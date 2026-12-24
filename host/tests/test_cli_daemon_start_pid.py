@@ -22,7 +22,7 @@ def _data_dir(tmp_path, monkeypatch) -> None:
 
 def _start(monkeypatch, capsys, body: dict, *glob: str) -> tuple[int, str, str]:
     """`daemon start` whose Popen pid is LAUNCHER and whose readiness probe answers `body`."""
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     ids: list[str] = []
 
     def spawn(args, **kw):

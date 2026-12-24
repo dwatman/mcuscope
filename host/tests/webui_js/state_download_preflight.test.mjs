@@ -50,7 +50,7 @@ env.document.createElement = (tag) => {
   return el;
 };
 
-const { downloadPath, setToken, STATUS_TIMEOUT_MS } = await import(webuiUrl("state.js"));
+const { downloadPath, setToken, EXPORT_TIMEOUT_MS } = await import(webuiUrl("state.js"));
 const { initExportDialog, openExportDialog } = await import(webuiUrl("exportdlg.js"));
 initExportDialog();
 
@@ -98,22 +98,24 @@ test("E-3: an ok preflight aborts the body unread, then navigates and closes the
   assert.equal(dlgOpen(), false);
 });
 
-test("E-3: a preflight with no headers in STATUS_TIMEOUT_MS says no reply and does not navigate", async () => {
+test("E-3: a preflight with no headers in EXPORT_TIMEOUT_MS says no reply and does not navigate", async () => {
   const h = held();
   route = h.route;
   const realSetTimeout = globalThis.setTimeout;
   const armed = [];
-  globalThis.setTimeout = (fn, ms, ...a) => (ms === STATUS_TIMEOUT_MS ? (armed.push(fn), 0) : realSetTimeout(fn, ms, ...a));
+  globalThis.setTimeout = (fn, ms, ...a) => (ms === EXPORT_TIMEOUT_MS ? (armed.push(fn), 0) : realSetTimeout(fn, ms, ...a));
   try {
     await openAndExport();
-    assert.equal(armed.length, 1, "the preflight must arm the 4 s deadline");
+    assert.equal(armed.length, 1, "the preflight must arm the deadline");
     assert.equal(env.byId("expGo").disabled, true, "still waiting on the headers");
+    assert.equal(env.byId("expGo").textContent, "Preparing...");
     armed[0]();
     await settle();
   } finally {
     globalThis.setTimeout = realSetTimeout;
   }
   assert.equal(h.opt.signal.aborted, true);
+  assert.equal(env.byId("expGo").textContent, "Export");
   assert.equal(env.byId("expErr").textContent, "plot export failed: no reply from daemon");
   assert.equal(dlgOpen(), true);
   assert.deepEqual(navigations, []);

@@ -119,7 +119,7 @@ def test_no_record_and_an_accepted_shutdown_is_judged_by_status(victim, data_dir
 def test_a_record_naming_the_pid_still_lets_the_signal_fallback_work(victim, data_dir,
                                                                     capsys) -> None:
     """Positive control: the same refused shutdown, with a local record, stops the pid."""
-    fake = _FakeDaemon(victim.pid, lambda: victim.poll() is None, accept=False)
+    fake = _FakeDaemon(victim.pid, lambda: pid_running(victim.pid), accept=False)
     try:
         record = cli_daemonctl._pid_file(Settings(url=fake.url, json_out=False, port=None))
         with open(record, "w", encoding="utf-8", newline="") as fh:
@@ -144,7 +144,7 @@ def test_a_daemon_still_answering_after_the_stop_is_reported(monkeypatch, capsys
     monkeypatch.setattr(cli_daemonctl, "_request_shutdown", lambda s: True)
     # Gone only by the pid this path should wait on, so the check after it is what fails.
     monkeypatch.setattr(cli_daemonctl, "_wait_daemon_gone", lambda s, pid, t: pid == recorded)
-    monkeypatch.setattr(cli_daemonctl, "_status_body", lambda s, timeout=2.0: {"version": "9"})
+    monkeypatch.setattr(cli_daemonctl, "_status_body", lambda s, **kw: {"version": "9"})
     s = Settings(url="http://127.0.0.1:1", json_out=False, port=None)
     with pytest.raises(typer.Exit) as ei:
         cli_daemonctl._stop_running_daemon(s, {"pid": 4242}, recorded=recorded)
@@ -284,7 +284,7 @@ def test_start_timeout_below_half_a_second_is_honoured(data_dir, monkeypatch, ca
     monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(cli.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
     monkeypatch.setattr(cli, "_status_or_refusal", probe)
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: _Proc(999998, exited=None))
     rc = cli.main(["--url", "http://127.0.0.1:1", "daemon", "start", "--timeout", "0.05"])
     assert rc == 1
@@ -364,7 +364,7 @@ def _start_with(monkeypatch, child: _LosingChild, answer, timeout: str = "5", gl
         os.write(kw["stderr"].fileno(), "".join(f"{ln}\n" for ln in lines).encode())
         return child
 
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(cli, "_status_or_refusal", probe)
     monkeypatch.setattr(cli, "_open_append", lambda path: open(path, "ab"))  # noqa: SIM115
     monkeypatch.setattr(subprocess, "Popen", spawn)
@@ -592,7 +592,7 @@ def test_stop_keeps_the_record_of_a_live_pid_with_no_usable_status(victim, data_
     url = "http://127.0.0.1:1"
     pid_path = cli_daemonctl._pid_file(Settings(url=url, json_out=False, port=None))
     _record(victim.pid)(pid_path)
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     assert cli.main(["--url", url, "daemon", "stop"]) == 1
     assert f"no usable /status from {url}, but pid {victim.pid} is still running; left its " \
         f"record {pid_path} in place" in capsys.readouterr().err
@@ -616,7 +616,7 @@ def test_stop_leaves_a_stale_record_that_changed_before_its_removal(victim, data
         _record(victim.pid)(path)
         return real(path, pid, **kw)
 
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(pidfile, "remove_record_if", a_start_writes_first)
     assert cli.main(["--url", url, "daemon", "stop"]) == 1
     err = capsys.readouterr().err
@@ -696,7 +696,7 @@ class _CloseInterrupted:
 
 def test_ctrl_c_right_after_the_spawn_names_the_child(data_dir, monkeypatch, capsys) -> None:
     child = _LosingChild()
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(cli, "_open_append", _CloseInterrupted)
     monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: child)
     rc = cli.main(["--url", "http://127.0.0.1:1", "daemon", "start", "--timeout", "5"])
@@ -710,7 +710,7 @@ def test_ctrl_c_inside_the_spawn_is_an_interrupt_not_a_traceback(data_dir, monke
     def spawn(args, **kw):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+    monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
     monkeypatch.setattr(cli, "_open_append", lambda path: open(path, "ab"))  # noqa: SIM115
     monkeypatch.setattr(subprocess, "Popen", spawn)
     rc = cli.main(["--url", "http://127.0.0.1:1", "daemon", "start", "--timeout", "5"])
