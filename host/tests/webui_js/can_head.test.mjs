@@ -220,14 +220,17 @@ test("the ids field is disabled under snapshot and back under history; Source na
   const labels = env.byId("expOptions").querySelectorAll("label").map((l) => l.textContent);
   assert.deepEqual(labels, ["Source", "CAN ids"]);
   assert.deepEqual(optSelect().children.map((o) => [o.value, o.textContent]),
-    [["history", "frame history (capture)"], ["snapshot", "table snapshot (on screen)"]]);
+    [["csv", "frame history (CSV)"], ["candump", "frame history (candump log)"],
+      ["snapshot", "table snapshot (CSV)"]]);
   assert.equal(idsField().disabled, false, "history is the default, and it takes ids");
   optSelect().value = "snapshot";
   optSelect().emit("change");
   assert.equal(idsField().disabled, true, "ids stayed live under a snapshot that ignores them");
-  optSelect().value = "history";
-  optSelect().emit("change");
-  assert.equal(idsField().disabled, false);
+  for (const history of ["candump", "csv"]) {
+    optSelect().value = history;
+    optSelect().emit("change");
+    assert.equal(idsField().disabled, false, history);
+  }
 });
 
 test("changing an option does not wipe clock bounds typed but not yet exported", async () => {

@@ -636,7 +636,7 @@ def test_plot_export_wide_csv(make_stack: Callable[..., Stack]) -> None:
     r = run_mcu(stack, "plot", "export", "--names", "tri,ramp,ftest", "--wide")
     assert r.returncode == 0
     lines = r.stdout.strip().splitlines()
-    assert lines[0] == "ts,tick_ms,tri,ramp,ftest"
+    assert lines[0] == "time,ts,tick_ms,tri,ramp,ftest,port"
     assert len(lines) >= 2
 
 

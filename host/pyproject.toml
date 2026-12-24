@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Embedded Systems",
     "Topic :: System :: Hardware",
     "Topic :: Scientific/Engineering :: Visualization",
@@ -41,8 +42,9 @@ dependencies = [
     # fastapi floor is the first whose starlette range admits the 0.44 the tests need.
     "fastapi>=0.115.7,<1.0",
     # fastapi alone admits pydantic 1.x, where server.py's v2 names fail to import; <3 as
-    # the other runtime dependencies bound their next major.
-    "pydantic>=2.0.2,<3",
+    # the other runtime dependencies bound their next major. In 2.0.x each app built in
+    # a process deepens a recursion in openapi(), which fails the suite after some 230 apps.
+    "pydantic>=2.1,<3",
     "uvicorn>=0.35,<1.0",
     # <0.30, not <1.0: 0.29 removed typer._click.types and moved conversion to pydantic,
     # which broke `mcu` at import. cli_output.number_kind reads both shapes (0.26-0.28 and
@@ -71,6 +73,8 @@ dev = [
     # precondition of another - and the test it broke only passed against a value production
     # never has. Dev-only, so it costs a user nothing.
     "pytest-randomly>=3.15",
+    # `-n 4` runs the suite in about a quarter of the time: most of it is waiting.
+    "pytest-xdist>=3.6",
     "ruff>=0.13",               # 0.5 to 0.12 report UP038 on this tree
 ]
 
@@ -109,19 +113,10 @@ timeout_method = "thread"
 source = ["mcuscope"]
 
 [tool.coverage.report]
-# A regression alarm, not a target. Measured total is 87% (cli.py 59%, daemon.py 84%), so 78
-# leaves headroom for the platform-specific branches only one OS can ever reach and only
-# fires when something genuinely loses coverage. Raise it deliberately as coverage improves;
-# do not pin it to whatever today's number happens to be.
-#
-# The printed figure understates reality, and understates it most for cli.py: the e2e and CLI
-# suites drive `mcu` as a real subprocess and that child is not measured. Collected with
-# COVERAGE_PROCESS_START, cli.py measures ~85% and the total ~89%. The floor is set against
-# the plain number because that is what CI computes.
-#
-# It was 55 against a real 84 for several rounds, which alerts on nothing: a floor 29 points
-# below reality is a floor that cannot fire.
-fail_under = 78
+# A regression alarm, not a target. Measured 2026-12-23: 97% on Linux, 95% on Windows, so 90
+# leaves room for the branches only one OS can reach and still fires when something loses
+# coverage. Raise it deliberately; do not pin it to today's number.
+fail_under = 90
 show_missing = true
 
 [tool.ruff]

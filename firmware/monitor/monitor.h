@@ -99,7 +99,8 @@ typedef struct {
 void monitor_init(const monitor_port_t *port);
 // Call from the superloop. Drains RX, dispatches at most one command per call,
 // drains the CAN RX queue into events, rebroadcasts plot definitions, announces dropped
-// lines. Cheap when idle.
+// lines. Cheap when idle. A reply uart_write refuses is held up to 250 ms and retried here;
+// no command is read meanwhile, and after 50 ms other lines are refused to make room.
 void monitor_poll(void);
 // Number of TX lines dropped because uart_write rejected them. Reset by monitor_init.
 // `info` reports it as txdrop=<n> once it is non-zero, and monitor_poll announces new drops
@@ -218,6 +219,9 @@ int  monitor_dispatch(int argc, char **argv, char *resp, size_t resp_max);
 bool monitor_can_filter_pass(uint8_t bus, uint32_t id, bool ext);
 // The active port, for handlers that need tick_ms/name (monitor.c).
 const monitor_port_t *monitor_active_port(void);
+
+// strcmp(a, b) == 0. Its own loop: newlib's strcmp takes 0.7 KB on a Cortex-M4.
+bool mon_str_eq(const char *a, const char *b);
 
 // Hex/number helpers (monitor.c), shared so monitor_cmds.c needs no snprintf.
 // mon_hex_encode writes 2*len chars, no NUL, and may encode in place (out == data).

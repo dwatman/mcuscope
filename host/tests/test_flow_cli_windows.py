@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mcuscope import cli
+from mcuscope.render import fmt_local, fmt_ts
 from mcuscope.store import Store
 from tests.support import UNREACHABLE, canned, mk_app, on_loop
 from tests.test_export_lines_can import _can
@@ -136,7 +137,7 @@ def test_can_dump_and_plot_export_agree_on_the_sessions_tail(tc, monkeypatch, ca
     rc = cli.main([*UNREACHABLE, "plot", "export", "--names", "v", *bounds])
     out = capsys.readouterr()
     assert rc == 0, out.err
-    assert [ln.rsplit(",", 1)[-1] for ln in out.out.splitlines()[1:]] == ["2.0"], out.out
+    assert [ln.split(",")[5] for ln in out.out.splitlines()[1:]] == ["2.0"], out.out
 
 
 @pytest.mark.parametrize("form", LINE_FORMS[:3], ids=" ".join)
@@ -286,6 +287,64 @@ def test_a_paged_to_walk_matches_one_request_across_a_clock_step(tc, monkeypatch
     assert len(want) == 11 + 20, want
     got = [r["id"] for r in _cli_json(capsys, [*form, "--to", _clock(until)])]
     assert got == want
+
+
+# -- a definition between two pages -----------------------------------------------------------
+
+
+def test_a_filtered_export_applies_a_definition_that_falls_between_two_pages(
+        tc, monkeypatch, capsys) -> None:
+    """SPEC 4: every `!pd` in the window is applied as it is passed, including one `--match`
+    filtered out. Asked for from each page's own first row, one between two pages was missed
+    and the samples after it kept the old name."""
+    def add(raw: str) -> None:
+        on_loop(tc, tc.app.state.store.add_line(
+            ts=time.time(), port="board", dir="rx", chan="event", seq=None, raw=raw))
+    monkeypatch.setattr(cli, "LINES_PAGE", 5)
+    add("!pd 0 old:u1")
+    for i in range(5):
+        add(f"!ps 0 {i} {i:02x}")
+    add("!pd 0 new:u1")
+    for i in range(5, 8):
+        add(f"!ps 0 {i} {i:02x}")
+    _forward(tc, monkeypatch)
+    got = _raws(_cli_json(capsys, ["log", "export", "--match", "^!ps", "--decode"]))
+    assert ["old" in r for r in got] == [True] * 5 + [False] * 3, got
+    assert ["new" in r for r in got] == [False] * 5 + [True] * 3, got
+
+
+def test_a_limit_cut_counts_the_rows_read_not_the_rows_left(tc, monkeypatch, capsys) -> None:
+    for i in range(6):
+        on_loop(tc, tc.app.state.store.add_line(
+            ts=time.time(), port="board", dir="rx", chan="event", seq=None, raw=f"!p {i} v=1"))
+    _forward(tc, monkeypatch)
+    rc = cli.main([*UNREACHABLE, "log", "export", "--limit", "4", "--names", "v", "--changes"])
+    out = capsys.readouterr()
+    assert rc == 0 and len(out.out.splitlines()) == 1, out.out
+    assert "truncated at 4 rows" in out.err and "raise --limit" in out.err, out.err
+
+
+# -- the date on a text export ----------------------------------------------------------------
+
+
+def test_every_form_of_log_export_dates_a_window_of_two_days(tc, monkeypatch, capsys) -> None:
+    """The daemon renders the plain form and the CLI the others; both judge the window."""
+    now = time.time()
+    later = now + 2 * 86400   # ahead, so the daemon's own rows are the older end
+    _add(tc, now, "old")
+    _add(tc, later, "new")
+    _forward(tc, monkeypatch)
+
+    def export(*argv: str) -> list[str]:
+        assert cli.main([*UNREACHABLE, "log", "export", *argv]) == 0
+        return capsys.readouterr().out.splitlines()
+
+    dated = [f"{fmt_local(now)}  debug| old", f"{fmt_local(later)}  debug| new"]
+    kept = ["--chan", "debug"]
+    assert export(*kept) == export(*kept, "--decode") == export(*kept, "--limit", "5") == dated
+    assert export("--match", "new") == export("--match", "new", "--decode") == dated[1:]
+    # One line kept is one day: no date.
+    assert export(*kept, "--limit", "1") == [f"{fmt_ts(later)}  debug| new"]
 
 
 def test_a_printed_time_given_to_to_includes_its_row() -> None:
