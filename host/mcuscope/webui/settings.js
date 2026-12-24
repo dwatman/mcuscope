@@ -890,12 +890,6 @@ export function initSettings() {
   refreshConfig();   // prime the restart badge before the dialog is ever opened
 }
 
-// Called by the attach dialog's "reconnect automatically" checkbox after a successful runtime
-// attach: merge (replace-by-alias) the newly attached port into the saved ports list and
-// write it back. Best-effort: a failure here does not undo the runtime attach, it just
-// means the config file was not updated, surfaced via the existing daemon-chip flash
-// rather than a dedicated UI (this is a side effect of attach, not the primary action).
-// `autoconnect` false is the box unticked on a port the file had it ticked for.
 // Turn off, in `ports`, the reconnect of every other alias of `entry`'s device: at start the daemon
 // attaches the first of two and refuses the rest, so a renamed port came back under its old name.
 async function yieldTwins(ports, entry) {
@@ -914,6 +908,12 @@ async function yieldTwins(ports, entry) {
   });
 }
 
+// Called by the attach dialog's "reconnect automatically" checkbox after a successful runtime
+// attach: merge (replace-by-alias) the newly attached port into the saved ports list and
+// write it back. Best-effort: a failure here does not undo the runtime attach, it just
+// means the config file was not updated, surfaced via the existing daemon-chip flash
+// rather than a dedicated UI (this is a side effect of attach, not the primary action).
+// `autoconnect` false is the box unticked on a port the file had it ticked for.
 export async function saveAttachedPortToConfig(alias, device, baud, eol, serialNumber,
                                                identify = true, autoconnect = true) {
   try {

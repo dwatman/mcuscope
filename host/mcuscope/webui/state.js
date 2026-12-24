@@ -209,12 +209,12 @@ function writtenOut(s) {
 export const MAX_BAUD = 100_000_000;
 export const MAX_TIMEOUT_MS = 300_000;
 
-// The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
 // How long a streamed export may take to send its headers. The daemon first looks through the
 // range for what the file needs (a chart's definitions, a filter's first match), which takes
 // seconds on a capture of millions of lines. It stops a filter at 30 s of that filter's own
 // scanning, and four scans take turns (store.MATCH_WORKERS), so its answer can take 2 minutes.
 export const EXPORT_TIMEOUT_MS = 150000;
+// The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
 export const STATUS_TIMEOUT_MS = 2000;   // the page is served by the daemon it asks: 2 s is a stall
 
 const PORT_COLORS = ["#46c8d8", "#e0a458", "#b48ce8", "#5bd18b", "#ef7a5e", "#6fb2ff"];
