@@ -1264,4 +1264,5 @@ def test_a_restart_moves_the_daemon_to_the_configs_new_address(tmp_path) -> None
             assert probe.connect_ex(("127.0.0.1", old)) != 0, "the old one still runs"
     finally:
         r = mcu("daemon", "stop")
+        mcu("--url", f"http://127.0.0.1:{old}", "daemon", "stop")   # left by a failed restart
     assert r.returncode == 0, r.stderr
