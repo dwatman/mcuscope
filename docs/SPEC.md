@@ -2189,6 +2189,7 @@ Panels:
       The CAN table sends `since_id` one below its oldest shown row's last frame; its freeze watermark is the upper bound.
       A terminal pane sends its host-time edges and `since_id` one below its first row's id.
   - The chosen range is remembered across panels and page loads, saved on Export and not on Cancel.
+    - The open run is remembered as "the open session", not by its id, so the choice moves on with it.
     - It is kept in localStorage, validated on read so a hand-edited value cannot export a span nobody picked.
     - Ending a named run from the status bar points it at that run, and starting one points it back at the open session, so Export never lands on the automatic session that follows a run.
       A run started by any other client counts too, once a status poll shows it.

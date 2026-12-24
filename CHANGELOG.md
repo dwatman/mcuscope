@@ -202,6 +202,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: a port's `write errors` hover gives the daemon's reason instead of always suggesting a full disk.
 - Web UI: a pane set to one port left out the daemon's own rows (session start and end, `mcu mark` without a port), which its export and `mcu lines -p` include.
 - Web UI: clear-all resumed a chart that had been paused with its own button.
+- Web UI: one Export of the running session made that session the export dialog's default for good, also after it had ended. The default stays the open session.
 
 ### Changed
 

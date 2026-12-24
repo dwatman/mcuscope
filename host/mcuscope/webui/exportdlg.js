@@ -20,6 +20,7 @@ let ctx = null;          // the call in progress: {kind, note, watermark, shown,
 let values = {};         // current option values, by field name
 let fields = new Map();  // field name -> input element
 let derived = new Set(); // fields still showing a default derived from the others (not edited)
+let openSession = null;  // id of the open run in the session list, null while it lists none
 let sessionsReady = Promise.resolve();   // the open dialog's /sessions fill, awaited by Export
 // Bumped by every close: a pending Export acts only while its dialog is still open, so a Cancel
 // ends it and it never runs against the next panel's dialog.
@@ -173,6 +174,7 @@ async function fillSessions() {
   }
   if (gen !== fillGen) return;
   if (err) $("expErr").textContent = err;
+  openSession = null;
   if (!sessions.length) {
     const o = document.createElement("option");
     o.value = ""; o.textContent = "whole capture";
@@ -181,6 +183,7 @@ async function fillSessions() {
     return;
   }
   const open = sessions.find((s) => s.ended_ts === null);
+  if (open) openSession = String(open.id);
   for (const s of sessions) {
     const o = document.createElement("option");
     o.value = String(s.id);
@@ -296,7 +299,9 @@ async function exportNow(gen) {
   const byId = effective.session == null ? effective : { ...effective, session: `id:${effective.session}` };
   const p = params(byId, { watermark: ctx.watermark, shown });
   const path = ctx.build(p, values);
-  saveRange(range);           // remembered on Export only, so Cancel leaves the last one alone
+  // Remembered on Export only, so Cancel leaves the last one alone. The open run is stored as
+  // "the open session", not by its id, or it would stay the default once it has ended.
+  saveRange(range.session === openSession ? { ...range, session: null } : range);
   if (!path) { closeExport(); return; }   // the caller downloaded it itself (CAN snapshot)
   const fmt = values.format || "csv";
   const ext = { text: "txt", jsonl: "jsonl", candump: "log" }[fmt] || "csv";

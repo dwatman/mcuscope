@@ -83,3 +83,27 @@ test("F-17: a plot key with no port ('-') sends no port; any real alias is sent"
   assert.equal(q("sim").get("port"), "sim");
   assert.equal(q("-x").get("port"), "-x", "only the exact key is portless");
 });
+
+// ---- what an Export remembers -----------------------------------------------------------
+
+test("an Export of the open session follows the open session; one of another run stays on it", async () => {
+  const stored = () => JSON.parse(env.localStorage.getItem("mcuscope.exportRange")).session;
+  const press = async () => { env.byId("expGo").emit("click", {}); await settle(); };
+  openDialog();
+  env.byId("expReset").emit("click", {});   // preselects the open run, 7
+  await settle();
+  built.length = 0;
+  await press();
+  assert.deepEqual(built, ["id:7"]);
+  assert.equal(stored(), null, "the default was stored as a choice of session 7");
+
+  openDialog();   // remembers run 4
+  await settle();
+  await press();
+  assert.equal(stored(), "4");
+  openDialog();
+  await settle();
+  env.byId("expSession").value = "7";   // back to the open run by hand
+  await press();
+  assert.equal(stored(), null);
+});
