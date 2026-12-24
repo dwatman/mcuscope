@@ -2653,15 +2653,15 @@ def test_a_write_failing_mid_stream_is_an_exit_code_not_a_traceback(capsys) -> N
     assert "cannot write out.csv" in capsys.readouterr().err
 
 
-def test_the_follow_match_budget_is_the_daemons() -> None:
-    """The client's --match ceiling is a copy of the daemon's, and a copy is what drifts.
-
-    `store` is imported here rather than in cli.py on purpose: the value is duplicated so
-    the CLI does not pull the daemon's SQLite stack into its ~190 ms startup.
-    """
-    from mcuscope import cli, store
-
-    assert cli.FOLLOW_MATCH_TIMEOUT_S == store.MATCH_TIMEOUT_S
+def test_a_follow_loads_the_daemons_store_only_for_a_match() -> None:
+    """Its regex rules live there, and importing it slows the start of every `tail -f`."""
+    code = ("import sys; from mcuscope import cli; "
+            "cli.main(['tail', '-f', '-n', '0', '--url', 'http://127.0.0.1:1', *sys.argv[1:]]); "
+            "print('mcuscope.store' in sys.modules)")
+    for extra, loaded in (([], "False"), (["--match", "x"], "True")):
+        r = subprocess.run([sys.executable, "-c", code, *extra], capture_output=True,
+                           **CHILD_TEXT, timeout=30, env=child_env())
+        assert r.stdout.strip() == loaded, r.stderr
 
 
 def test_hoisting_survives_a_command_tree_it_cannot_read(monkeypatch) -> None:

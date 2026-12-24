@@ -1635,9 +1635,6 @@ def _tail_snapshot(
     return watermark
 
 
-# Ceiling on one client-side `--match` search, mirroring store.MATCH_TIMEOUT_S. The value is
-# duplicated rather than imported so the CLI does not pull the daemon's SQLite stack in.
-FOLLOW_MATCH_TIMEOUT_S = 0.25
 MAX_MATCH_LEN = 200   # server.MAX_MATCH_LEN
 
 
@@ -1650,14 +1647,16 @@ def _follow_match(pat, raw: str) -> bool:
     hangs the follow with no error and no exit code, and Ctrl-C does not land while the match
     is running.
     """
+    from .store import MATCH_TIMEOUT_S  # loaded already: `pat` was compiled there
+
     try:
-        if pat.search(raw, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None:
+        if pat.search(raw, timeout=MATCH_TIMEOUT_S) is not None:
             return True
         plain = without_sgr(raw)   # raw or colour-stripped, the daemon's rule (SPEC 3.4)
         return plain is not None and pat.search(
-            plain, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None
+            plain, timeout=MATCH_TIMEOUT_S) is not None
     except TimeoutError:
-        die(f"--match pattern too slow (over {FOLLOW_MATCH_TIMEOUT_S}s on one line)", 1,
+        die(f"--match pattern too slow (over {MATCH_TIMEOUT_S}s on one line)", 1,
             "bad_regex")
         return False        # unreachable; die() raises
 
@@ -1788,7 +1787,6 @@ def _follow_ws(
     port; None prints no column (`-p`, `--json`). `data` as for _decoded_row."""
     import asyncio
 
-    import regex
     import websockets
 
     if output_failed():
@@ -1816,16 +1814,20 @@ def _follow_ws(
     # refuses exactly what `lines --match` does.
     if match and len(match) > MAX_MATCH_LEN:
         die(f"bad --match pattern: too long (max {MAX_MATCH_LEN} chars)", 1, "bad_regex")
-    from .store import PatternTooLarge, compile_user_regex
+    pat = None
+    if match:
+        import regex
 
-    try:
-        pat = compile_user_regex(match) if match else None
-    except PatternTooLarge as exc:
-        die(f"bad --match pattern: too large: {exc}", 1, "bad_regex")
-    except regex.error as exc:
-        die(f"bad --match pattern: {exc}", 1, "bad_regex")
-    except RecursionError:
-        die("bad --match pattern: nested too deeply", 1, "bad_regex")
+        from .store import PatternTooLarge, compile_user_regex  # heavy: only for a pattern
+
+        try:
+            pat = compile_user_regex(match)
+        except PatternTooLarge as exc:
+            die(f"bad --match pattern: too large: {exc}", 1, "bad_regex")
+        except regex.error as exc:
+            die(f"bad --match pattern: {exc}", 1, "bad_regex")
+        except RecursionError:
+            die("bad --match pattern: nested too deeply", 1, "bad_regex")
 
     headers = s.headers()
 
