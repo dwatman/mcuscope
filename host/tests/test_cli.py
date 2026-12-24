@@ -2322,7 +2322,8 @@ def test_list_fields_names_every_key_the_cli_reads_as_a_list() -> None:
                and len(n.args) > 1 and isinstance(n.args[1], ast.Constant)}
     assert len(derived) >= 7, derived
     # `assert`'s check lists need a whole verdict body: test_cli_contract drives both.
-    assert {key for _, key in LIST_FIELDS} | {"expect", "forbid"} == derived
+    # `frames` goes through _fetch_newest, which passes the key on.
+    assert {key for _, key in LIST_FIELDS} | {"expect", "forbid"} == derived | {"frames"}
 
 
 @pytest.mark.parametrize("cmd,key", LIST_FIELDS)
@@ -2823,7 +2824,7 @@ def test_can_follow_resets_the_watermark_when_the_first_token_read_failed(
         if request.url.path == "/status":
             status_calls[0] += 1
             if status_calls[0] == 1:
-                raise httpx.ConnectError("transient", request=request)   # priming fails
+                raise httpx.ConnectError("transient", request=request)
             return httpx.Response(200, json={"capture": "B"})
         since = request.url.params.get("since_id")
         if since is None:
@@ -2840,7 +2841,7 @@ def test_can_follow_resets_the_watermark_when_the_first_token_read_failed(
     client = Client(s, transport=httpx.MockTransport(versioned(handler)))
 
     with pytest.raises(typer.Exit):
-        cli._dump_follow(client, s, None)
+        cli._dump_follow(client, s, None, since=5000, capture=None)
     ids = [json.loads(line)["line_id"] for line in capsys.readouterr().out.splitlines()
            if line.strip()]
     assert ids == [3], "a token first read after a failed prime left the follow silent"

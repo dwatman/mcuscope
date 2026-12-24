@@ -59,3 +59,11 @@ def test_a_terminal_stderr_gets_escaped_text(monkeypatch) -> None:
     monkeypatch.setattr("sys.stderr", pipe)
     cli_output.err(f"x {OSC52}")
     assert OSC52 in pipe.getvalue()
+
+
+def test_visible_escapes_the_bidirectional_characters_and_no_other_text() -> None:
+    """One in a session name reordered the rest of its row on a terminal."""
+    bidi = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    assert visible(bidi) == "".join(f"\\u{ord(ch):04x}" for ch in bidi)
+    plain = "温度 שלום e\u0301 \u200d\u2029"
+    assert visible(plain) == plain

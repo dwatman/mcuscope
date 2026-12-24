@@ -19,7 +19,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from .cli_client import START_ID_HEADER, Client, Settings, die_bad_url
+from .cli_client import HUNG, START_ID_HEADER, Client, Settings, die_bad_url
 from .cli_output import decimal_float, die, die_daemon, err, one_line, out_json
 from .dirs import private_opener
 
@@ -31,6 +31,20 @@ def _host_port(s: Settings) -> tuple[str, int]:
     except ValueError as exc:
         # An unterminated IPv6 literal, or a non-numeric port: urlsplit and .port both raise.
         die_bad_url(s.url, exc)
+
+
+def require_bindable(s: Settings) -> None:
+    """Refuse an address `daemon start` could not serve and then find: anything but
+    http://HOST:PORT. The daemon came up on the default address in its place, and the start
+    then waited out its timeout and stopped it."""
+    try:
+        parsed = urlsplit(s.url)
+        ok = (parsed.scheme == "http" and parsed.hostname and parsed.port
+              and not (parsed.path or parsed.query or parsed.fragment))
+    except ValueError as exc:
+        die_bad_url(s.url, exc)
+    if not ok:
+        die_bad_url(s.url, ValueError("a daemon is started at http://HOST:PORT"))
 
 
 def _pid_file(s: Settings) -> str:
@@ -184,7 +198,7 @@ def _is_status_body(body: Any) -> bool:
 
 
 def _status_or_refusal(
-    s: Settings, timeout: float = 2.0,
+    s: Settings, timeout: float = 2.0, refuse_hung: bool = False,
 ) -> tuple[dict[str, Any] | None, tuple[int, str] | None, str | None]:
     """The /status body, the daemon's own guard refusal (code, message) when it answered
     with one, and the start id it echoes (None without one).
@@ -192,23 +206,42 @@ def _status_or_refusal(
     The guard answering (token, Host, lockout) means the daemon is running, which every
     caller but one reads as a refusal to report. `daemon start`'s post-spawn readiness wait
     reads it, and the id it carries, to decide whether the daemon it started is up.
+    `refuse_hung` as for _status_body.
     """
     code, body, headers = Client(s).probe_status("GET", "/status", timeout=timeout)
+    if code == HUNG and refuse_hung:
+        _refuse_hung(s)
     start_id = headers.get(START_ID_HEADER)
     if code in (401, 403, 429) and isinstance(body, dict) and isinstance(body.get("error"), str):
         return None, (code, body["error"]), start_id
     return (body if _is_status_body(body) else None), None, start_id
 
 
-def _status_body(s: Settings, timeout: float = 2.0) -> dict[str, Any] | None:
+def _refuse_hung(s: Settings) -> None:
+    """Exit 1 naming a daemon that accepts connections and does not answer.
+
+    Read as absent, it sent the user to start a second one, which failed on the capture lock.
+    """
+    from .pidfile import pid_running, read_pid_record
+
+    pid = read_pid_record(_pid_file(s))
+    named = (f"; if it stays that way, end its process (pid {pid})"
+             if pid is not None and pid_running(pid) else "")
+    die_daemon(f"the daemon at {s.url} accepted the request but stopped answering{named}")
+
+
+def _status_body(
+    s: Settings, timeout: float = 2.0, refuse_hung: bool = False,
+) -> dict[str, Any] | None:
     """The daemon's /status body, or None if nothing at `s.url` is mcuscoped.
 
     A reachable URL that answers with something else (a stray service, a proxy, a stale
     process on the port) counts as "not running" rather than crashing on non-JSON or on
     missing keys. Shared by every `mcu daemon` subcommand so they agree on what "running"
-    means.
+    means. `refuse_hung` exits 1 on a peer that accepts and never answers, for a caller that
+    would act on "not running"; a stop waiting for silence reads it as None.
     """
-    body, refusal, _ = _status_or_refusal(s, timeout)
+    body, refusal, _ = _status_or_refusal(s, timeout, refuse_hung)
     if refusal is not None:
         # It is running, and reading this as absent would spawn a second daemon that dies
         # on the port.
@@ -626,7 +659,7 @@ class PortRestore:
             return
         err("attached before this restart; compare 'mcu ports', and attach what is missing with:")
         for pt in left:
-            err(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}"
+            err(one_line(f"  mcu attach {_port_setup(pt)} --alias {pt['alias']}")
                 + ("   (was released)" if pt.get("held") else ""))
 
 
@@ -669,15 +702,17 @@ def _attach_body(pt: dict[str, Any]) -> dict[str, Any]:
 
 def port_restore_line(res: dict[str, Any]) -> str:
     """One PortRestore.run result as text."""
-    head = f"{res['alias']} -> {res['device']}"
+    head = one_line(f"{res['alias']} -> {res['device']}")
     if res["result"] == "failed":
         return f"{head}: NOT attached again: {one_line(res['error'])}"
-    said = {"attached": "attached again", "config": "attached from the config",
+    sim = str(res["device"]).startswith("sim://")
+    said = {"attached": "attached again",
+            "config": "attached by --sim" if sim else "attached from the config",
             "new": "attached by the new daemon; it was not attached before the restart",
             "released": f"still released ('mcu reconnect {res['alias']}' opens it)",
             "renamed": f"the config attached it as {res.get('now_alias')}"
                        + (", still released" if res.get("held") else ""),
             }[res["result"]]
     if "was" in res:
-        said += f", as {res['now']} (was {res['was']})"
+        said += one_line(f", as {res['now']} (was {res['was']})")
     return f"{head}: {said}"

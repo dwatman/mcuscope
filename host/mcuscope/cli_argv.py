@@ -9,6 +9,7 @@ free of an import cycle with cli.py; cli._split_global_opts binds its own app.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import typer
 
@@ -32,15 +33,16 @@ def wants_json(head: list[str]) -> bool:
     return any(t == "--json" or t.startswith("--json=") for t in head)
 
 
-def value_taking_opts(app: typer.Typer, argv: list[str]) -> set[str] | None:
+def value_taking_opts(app: Any, argv: list[str]) -> set[str] | None:
     """Option strings of the targeted subcommand that consume a following value.
 
+    `app` is the typer app, or the command tree already built from it.
     None means the resolver failed and nothing may be hoisted (see the except clause).
     Hoisting runs before any parsing, so this is how it tells a global option from a
     subcommand option's value (`mcu lines --match -p ...` means the regex `-p`).
     """
     try:
-        node = typer.main.get_command(app)
+        node = typer.main.get_command(app) if isinstance(app, typer.Typer) else app
         skip_value = False
         for tok in argv:
             # The value of a *global* option is not the subcommand name. Without this the
