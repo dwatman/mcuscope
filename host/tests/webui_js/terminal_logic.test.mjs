@@ -28,6 +28,11 @@ test("matches applies the port, channel and regex filters", () => {
   pane.port = "p1";
   assert.equal(matches(pane, row({ port: "p1" })), true);
   assert.equal(matches(pane, row({ port: "p9" })), false);
+  // The daemon's own rows (a session boundary, `mcu mark` with no port), as `port=p1` reads them.
+  assert.equal(matches(pane, row({ port: "", chan: "marker" })), true);
+  assert.equal(matches(pane, row({ port: "", chan: "sys" })), true);
+  pane.channels.delete("marker");
+  assert.equal(matches(pane, row({ port: "", chan: "marker" })), false, "the channel filter still applies");
 
   pane.port = "all";
   pane.channels = new Set(["resp", "event"]);

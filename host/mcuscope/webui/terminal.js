@@ -92,8 +92,10 @@ function inScope(pane, row) {
   return onChannels(pane, row) && (pane.data || !isDataRow(row));
 }
 
+// Port "" is the daemon's own rows, which its `port=` returns with any port's (SPEC 3.4), so the
+// pane shows what its export holds.
 function onChannels(pane, row) {
-  if (pane.port !== "all" && row.port !== pane.port) return false;
+  if (pane.port !== "all" && row.port !== pane.port && row.port !== "") return false;
   return pane.channels.has(row.chan);
 }
 

@@ -200,6 +200,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: an open Settings dialog kept the session list of a capture that had been replaced, so `delete` there could remove a run of the new one. It is refused now, as `export` and `bundle` are, and the list is read again.
 - Web UI: the session dialog ended a run that another client had started meanwhile, and said nothing. It names the run while it is open, and the one it ended afterwards, with its bundle to download.
 - Web UI: a port's `write errors` hover gives the daemon's reason instead of always suggesting a full disk.
+- Web UI: a pane set to one port left out the daemon's own rows (session start and end, `mcu mark` without a port), which its export and `mcu lines -p` include.
 
 ### Changed
 

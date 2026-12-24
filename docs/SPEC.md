@@ -2000,6 +2000,7 @@ Panels:
 - **Terminal view**: one or more independently-filtered terminal panes laid out side by side.
   - Add a pane or close one at any time (minimum one pane), so the operator can watch, say, "board-a CAN events" next to "sim debug" next to "everything".
   - Each pane owns its filter controls (port selector, channel chips, the DATA chip, client-side regex match) and its autoscroll state.
+    - A pane set to one port also shows the daemon's own rows (port `""`), as a `port=` read returns them (3.4), so the pane and its export hold the same lines.
     - Each channel chip's tooltip gives its full name and what the channel holds.
     - DATA shows the plot and CAN data lines (3.4 `data`), which are part of the event channel.
       It is off in a new layout, and in one stored before the chip existed: the charts and the CAN table show those lines decoded, and at a sensor's rate they push the text off the screen.
