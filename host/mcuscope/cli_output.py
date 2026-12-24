@@ -263,9 +263,11 @@ class AtomicOut:
     onto it, so an export that fails or is killed (a signal runs no cleanup) never leaves a
     short file that reads like a whole one, and never truncates what was there. A symlink
     is kept and its target replaced. A FIFO or a device (`/dev/null`) is not a file to
-    replace: it is written in place, as is a file whose directory takes no temp file (a
-    read-only directory), with a warning. A replaced file is a new inode: hard links,
-    owner, ACLs and xattrs are not carried over (SPEC 4).
+    replace: it is written in place, and `/dev/stdout` goes where stdout goes, so a shell's
+    `>> file` keeps what the file held. Written in place too is
+    a file whose directory takes no temp file (a read-only directory), with a warning. A
+    replaced file is a new inode: hard links, owner, ACLs and xattrs are not carried over
+    (SPEC 4).
     """
 
     def __init__(self, path: str, mode: str, newline: str | None = None) -> None:
@@ -283,6 +285,10 @@ class AtomicOut:
         self._real = real
         self.tmp: str | None = None
         try:
+            if os.name == "posix" and st is not None and _is_stdout(st):
+                sys.stdout.flush()
+                self.fh = open(os.dup(1), mode, **kw)  # noqa: SIM115 - closed by commit/discard
+                return
             if device or (st is not None and not stat.S_ISREG(st.st_mode)):
                 self.fh = open(path, mode, **kw)  # noqa: SIM115 - closed by commit/discard
                 return
@@ -327,6 +333,13 @@ class AtomicOut:
             with contextlib.suppress(OSError):
                 os.remove(self.tmp)
             self.tmp = None
+
+
+def _is_stdout(st: os.stat_result) -> bool:
+    try:
+        return os.path.samestat(st, os.fstat(1))
+    except OSError:      # stdout is closed
+        return False
 
 
 def _default_mode() -> int:
@@ -885,7 +898,7 @@ def _can_gaps(row: dict[str, Any]) -> str:
         return ""
     if row["max_gap_ms"] is None:
         return " gap=- over=0"
-    return (f" gap={number_field(row, 'max_gap_ms'):g}ms at "
+    return (f" gap={number_field(row, 'max_gap_ms'):.0f}ms at "
             f"{fmt_ts(number_field(row, 'max_gap_ts'))} over={row['gaps_over']}")
 
 
@@ -972,8 +985,8 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
     if not s.json_out:
         err(cmd_err_text(res))
         if res.get("err_code") == p.ERROR_CODES["badcmd"]:
-            err("note: the board's firmware has no such command, and none that lists what it has; "
-                "see 'mcu ai-guide cmd'")
+            err("note: the board's firmware has no such command; the standard monitor cannot list "
+                "what it has, see 'mcu ai-guide cmd'")
     raise typer.Exit(1)
 
 

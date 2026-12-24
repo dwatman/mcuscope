@@ -228,7 +228,7 @@ CMD: send monitor commands and wait for the effect
                                   keeps retrying `ERR 6 busy` for that long
 
 WHICH COMMANDS DOES THE BOARD HAVE?
-  There is no command that lists them: `cmd help` is ERR 1 badcmd. The monitor's own are
+  The standard monitor cannot list them: `cmd help` is ERR 1 badcmd. The monitor's own are
        ping   info   can tx|filter|stat   i2c scan|wr|rd|wrrd   spi xfer   gpio set|get
        adc read
   and a board may lack any bus (ERR 7 nosup, or ERR 1 badcmd from another implementation).
@@ -340,7 +340,8 @@ WHICH ROWS
   Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
     either); the JSONL of tail, log export and can dump is oldest first. Order is by id, as
     stored; two rows a few ms apart can have times the other way round
-  Ports: rows carry [port] whenever more than one board is attached or has stored rows; the
+  Ports: rows carry [port] whenever more than one board is attached or has stored rows (not
+    those of can dump); the
     daemon's own rows show [-], and -p X returns those too (markers made without -p, session
     boundaries, notices). A detached board's history stays readable with -p.
   mcu log export --csv -o run.csv   the window as CSV (time,id,ts,port,dir,chan,seq,raw);
@@ -356,8 +357,9 @@ DECODED PLOT SAMPLES (the readable timeline of a run)
                   whole group, so --changes then prints for the other lanes too; a name no
                   sample in the window carries is warned about on stderr
   --deadband vbus=1,imot=2   with --changes: a numeric move of V or less, counted from the
-                  last value printed, is no change. Give every analog name one: any other
-                  prints at nearly every sample. Values show 6 significant digits;
+                  last value printed, is no change; a name that banded no rendered number
+                  is warned about on stderr. Give every analog name one: any other
+                  prints at nearly every sample. Values show 6 significant digits, and --changes compares them as shown;
                   `mcu plot export` has them in full
   mcu lines --from 19:53:35 --to 19:54:00 --decode --names state,vbat
   mcu tail -f --no-data --names state --changes          live; without --no-data every CAN
@@ -407,7 +409,9 @@ A FRAME THAT COMES LATE, OR SOMETIMES STOPS
        mcu lines --chan sys --match "connected|dropped"
 
 FRAMES
-  mcu can dump --id 100 -f        decoded CAN frames, live; --bus N one controller; -n N
+  mcu can dump --id 100 -f        decoded CAN frames, live; the text does not say which board
+                                  a frame came from: with several give -p, or take --csv
+                                  (port column); --bus N one controller; -n N
                                   the newest N (default 20; -n 0 -f: follow only); polls
                                   failing for 30 s end it: exit 3 unreachable, 1 if it kept
                                   erroring
@@ -442,7 +446,7 @@ PLOT: values the firmware plots (`!p <tick> name=value` or typed !pd/!ps streams
       time,ts,tick_ms,sid,name,value,port,unit; -p PORT scopes it to one board; --from/--to,
       --session bound it (there is no --since-id)
       --wide        one row per sample tick, a column per channel. Channels of one stream
-                    only: name channels with the same sid= in `plot channels`
+                    only: name channels with the same s0, s1, .. in `plot channels`
       --decode      enum labels ("DONE", else 3), bit lanes as <channel>.<lane> columns
       --changes     with --decode: a row only when a value moved; --deadband vbat=0.05 with
                     --changes (a smaller move is none)
@@ -517,7 +521,7 @@ ASSERT: one pass/fail answer instead of a log to read
   retrospective assert with no --session or --last-ms judges the whole capture. --chan, --raw
   and --eol work as in wait (see `cmd`). At most 16 --expect and --forbid patterns in total. A
   pattern matches a line as captured or without its colour codes, so --forbid '^<err>' also
-  sees a red "<err>" line. A FAILED line gives the line's id and time.
+  sees a red "<err>" line. A failed --forbid gives the line's id and time.
 
 A PATTERN READS THE RAW LINE, not what --decode prints
   --forbid "state=FAULT" always passes on a !ps stream, whose lines are "!ps 0 1234 04,0E10":
@@ -601,7 +605,7 @@ COMPARE TWO RUNS (soak-12 and soak-13 are examples; no board needed). For each o
        mcu plot export --session soak-12 --decode -o soak-12.csv
   gives the text (boot banner, configuration, warnings), resets and disconnects, the period of
   each CAN id, and the values: compute min, max and mean per name, and the time in each state.
-  Compare rates, not totals: `session list` has each run's length.
+  Compare rates, not totals: `session list --json` has each run's started_ts and ended_ts.
 
 ARCHIVE
   mcu session export boot-test -o run.db         archive it as a standalone capture DB

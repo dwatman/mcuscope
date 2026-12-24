@@ -2647,7 +2647,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     await store.export_names_safe(port=port, sid=sid, **win.scope))
                     for sid in sids]
                 return _bad_request("wide export requires all channels to share one stream; "
-                                    + _excerpt("; ".join(parts)))
+                                    + "; ".join(parts))
             if wanted is None:
                 name_list = await store.export_names_safe(
                     port=port, sid=sids[0], **win.scope) if sids else []
