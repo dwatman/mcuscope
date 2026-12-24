@@ -76,7 +76,7 @@ mcu attach /dev/ttyACM0 --baud 115200 --alias board     # on Windows: COM7
 ## AI agents
 
 The `mcu` CLI is the agent interface: an agent that can run shell commands drives the hardware with the commands you use.
-`mcu ai-guide` prints a reference written for agents, and [CLAUDE_SNIPPET.md](https://github.com/dwatman/mcuscope/blob/main/docs/CLAUDE_SNIPPET.md) is a block to paste into a project's `CLAUDE.md`.
+`mcu ai-guide` prints a guide written for agents, split by topic, and [CLAUDE_SNIPPET.md](https://github.com/dwatman/mcuscope/blob/main/docs/CLAUDE_SNIPPET.md) is a block to paste into a project's `CLAUDE.md`.
 
 ## Documentation
 

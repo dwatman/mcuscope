@@ -132,7 +132,7 @@ An agent that can run shell commands can drive the hardware with the commands yo
 
 - Because the daemon stores everything, an agent can act and then query what happened, without holding a terminal open.
 - `mcu wait` blocks until a line appears, and `mcu assert` turns a run into a pass or fail exit code.
-- `mcu ai-guide` prints a reference written for agents.
+- `mcu ai-guide` prints a guide written for agents, split by topic.
 - [CLAUDE_SNIPPET.md](docs/CLAUDE_SNIPPET.md) is a block to paste into your project's `CLAUDE.md`, so Claude Code knows the bridge is there.
 
 ## Documentation

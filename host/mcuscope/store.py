@@ -3854,11 +3854,13 @@ class Store:
         bus: int | None = None,
         since_id: int | None = None,
         limit: int = CAN_IDS_MAX,
+        gap_ms: int | None = None,
         conn: sqlite3.Connection | None = None,
         **window: Any,
     ) -> tuple[list[dict[str, Any]], bool]:
         """One row per (port, bus, id, standard/extended) in the window: its frame count, typical
         period and newest frame. The most recently seen `limit` ids, newest first.
+        `gap_ms` adds each id's longest gap, and how many were longer than that.
 
         `window` is the scope `_window_terms` takes, as query_can_frames spells it.
         """
@@ -3868,7 +3870,7 @@ class Store:
         conn.set_progress_handler(
             lambda: time.monotonic() > deadline or getattr(conn, "cut", False), 10_000)
         try:
-            return self._can_ids_on(conn, port, bus, since_id, limit, window)
+            return self._can_ids_on(conn, port, bus, since_id, limit, gap_ms, window)
         except sqlite3.OperationalError as exc:
             if time.monotonic() <= deadline:
                 raise
@@ -3881,7 +3883,7 @@ class Store:
 
     def _can_ids_on(
         self, conn: sqlite3.Connection, port: str | None, bus: int | None, since_id: int | None,
-        limit: int, window: dict[str, Any],
+        limit: int, gap_ms: int | None, window: dict[str, Any],
     ) -> tuple[list[dict[str, Any]], bool]:
         limit = max(0, min(int(limit), CAN_IDS_MAX))
         clauses, params = self._window_terms(
@@ -3910,6 +3912,19 @@ class Store:
             f"{where} {'AND' if clauses else 'WHERE'} cf.can_id = ? AND cf.ext = ? AND cf.bus = ? "
             "AND l.port = ? AND cf.line_id <= ? ORDER BY cf.line_id DESC LIMIT ?"
         )
+        gaps: dict[tuple, sqlite3.Row] = {}
+        if gap_ms is not None:
+            # Up to the newest frame counted above, so the two reads cover the same frames. The
+            # bare `ts` is the row MAX() picked, as above; a backwards tick is a restart, no gap.
+            gaps = {(g["port"], g["bus"], g["can_id"], g["ext"]): g for g in conn.execute(
+                "SELECT MAX(gap) AS gap, ts, port, bus, can_id, ext, SUM(gap > ?) AS over FROM ("
+                "SELECT l.ts, l.port, cf.bus, cf.can_id, cf.ext, cf.tick_ms - LAG(cf.tick_ms) "
+                "OVER (PARTITION BY l.port, cf.bus, cf.can_id, cf.ext ORDER BY cf.line_id) AS gap "
+                "FROM can_frames cf CROSS JOIN lines l ON l.id = cf.line_id "
+                f"{where} {'AND' if clauses else 'WHERE'} cf.line_id <= ?) "
+                "WHERE gap >= 0 GROUP BY port, bus, can_id, ext",
+                (gap_ms, *params, max((r["last_id"] for r in rows), default=0)),
+            )}
         out = []
         for r in rows[:limit]:
             ticks = [] if r["n"] < 2 else [t[0] for t in conn.execute(tick_sql, (
@@ -3929,6 +3944,10 @@ class Store:
                 "dlc": r["dlc"],
                 "data_hex": p.bytes_to_hex(r["data"] or b""),
             })
+            if gap_ms is not None:
+                g = gaps.get((r["port"], r["bus"], r["can_id"], r["ext"]))
+                out[-1].update(max_gap_ms=g and g["gap"], max_gap_ts=g and g["ts"],
+                               gaps_over=g["over"] if g else 0)
         return out, len(rows) > limit
 
     # -- plot reads (SPEC 9.2) --------------------------------------------------------

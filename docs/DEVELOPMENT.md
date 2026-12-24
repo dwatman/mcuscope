@@ -36,7 +36,7 @@ A release merges `develop` into `main` and tags `main`, so `main` always matches
 
 - Everything works the same on Linux and Windows. Use plain pyserial, take filesystem paths from `platformdirs` (or the `MCUSCOPE_*_DIR` overrides), and prefer `socket://` to a pty in tests.
 - [SPEC.md](SPEC.md) is the design contract: when code and SPEC disagree, SPEC wins.
-- A CLI change updates `mcu ai-guide` (`AI_GUIDE` in `host/mcuscope/cli.py`) and the SPEC section 4 table in the same commit; `tests/test_cli_contract.py` fails otherwise.
+- A CLI change updates `mcu ai-guide` (its topic page in `host/mcuscope/ai_guide.py`) and the SPEC section 4 table in the same commit; `tests/test_cli_contract.py` fails otherwise.
 - Never drop or truncate captured data silently: count it or announce it.
 - No em or en dashes anywhere: code, comments, docs, commit messages.
 - Keep the test suite and `ruff check` green before moving on.
