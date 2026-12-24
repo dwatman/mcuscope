@@ -677,7 +677,7 @@ Value rules the loader enforces:
   `db_path = ":memory:"` is SQLite's in-memory database: nothing is kept past exit.
 
 Ports attached/detached at runtime via `POST /ports` / `DELETE /ports/{alias}` remain ephemeral; persistence is explicit, via the config endpoints below (the UI's attach dialog offers "Reconnect automatically when MCUscope starts", and `mcu attach` a `--save`, that simply also updates the saved ports list).
-Both turn `autoconnect` off on every other saved alias of the same device (by-id links and serial numbers looked up in `GET /devices`, URLs not compared), since the start attaches the first of two and refuses the rest.
+Both turn `autoconnect` off on every other saved alias of the same device (by-id links and serial numbers looked up in `GET /devices`, URLs not compared; the CLI also resolves any other link, a by-path or udev one, when the daemon is on its machine), since the start attaches the first of two and refuses the rest.
 `mcu daemon restart` restores them, as it restores `--sim`: it reads the attached ports before the stop and attaches after the start those the config did not (section 4).
 A port whose device the config now attaches under another alias counts as attached by the config; one whose entry was removed from the config is attached again until it is detached.
 A crash, a reboot, or `stop` then `start` still loses them.

@@ -666,6 +666,16 @@ def _device_key(entry: dict[str, Any], devices: list[Any]) -> str | None:
     return f"serial {sn}" if sn else dev
 
 
+def _on_this_machine(client: Client) -> bool:
+    """Whether the daemon runs here, so its device paths can be looked up: a loopback url alone
+    can be a tunnel to another machine."""
+    from .pidfile import pid_running
+
+    status = client.probe("GET", "/status")
+    pid = _status_pid(status, "pid") if isinstance(status, dict) else None
+    return pid is not None and pid_running(pid) and bypasses_proxy(client.s.url)
+
+
 def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
     """Write an attached port into the saved list, in its place when the alias is there.
 
@@ -677,6 +687,15 @@ def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
     devices = listed.get("devices") if isinstance(listed, dict) else None
     devices = devices if isinstance(devices, list) else []
     key = _device_key(entry, devices)
+    from .config import device_names  # imports tomlkit: not for every command
+
+    # /devices lists one link of a device; the others (by-path, a udev name) only the disk has.
+    names = device_names(key) if _on_this_machine(client) else set()
+
+    def same_device(pt: dict[str, Any]) -> bool:
+        other = _device_key(pt, devices)
+        return other == key or not names.isdisjoint(device_names(other))
+
     twins: list[str] = []
     status, answer = 0, None
     for _attempt in range(3):
@@ -690,7 +709,7 @@ def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
         # Two connections to one URL are allowed.
         twins = [] if "://" in (key or "") else [
             pt["alias"] for pt in ports if pt is not entry and pt["autoconnect"]
-            and _device_key(pt, devices) == key]
+            and same_device(pt)]
         ports = [{**pt, "autoconnect": False} if pt["alias"] in twins else pt for pt in ports]
         status, answer, _ = client.probe_status(
             "PUT", "/config/ports", timeout=10.0,
