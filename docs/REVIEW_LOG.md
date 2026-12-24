@@ -39,6 +39,27 @@ Left as they are:
 - Rows a purge deletes stay on an open page until it is reloaded.
 - The badges that announce through `role=status` were not tried with a screen reader.
 
+## 2026-12-23 - The command line, its guide and the user docs, Linux
+
+Seven fresh agents: scripts and pipes, the daemon missing or hung, `cli.py` read in two halves, speed, the docs claim by claim, and one that knew only `mcu ai-guide`.
+The exit code and `--json` contracts held over about 250 combinations of command and condition. What failed was the environment around them.
+
+Fixed, each with a test that fails without its fix:
+
+- **`can dump -f` lost the frames stored between its backfill and its follow** (class 110). 200 of 8712 at 1000 frames/s before; 99 of 99 on the simulator now.
+- **`--session ""` judged the whole capture and passed** (class 108); so did `--expect ""`.
+- **Proxy variables and a stale `SSL_CERT_FILE` broke every command against a daemon on loopback** (class 109).
+- A hung daemon read as absent in `daemon status`, `start`, `restart` and `tail -f`. After SIGSTOP a `tail -f` now ends after 38 s with exit 1.
+- `daemon start` with an address it could not probe, the exposure warning lost on the discarded stdout, `tail -f --decode` primed before its socket opened, `--to` against a printed time, and the smaller refusals listed in the changelog.
+
+Speed, median of 20 shuffled runs: `status` 248 ms to 182 ms, `cmd ping` 257 to 192, `--version` 117 to 83. The command tree was built twice, the garbage collector walked objects that all stay alive, every client loaded the CA bundle, and `click` was imported beside typer's own copy.
+
+Ruled out: races between concurrent `daemon start`, `stop` and `restart`; foreign, stale and garbled pid files; closed and full stdout and stderr; ASCII locales; bus command encoding; `can dump -f` across a restart or a purge.
+
+Left as they are: values under `--decode` keep 6 significant digits (now documented), and a repeated hour at a clock change resolves to its first pass.
+
+Not run: Windows by hand, IPv6, the system proxy settings of Windows and macOS.
+
 ## 2026-12-23 - The 0.6.0 features together, before the release, Linux
 
 The 17 pull requests of the cycle had each been reviewed alone. Two fresh agents drove them in combination on 935183c, one over the daemon and the CLI, one over the web UI in Chromium, and reported 12 faults; none lost captured data.

@@ -1130,6 +1130,21 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, a drag that scrolled a terminal pane copied only the rows on screen when it ended, or nothing after a further scroll.
 - Sweep: every `replaceChildren`, `remove()` and `innerHTML`/`textContent` rebuild of rows a user can select, `grep -n "replaceChildren\|\.remove()" host/mcuscope/webui/*.js`; the terminal's rows are the only ones redrawn on scroll.
 
+### 108. An unset shell variable read as an option not given
+- Invariant: a scoping or judging option given an empty text is refused; it never widens the scope or matches everything.
+- Bit: `assert --session "$RUN"` passed on an older run's line, and `--expect ""` always passed (2026-12-23).
+- Sweep: every text option in `cli.py` tested by truthiness (`grep -n "if session:\|if match:\|if from_\|if to " host/mcuscope/cli.py`, and each `typer.Option(None` of type `str`), run with `''`; rule each refused, or documented as not given.
+
+### 109. A library default that reads the environment
+- Invariant: a client library's environment settings (proxies, certificates, netrc) never decide whether a loopback daemon is reached.
+- Bit: `HTTP_PROXY` made a running daemon "not running", `HTTPS_PROXY` broke only `tail -f`, `SSL_CERT_FILE` crashed plain http (2026-12-23).
+- Sweep: each `httpx.Client`, `httpx.AsyncClient` and `websockets.connect` in `host/mcuscope`, driven with every proxy variable and `SSL_CERT_FILE` set to something dead.
+
+### 110. A follow anchored by a second read instead of the backfill's own
+- Invariant: a follow starts from the position its backfill's answer covered; a separate "newest now" request skips what arrived in between.
+- Bit: `can dump -f` (2026-12-23); `tail -f --decode` primed its definitions before its socket opened (same round).
+- Sweep: every backfill-then-follow pair in the CLI and the web UI, with a row stored after each answer; the printed ids must have no hole.
+
 ### 111. A scroll event taken for a user's, or for the code's own
 - Invariant: a scroll handler tells a user's scroll from one the browser or the code made by the state it left (the measured height, the offset last drawn for), not by a flag alone; one event covers everything that moved in a frame.
 - Bit: 2026-12-23, a paused pane at its bottom resumed when the window grew, since the browser clamps the offset and fires the same event; and a wheel turn in the frame of the pane's own move was swallowed with it, leaving the pane blank.

@@ -138,7 +138,7 @@ A filtered line looks like this:
 23:56:22.911  debug| state: ARMED -> RUN
 ```
 
-- `--match` takes a regular expression, on `lines`, `tail`, `wait`, `assert` and `log export`. It reads the line as captured, not the text `--decode` shows.
+- `--match` takes a regular expression, on `lines`, `tail`, `wait` and `log export`; `assert` takes its patterns as `--expect` and `--forbid`. It reads the line as captured, not the text `--decode` shows.
 - A time window is `--last-ms N`, or `--from` and `--to` (`HH:MM[:SS[.mmm]]` today, or an ISO date-time), or `--session NAME`.
 - `mcu lines` returns 100 rows unless you raise `--limit` (or `-n`), and says so when it cut the result.
 - With `-C N`, `>` marks the matching lines and `--` separates groups. The other filters apply to the surrounding lines too, and `--limit` counts matches.
@@ -149,7 +149,7 @@ Plot samples are stored in their wire form (`!ps <stream> <tick> <values>`).
 `--decode` shows them as named values, and `--changes` keeps only the samples where a value changed:
 
 ```bash
-mcu lines --last-ms 5000 --decode --changes
+mcu lines --last-ms 5000 --no-data --names state,gpio --changes
 ```
 
 ```
@@ -158,14 +158,15 @@ mcu lines --last-ms 5000 --decode --changes
 ```
 
 `s1` and `s2` are stream numbers.
-That turns a long capture into a list of state transitions.
-`--names state,gpio` limits it to the fields you name, and `--deadband vbus=1` ignores moves of 1 or less in `vbus`.
+`--names state,gpio` limits the output to the fields you name, which is what turns a long capture into a list of state transitions: an analog value changes at nearly every sample.
+`--deadband ramp=5` ignores moves of 5 or less in `ramp`.
+Values are shown with 6 significant digits, and `--changes` compares them as shown; `mcu plot export` has them in full.
 
-`--no-data` leaves out the plot and CAN data lines, so a busy board's text is readable.
-Together they show the firmware's text with only its state changes between:
+`--no-data` leaves out the plot and CAN data lines, so a busy board's text is readable; samples with a named field stay.
+Over a longer time, with an analog value that only prints when it moves:
 
 ```bash
-mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
+mcu lines --last-ms 60000 --limit 5000 --no-data --names state,ramp --changes --deadband ramp=5
 ```
 
 ### Export
@@ -226,6 +227,7 @@ mcu sysrq t                       # Linux magic SysRq on a serial console: break
 
 Use `send` for firmware with its own text console.
 A monitor ignores a raw line, so use `cmd` for monitor commands.
+On a monitor port (the simulator too), follow `sysrq` with `mcu send ''`: the key has no line ending, so the next command would be read as part of the same line and time out.
 
 ## CAN
 

@@ -113,6 +113,10 @@ Every `mcu` command, `mcu daemon start` included, uses the first of these that i
 3. The `[server]` host and port in the config file (`MCUSCOPED_CONFIG`, else the default file).
 4. `http://127.0.0.1:8558`.
 
+A daemon on your own machine (`127.0.0.1`, `localhost`, `::1`) is reached directly, whatever `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` say.
+For a daemon on another machine `mcu` follows those variables, so list its address in `NO_PROXY` unless the proxy can reach it.
+`mcu tail -f` picks its proxy by other rules (`HTTPS_PROXY` first, `ALL_PROXY` never), which `NO_PROXY` avoids too.
+
 ## More than one daemon
 
 Running several daemons at once is supported: one per bench, each with its own config file, port number and capture.
@@ -179,11 +183,11 @@ $env:MCUSCOPED_TOKEN = 'that-token'; mcu daemon start
 With a token set:
 
 - Clients on other machines must present it: `mcu --token ...` or `MCUSCOPE_TOKEN`. The web UI asks for it and remembers it.
-- Clients on the daemon's own machine never need it.
+- Clients on the daemon's own machine never need it. `mcu` still sends it when it is set, because `127.0.0.1` can be a tunnel to another machine. On a machine you share, leave it unset unless you use one: another user's program on that port would receive it.
 - Wrong tokens are rate limited per client address.
 
 Without a token, a daemon bound to the network serves its API to anyone who can reach it, with no authentication.
-It prints a warning at startup, and the config can then be edited only from the daemon's own machine.
+`mcu daemon start` and `mcuscoped` print a warning at startup, and the config can then be edited only from the daemon's own machine.
 
 ## Trust boundary
 

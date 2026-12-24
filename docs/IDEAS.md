@@ -63,9 +63,9 @@ Render the input lines as live indicators on the port chip rather than only as `
 ### `mcu doctor`: link diagnosis for first contact
 
 One command that distinguishes the failure layers an agent otherwise flails on: daemon unreachable, daemon up but no port attached, port attached but device node absent, device present but silent, device talking but emitting non-ASCII garbage (wrong baud - report observed byte statistics and suggest common rates), or protocol replies present but version-mismatched.
-First contact with a new board is when a blind agent has the least context, and today it gets exit code 3 or an empty `mcu lines` with no way to tell which layer is broken.
+First contact with a new board is when a blind agent has the least context, and one command would save it several.
+Much of the diagnosis exists since 0.6.0: `mcu ports` says `nothing received`, `silent N` or `N bytes received with no line ending (wrong baud rate?)`, and a timed-out `cmd` says what the port did meanwhile.
 Each verdict carries a one-line remediation hint.
-The wrong-baud verdict is the only part needing new plumbing: a bytes/s counter in the reader thread, which the tier 2 reliability counters want anyway.
 
 - Effort: small. Value: high.
 
@@ -95,7 +95,8 @@ Lives in the shared channel registry beside the derived-channel rules, so it sur
 ### Decoded plot values as text
 
 `mcu plot tail --names a,b [-f]` printing decoded samples as a timestamped numeric table, plus an optional decoded-value column on `!ps` lines in the terminal panes.
-A blind agent reading `!ps 0 12D687 FC01,0200,4000` learns nothing: the typed-stream format is compact precisely because it is not human-readable, and the only decoded views today are the chart (which an agent cannot see) and `/plot/channels` (last value only).
+A blind agent reading `!ps 0 12D687 FC01,0200,4000` learns nothing: the typed-stream format is compact precisely because it is not human-readable, but `mcu lines`, `tail` and `log export` render it with `--decode --names a,b` since 0.6.0, and `mcu plot export` gives a CSV.
+What is left of this idea is the numeric table and the terminal column.
 This is the text half of the plot pipeline, and what the numeric asserts get checked against by hand when one fires.
 
 - Effort: small. Value: high.
@@ -166,7 +167,7 @@ Add a bytes/s throughput counter beside the existing lines/s while in there, sur
 Freeze the current state of everything into one file: last N lines per channel, port and daemon status, latest value per plot channel, recent latest-per-id CAN, active config, firmware identity.
 For a blind agent this is the "look at the bench" primitive and the state-side complement of `mcu since`; for a human it preserves the evidence when the board "just did the weird thing", instead of five separate queries whose windows drift apart.
 Cheaper than it looks: `/plot/channels` already returns last value, tick, timestamp and count per channel, `/status` covers daemon and ports, and `GET /config` exists.
-Only latest-per-id CAN needs a new (small) GROUP BY query.
+Latest-per-id CAN is `GET /can/ids` since 0.6.0.
 
 - Effort: small. Value: high.
 

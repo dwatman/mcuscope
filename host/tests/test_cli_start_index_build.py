@@ -63,13 +63,13 @@ def start(tmp_path, monkeypatch):
             ids.append(kw["env"]["MCUSCOPED_START_ID"])
             return proc
 
-        def status(s, timeout=2.0):
+        def status(s, timeout=2.0, **kw):
             probes[0] += 1
             return probe(probes[0], clock[0] - 100.0), None, ids[-1]
 
         monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr(cli.time, "sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
-        monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0: None)
+        monkeypatch.setattr(cli, "_status_body", lambda s, timeout=2.0, **kw: None)
         monkeypatch.setattr(cli, "_status_or_refusal", status)
         monkeypatch.setattr(subprocess, "Popen", spawn)
         return cli.main([*extra, "--url", URL, "daemon", "start", "--timeout", "5"])
