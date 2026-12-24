@@ -66,6 +66,20 @@ test("one board: no choice to make, but the request still names it", async () =>
   assert.equal(q.get("port"), "p1");
 });
 
+test("the candump choice asks the daemon for that format, for the chosen board", async () => {
+  reset(["p1", "p2"]);
+  frame("!can 1 - 100 01", "p1");
+  assert.equal((await exportWith()).get("format"), "csv", "the default");
+  const q = await exportWith(() => {
+    opt("format").value = "candump";
+    opt("format").emit("change");
+    opt("port").value = "p2";
+    opt("port").emit("change");
+  });
+  assert.equal(q.get("format"), "candump");
+  assert.equal(q.get("port"), "p2");
+});
+
 test("an empty table exports from the attached board", async () => {
   reset(["b1"]);
   assert.equal((await exportWith()).get("port"), "b1");

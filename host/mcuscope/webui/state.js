@@ -188,6 +188,10 @@ export const MAX_BAUD = 100_000_000;
 export const MAX_TIMEOUT_MS = 300_000;
 
 // The client-side deadline on a request a dialog waits for: under app.js's 5 s status poll.
+// How long a streamed export may take to send its headers. The daemon first looks through the
+// range for what the file needs (a chart's definitions, a filter's first match), which takes
+// seconds on a capture of millions of lines, and it gives up on a slow filter itself at 30 s.
+export const EXPORT_TIMEOUT_MS = 35000;
 export const STATUS_TIMEOUT_MS = 2000;   // the page is served by the daemon it asks: 2 s is a stall
 
 const PORT_COLORS = ["#46c8d8", "#e0a458", "#b48ce8", "#5bd18b", "#ef7a5e", "#6fb2ff"];
@@ -374,7 +378,7 @@ const SESSION_DB = /^\/sessions\/([^/]+)\/export$/;
 
 // Before a navigation, which cannot see a refusal (the browser saves the 4xx body under the
 // export's name): throws the refusal, or `no reply from daemon` when no headers come within
-// STATUS_TIMEOUT_MS. A streamed export is fetched and its body aborted once the headers say
+// EXPORT_TIMEOUT_MS (STATUS_TIMEOUT_MS for a session `.db`). A streamed export is fetched and its body aborted once the headers say
 // ok. A session `.db` is not: the daemon builds the whole copy before answering, so it is
 // asked with `check=1`, which answers the refusal the navigation would get (a session since
 // deleted, or with `wait=1` a full queue) without building (SPEC 3.4).
@@ -382,7 +386,8 @@ async function preflight(path) {
   const db = SESSION_DB.test(path.split("?")[0]);
   const ac = new AbortController();
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, STATUS_TIMEOUT_MS);
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); },
+                           db ? STATUS_TIMEOUT_MS : EXPORT_TIMEOUT_MS);
   try {
     const q = db ? path + (path.includes("?") ? "&" : "?") + "check=1&wait=1" : path;
     const r = await fetch(q, { cache: "no-store", signal: ac.signal });

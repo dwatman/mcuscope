@@ -105,7 +105,7 @@ from .cli_output import (
     set_json_mode,
     silence_text,
 )
-from .render import is_data_row, one_line, without_sgr
+from .render import is_data_row, one_line, same_day, without_sgr
 
 # `asyncio`, `websockets`, `platformdirs` and `httpx` are imported where they are used
 # (the follow loop, the pid-file helper, the client), not here. They cost about 100 ms of
@@ -1009,6 +1009,24 @@ def _pin_ceiling(s: Settings, params: dict[str, Any]) -> dict[str, Any]:
     return {**params, "id_to": min(params.get("id_to", ceiling), ceiling)}
 
 
+def _window_ends(s: Settings, params: dict[str, Any]) -> list[Any]:
+    """The first and last line of the window of `params`, whatever its filters keep: what the
+    daemon judges the date on a text export by (server._spans_days)."""
+    window = {k: v for k, v in params.items() if k not in ("match", "chan", "data")}
+    ends: list[Any] = []
+    for order in ("asc", "desc"):
+        ends += _list_field(
+            _get_rows(s, "/lines", {**window, "order": order, "limit": 1}), "lines")
+    return ends
+
+
+def _spans_days(rows: list[Any]) -> bool:
+    """Whether the first and last of `rows` fall on different local dates."""
+    stamps = [r.get("ts") for r in rows if isinstance(r, dict)]
+    stamps = [ts for ts in stamps if isinstance(ts, (int, float))]
+    return len(stamps) > 1 and not same_day(stamps[0], stamps[-1])
+
+
 def _iter_pages_asc(s: Settings, params: dict[str, Any]) -> Iterator[list[dict[str, Any]]]:
     """Pages of matching rows, oldest first, until the window is exhausted (exports)."""
     params = _pin_ceiling(s, {**params, "order": "asc", "limit": LINES_PAGE})
@@ -1148,6 +1166,7 @@ def _decode_pages(
     """
     dec: LineDecoder | None = None
     primed = False
+    seen_to: int | None = None   # the last row id of the pages before this one
     for page in pages:
         rows = [r for r in page if isinstance(r, dict)]
         ids = [r["id"] for r in rows if isinstance(r.get("id"), int)]
@@ -1161,10 +1180,14 @@ def _decode_pages(
             continue
         defs: list[dict[str, Any]] = []
         if filtered and ids:
+            # From the page before, not from this page's first row: a definition between the
+            # two is on neither page.
+            since_id = ids[0] - 1 if seen_to is None else seen_to
             params = _lines_params(
-                s, "event", "^!pd ", LINES_PAGE, ids[0] - 1, session, id_to=ids[-1]
+                s, "event", "^!pd ", LINES_PAGE, since_id, session, id_to=ids[-1]
             )
             defs = [d for pg in _iter_pages_asc(s, params) for d in pg]
+        seen_to = ids[-1] if ids else seen_to
         di = 0
         for row in rows:
             rid = row.get("id")
@@ -2201,6 +2224,9 @@ def session_list(
         )
 
 
+SESSION_BUILD_TIMEOUT_S = 3600.0
+
+
 @session_app.command("export")
 def session_export(
     ctx: typer.Context,
@@ -2208,8 +2234,8 @@ def session_export(
     out_file: str = typer.Option(..., "-o", "--out", help="Destination .db path."),
     bundle: bool = typer.Option(
         False, "--bundle",
-        help="Write a zip of the capture DB, the decoded lines, the plot and CAN CSVs "
-             "and a manifest, instead of the bare .db.",
+        help="Write a zip of the capture DB, the lines as text, the plot and CAN CSVs, a CAN "
+             "log per port and a manifest, instead of the bare .db.",
     ),
 ) -> None:
     """Save one session as a standalone capture database, or with --bundle as a zip.
@@ -2219,10 +2245,8 @@ def session_export(
     views of the same run for anything that will not open a SQLite file.
     """
     s = settings_of(ctx)
-    _refuse_stdout_token(out_file)
-    if out_file.endswith(("/", os.sep)):
-        # Before the .zip suffix below, which turned `-o DIR/` into a hidden `DIR/.zip`.
-        die(f"-o {out_file} is a directory; give a file path", 1)
+    # Before the .zip suffix below, which turned `-o DIR/` into a hidden `DIR/.zip`.
+    _check_out_path(out_file, final=False)
     if bundle:
         # Case-folded: on Windows, the OS the cross-platform mandate exists for, "run.DB"
         # and "run.db" name the same file, so a case-sensitive guard is no guard.
@@ -2230,14 +2254,16 @@ def session_export(
             die("--bundle writes a zip, not a .db", 1)
         if not os.path.splitext(out_file)[1]:
             out_file += ".zip"
-    if os.path.isdir(out_file):
-        # The final path: `-o run-3` beside a `run-3/` directory writes `run-3.zip`.
-        die(f"-o {out_file} is a directory; give a file path", 1)
+    # The final path: `-o run-3` beside a `run-3/` directory writes `run-3.zip`.
+    _check_out_path(out_file)
     client = Client(s)
     # By id: a session name is free text, and `/`, `?` or `#` in it would restructure the path.
     ref = _resolve_session(client, name)["id"]
     path = f"/sessions/{ref}/{'bundle' if bundle else 'export'}"
-    written = client.download(path, out_file)
+    # The daemon builds the whole file before its first byte: a 3-million-line bundle took
+    # 3.5 minutes, so the default 300 s of silence is not a stall here. A daemon that dies
+    # closes the connection, which ends the wait at once.
+    written = client.download(path, out_file, timeout=SESSION_BUILD_TIMEOUT_S)
     if s.json_out:
         out_json({"file": out_file, "bytes": written})
     else:
@@ -2277,16 +2303,23 @@ def session_delete(
         print(f"deleted session {match['name']}; {res['lines_deleted']} lines deleted{kept}")
 
 
-def _refuse_stdout_token(out_file: str | None) -> None:
-    """`-o -` is the conventional stdout token, and no export here honours it.
+def _check_out_path(out_file: str | None, final: bool = True) -> None:
+    """Refuse an `-o` that cannot be the file it was meant to be, before any request.
 
-    Every `-o` path opens the string as a file, so it wrote one named `-` (and `-.zip`
-    from the bundle branch, which appends an extension). Refused on all of them rather
-    than honoured on none: the commands that can stream already do it when `-o` is left
-    off. Called by every command taking `-o`.
+    `-` is the conventional stdout token, which no export here honours: it wrote a file
+    named `-` (and `-.zip` from the bundle branch). Refused on every command rather than
+    honoured on some: those that can stream do it when `-o` is left off. An empty value is
+    an unset shell variable, and `DIR/` with no such directory wrote a file named `DIR`.
+    `final` False when a suffix is still to be added, so a directory may have this name.
     """
+    if out_file is None:
+        return
     if out_file == "-":
         die("error: -o - is not stdout; omit -o for stdout, or give a file path", 1)
+    if not out_file:
+        die("error: -o is empty; omit -o for stdout, or give a file path", 1)
+    if out_file.endswith(("/", os.sep)) or (final and os.path.isdir(out_file)):
+        die(f"-o {out_file} is a directory; give a file path", 1)
 
 
 def _ids_clause(preview: dict[str, Any]) -> str:
@@ -2515,7 +2548,7 @@ def log_export(
     s = settings_of(ctx)
     wanted = joined(names)
     bands = deadbands(deadband, changes)
-    _refuse_stdout_token(out_file)
+    _check_out_path(out_file)
     if csv and s.json_out:
         die("--csv and --json are two output formats; pick one", 1)
     paged = bool(limit or decode or changes or wanted)
@@ -2551,10 +2584,13 @@ def log_export(
     if limit:
         body = _fetch_lines(s, params, limit)
         pages, truncated = [body["lines"][::-1]], body["truncated"]
+        ends = body["lines"]
     else:
+        ends = [] if s.json_out else _window_ends(s, params)
         # Decoding needs the rows themselves, streamed a page at a time rather than held
         # whole: a capture is routinely far larger than the process should buffer.
         pages = _iter_pages_asc(s, params)
+    show_date = _spans_days(ends)
     fetched = 0
 
     def counted() -> Iterator[list[dict[str, Any]]]:
@@ -2568,7 +2604,7 @@ def log_export(
                          bands=bands, data=not no_data)
 
     def render(row: dict[str, Any]) -> str:
-        return json.dumps(row) if s.json_out else fmt_line(row, show_port)
+        return json.dumps(row) if s.json_out else fmt_line(row, show_port, show_date)
     count = size = 0
     if out_file:
         # newline="\n" so the export is LF on every platform: the default (None) translates
@@ -2607,7 +2643,8 @@ def log_export(
     if not fetched:
         note_no_match(match, bool(decode or changes or wanted))
     if truncated:
-        note_truncated({"lines": [None] * count, "truncated": True}, limit,
+        # The rows read, which the limit cut, not those left after --names or --changes.
+        note_truncated({"lines": [None] * fetched, "truncated": True}, limit,
                        fallback="use --limit 0 for every row")
 
 
@@ -2708,32 +2745,40 @@ def can_dump(
     n: int = typer.Option(20, "-n", min=0, help="Number of newest frames to show."),
     follow: bool = typer.Option(False, "-f", "--follow", help="Follow live."),
     out_file: str | None = typer.Option(
-        None, "-o", "--out", help="Write the CSV export here (implies --csv)."
+        None, "-o", "--out", help="Write the export here (as CSV, unless --candump)."
     ),
     csv: bool = typer.Option(
         False, "--csv", help="Stream every matching frame as CSV; -n does not apply."
     ),
+    candump: bool = typer.Option(
+        False, "--candump",
+        help="Stream every matching frame as a candump log, for can-utils, python-can or "
+             "SavvyCAN; one port's frames (-p).",
+    ),
 ) -> None:
-    """Show decoded CAN frames from the capture, or export them with --csv.
+    """Show decoded CAN frames from the capture, or export them with --csv or --candump.
 
-    --csv streams the whole window from the daemon (no `-n` limit and no row cap) to -o or
-    to stdout; without it the newest `-n` frames are printed and -f follows live.
+    An export streams the whole window from the daemon (no `-n` limit and no row cap) to -o
+    or to stdout; without one the newest `-n` frames are printed and -f follows live.
     """
     s = settings_of(ctx)
     client = Client(s)
     # The refusals come first, so bad usage costs no request.
-    _refuse_stdout_token(out_file)
-    csv = csv or out_file is not None
-    if csv and follow:
-        die("--csv does not follow", 1)
+    _check_out_path(out_file)
+    if csv and candump:
+        die("--csv and --candump are two output formats; pick one", 1)
+    csv = csv or (out_file is not None and not candump)
+    export = "--csv" if csv else "--candump" if candump else None
+    if export and follow:
+        die(f"{export} does not follow", 1)
     if to is not None and follow:
         # The follow polls live frames and knows nothing of the bound, so the backfill
         # stopped at --to and the stream then ran past it for ever. --from is fine: it
         # bounds the backfill, and everything live is after it by definition.
         die("error: --to cannot be combined with -f; a follow has no end", 1)
-    if csv and s.json_out and out_file is None:
-        # With -o the CSV goes to the file, and --json describes it as the siblings do.
-        die("--csv and --json are two output formats; pick one", 1)
+    if export and s.json_out and out_file is None:
+        # With -o the export goes to the file, and --json describes it as the siblings do.
+        die(f"{export} and --json are two output formats; pick one", 1)
     since_ts, until_ts = _clock_bounds(from_, to)
     # As `lines` and `log export` do: the daemon re-evaluates `last_ms` against its clock on
     # every request, so a `-n` walk that pages would slide its old edge forward and drop the
@@ -2744,10 +2789,10 @@ def can_dump(
         params["since_ts"] = since_ts
     if until_ts is not None:
         params["until_ts"] = until_ts
-    if csv:
-        params["format"] = "csv"
+    if export:
+        params["format"] = export.removeprefix("--")
         rows, size = _stream_export(client, "/can/frames", params, out_file)
-        frames_written = max(rows - 1, 0)   # minus the header
+        frames_written = max(rows - csv, 0)   # a CSV's header is no frame
         if out_file and s.json_out:
             out_json({"file": out_file, "frames": frames_written, "bytes": size})
         elif out_file:
@@ -3129,7 +3174,8 @@ def plot_channels(
 def plot_export(
     ctx: typer.Context,
     names: list[str] = typer.Option(  # noqa: B008 - typer option factory
-        ..., "--names", help="Comma-separated channel names. Repeatable."
+        [], "--names",
+        help="Comma-separated channel names; every channel when omitted. Repeatable.",
     ),
     last_ms: int | None = LAST_MS_OPTION,
     from_: str | None = FROM_OPTION,
@@ -3159,7 +3205,7 @@ def plot_export(
     one object whose `rows` holds each CSV row as an object keyed by the header.
     """
     s = settings_of(ctx)
-    _refuse_stdout_token(out_file)
+    _check_out_path(out_file)
     # Refused client-side in the daemon's own words, so the two refusals read alike and
     # the round trip is skipped for a request it can never accept.
     if changes and not decode:
@@ -3167,8 +3213,10 @@ def plot_export(
     if deadband and not changes:
         die("error: deadband requires changes", 1)
     since_ts, until_ts = _clock_bounds(from_, to)
-    wanted = ",".join(names)
-    params: dict[str, Any] = {"names": wanted, "format": "wide" if wide else "long"}
+    wanted = ",".join(names) if names else None   # `--names ""` is refused, not every channel
+    params: dict[str, Any] = {"format": "wide" if wide else "long"}
+    if wanted is not None:
+        params["names"] = wanted
     if last_ms is not None:
         params["last_ms"] = last_ms
     if since_ts is not None:
@@ -3192,7 +3240,7 @@ def plot_export(
         client.stream_text("/plot/export", parts.append, what="stdout", params=params)
         out_json({
             "names": wanted, "format": "wide" if wide else "long",
-            "rows": _csv_objects("".join(parts)),
+            "rows": _csv_objects("".join(parts), wide),
         })
         return
 
@@ -3205,22 +3253,43 @@ def plot_export(
             print(f"wrote {rows} rows to {out_file}")
 
 
-def _csv_objects(text: str) -> list[dict[str, Any]]:
+_LONG_TEXT = ("name", "port", "time", "unit")   # of a long plot CSV
+
+
+def _csv_objects(body: str, wide: bool) -> list[dict[str, Any]]:
     """A plot export CSV as one object per row, keyed by its header.
 
     A cell in the ASCII decimal grammar is a number, an empty one null, anything else (an
-    enum label) a string; `name` stays a string whatever it holds.
+    enum label) a string; the text columns stay strings whatever they hold.
     """
     import csv
 
-    reader = csv.reader(io.StringIO(text))
+    reader = csv.reader(io.StringIO(body))
     header = next(reader, [])
+    # By position, since in a wide CSV a channel can carry any name: its first column is
+    # the time and its last the port. They go in first, so a channel called `port` replaces the port
+    # and not the other way round.
+    wide_text = (0, len(header) - 1) if wide and header else ()
+    if wide:
+        channels = header[3:-1]
+        if clash := [n for n in ("ts", "tick_ms") if n in channels]:
+            die(f"error: --json --wide cannot hold a channel called {clash[0]} beside the "
+                "sample's own; use the CSV or leave out --wide", 1)
+        for key in ("port", "time"):
+            if key in channels:
+                err(f"note: \"{key}\" is the channel of that name, not the sample's {key}")
+
+    def as_object(row: list[str]) -> dict[str, Any]:
+        cells = list(zip(header, row, strict=True))
+        out: dict[str, Any] = {cells[i][0]: cells[i][1] for i in wide_text}
+        for i, (key, cell) in enumerate(cells):
+            if i not in wide_text:
+                # Text columns stay text: a port or an ad-hoc channel can be called `1`.
+                out[key] = cell if not wide and cell and key in _LONG_TEXT else _csv_value(cell)
+        return out
+
     try:
-        return [
-            {key: cell if key == "name" else _csv_value(cell)
-             for key, cell in zip(header, row, strict=True)}
-            for row in reader
-        ]
+        return [as_object(row) for row in reader]
     except ValueError:
         die_daemon(f"unexpected response from daemon: plot export row {reader.line_num} does not "
                    "match its header")
@@ -3794,7 +3863,9 @@ PITFALLS (read before writing your own commands)
   - Numbers are ASCII decimal: other scripts' digits, `_` and `+` are refused (exit 1).
   - Text output shows line boundaries inside a line (\\x0b, \\u2028) escaped everywhere,
     so one row stays one line; on a terminal other control bytes too (\\x1b, \\x07),
-    colour (SGR) kept. --json (and --csv) carry the bytes as captured.
+    colour (SGR) kept. --json carries the text as captured; --csv does too, except
+    for an apostrophe before a leading = + - @ (a spreadsheet would run it as a formula),
+    so parse a number like -12.5 from --json.
 
 GLOBAL OPTIONS (any position; before `--`)
   --json            one JSON object per command; tail, log export and can dump print JSONL
@@ -3961,6 +4032,7 @@ READING THE CAPTURE (lines, tail and log export)
     another day (2026-09-01T19:53:35); --from after --to is refused. Bounds intersect.
   Size: `lines` gives the newest --limit/-n (default 100; --limit 0 returns no rows, only
     `truncated`); `log export` gives EVERY row (--limit N = the newest N). tail takes -n.
+    A text `log export` over more than one day puts the date before each line's time.
     A stderr note says when more rows exist (from tail only with --json).
   Polling: mcu lines --since-id N --limit 500   the next 500 rows ABOVE id N; when the note
     (or --json "truncated") says more exist, call again with the newest id returned
@@ -3976,7 +4048,7 @@ READING THE CAPTURE (lines, tail and log export)
     --match REGEX (matches the raw line, never the --decode text), --no-data (leaves out
     the plot and CAN data lines !p, !pd, !ps and !can, which bury a busy board's text; with
     --names a sample carrying a named field stays)
-  mcu log export --csv -o run.csv   the window as CSV (id,ts,port,dir,chan,seq,raw);
+  mcu log export --csv -o run.csv   the window as CSV (time,id,ts,port,dir,chan,seq,raw);
     --csv refuses --json, --limit and --decode. -o FILE writes the file and prints a count
   Decoding plot samples (the readable timeline for a test run):
     --decode        render !ps/!p samples as named fields from the firmware's !pd definition:
@@ -4060,8 +4132,10 @@ SESSIONS (name a run, then query just that run)
   mcu session list [--limit N]    recent runs with their line counts ("auto" vs "named")
   --session boot-test             scopes lines, log export, plot export, can dump, assert
   mcu session export boot-test -o run.db         archive it as a standalone capture DB
-  mcu session export boot-test --bundle -o run.zip   the .db plus decoded lines, plot and
-                                  CAN CSVs and a manifest
+  mcu session export boot-test --bundle -o run.zip   everything about the run: the .db, the
+                                  lines as text, a CSV per plot stream, the CAN frames as CSV
+                                  and as a candump log per port, and manifest.json (each plot
+                                  column's unit; "lost": notices of lost lines, {} when none)
   mcu session delete boot-test --data -y         drop the label, and its lines with --data
 
 DELETING CAPTURE (not recoverable)
@@ -4075,12 +4149,15 @@ PLOTS (numeric channels the firmware emits as `!p <tick> name=value`)
                                   --active S: only those seen in the last S seconds); at
                                   most 1000, the most recently sampled ("truncated": true
                                   and a stderr note when more exist)
-  mcu plot export --last-ms 10000 --names vbat,temp -o run.csv [--wide]
+  mcu plot export --last-ms 10000 [--names vbat,temp] -o run.csv [--wide]
+      every channel without --names; CSV columns time,ts,tick_ms,sid,name,value,port,unit;
       -p PORT scopes it to one board; --wide gives one row per sample tick; --from/--to,
       --session bound it; --decode (enum labels, bit lanes as <channel>.<lane> columns),
       --changes with --decode (a row only when a value moved), --deadband vbat=0.05 with
       --changes (a smaller move is none); --json without -o: {"names", "format", "rows":
-      [{"ts", "tick_ms", "sid", "name", "value"}, ...]} (--wide: one key per channel)
+      [{"time", "ts", "tick_ms", "sid", "name", "value", "port", "unit"}, ...]} (--wide:
+      time, ts, tick_ms, one key per channel, port); an enum label that is a decimal number
+      (9600) comes back as a number
   mcu plotjuggler on [host:port] [--save]   mirror points to PlotJuggler's UDP Server; off
                                   stops, no args shows state; alias pj
 
@@ -4092,7 +4169,9 @@ BUS SUGAR (all wrap `cmd`)
                                   30 s end it: exit 3 unreachable, 1 if it kept erroring
   mcu can dump -i 100 -i 200 --from 19:53 --to 19:54 --csv -o frames.csv
                                   -i/--id repeatable; --csv streams every matching frame
-                                  (no -n, no follow); --last-ms, --session bound it too;
+                                  (no -n, no follow); --candump instead writes the log
+                                  can-utils, python-can and SavvyCAN read (one port, -p);
+                                  --last-ms, --session bound it too;
                                   --to is refused with -f (--follow)
   mcu can ids [--session S]       which ids are on the bus: one line per port, bus and id
                                   with n= frames, period=, last= seen, age= and the newest

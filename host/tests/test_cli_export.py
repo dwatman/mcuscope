@@ -215,7 +215,7 @@ def test_plot_export_deadband_drops_a_move_inside_the_band(stack: Stack, capsys)
              "--deadband", "volts=0.05")
     out = capsys.readouterr()
     assert rc == 0, out.err
-    values = [line.split(",")[-1] for line in out.out.strip().splitlines()[1:]]
+    values = [line.split(",")[5] for line in out.out.strip().splitlines()[1:]]
     assert values == ["1.0", "4.0"], "1.01 V is inside the 0.05 V band; 4 V is not"
 
 
@@ -354,10 +354,10 @@ def test_a_refused_export_leaves_no_partial_file(stack: Stack, tmp_path, capsys)
 
 def test_an_export_keeps_a_file_it_could_not_open(stack: Stack, tmp_path, capsys) -> None:
     """The removal guard is armed only after the open succeeds (R1, for the new path)."""
-    target = tmp_path / "dir-in-the-way"
-    target.mkdir()
-    rc = run(stack, "log", "export", "--csv", "-o", str(target))
+    target = tmp_path / "a-file"
+    target.write_text("kept", encoding="utf-8")
+    rc = run(stack, "log", "export", "--csv", "-o", str(target / "run.csv"))
     err = capsys.readouterr().err
     assert rc == 1, err
     assert "cannot write" in err
-    assert target.is_dir(), "a path this command never opened must survive"
+    assert target.read_text(encoding="utf-8") == "kept", "never opened, so it survives"

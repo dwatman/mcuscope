@@ -126,10 +126,10 @@ def test_decode_renders_labels_and_qualified_lanes_long(
         decoded = export(c, names=ALL_NAMES, decode=1)
     # Rows within one sample are ordered by the stored channel name, not by the request.
     # Undecoded, an enum is its raw integer and a lane is its bare name.
-    assert [(r[3], r[4]) for r in csv_rows(plain.text)[1:]] == [
+    assert [(r[4], r[5]) for r in csv_rows(plain.text)[1:]] == [
         ("irq", "0.0"), ("led", "1.0"), ("mode", "2.0"), ("volts", "-2.5"),
     ]
-    assert [(r[3], r[4]) for r in csv_rows(decoded.text)[1:]] == [
+    assert [(r[4], r[5]) for r in csv_rows(decoded.text)[1:]] == [
         ("io.irq", "0"), ("io.led", "1"), ("mode", "RUN"), ("volts", "-2.5"),
     ]
 
@@ -140,8 +140,8 @@ def test_decoded_wide_header_qualifies_lanes(make_stack: Callable[..., Stack]) -
     with stack_client(stack) as c:
         r = export(c, names=ALL_NAMES, format="wide", decode=1)
     rows = csv_rows(r.text)
-    assert rows[0] == ["ts", "tick_ms", "mode", "volts", "io.led", "io.irq"]
-    assert rows[1][2:] == ["ARMED", "1.0", "0", "1"]
+    assert rows[0] == ["time", "ts", "tick_ms", "mode", "volts", "io.led", "io.irq", "port"]
+    assert rows[1][3:7] == ["ARMED", "1.0", "0", "1"]
 
 
 def test_an_enum_value_the_definition_does_not_name_stays_an_integer(
@@ -152,7 +152,7 @@ def test_an_enum_value_the_definition_does_not_name_stays_an_integer(
     feed(stack, DEF, sample(1, 7, 100, 0))
     with stack_client(stack) as c:
         r = export(c, names="mode", decode=1)
-    assert [row[4] for row in csv_rows(r.text)[1:]] == ["7"]
+    assert [row[5] for row in csv_rows(r.text)[1:]] == ["7"]
 
 
 def test_a_stream_redefined_mid_window_decodes_each_half_with_its_own_labels(
@@ -170,7 +170,7 @@ def test_a_stream_redefined_mid_window_decodes_each_half_with_its_own_labels(
     )
     with stack_client(stack) as c:
         r = export(c, names="mode", decode=1)
-    assert [row[4] for row in csv_rows(r.text)[1:]] == ["IDLE", "ARMED", "OFF", "ON"]
+    assert [row[5] for row in csv_rows(r.text)[1:]] == ["IDLE", "ARMED", "OFF", "ON"]
 
 
 def test_decode_is_scoped_to_one_port(make_stack: Callable[..., Stack]) -> None:
@@ -187,7 +187,7 @@ def test_decode_is_scoped_to_one_port(make_stack: Callable[..., Stack]) -> None:
     feed(stack, "!pd 3 mode:u1:=0=MINE", "!ps 3 2 00")
     with stack_client(stack) as c:
         r = export(c, names="mode", decode=1, port=stack.alias)
-    assert [row[4] for row in csv_rows(r.text)[1:]] == ["MINE"]
+    assert [row[5] for row in csv_rows(r.text)[1:]] == ["MINE"]
 
 
 # -- changes and deadband -------------------------------------------------------------
@@ -208,7 +208,7 @@ def test_the_first_row_of_every_stream_always_emits(
     )
     with stack_client(stack) as c:
         r = export(c, names="a,b", decode=1, changes=1)
-    assert [(row[2], row[3], row[4]) for row in csv_rows(r.text)[1:]] == [
+    assert [(row[3], row[4], row[5]) for row in csv_rows(r.text)[1:]] == [
         ("3", "a", "5.0"), ("4", "b", "9.0"),
     ]
 
@@ -226,7 +226,7 @@ def test_long_changes_are_per_field(make_stack: Callable[..., Stack]) -> None:
     )
     with stack_client(stack) as c:
         r = export(c, names="still,moving", decode=1, changes=1)
-    assert [(row[3], row[4]) for row in csv_rows(r.text)[1:]] == [
+    assert [(row[4], row[5]) for row in csv_rows(r.text)[1:]] == [
         ("moving", "1.0"), ("still", "7.0"), ("moving", "2.0"), ("moving", "3.0"),
     ]
 
@@ -246,8 +246,8 @@ def test_wide_changes_emit_a_sample_only_when_a_column_moved(
     with stack_client(stack) as c:
         r = export(c, names="still,moving", format="wide", decode=1, changes=1)
     rows = csv_rows(r.text)
-    assert rows[0] == ["ts", "tick_ms", "still", "moving"]
-    assert [(row[1], row[2], row[3]) for row in rows[1:]] == [
+    assert rows[0] == ["time", "ts", "tick_ms", "still", "moving", "port"]
+    assert [(row[2], row[3], row[4]) for row in rows[1:]] == [
         ("1", "7.0", "1.0"), ("3", "7.0", "2.0"),
     ]
 
@@ -269,7 +269,7 @@ def test_a_move_inside_the_deadband_does_not_emit_and_one_outside_does(
     with stack_client(stack) as c:
         banded = export(c, names="volts", decode=1, changes=1, deadband="volts=0.05")
         unbanded = export(c, names="volts", decode=1, changes=1)
-    assert [row[4] for row in csv_rows(banded.text)[1:]] == ["1.0", "1.1"]
+    assert [row[5] for row in csv_rows(banded.text)[1:]] == ["1.0", "1.1"]
     # Without the band every one of the three is a change, so the band is what dropped it.
     assert len(csv_rows(unbanded.text)[1:]) == 3
 
@@ -287,7 +287,7 @@ def test_a_deadband_does_not_ratchet_across_dropped_samples(
     )
     with stack_client(stack) as c:
         r = export(c, names="volts", decode=1, changes=1, deadband="volts=0.05")
-    assert [row[4] for row in csv_rows(r.text)[1:]] == ["1.0", "1.06"]
+    assert [row[5] for row in csv_rows(r.text)[1:]] == ["1.0", "1.06"]
 
 
 # -- the row cap is gone --------------------------------------------------------------
@@ -337,8 +337,8 @@ def test_a_selection_past_the_old_row_cap_streams(
         r = export(c, names="a,b,c", id_to=base + n_lines)
     assert r.status_code == 200, r.text
     rows = csv_rows(r.text)
-    assert rows[0] == ["ts", "tick_ms", "sid", "name", "value"]
-    got = [(row[3], float(row[4])) for row in rows[1:]]
+    assert rows[0] == ["time", "ts", "tick_ms", "sid", "name", "value", "port", "unit"]
+    got = [(row[4], float(row[5])) for row in rows[1:]]
     # The seed line's three points, then every filled point in (line, name) order.
     assert got == [(n, 0.0) for n in names] + [
         (names[i % 3], float(i)) for i in range(3 * n_lines)
@@ -421,7 +421,7 @@ def test_one_mistyped_name_is_refused_even_beside_a_good_one(
     assert both_bad.status_code == 400
     assert "nosuch, alsonot" in both_bad.json()["error"]
     assert empty.status_code == 200
-    assert empty.text.splitlines() == ["ts,tick_ms,sid,name,value"], (
+    assert empty.text.splitlines() == ["time,ts,tick_ms,sid,name,value,port,unit"], (
         "an empty window is still a header-only CSV, not a refusal"
     )
 
@@ -440,7 +440,7 @@ def test_a_name_another_stream_declared_does_not_relabel_this_row(
     feed(stack, DEF, other, sample(1, 1, 100, 0), "!ps 4 2 00")
     with stack_client(stack) as c:
         rows = csv_rows(export(c, names="mode", decode=1).text)
-    labels = [r[-1] for r in rows[1:]]
+    labels = [r[5] for r in rows[1:]]
     # The row whose sid owns the map entry is labelled; the other keeps its raw value
     # rather than being relabelled through a definition that is not its own. Without the
     # guard the second row reads `IDLE`, a state stream 4 never declared.

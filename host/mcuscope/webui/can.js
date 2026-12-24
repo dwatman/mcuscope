@@ -704,15 +704,15 @@ function canShownWindow(port = null) {
 // streams it over the chosen range), and a snapshot of this table, which is a client-side
 // latest-per-id model the daemon has no equivalent of.
 //
-// The history's CSV has no port column, so it is always one board's (`port`), as the digital
-// panel's export is: the ports the shown rows came from, then any other attached one, with a
+// The history is always one board's (`port`), as the digital panel's export is and as the
+// candump format needs: the ports the shown rows came from, then any other attached one, with a
 // Port choice once there are two.
 function openCanExport() {
   const ports = [...new Set([...shownCanRows().map((e) => e.port), ...state.knownAliases])]
     .filter((pt) => pt && pt !== "-");
   const chosen = (v) => (ports.includes(v.port) ? v.port : ports[0]);
   const byPort = new Map(ports.map((pt) => [pt, canShownWindow(pt)]));
-  const history = { field: "format", equals: "history" };
+  const history = { field: "format", equals: ["csv", "candump"] };
   openExportDialog({
     kind: "can",
     watermark: canPaused ? canFrozenId : null,   // paused: never export past what is on screen
@@ -720,8 +720,9 @@ function openCanExport() {
     shown: [...byPort.values()].some(Boolean)
       ? (v) => byPort.get(chosen(v)) || { sinceId: canFrozenId } : canShownWindow(),
     options: [
-      { name: "format", type: "select", label: "Source", value: "history",
-        choices: [["history", "frame history (capture)"], ["snapshot", "table snapshot (on screen)"]] },
+      { name: "format", type: "select", label: "Source", value: "csv",
+        choices: [["csv", "frame history (CSV)"], ["candump", "frame history (candump log)"],
+          ["snapshot", "table snapshot (CSV)"]] },
       ...(ports.length > 1
         ? [{ name: "port", type: "select", label: "Port", choices: ports, value: ports[0], enabledBy: history }]
         : []),
@@ -731,7 +732,7 @@ function openCanExport() {
     ],
     build: (p, v) => {
       if (v.format === "snapshot") { exportCan(); return null; }
-      p.set("format", "csv");
+      p.set("format", v.format);
       if (ports.length) p.set("port", chosen(v));
       if (v.ids.trim()) p.set("id", v.ids.trim());
       return "/can/frames?" + p.toString();

@@ -125,7 +125,7 @@ def test_the_newest_definition_before_the_window_labels_a_shared_lane(
     with stack_client(stack) as c:
         r = export(c, names="led,irq", format="wide", decode=1)
     assert r.status_code == 200, r.text
-    assert csv_rows(r.text)[0] == ["ts", "tick_ms", "pins.led", "pins.irq"]
+    assert csv_rows(r.text)[0] == ["time", "ts", "tick_ms", "pins.led", "pins.irq", "port"]
 
 
 def test_a_lane_first_declared_inside_the_window_is_qualified_in_the_header(
@@ -136,7 +136,7 @@ def test_a_lane_first_declared_inside_the_window_is_qualified_in_the_header(
     with stack_client(stack) as c:
         r = export(c, names="a,led", format="wide", decode=1)
     assert r.status_code == 200, r.text
-    assert csv_rows(r.text)[0] == ["ts", "tick_ms", "a", "io.led"]
+    assert csv_rows(r.text)[0] == ["time", "ts", "tick_ms", "a", "io.led", "port"]
 
 
 # -- measurement F4: /plot/export and an unknown channel name ---------------------------
@@ -175,4 +175,4 @@ def test_plot_export_refuses_one_unknown_name_among_several(make_stack) -> None:
         good = c.get("/plot/export", params={"names": name})
     assert r.status_code == 400
     assert r.json()["error"] == "no such plot channel: nosuchchan; see /plot/channels"
-    assert good.status_code == 200 and good.text.splitlines()[0].startswith("ts,")
+    assert good.status_code == 200 and good.text.splitlines()[0].startswith("time,ts,")
