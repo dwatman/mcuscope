@@ -24,6 +24,19 @@ function setToken(t) {
   } catch { /* private mode */ }
 }
 
+// The token the daemon last refused, and when. A background request goes without it for a minute:
+// the 5 s poll repeating a rotated token would spend the daemon's failure budget, and its lockout
+// (server.TOKEN_LOCKOUT_S) then refuses the right token too. A request with none costs nothing.
+// Tried again after that, since a daemon restarted with its old token takes it again.
+const REFUSED_HOLD_MS = 60000;
+let refusedToken = null;
+let refusedAt = 0;
+
+function backgroundToken() {
+  return authToken !== null && authToken === refusedToken
+    && performance.now() - refusedAt < REFUSED_HOLD_MS ? null : authToken;
+}
+
 const TOKEN_PROMPT_MAX = 3;   // initial + up to 2 retries
 let tokenPromptCount = 0;
 let tokenGaveUp = false;
@@ -86,9 +99,14 @@ function askForToken() {
 // gets the same auth behaviour instead of reimplementing it. `background`: see setTokenNeeded.
 async function authFetch(path, opt, background = false) {
   opt = opt || {};
-  let used = authToken;
+  let used = background ? backgroundToken() : authToken;
   if (used) opt.headers = { ...opt.headers, Authorization: "Bearer " + used };
   let r = await fetch(path, opt);
+  const noteAnswer = () => {
+    if (r.status === 401 && used) { refusedToken = used; refusedAt = performance.now(); }
+    else if (r.ok && used === refusedToken) refusedToken = null;
+  };
+  noteAnswer();
   // A missing/invalid token: prompt once, retry with the freshly entered token, and if that
   // is also rejected let the loop continue up to the shared prompt budget in promptForToken.
   // Passing `used` lets a concurrent 401 for the same missing token short-circuit here
@@ -99,6 +117,7 @@ async function authFetch(path, opt, background = false) {
     used = t;
     opt.headers = { ...opt.headers, Authorization: "Bearer " + t };
     r = await fetch(path, opt);
+    noteAnswer();
   }
   if (r.status === 401) setTokenNeeded(true);
   else if (r.ok) setTokenNeeded(false);
@@ -174,10 +193,13 @@ export const hooks = { reapplyCursor: () => {}, authFailed: () => {}, goToMoment
 // presentation selector (U+FE0E/FE0F) right after a non-ASCII emoji stays, so a name like
 // "\u2764\uFE0F" reads as written; after a letter or digit it is escaped like the rest.
 const INVISIBLE_RE = /([^\P{Emoji}\0-\x7F][\uFE0E\uFE0F])|[\p{Default_Ignorable_Code_Point}\p{Bidi_Control}]/gu;
-function userText(s) {
-  const shown = String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
+function userText(s) { return "\u2068" + writtenOut(s) + "\u2069"; }
+
+// The same without the isolate, for text that ends its line: a marker or a sys row in a pane,
+// where a selection would copy the two isolate characters too.
+function writtenOut(s) {
+  return String(s).replace(INVISIBLE_RE, (c, emoji) => emoji
     || `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
-  return "\u2068" + shown + "\u2069";
 }
 
 // Bounds the daemon enforces on the values these dialogs send, mirrored client-side so the
@@ -519,8 +541,8 @@ function setCmdModeFor(alias, mode) {
 }
 
 export { $, api, root, sidebar, intField, lineTick, isDecimalToken, splitTokens, pushBuffer,
-         userText, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
+         userText, writtenOut, offlineText, noteRowTick, tickAnchors, nearestX, portColor,
          BUFFER_MAX, BUFFER_SLACK, PLOT_CAP, PLOT_SLACK, downloadPath, navigates, saveBlob,
-         getToken, setToken, promptForToken, resetTokenPrompt,
+         getToken, backgroundToken, setToken, promptForToken, resetTokenPrompt,
          getEol, setEol, eolField, isEol, fillEolOptions, DEFAULT_EOL, getCmdMode, setCmdModeFor };
 

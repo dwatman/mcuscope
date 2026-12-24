@@ -77,3 +77,43 @@ test("a filter change that clamps the offset: its scroll event is ours, the next
   await tick();
   assert.equal(pages, 1);
 });
+
+test("a paused pane at the bottom that gets taller stays paused; a scroll there resumes it", async () => {
+  if (!pane.autoscroll) T.setAutoscroll(pane, true);
+  pickPort("all");
+  sc.clientHeight = 300;
+  pane.viewH = 0;
+  T.render(pane);
+  userScroll(sc.scrollHeight);
+  T.setAutoscroll(pane, false);   // the pill, or pause all: the view stays at the bottom
+  sc.clientHeight = 500;          // a bigger window, a strip dismissed: the browser clamps the offset
+  browserScrollEvent();
+  assert.equal(pane.autoscroll, false, "the frozen moment scrolled away with nobody touching the pane");
+  pane.viewH = 0;                 // the size observer
+  T.render(pane);
+  userScroll(2000);
+  userScroll(sc.scrollHeight);
+  assert.equal(pane.autoscroll, true, "scrolling to the bottom no longer resumes");
+});
+
+test("a scroll in the frame of the pane's own move is drawn, and at the top it pages", async () => {
+  pausedMidway(3600);
+  pane.selfScroll = true;          // the pane moves itself (back from a jump, an older page) ...
+  sc.scrollTop = 1800;
+  T.render(pane);
+  assert.equal(pane.winFirst, 100 - 8, "setup: drawn for the pane's own move");
+  pages = 0;
+  userScroll(5400);                // ... and the wheel moves it again before the one event fires
+  env.frames.splice(0).forEach((f) => f());
+  await tick();
+  assert.equal(pane.winFirst, 300 - 8, "the pane is blank where the user scrolled to");
+  assert.equal(pages, 0);
+  pane.selfScroll = true;
+  sc.scrollTop = 1800;
+  T.render(pane);
+  userScroll(0);
+  env.frames.splice(0).forEach((f) => f());
+  await tick();
+  assert.equal(pane.winFirst, 0);
+  assert.equal(pages, 1);
+});

@@ -189,3 +189,17 @@ test("FD2-2 control: a successful load keeps the banner hidden", async () => {
   await settle();
   assert.equal(env.byId("cfgOffline").hidden, true, "the banner shows against a live daemon");
 });
+
+test("the first field takes the focus once it is usable, unless the user is somewhere by then", async () => {
+  document.activeElement.blur?.();
+  await openHeld();
+  assert.equal(document.activeElement, document.body, "setup: a held field cannot take it");
+  await landConfig();
+  assert.equal(document.activeElement, env.byId("cfgHost"), "typing went nowhere, and Tab started past it");
+
+  env.byId("cfgHost").blur();
+  await openHeld();
+  env.byId("cfgToken").focus();
+  await landConfig();
+  assert.equal(document.activeElement, env.byId("cfgToken"), "pulled out of the field being typed in");
+});

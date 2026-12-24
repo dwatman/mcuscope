@@ -5,9 +5,9 @@
   --border-strong: #c2cdd6; --text: #1a2129; --text-dim: #566270; --text-faint: #646f7b;
   --accent: #0a6d7d; --accent-soft: rgba(10,109,125,.12);
   --shadow: 0 1px 2px rgba(20,30,40,.06), 0 8px 24px rgba(20,30,40,.08);
-  --ch-debug:#64707d; --ch-cmd:#1f6fd6; --ch-ok:#1f8a54; --ch-err:#c4482e;
+  --ch-debug:#566270; --ch-cmd:#1a60bb; --ch-ok:#187045; --ch-err:#c4482e;
   --ch-event:#7b4fc0; --ch-marker:#8f5a14; --ch-sys:#646f7b;
-  --good:#1f8a54; --warn:#8f5a14; --crit:#c4482e;
+  --good:#187045; --warn:#8f5a14; --crit:#c4482e;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
   --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --r: 7px;
@@ -20,9 +20,9 @@
   --border-strong:#c2cdd6; --text:#1a2129; --text-dim:#566270; --text-faint:#646f7b;
   --accent:#0a6d7d; --accent-soft:rgba(10,109,125,.12);
   --shadow:0 1px 2px rgba(20,30,40,.06), 0 8px 24px rgba(20,30,40,.08);
-  --ch-debug:#64707d; --ch-cmd:#1f6fd6; --ch-ok:#1f8a54; --ch-err:#c4482e;
+  --ch-debug:#566270; --ch-cmd:#1a60bb; --ch-ok:#187045; --ch-err:#c4482e;
   --ch-event:#7b4fc0; --ch-marker:#8f5a14; --ch-sys:#646f7b;
-  --good:#1f8a54; --warn:#8f5a14; --crit:#c4482e;
+  --good:#187045; --warn:#8f5a14; --crit:#c4482e;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -41,7 +41,9 @@
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-ui); font-size: 13px; -webkit-font-smoothing: antialiased; overflow: hidden; }
 
-.app { height: 100vh; display: grid; grid-template-rows: auto 1fr auto; min-height: 0; }
+/* minmax(0, 1fr): an auto column grows to its widest row, so one long unwrapped line (an error, a
+   session name) made the page wider than the window and put the buttons at its end out of reach. */
+.app { height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; min-height: 0; }
 
 /* One line, whatever the copy: the longer explanation lives in the element's title. */
 .empty-state { padding: 8px 12px; color: var(--text-faint); font-size: 12px; font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -62,7 +64,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 .action-done { flex: 0 0 100%; display: flex; align-items: center; gap: 8px; margin: -4px 0 -2px; padding: 3px 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: var(--r); background: var(--accent-soft); color: var(--text); font-family: var(--font-mono); font-size: 11.5px; }
 .action-done #sessionDoneText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .action-done .iconbtn { flex: none; }
-.action-err #actionErrText { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-err #actionErrText { flex: 1 1 auto; min-width: 0; max-height: 6lh; overflow-y: auto; overflow-wrap: anywhere; }   /* the reason is shown nowhere else */
 .action-err .x, .action-done .x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px; border-radius: 4px; }
 .action-err .x:hover, .action-done .x:hover { color: var(--text); }
 /* stream (WebSocket) health: shown while the capture stream is down/reconnecting, so the "live"
@@ -203,7 +205,7 @@ input.mini::placeholder { color: var(--text-faint); }
 .chk[data-ch="sys"]    { color: var(--ch-sys); }
 /* ON: tinted fill + colored border in the channel's colour. OFF: greyed, plain border. */
 .chk:not(.off) { background: color-mix(in srgb, currentColor 16%, transparent); border-color: color-mix(in srgb, currentColor 55%, transparent); }
-.chk.off { color: var(--text-faint); opacity: .65; }
+.chk.off { color: var(--text-faint); }
 .chk:hover { border-color: currentColor; }
 
 .scrollback { overflow: auto; background: var(--bg); font-family: var(--font-mono); font-size: 12px; }
@@ -291,6 +293,7 @@ table.can td { padding: 4px 5px; text-align: right; vertical-align: top; border-
 table.can tr:hover td { background: var(--panel-2); }
 /* (port, bus) group dividers and the per-bus row tint (SPEC 9.1). Bus 1 has no tint. */
 table.can tr.bus-hdr td { cursor: pointer; padding-top: 8px; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); background: var(--panel); }
+table.can tr.bus-hdr [role="button"]:focus-visible { outline-offset: -1px; }
 table.can tr.bus-hdr .caret { display: inline-block; width: 1em; }
 table.can tr[data-bus="2"] td { background: color-mix(in srgb, #e0a458 9%, transparent); }
 table.can tr[data-bus="3"] td { background: color-mix(in srgb, #b48ce8 9%, transparent); }
@@ -309,7 +312,12 @@ table.can tr[data-bus]:hover td { background: var(--panel-2); }
 table.can .byte { border-radius: 2px; white-space: nowrap; }
 table.can .byte:nth-child(5), table.can .byte:nth-child(7) { white-space: normal; }
 table.can th:first-child, table.can td:first-child { padding-left: 8px; }
-.can-head { flex-wrap: wrap; row-gap: 4px; }   /* paused and unfilter can both show at 360 px */
+/* unfilter wraps it at 360 px; the paused tag must not, or a pause moves the plots below (.plot-id) */
+.can-head { flex-wrap: wrap; gap: 4px 6px; }
+.can-head .can-id { flex: 1 1 118px; min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; }
+.can-head .can-id .count { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.can-head .iconbtn { padding: 4px 6px; }
+.can-head .pausebtn { min-width: 57px; }
 .can-head .can-filter { width: 6ch; padding: 2px 5px; }
 /* The CAN view shows its empty state in the body, so the head does not repeat it. */
 .can-head .can-head-empty { font-size: 11px; font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; cursor: help; }
@@ -360,9 +368,13 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
 
 /* ---------- plot charts (SPEC 9.2) ---------- */
 .plot-chart { border: 1px solid var(--border); border-radius: var(--r); background: var(--panel); overflow: hidden; }
-/* Wraps rather than clipping: at the 360 px default a paused head with its zoom chip is wider
-   than one line, and a clipped "5m" read as "5n". */
+/* Wraps rather than clipping: a clipped "5m" read as "5n". Which controls share a line is set by
+   the width alone: .plot-id takes the same basis whatever it holds and gives way inside, so a
+   pause or a zoom moves no plot under the pointer between two clicks. */
 .plot-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 6px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+.plot-head .plot-id { flex: 1 1 172px; min-width: 0; min-height: 21px; display: flex; align-items: center; gap: 6px; overflow: hidden; }
+.plot-head .plot-id > * { flex: none; }
+.plot-head .plot-id > :is(.ptitle, .history-tag, .ptitle-edit) { flex: 0 1 auto; min-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
 .plot-head .ptitle { font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); white-space: nowrap; cursor: text; }
 .plot-head .ptitle-edit { width: 16ch; font-family: var(--font-mono); font-size: 11px; padding: 1px 4px; }
 /* A port tag in its port's palette colour (--pc, set per element). The palette suits the
@@ -372,19 +384,22 @@ table.can .byte.chg { background: var(--accent-soft); color: var(--accent); tran
   color: color-mix(in srgb, var(--pc) 50%, var(--text));
 }
 .plot-head .pport { font-family: var(--font-mono); font-size: 10px; white-space: nowrap; }
-.plot-head .pnames { flex: 1 1 0; min-width: 4ch; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plot-head .plot-id > .pnames { flex: 1 1 0; min-width: 4ch; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plot-head .count { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+.plot-head .plot-id > .count { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.plot-head .plot-id > button:focus-visible { outline-offset: -2px; }   /* .plot-id clips what is outside it */
 .plot-head .iconbtn { padding: 2px 7px; }
+.plot-head .pausebtn { min-width: 58px; }   /* "resume" is wider than "pause" */
 .plot-head .plot-ctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .plot-head .paused-tag { font-size: 10px; color: var(--warn); }
 .plot-head .history-tag { font-size: 10px; color: var(--text-dim); white-space: nowrap; }
 .plot-head .history-tag.bad { color: var(--warn); }
 .plot-win { display: inline-flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
 .plot-win button { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-dim); background: var(--panel); border: none; border-right: 1px solid var(--border); padding: 2px 6px; cursor: pointer; }
-.plot-win button.zoom { color: #04222a; background: var(--accent); white-space: nowrap; }
+.plot-head button.zoom { font-family: var(--font-mono); font-size: 10.5px; color: #04222a; background: var(--accent); border: none; border-radius: 5px; padding: 3px 6px; cursor: pointer; white-space: nowrap; }
 .plot-win button:last-child { border-right: none; }
 .plot-win button.on { background: var(--accent); color: #04222a; }
-:root[data-theme="light"] .plot-win button.on, :root[data-theme="light"] .plot-win button.zoom { color: #fff; }
+:root[data-theme="light"] .plot-win button.on, :root[data-theme="light"] .plot-head button.zoom { color: #fff; }
 .plot-chans { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .plot-chans .chan { display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 11px; color: var(--text-dim); cursor: pointer; }
 .plot-chans .swatch { width: 9px; height: 9px; border-radius: 2px; flex: none; cursor: pointer; }
@@ -440,7 +455,8 @@ dialog::backdrop { background: rgba(4,8,12,.55); backdrop-filter: blur(2px); }
    side by side), so the inputs' flex shrink never ran and the export dialog's Clock row overflowed. */
 .dlg-body { padding: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; }
 /* Stays at the top while the dialog scrolls: the one line that says why nothing can be saved. */
-.dlg-banner { position: sticky; top: 0; z-index: 1; padding: 8px 16px; background: var(--warn); color: #fff; font-weight: 600; font-size: 12.5px; }
+.dlg-banner { position: sticky; top: 0; z-index: 1; padding: 8px 16px; background: var(--warn); color: #04222a; font-weight: 600; font-size: 12.5px; }
+:root[data-theme="light"] .dlg-banner { color: #fff; }
 .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
 .field label { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
 .field select, .field input, .field textarea { font-family: var(--font-mono); font-size: 12.5px; color: var(--text); background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px; padding: 8px 10px; width: 100%; }
@@ -483,7 +499,9 @@ table.cfg-ports td:last-child { width: 70px; }
 .theme-toggle:hover { color: var(--text); border-color: var(--border-strong); }
 
 @media (max-width: 860px) {
-  .workspace { grid-template-columns: 1fr !important; grid-template-rows: 1fr 40%; }
+  .workspace { grid-template-columns: minmax(0, 1fr) !important; grid-template-rows: 1fr 40%; }
+  .terminal-col { grid-template-columns: minmax(0, 1fr); }
+  .term-shared { flex-wrap: wrap; }
   .resizer, .reopen { display: none !important; }
   /* the single column ignores the sidebar's width and collapsed state, so these would do nothing */
   #collapseBtn, #popoutBtn { display: none; }
@@ -494,8 +512,28 @@ table.cfg-ports td:last-child { width: 70px; }
   .statusbar::after { content: ""; order: 1; flex-basis: 100%; }
   .brand .ver { display: none; }
   .sidebar { border-top: 1px solid var(--border); }
+  .ports, .chip { min-width: 0; max-width: 100%; }
+  .chip { flex-wrap: wrap; row-gap: 2px; }
   input.cmd { min-width: 180px; }
   .marker-group input { width: 110px; }
+}
+/* A window too short for the bars and the panels between them (a phone on its side, a laptop at
+   200% zoom) left the panels no height at all: they keep one, and the page scrolls. */
+@media (max-height: 560px), (max-width: 600px) and (max-height: 900px) {
+  body { overflow-y: auto; }
+  .app { height: auto; min-height: 100vh; }
+  .workspace { height: 420px; }
+}
+@media (max-height: 560px) and (max-width: 860px), (max-width: 600px) and (max-height: 900px) {
+  .workspace { height: 640px; }
+}
+/* A forced palette (Windows contrast themes) drops every background, and with them the state and
+   the trace colours that are drawn as nothing else. */
+@media (forced-colors: active) {
+  .dot, .swatch, .dlane .gut .sw, .stream-warn::before, .restart-badge::before { forced-color-adjust: none; }
+  .seg button.on, .plot-win button.on, .iconbtn.on, .plot-head button.zoom, .chk:not(.off), .jump { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .resizer:focus-visible, .hdivider:focus-visible { outline: 2px solid Highlight; }
+  .ln.sought, .ln.copied { outline: 1px solid Highlight; outline-offset: -1px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }

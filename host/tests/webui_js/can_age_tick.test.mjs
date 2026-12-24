@@ -90,10 +90,10 @@ test("an id with no period, or an irregular one, is never coloured", () => {
 function periodicAfter(gapsMs) {
   clearAllCan();
   let ts = 5000;
-  canIngest({ id: 1, ts, port: "p1", chan: "event", raw: "!can 1 - 321 00" });
+  canIngest({ id: 1, ts, port: "p1", chan: "event", raw: "!can 0 - 321 00" });
   gapsMs.forEach((g, i) => {
     ts += g / 1000;
-    canIngest({ id: 2 + i, ts, port: "p1", chan: "event", raw: "!can 1 - 321 00" });
+    canIngest({ id: 2 + i, ts, port: "p1", chan: "event", raw: `!can ${Math.round((ts - 5000) * 1000)} - 321 00` });
   });
   return canPeriodic(canRows.values().next().value);
 }
@@ -111,7 +111,7 @@ test("the rendered age cell takes the period's class as the tick ages it", () =>
   clearAllCan();
   const wrap = env.byId("canWrap");
   for (let i = 0; i < 20; i++) {   // a 1 kHz id
-    canIngest({ id: 10 + i, ts: 2000 + i / 1000, port: "p1", chan: "event", raw: "!can 1 - 7FF 00" });
+    canIngest({ id: 10 + i, ts: 2000 + i / 1000, port: "p1", chan: "event", raw: `!can ${1000 + i} - 7FF 00` });
   }
   canIngest({ id: 40, ts: 2000.019, port: "p1", chan: "event", raw: "!can 1 - 700 00" });   // one frame, no period
   [1999.0, 1999.01, 1999.3, 1999.32, 1999.8, 1999.85, 2000.01].forEach((ts, i) =>   // irregular
@@ -128,4 +128,29 @@ test("the rendered age cell takes the period's class as the tick ages it", () =>
   }
   assert.deepEqual(ageClasses(), [["600", "age-fresh"], ["700", "age-fresh"], ["7FF", "age-dead"]],
     "2.5 s is ten periods and more for 7FF; 600 is irregular and 700 sent one frame, so neither has a period to miss");
+});
+
+// ---- the period under batched delivery ------------------------------------------------
+
+function fed(frames) {   // [tick, host ts] of one id
+  clearAllCan();
+  frames.forEach(([t, ts], i) =>
+    canIngest({ id: i + 1, ts, port: "p1", chan: "event", raw: `!can ${t} - 123 00` }));
+  return canRows.values().next().value;
+}
+
+test("frames delivered in batches keep the period of their ticks, and count as periodic", () => {
+  // Every 5 ms on the bus, read every 16 ms: the host's stamps read 0, 0, 16.
+  const e = fed(Array.from({ length: 60 }, (_, i) => [1000 + i * 5, 50 + Math.ceil(i * 5 / 16) * 0.016]));
+  assert.ok(Math.abs(e.period - 5) < 0.01, `period ${e.period}`);
+  assert.equal(canPeriodic(e), true, "500 missed periods would never have coloured its age");
+});
+
+test("the tick's gap holds across its wrap, and gives way to the host's after a reset", () => {
+  const wrap = fed(Array.from({ length: 10 }, (_, i) => [(4294967200 + i * 20) % 2 ** 32, 50 + i * 0.02]));
+  assert.ok(Math.abs(wrap.period - 20) < 0.01, `period ${wrap.period} across the wrap`);
+  const reset = fed([[500000, 50], [500100, 50.1], [40, 50.2], [140, 50.3]]);
+  assert.ok(Math.abs(reset.period - 100) < 1, `period ${reset.period} across the reset`);
+  const stuck = fed([[7, 50], [7, 50.1], [7, 50.2], [7, 50.3]]);
+  assert.ok(Math.abs(stuck.period - 100) < 1, "a board with no clock behind its ticks");
 });

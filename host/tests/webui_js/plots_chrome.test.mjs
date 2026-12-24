@@ -262,3 +262,15 @@ test("a cursor before the first sample shows its own time and no values", () => 
   assert.deepEqual(at(100), [fmtTime(state, 1010), "1"]);
   assert.deepEqual(at(120), [fmtTime(state, 1012), "3"], "the last sample itself is on the data");
 });
+
+test("the collapse button says which way it stands", () => {
+  clearAllCharts();
+  ingest("!p 1 a=1");
+  const chart = charts.get("p1|adhoc");
+  const btn = chart.el.querySelectorAll("button").find((b) => b.getAttribute("aria-expanded") !== null);
+  assert.equal(btn.getAttribute("aria-expanded"), "true");
+  btn.emit("click");
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+  btn.emit("click");
+  assert.equal(btn.getAttribute("aria-expanded"), "true");
+});

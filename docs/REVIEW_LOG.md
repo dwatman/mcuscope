@@ -1,5 +1,44 @@
 # Review round log
 
+## 2026-12-23 - The web UI from five angles, Linux
+
+Five readers drove the page against the simulator in Chromium, one each on the live stream and reconnects, the terminal, the charts and the CAN table, speed and memory, and accessibility and layout.
+Each fault was reproduced before it was fixed, and its test fails without the fix. No captured data was at risk in any of them: the capture held what the page did not show.
+The CHANGELOG lists the faults. New classes: 111, 112 and 113; the chart layout shift that the round below left open is class 113.
+
+Checked in Chromium after the fixes:
+
+- Layout: the plot under a chart's head stays at the same pixel live, paused and zoomed, at sidebar widths of 300, 360, 440, 480 and 560 px (56 px at 360 before).
+- Reconnects: two random sequences of 10 disturbances (cut links, a stopped or killed daemon, a new database, a purge), every row of the page compared with the capture.
+- Terminal: 16 random sequences of 30 rounds (filters, pauses, jumps, scrolls, cuts), every pane compared with the capture. One in about eight found a pane left blank by a scroll in the frame of its own move; fixed, and the same sequence then passed.
+- A pattern that hangs a match: the tab hung once, and the next load came up with it switched off.
+
+- Speed, main thread time per second, the same live stream before and after: 4 charts of 4 channels at 100 Hz in a 5 minute window 211 to 54 ms; 8 such charts with 4 lanes each at 30 s 254 to 122 ms.
+  A thinned trace first drew a slanted line where a flat stretch met a busy pixel column; a test that compares its pixels with the whole path's found it.
+
+A fresh review of the fixes found five more faults, all fixed:
+
+- A link that dropped during the first load left the charts without their history for the life of the page.
+- Another open tab with a regex erased the note a hung tab had left.
+- The zoom chip's focus ring was cut off, and at a few sidebar widths the chip itself.
+- The error strip scrolled earlier than SPEC says.
+- Six guards had no test.
+
+A second review, of those fixes and the drawing change, found four, fixed with a test each: a burst of one level between two breaks inside a pixel column left no ink; a chip flickered between `--` and an old value for a channel silent longer than the window; a lane drawn on its own made the others wait again; and a capture replaced during the first load was not noticed by the next backfill.
+
+Firefox 162 on Linux, headless, tried for the first time: live rows, pause, history, regex, the charts' zoom and double-click, the CAN filter, the dialogs, an export, a command, copying, both themes, window widths from 1280 to 500 px, and a daemon restart. Nothing was wrong with it.
+
+What was least certain: whether the note a hung pattern leaves survives a killed tab. It does, tried with a real profile.
+What had not been thought of: the checker counted a gap divider as a line, as the footer did. A divider is not a line, so both changed.
+
+Left as they are:
+
+- Several trace and lane colours in the light theme are under 3:1 against the panel.
+- Some details are in tooltips only, which touch and the keyboard do not reach.
+- After the daemon comes back, the page can take up to 15 s to try the stream again.
+- Rows a purge deletes stay on an open page until it is reloaded.
+- The badges that announce through `role=status` were not tried with a screen reader.
+
 ## 2026-12-23 - The command line, its guide and the user docs, Linux
 
 Seven fresh agents: scripts and pipes, the daemon missing or hung, `cli.py` read in two halves, speed, the docs claim by claim, and one that knew only `mcu ai-guide`.

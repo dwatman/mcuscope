@@ -168,7 +168,7 @@ test("collapsing a group divider works while the table is paused", () => {
   assert.equal(dataRows().length, 2);
   header().emit("click");
   assert.equal(dataRows().length, 1, "the view was keyed on the frozen version alone");
-  assert.equal(header().children[0].children[0].textContent, "▸ ");
+  assert.equal(header().children[0].children[0].children[0].textContent, "▸ ");
   header().emit("click");
   assert.equal(dataRows().length, 2, "and a second click expands it again");
 });
@@ -243,4 +243,23 @@ test("a paused table whose filter hides every row offers no shown window", () =>
   env.byId("expCancel").emit("click");
   C.setCanFilter("");
   C.setCanPaused(false);
+});
+
+test("a group divider is a button to the keyboard, and keeps the focus across the rebuild", () => {
+  reset();
+  frame("!can 1 - 100 AA", 1, "a");
+  frame("!can 1 - 200 BB", 1, "b");
+  C.renderCan();
+  const btn = () => wrap().querySelectorAll("tr").find((t) => t.className.includes("bus-hdr")).children[0].children[0];
+  assert.equal(btn().getAttribute("role"), "button");
+  assert.equal(btn().getAttribute("aria-expanded"), "true");
+  btn().focus();
+  btn().onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(btn().getAttribute("aria-expanded"), "false");
+  assert.equal(document.activeElement, btn(), "the collapse dropped the focus to the page");
+  frame("!can 1 - 300 BB", 2, "b");   // a new id rebuilds the table too
+  C.renderCan();
+  assert.equal(document.activeElement, btn());
+  btn().onkeydown({ key: " ", preventDefault() {} });
+  assert.equal(btn().getAttribute("aria-expanded"), "true");
 });

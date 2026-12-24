@@ -813,6 +813,10 @@ async function openSettings() {
   // The token field is live while the rest loads; what was typed there meanwhile stays.
   const tokenTyped = isDirty(SECTIONS[3]);
   setReadOnly(!loaded);
+  // The fields were held as the dialog opened, so the first of them could not take its focus. Only
+  // while nothing has it: the user may be in the token field by now.
+  if (loaded && (!document.activeElement || document.activeElement === document.body
+      || document.activeElement === dlg)) $("cfgHost").focus();
   revision = loaded ? loaded.revision : undefined;
   if (!loaded) {
     // A fixed banner, not a line in the scrolling body: the reason nothing can be saved must

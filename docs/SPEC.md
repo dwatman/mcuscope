@@ -1873,6 +1873,7 @@ Layout is a terminal column beside a resizable right sidebar holding the CAN tab
 Sidebar chrome: a CAN / Plots / Both switch, hide (with a reopen tab), an expand toggle that widens the sidebar for chart work, and draggable dividers that double-click back to their defaults.
 The sidebar divider is also a focusable separator: Left and Right resize it by 20 px (100 with Shift), clamped and remembered like a drag.
 Below 860 px the sidebar stacks under the terminal and is always shown; a saved hide applies again in a wider window.
+A window too low for the panels (560 px, or 900 px when it is at most 600 px wide) scrolls as a page, with the panels at a fixed height.
 The sidebar view (CAN / Plots / Both), its width, the expand and hide state, and the CAN cap persist per browser (localStorage), validated on read: a width saved in a wider window is clamped to leave the terminal its column, expand is a share of the current window, and the CAN cap is a percent of the sidebar body.
 
 Three keys work from anywhere but a text box, a select or an open dialog, and never with Ctrl, Alt or Meta; the tooltip of what each reaches names it:
@@ -1886,6 +1887,7 @@ Panels:
 
 - **Status / setup bar**:
   - A request the page made on its own (the status poll, a backfill) that the daemon refuses 401 opens no prompt, which would take the keys of whatever is being typed: a `token needed` badge shows beside the daemon chip, and a click on it, or the next request a user action makes, asks for the token.
+    Such requests leave out a token the daemon has just refused, trying it again once a minute, so a page left open cannot lock its own address out (3.1).
   - The daemon version beside the brand.
     When `/status` reports a version other than the one the daemon stamped into the page it served, a `daemon updated: reload` badge offers a reload: the open page is still running the old build's modules.
     A page carrying no stamp compares against the first version it saw.
@@ -1921,9 +1923,11 @@ Panels:
     - It focuses its first field on open.
     - Enter submits it except from a textarea or a button (Settings: Enter saves the section the field is in).
   - Every segmented control (`role="radiogroup"`) is one tab stop on the checked button.
-    - The controls: the time base, the sidebar view, cmd/raw, each chart and lane window selector with its zoom chip.
+    - The controls: the time base, the sidebar view, cmd/raw, each chart and lane window selector.
+      The zoom chip beside a selector is a plain button, a tab stop of its own.
     - The arrow keys move the tab stop and the selection together, wrapping and skipping disabled or hidden buttons.
   - A failed action outside one (detach, disconnect, reconnect, session start or stop, an export or history fetch) flashes the daemon chip and leaves its reason in a one-line strip under the bar.
+    A long reason wraps in the strip and scrolls past six lines.
     The strip stays until dismissed, replaced by the next failure, or cleared by the next such action that succeeds; a status poll does not clear it, since every action polls straight after.
 - **Terminal view**: one or more independently-filtered terminal panes laid out side by side.
   - Add a pane or close one at any time (minimum one pane), so the operator can watch, say, "board-a CAN events" next to "sim debug" next to "everything".
@@ -1938,6 +1942,8 @@ Panels:
       One difference stays: `.` takes a character outside the BMP (an emoji) as two in JavaScript and one in `regex`.
     - It matches a line as captured or with its colour codes removed, as the daemon does (3.4).
     - A construct the two read differently is refused in the box with the reason, so the pane and its export select the same lines: `\A`, `\Z`, `\p{..}` and every letter escape but `\b \B \d \D \s \S \w \W \f \n \r \t \v \xhh \uhhhh`, backreferences, a POSIX `[:..:]` class, `{,n}`, and a set opening with `]`.
+    - A pattern too slow for the page is dropped, with the reason in the box, and the pane shows its lines unfiltered.
+      JavaScript cannot stop a match under way, so one that hangs the page leaves a note in localStorage: the next page load brings those patterns back in their boxes but switched off, until they are edited.
   - A single shared toolbar control selects the time base for all panes at once: host receive time, MCU tick, relative from a common zero anchor (see 9.2), or delta to the previous displayed line.
     - It drives the plot x axis too, alongside pause-all and clear-all.
     - Under delta the charts stay on host time, which the delta button's title and the Plots head (`x: host (delta is terminal only)`) both say.
@@ -1945,9 +1951,12 @@ Panels:
   - All panes are fed from a single shared client-side line buffer: on load the page backfills the last 200 lines from `GET /lines` and then appends live from one `/ws` subscription (all ports).
     Each pane renders the subset of that buffer matching its filter, keeping at most 5000 lines in view (drop oldest).
     A live pane with a filter (DATA off is one) that finds fewer than 200 lines there asks `GET /lines` for one page of its own, on load, on a filter change and on resume.
+    On load the lines show as soon as they are in, before the plot and CAN history.
+    A paused pane resumes when the user scrolls it to the bottom; one that reaches the bottom by growing stays paused.
     Resuming, a reconnect and the end of a flood add the lines that arrived to the ones the pane has; they do not cut it down to the shared buffer.
   - Lines the page never received show as a divider in every pane: `gap: N lines shed by the live stream` for a `{"gap": n}` notice (3.4) or for live rows the page dropped while its first backfill ran, `gap: N lines not loaded` where a reconnect's backfill stopped short.
-    N counts at most the ids missing between the rows on either side.
+    A reconnect whose backfill failed leaves that divider too, at the next page of lines the page gets.
+    N counts at most the ids missing between the rows on either side, and a divider is not one of a pane's `N lines` nor of its `N new`.
     The divider's tooltip says the lines are kept in the capture unless retention or a purge has removed them since, and that an export includes them; a `not loaded` divider also says that scrolling to the top, or `search older`, loads them while it is the pane's oldest row.
     The charts and lanes break there too (9.2).
     Scrolling to the top of a pane whose oldest row is a divider (or `search older`, where it cannot scroll) loads the lines below its oldest line, which is what fills the hole the divider names.
@@ -2050,7 +2059,7 @@ Panels:
   - With no port attached the command input and the marker button are disabled and say to attach one; the marker text box stays editable, so a label can be typed ahead.
   - The timeout box keeps its space in raw mode, so switching mode does not reflow the bar.
 - **CAN panel**: live table keyed by (port, bus, CAN id, standard/extended), built client-side from `!can` and `!can<n>` events on the WebSocket.
-  - Columns: id (hex, ext/rtr flags), dlc, latest data, `period` (EWMA of inter-arrival), `age` since last seen; every header has a title saying what it holds.
+  - Columns: id (hex, ext/rtr flags), dlc, latest data, `period` (EWMA of inter-arrival, from the frames' ticks where they agree with the host times, since frames read in one batch share a host time), `age` since last seen; every header has a title saying what it holds.
     Period and age share units (`ms` below a second, then `s`, then `m`); the message count since the table was filled or last cleared is in the row's hover.
     The columns fit the default 360 px sidebar. Data wraps only before the fifth or seventh byte: an 8-byte payload reads as one line when the column has room, else 6 + 2, else 4 + 4.
   - On a page load, and after a capture reset, the table is filled from `GET /can/ids` over the 5 minutes before the page's first lines, so an id sent every 40 s is listed at once.
@@ -2138,6 +2147,7 @@ Panels:
   - Ending a named run from the button shows `<name> ended, N lines` on a line of its own, with a `download bundle` button for the run's zip.
     It stays until dismissed or downloaded, another run starts, or the capture is reset.
   - Session names and notes, and device strings and descriptions, are shown with every default-ignorable code point and bidi control written out as `<U+XXXX>` (an emoji presentation selector right after a non-ASCII emoji excepted), and bidi-isolated.
+  - Marker texts and sys rows are shown in a pane and on the charts with those written out too, without the isolation.
     This covers the button, the port chips and their hovers, tooltips, the device lists, the export dialog and the settings list, so a direction override can neither disguise the text nor reorder what is around it.
 - **Settings page**: edits the saved config via the 3.3.1 endpoints, so a fresh install is fully configurable from the browser.
   - Sections:
@@ -2255,15 +2265,19 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
     - Clicking it renames the chart for this browser (keyed by port and stream, at most 32 characters; empty restores the default).
   - The visible range is set by the window selector; the charts are otherwise right-anchored on live data.
     - A drag on any chart's x axis zooms **every** chart and the digital lanes to that range and pauses them all, so the panels keep the one shared x axis under the linked cursor.
-    - While the zoom stands, every window selector of a surface frozen on it shows a chip with the zoomed span (`1.20 s ×`) and lights no window button.
+    - While the zoom stands, every surface frozen on it shows a chip in its head with the zoomed span (`1.20 s ×`), and its window selector lights no button.
+      Neither a pause nor a zoom changes the height of a head, so the plot under it stays where it is and a second click lands on it.
       A chart born live under a standing zoom (after one surface was resumed by hand) follows its own tail, and its selector lights its own span.
     - A double-click on any chart or on the lanes restores the window selector's range and resumes every surface.
     - The chip's x, resuming a chart or the lanes on its own, a time base change, or picking a window button drops the zoom without resuming anything else, so the window can be changed while everything stays frozen.
     - The range is held in the units of the time base it was dragged in.
   - Streams may have very different sample rates, and every point carries its own timestamp, so per-stream charts are the default organization, not a correctness requirement.
+  - Live charts and lanes are drawn up to five times a second.
+    In a window so wide that new samples take longer than that to move the picture by a pixel, they are drawn when they do, at least once a second; the chips' and the lanes' readouts stay current, and a change the user makes is drawn at once.
+    A chart scrolled out of sight is drawn when it comes back.
   - Open charts share the height the plots column leaves empty: 150 px each at least, 420 px at most. Past that the column scrolls.
   - Within each chart: channel chips (auto-discovered from incoming events and `/plot/channels`) showing the name, the value and the unit, selectable time window (5 s, 30 s, 5 min, 1 h, the session).
-    - A chip's value is the one under the chart's cursor while it has one, else the newest drawn; uPlot's own legend is off.
+    - A chip's value is the one under the chart's cursor while it has one, else the newest in the window; uPlot's own legend is off.
     - A stream restored by the history seed lists its chips and lanes in its `!pd` field order, taken from the newest `!pd` among the rows the page loads with, or else from the stored one before them.
     - The cursor line carries the time under it, formatted as the lane cursor's.
     - A collapsed chart's head lists its shown channel names.
