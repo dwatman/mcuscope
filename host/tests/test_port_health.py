@@ -13,6 +13,7 @@ import pytest
 import serial
 
 from mcuscope.serial_link import PortError, SerialPort
+from mcuscope.store import StoreError
 from tests.support import UNOPENABLE, Stack
 from tests.test_cli import run_mcu, run_mcu_canned
 
@@ -306,6 +307,9 @@ async def test_identify_can_be_switched_off_per_port() -> None:
 
         async def add_line(self, **kw):
             return {"id": 1}
+
+        def submit_line_nowait(self, **kw):   # its ping can get this far before the cancel
+            raise StoreError("no store")
 
     loud = SerialPort(_NoStore(), loop, "board")
     loud._write_bytes = lambda data: time.time()

@@ -15,6 +15,10 @@ from tests.support import Stack, attach_quiet, on_loop, stack_client
 @pytest.fixture
 def lock(stack: Stack):
     """Another program's write lock on the capture, taken by `lock.execute("BEGIN IMMEDIATE")`."""
+    # The ping sent on connect is over and stored, or its rows would meet the lock.
+    port = stack.app.state.ports.get(stack.alias)
+    _until(lambda: port.target is not None and not port._cmd_lock.locked())
+    on_loop(stack, stack.app.state.store.drain_writes())
     conn = sqlite3.connect(stack.app.state.store._db_path, timeout=5, isolation_level=None)
     yield conn
     if conn.in_transaction:

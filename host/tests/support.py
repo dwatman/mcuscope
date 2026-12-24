@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import inspect
 import os
+import random
 import shutil
 import socket
 import sqlite3
@@ -92,6 +93,19 @@ def free_port() -> int:
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+def dead_port() -> int:
+    """A free port that stays dead: below the range (from 32768 on Linux, 49152 on Windows)
+    that binding port 0 draws from, where the next listener a test opens can get free_port's."""
+    while True:
+        port = random.randrange(20000, 30000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
 
 
 class SpyLink(SourceLink):

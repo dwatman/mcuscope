@@ -382,6 +382,7 @@ def test_save_under_a_new_alias_stops_the_old_one_attaching(monkeypatch, capsys)
     assert "same device" not in err
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a port has no links on Windows")
 @pytest.mark.parametrize(("where", "stopped"), [("here", ["old"]), ("tunnel", []), ("url", [])])
 def test_save_finds_the_old_entry_by_any_link_of_the_device(
     monkeypatch, capsys, tmp_path, where, stopped,
