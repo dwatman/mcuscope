@@ -143,6 +143,37 @@ def repeat_refusal(
 CONTEXT_MAX = 100
 CONTEXT_ROWS_MAX = 21000
 
+# Limits the daemon enforces and the CLI checks or waits by.
+
+# Longest command, wait or assert window. A huge timeout would hold the port's command lock
+# (or a fan-out subscriber queue) hostage for its whole duration.
+MAX_TIMEOUT_MS = 300_000
+
+# Widest `last_ms`: far past any real window, and it still converts to float.
+MAX_MS = 10**15
+
+# Longest user-supplied regex accepted on /lines and /wait. A first gate only: it is not a
+# ReDoS defence, and never was - 7 characters are enough to write a catastrophic pattern.
+# The real bound is the per-call timeout and per-query budget in store._make_regexp,
+# which the `regex` engine can enforce because it releases the GIL and can be interrupted.
+MAX_MATCH_LEN = 200
+
+# Ceiling on all matching for one query. Deliberately generous: a legitimate scan across a
+# multi-million-line capture is seconds of work at microseconds per row, and this must not
+# be what stops it.
+MATCH_BUDGET_S = 30.0
+
+# How far below a window's time floor its id floor is sought (see Store._window_id_floor),
+# and how far past its anchor a `last_ms` window reaches. `ts` is stamped
+# before the line queues (the port's rx queue, RX_QUEUE_MAX, then the store's write queue,
+# _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
+# lines/s both queues full drain in about 1.4 s per port. The window is exact while that
+# inversion, or a backwards clock step, stays under this; past it the writer announces the
+# episode in a sys row (Store._check_stamp_order). The cost is reading up to this many
+# seconds of rows below the floor when the window holds fewer than `limit` rows (0.2 ms per
+# 1000 rows at 6M lines, so at most about 30 ms at the writer's rate).
+WINDOW_TS_SLACK_S = 10.0
+
 
 def context_refusal(context: int, limit: int, *, has_match: bool) -> str | None:
     """Why this /lines `context` is unacceptable, or None if it is fine (SPEC 3.4).

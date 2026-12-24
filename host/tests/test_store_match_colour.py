@@ -54,7 +54,7 @@ def test_a_slow_pattern_on_the_stripped_text_is_still_a_budget_error(monkeypatch
 
 
 def test_the_colour_set_is_the_one_the_cli_keeps() -> None:
-    assert render.SGR.pattern == cli_output._SGR.pattern
+    assert f"({render.SGR.pattern})" in cli_output._CONTROLS.pattern
 
 
 def test_a_line_without_colour_is_not_searched_twice() -> None:

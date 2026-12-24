@@ -111,6 +111,13 @@ from .cli_output import (
     set_json_mode,
     silence_text,
 )
+from .protocol import (
+    MATCH_BUDGET_S,
+    MAX_MATCH_LEN,
+    MAX_MS,
+    MAX_TIMEOUT_MS,
+    WINDOW_TS_SLACK_S,
+)
 from .render import is_data_row, one_line, same_day, without_sgr
 
 # `asyncio`, `websockets`, `platformdirs` and `httpx` are imported where they are used
@@ -785,10 +792,6 @@ def detach(
 
 # -- cmd / send / mark ----------------------------------------------------------------
 
-# Widest millisecond timeout a command may ask for, mirroring server.MAX_TIMEOUT_MS. The
-# value is duplicated rather than imported so the CLI does not pull the daemon's stack in.
-MAX_TIMEOUT_MS = 300_000
-
 
 def timeout_ms_option(value: int | None, lo: int = 1) -> int | None:
     """Click callback bounding a millisecond timeout, refusing it as bad usage.
@@ -965,10 +968,8 @@ def _lines_params(
     return params
 
 
-# The daemon's per-query regex budget (store.MATCH_BUDGET_S), duplicated like MAX_TIMEOUT_MS.
-# A request carrying `match` waits past it, so the daemon's own answer (the rows, or its
-# budget refusal) arrives instead of a client timeout that reads as something else.
-MATCH_BUDGET_S = 30.0
+# A request carrying `match` waits MATCH_BUDGET_S past this, so the daemon's own answer (the
+# rows, or its budget refusal) arrives instead of a client timeout that reads as something else.
 READ_TIMEOUT_S = 30.0
 
 
@@ -1171,13 +1172,11 @@ def _absolute_window(
     # an inverted window: `since_ts` is strict, so hi == lo selects nothing.
     return lo, max(hi, lo)
 
-# The daemon's `last_ms` ceiling slack (store.WINDOW_TS_SLACK_S), duplicated like MAX_TIMEOUT_MS.
-WINDOW_TS_SLACK_S = 10.0
-# Widest `--last-ms`, mirroring server.MAX_MS; duplicated like MAX_TIMEOUT_MS. Bounded here
-# because `--last-ms` becomes a `since_ts` before the daemon's own bound can see it.
-MAX_WINDOW_MS = 10**15
+
+# Bounded here because `--last-ms` becomes a `since_ts` before the daemon's own bound can
+# see it.
 LAST_MS_OPTION = typer.Option(
-    None, "--last-ms", min=0, max=MAX_WINDOW_MS, help="Only the last N ms of the capture."
+    None, "--last-ms", min=0, max=MAX_MS, help="Only the last N ms of the capture."
 )
 
 
@@ -1633,9 +1632,6 @@ def _tail_snapshot(
     if n and s.json_out:
         note_truncated(body, n, opt="-n")
     return watermark
-
-
-MAX_MATCH_LEN = 200   # server.MAX_MATCH_LEN
 
 
 def _follow_match(pat, raw: str) -> bool:
@@ -2128,7 +2124,7 @@ def assert_(
     session: str | None = session_option("Judge a stored session."),  # noqa: B008
     # min 1, not 0: the daemon refuses a zero retrospective window, which would pass every --forbid.
     last_ms: int | None = typer.Option(
-        None, "--last-ms", min=1, max=MAX_WINDOW_MS, help="Judge the last N ms."
+        None, "--last-ms", min=1, max=MAX_MS, help="Judge the last N ms."
     ),
     since_id: int | None = SINCE_ID_OPTION,
     send_cmd: str | None = typer.Option(None, "--send", help="Send this first (live mode)."),

@@ -32,7 +32,7 @@ from serial.tools import list_ports
 from . import link as _link
 from . import pjstream
 from . import protocol as p
-from .disconnects import LinkDown
+from .disconnects import LinkDown, hms
 from .link import Link, is_url_device, open_link
 from .store import (
     LINK_DETACHED,
@@ -345,10 +345,6 @@ class _Pending:
         self.answer: _RxPrep | None = None   # its answer, received and perhaps not stored yet
 
 
-def _hms(ts: float) -> str:
-    return time.strftime("%H:%M:%S", time.localtime(ts))
-
-
 # A tick this far below the last one of its line type is a reset (as in the web UI, SPEC 9.2);
 # less is lines printed out of order.
 TICK_BACK_MS = 100
@@ -447,7 +443,7 @@ class _Loss:
                      self.cut + other.cut)
 
     def times(self) -> str:
-        return f"{_hms(self.first_ts)} and {_hms(self.last_ts)}"
+        return f"{hms(self.first_ts)} and {hms(self.last_ts)}"
 
     def where(self) -> str:
         return rx_span(self.first_id, self.last_id)
@@ -1918,8 +1914,8 @@ class SerialPort:
                 self._write_health = health
                 streak = ""
                 if health.failures > 1:
-                    since = time.strftime("%H:%M:%S", time.localtime(health.since))
-                    streak = f" ({health.failures} consecutive write failures since {since})"
+                    streak = (f" ({health.failures} consecutive write failures since "
+                              f"{hms(health.since)})")
                 raise PortError(f"port {self.alias} write failed: {exc}{streak}") from exc
             else:
                 prev = self._write_health

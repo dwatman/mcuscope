@@ -58,6 +58,7 @@ from starlette.staticfiles import NotModifiedResponse
 from . import __version__, disconnects, pjstream
 from . import protocol as p
 from .config import (
+    ALIAS_RE,
     MAX_BAUD,
     MAX_DB_BYTES_MAX,
     MAX_DEVICE_LEN,
@@ -87,6 +88,7 @@ from .config import (
 )
 from .disconnects import Disconnect, LinkDown
 from .link import Link
+from .protocol import MAX_MATCH_LEN, MAX_MS, MAX_TIMEOUT_MS
 from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
@@ -128,16 +130,6 @@ from .update_check import UpdateChecker, in_daemon_thread
 
 log = logging.getLogger("mcuscope.server")
 
-# Longest user-supplied regex accepted on /lines and /wait. A first gate only: it is not a
-# ReDoS defence, and never was - 7 characters are enough to write a catastrophic pattern.
-# The real bound is the per-call timeout and per-query budget in store._make_regexp,
-# which the `regex` engine can enforce because it releases the GIL and can be interrupted.
-MAX_MATCH_LEN = 200
-
-# Bounds for client-supplied command/wait timeouts. A huge timeout would hold the
-# port's command lock (or a fan-out subscriber queue) hostage for its whole duration.
-MAX_TIMEOUT_MS = 300_000
-
 # Most patterns accepted on one /assert call. Each pattern costs a query (retrospective)
 # or a per-line search (live), so the count is bounded like the pattern length is.
 MAX_ASSERT_PATTERNS = 16
@@ -148,11 +140,9 @@ PLOT_CHANNELS_MAX = 1000
 # Ceilings for every integer parameter that is not clamped (SPEC 3.3.1). A Python int is
 # arbitrary precision, so an unbounded one reached either a float conversion or a SQLite
 # bind and raised OverflowError there: a 500 with a traceback for the caller's own bad
-# input. Ids are the SQLite INTEGER range; the ms ceiling is far past any real window and
-# still converts to float.
+# input. Ids are the SQLite INTEGER range; the ms ceiling is protocol.MAX_MS.
 MAX_LINE_ID = 2**63 - 1
 MIN_LINE_ID = -(2**63)   # `since_id` is a cursor, so below every row is legal down to here
-MAX_MS = 10**15
 # What the web UI draws of one kind, charts or lanes (SPEC 9.2), so what one request may ask for.
 MAX_HISTORY_NAMES = 64
 MAX_DECIMATE = 10**9
@@ -230,9 +220,6 @@ TOKEN_FAIL_WINDOW_S = 60.0
 TOKEN_LOCKOUT_S = 60.0
 TOKEN_FAIL_TABLE_MAX = 1024  # prune stale per-address records past this many entries
 
-# Same alias grammar as config.ALIAS_RE (see there for the rationale).
-_ALIAS_RE = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
-
 # -- request bodies -------------------------------------------------------------------
 
 
@@ -293,7 +280,7 @@ Eol = Literal["none", "lf", "crlf"]
 
 
 class PortAttach(_Body):
-    alias: str = Field(pattern=_ALIAS_RE)
+    alias: str = Field(pattern=ALIAS_RE.pattern)
     device: str | None = Field(default=None, max_length=MAX_DEVICE_LEN)
     serial_number: str | None = Field(default=None, max_length=MAX_SERIAL_LEN)
     baud: int = Field(default=115200, gt=0, le=MAX_BAUD)
@@ -466,7 +453,7 @@ class ConfigPlotJugglerBody(_Body):
 
 
 class ConfigPortEntry(_Body):
-    alias: str = Field(pattern=_ALIAS_RE)
+    alias: str = Field(pattern=ALIAS_RE.pattern)
     device: str | None = Field(default=None, max_length=MAX_DEVICE_LEN)
     serial_number: str | None = Field(default=None, max_length=MAX_SERIAL_LEN)
     baud: int = Field(default=115200, gt=0, le=MAX_BAUD)
@@ -2733,7 +2720,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # port is stored verbatim on the row, so a 100k-char or control-byte port writes
         # exactly the garbage into the capture that bounding `text` exists to keep out.
         # Empty or omitted stays legal, a marker need not name a port (SPEC 3.5).
-        if body.port and not re.fullmatch(_ALIAS_RE, body.port):
+        if body.port and not ALIAS_RE.fullmatch(body.port):
             return _bad_request(f"invalid port: {body.port[:64]!r}")
         if bad := _unknown_port(request, body.port or None):
             return bad

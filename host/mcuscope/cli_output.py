@@ -28,7 +28,7 @@ import typer
 from . import protocol as p
 
 # fmt_line is re-exported for cli.py; the daemon imports it from render directly.
-from .render import fmt_age, fmt_ts, one_line
+from .render import SGR, fmt_age, fmt_ts, one_line
 from .render import fmt_line as fmt_line
 
 if TYPE_CHECKING:
@@ -54,7 +54,6 @@ _CONTROLS = re.compile(
 )
 
 
-_SGR = re.compile(r"\x1b\[[0-9;:]*m")
 _SGR_RESET = "\x1b[0m"
 _RESETS = (_SGR_RESET, "\x1b[m")
 
@@ -74,7 +73,7 @@ def visible(text: str) -> str:
     if "\x1b" not in out:          # every other ESC was escaped, so only kept SGRs remain
         return out
     return "\n".join(
-        line + _SGR_RESET if (sgr := _SGR.findall(line)) and sgr[-1] not in _RESETS else line
+        line + _SGR_RESET if (sgr := SGR.findall(line)) and sgr[-1] not in _RESETS else line
         for line in out.split("\n")
     )
 
@@ -583,7 +582,6 @@ class LineDecoder:
         self.names = ",".join(names) if names is not None else None   # as --names took it
         self._names = set(names) if names is not None else None
         self.changes = changes
-        self._changes = changes
         self.bands = bands or {}   # --deadband: field -> the largest move that is no change
         self._banded: set[str] = set()   # --deadband names some numeric field answered to
         # Per stream, each field's (name, text, number or None) as last printed.
@@ -649,7 +647,7 @@ class LineDecoder:
                 return None
         key = f"s{sample.sid}" if sample.sid is not None else "p:" + ",".join(f[0] for f in fields)
         self._banded |= {f[0] for f in fields if f[3] is not None and f[0] in self.bands}
-        if self._changes and not self._moved((port, key), fields):
+        if self.changes and not self._moved((port, key), fields):
             return None
         self._last[(port, key)] = [(name, text, num) for name, text, _, num in fields]
         return f"{key} " + " ".join(f"{name}={text}" for name, text, *_ in fields)
@@ -978,7 +976,7 @@ def quiet_text(pt: dict[str, Any]) -> str:
 
     webui/statusbar.js portQuiet says the same.
     """
-    if not pt.get("connected") or "rx_idle_s" not in pt:   # an older daemon does not say
+    if not pt.get("connected") or "rx_idle_s" not in pt:   # an answer without it says nothing
         return ""
     idle = None if pt["rx_idle_s"] is None else number_field(pt, "rx_idle_s")
     pending = pt.get("rx_pending")

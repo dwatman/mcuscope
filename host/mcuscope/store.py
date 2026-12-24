@@ -42,6 +42,7 @@ import regex
 from . import dirs, diskfull
 from . import protocol as p
 from .disconnects import Disconnect
+from .protocol import MATCH_BUDGET_S, WINDOW_TS_SLACK_S
 from .render import DATA_TOKENS, fmt_age, one_line, without_sgr
 
 
@@ -340,16 +341,6 @@ LINK_DETACHED = "port {port} detached"
 RESET_ROW = "port {port}: tick went back "
 RESET_MORE = "; {n} more since the last such row"
 _RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")
-
-# How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
-# stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
-# _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
-# lines/s both queues full drain in about 1.4 s per port. The window is exact while that
-# inversion, or a backwards clock step, stays under this; past it the writer announces the
-# episode in a sys row (_check_stamp_order). The cost is reading up to this
-# many seconds of rows below the floor when the window holds fewer than `limit` rows
-# (0.2 ms per 1000 rows at 6M lines, so at most about 30 ms at the writer's rate).
-WINDOW_TS_SLACK_S = 10.0
 
 # One page of query_plot_history: how long it may scan, and how many samples it may return.
 PLOT_HISTORY_BUDGET_S = 0.4
@@ -724,10 +715,6 @@ READ_WORKERS = 4           # size of the pool for the other offloaded reads (see
 # Ceiling on one `search()` call. This is what actually kills a catastrophic pattern, so it
 # is small: no honest single-line match on a <=255-byte protocol line comes near it.
 MATCH_TIMEOUT_S = 0.25
-# Ceiling on all matching for one query. Deliberately generous: a legitimate scan across a
-# multi-million-line capture is seconds of work at microseconds per row, and this must not
-# be what stops it.
-MATCH_BUDGET_S = 30.0
 # Every user pattern compiles with these flags: `\d \w \s \b` read as ASCII, as the web
 # UI's JavaScript reads them, so a pane and the daemon match the same lines (SPEC 3.4).
 USER_REGEX_FLAGS = regex.ASCII

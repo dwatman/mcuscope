@@ -205,7 +205,7 @@ function writtenOut(s) {
 // Bounds the daemon enforces on the values these dialogs send, mirrored client-side so the
 // refusal is the dialog's own wording rather than a 422 after a round trip. Kept here, the
 // shared leaf, so settings.js and statusbar.js cannot drift from each other.
-// Mirrors server.MAX_BAUD and server.MAX_TIMEOUT_MS.
+// Mirrors config.MAX_BAUD and protocol.MAX_TIMEOUT_MS.
 export const MAX_BAUD = 100_000_000;
 export const MAX_TIMEOUT_MS = 300_000;
 
