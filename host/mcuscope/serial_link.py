@@ -107,9 +107,8 @@ LINK_DOWNS_KEPT = 64    # times down remembered per alias; stored windows read t
 IDENTIFY_TIMEOUT_MS = 1000   # the connect-time `ping` that names the board (SPEC 3.2)
 # How far below the newest id prime_plot_defs is allowed to search for `!pd` rows. It
 # deliberately mirrors PLOT_DEF_LOOKBACK in webui/api.js, which bounds the same scan for
-# the same reason: `match` is a regex walk, so a capture holding few or no `!pd` rows
-# would read the whole table on every attach (measured there at 170 ms over 169k lines
-# and linear from there, against 25 ms once bounded). 20000 ids is about 3 minutes at
+# the same reason: a capture holding few or no `!pd` rows would otherwise be read back to
+# its first event on every attach. 20000 ids is about 3 minutes at
 # 100 lines/s, and firmware re-broadcasts `!pd` every 5 s, so this is only a bridge over
 # the rebroadcast gap, never the source of truth for a definition.
 PLOT_DEF_LOOKBACK = 20000
@@ -130,16 +129,18 @@ log = logging.getLogger(__name__)
 async def learn_stored_plot_defs(store: Store, alias: str, decoder: p.PlotDecoder) -> None:
     """Teach `decoder` the newest stored `!pd` per sid of port `alias`, within
     PLOT_DEF_LOOKBACK ids of the newest row (see SerialPort.prime_plot_defs)."""
-    floor = max(0, store.max_id() - PLOT_DEF_LOOKBACK)
-    rows, _ = await store.query_lines_safe(
-        port=alias, chans=["event"], match=r"^!pd ", limit=1000,
-        since_id=floor, order="desc",
-    )
+    top = store.max_id()
+    raws: list[str] = []
+    since, more = max(0, top - PLOT_DEF_LOOKBACK), True
+    while more:
+        rows, more = await store.plot_defs_safe(port=alias, since_id=since, id_to=top)
+        raws += [row["raw"] for row in rows]
+        since = rows[-1]["id"] if rows else top
     # Newest first, so the first def seen per sid is the current one. They are then learned
     # oldest first: the decoder's order is what gives a name two streams share to the last
     # one declared (SPEC 2.5), as it would be had the lines arrived live.
     scratch = p.PlotDecoder()
-    current = [row["raw"] for row in rows if scratch.learn(row["raw"], keep_existing=True)]
+    current = [raw for raw in reversed(raws) if scratch.learn(raw, keep_existing=True)]
     for raw in reversed(current):
         decoder.learn(raw, keep_existing=True)
 
@@ -1779,13 +1780,11 @@ class SerialPort:
         """Rebuild the typed-stream def cache from this port's recently stored `!pd` lines.
 
         Lets a restarted daemon decode `!ps` samples immediately instead of waiting up to
-        2 s for the firmware's next `!pd` rebroadcast (SPEC 9.2). The match query scans
-        with REGEXP, so it runs off the event loop (query_lines_safe) - a big capture DB
-        must not stall ingestion during an attach.
+        5 s for the firmware's next `!pd` rebroadcast (SPEC 9.2). Not a `match` query: those
+        share a few workers with the users' searches, and an attach would wait behind them.
 
-        The `limit` alone does not bound the work: a capture with few or no `!pd` rows
-        never fills it, so the regex walks every event row back to id 1 on every attach.
-        The id floor is what makes the scan O(lookback) instead of O(history).
+        A capture can hold few or no `!pd` rows, so the id floor is what makes the scan
+        O(lookback) instead of O(history).
         """
         await learn_stored_plot_defs(self._store, self.alias, self.plot_decoder)
 

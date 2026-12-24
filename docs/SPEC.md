@@ -1125,7 +1125,7 @@ A non-finite `before_ts` (JSON `NaN`, `Infinity`, `-Infinity`) is a 400 saying `
 `id_from`/`id_to` report the lowest and highest id among them, and the delete takes no row above that `id_to`, so a line committed during the purge is not deleted outside the span reported.
 Returns `{"deleted":, "id_from":, "id_to":, "dry_run":}`.
 Deleting is chunked and commits per chunk, and freed pages are returned to the filesystem where the database was created with incremental auto-vacuum.
-A purge cut short (another process's write lock, a full disk) answers 500 `purge stopped after deleting <n> lines: <reason>`; the chunks before it stay deleted.
+A purge cut short answers `purge stopped after deleting <n> lines: <reason>`, 503 for another process's write lock and 500 for the rest (a full disk); the chunks before it stay deleted.
 
 `GET /sessions/{id|name}/export` : Download one session as a **standalone capture database**: same schema, ids preserved, the session row carried across.
 The archive of a run is therefore queryable with exactly the same tools as the live capture instead of being a dead format.

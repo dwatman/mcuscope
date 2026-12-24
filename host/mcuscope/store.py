@@ -1127,7 +1127,7 @@ class Store:
         # longer tells a restart where the sequence stands: see _mark_ids.
         self._ids_unmarked = False
         # Commit coalescing state (see _commit_hold).
-        self._last_commit = 0.0
+        self._last_commit = -math.inf   # monotonic, which starts near 0 at boot
         self._hold_off_until = 0.0
         self._hurry = asyncio.Event()   # ends a running hold; cleared once its cause is in hand
         self.watching = 0    # live windows open
@@ -3417,7 +3417,8 @@ class Store:
                 # The oldest row kept, saying it went down, is of a port that was open.
                 if state == "up" or (state is None and kind == "down"):
                     now = Disconnect(name, None if kind == "start" else ts,
-                                     daemon=kind in ("start", "stop"), row_id=line_id)
+                                     daemon=kind in ("start", "stop"), row_id=line_id,
+                                     detached=kind == "gone")
                     was_up = True
                     state = "down"
             if state == "down" and now is None:

@@ -97,6 +97,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - **Upgrade:** `storage.max_db_bytes` trims strictly from the oldest line, protected sessions (`min_sessions`) included. It deleted the running session's newest lines while older protected runs stayed.
 - **Upgrade:** a session can no longer be named with a number (`mcu session start 2041`) or `id:<number>`: it reads as a session id, so `--session 2` could judge or purge another run. `--session id:N` always means the id, and a number that is one session's id and another's name is refused with both named.
 - **Upgrade:** a live `mcu assert` and `mcu wait` judge what the board had sent by the end of the window, waiting up to 500 ms for it to be stored; on a busy port the last 100 to 200 ms were not judged. Lines not stored in that time make an assert `incomplete` and are counted in a wait's `dropped`.
+- Attaching a port, and `mcu plot channels`, waited behind `--match` searches of a long capture, for up to 30 s.
 - Two busy ports could go on losing lines for good after one short stall, with the daemon at a third of a core.
 - `mcu cmd` on a board logging more than about 200 lines/s took 150 to 200 ms, reported that as the board's latency, and timed out at `--timeout` 100 or less although the board had answered. `latency_ms` now ends when the response arrives.
 - `mcu wait --send` and `mcu assert --send` queued behind another client's command spent their window waiting, so an assert could pass over a fault. The window now starts when the command is sent.

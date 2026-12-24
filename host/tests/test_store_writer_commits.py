@@ -27,6 +27,19 @@ def test_the_hold_policy() -> None:
     assert _commit_hold(0.0, store_mod._MAX_BATCH_ROWS, live=True) == 0.0
 
 
+async def test_the_first_row_is_not_held_on_a_machine_that_just_booted(
+    tmp_path, monkeypatch
+) -> None:
+    # The monotonic clock starts near 0 at boot, inside any interval counted from 0.
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", time.monotonic() + 3600)
+    store = Store(str(tmp_path / "boot.db"))
+    await store.start()
+    try:
+        await asyncio.wait_for(_line(store, "first"), 5)
+    finally:
+        await store.stop()
+
+
 async def _counted(store: Store, run) -> tuple[int, float]:
     commits: list[str] = []
     store._conn.set_trace_callback(
