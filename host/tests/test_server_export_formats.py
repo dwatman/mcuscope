@@ -119,6 +119,7 @@ def test_omitted_names_mean_every_channel(client, monkeypatch) -> None:
     assert wide.splitlines()[0].split(",")[3:5] == ["x", "y"] and "z" not in wide.splitlines()[0]
     r = client.get("/plot/export", params={"format": "wide"})
     assert r.status_code == 400 and "share one stream" in r.json()["error"]
+    assert r.json()["error"].endswith("stream 0: x, y; stream 1: z"), "it says what to split by"
     # Given and empty is still a mistake, not a request for all of them.
     assert client.get("/plot/export", params={"names": ""}).status_code == 400
     # A name the summary has dropped is still exported.

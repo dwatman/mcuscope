@@ -27,6 +27,8 @@ import typer
 
 from . import __version__, _stdio, cli_argv, cli_daemonctl
 from . import protocol as p
+from .ai_guide import AI_GUIDE as AI_GUIDE
+from .ai_guide import TOPIC_NAMES, TOPICS, guide
 from .cli_client import (
     DEFAULT_URL,
     Client,
@@ -2050,16 +2052,22 @@ def _refuse_since_id_send(since_id: int | None, send_cmd: str | None) -> None:
 
 
 def _down_state(client: Client, s: Settings) -> str:
-    """`; port X is disconnected (REASON)` when the port a wait watched is not connected:
-    the reason it timed out, which a longer --timeout would not fix."""
+    """`; port X is disconnected (REASON)` when the port a wait watched is not connected, or
+    `; port X holds text with no line ending ...` when it is at a prompt: the reason it timed
+    out, which a longer --timeout would not fix."""
     body = client.probe("GET", "/ports")
     ports = body.get("ports") if isinstance(body, dict) else None
     ports = [pt for pt in ports if isinstance(pt, dict)] if isinstance(ports, list) else []
     if not s.port and len(ports) != 1:
         return ""   # several boards: the wait watched every one of them
     pt = next((pt for pt in ports if not s.port or pt.get("alias") == s.port), None)
-    if pt is None or pt.get("connected", True):
-        return ""   # connected, or a body that does not say: no claim either way
+    if pt is None:
+        return ""
+    if pt.get("connected", True):   # connected, or a body that does not say
+        pending = pt.get("rx_pending")
+        text = pending.get("text") if isinstance(pending, dict) else None
+        return (f"; port {pt.get('alias')} holds text with no line ending, which no pattern "
+                f"matches: {one_line(text)}" if text else "")
     return f"; port {pt.get('alias')} is {_port_state(pt)}"
 
 
@@ -2189,20 +2197,21 @@ def assert_(
             err(f"  FAILED  send {send_cmd!r}: {why}; the window judged no stimulus")
         for check in _list_field(res, "expect"):
             if check["matched"]:
-                print(f"  ok      expect {check['pattern']!r}: "
+                print(f"  ok      expect {_quoted(check['pattern'])}: "
                       f"{one_line(_field(check, 'line')['raw'])}")
             else:
-                err(f"  FAILED  expect {check['pattern']!r}: never seen")
+                err(f"  FAILED  expect {_quoted(check['pattern'])}: never seen")
         for check in _list_field(res, "forbid"):
             if check["matched"]:
-                err(f"  FAILED  forbid {check['pattern']!r}: "
-                    f"{one_line(_field(check, 'line')['raw'])}")
+                line = _field(check, "line")
+                err(f"  FAILED  forbid {_quoted(check['pattern'])}: {one_line(line['raw'])} "
+                    f"(line {line['id']}, {fmt_ts(line['ts'])})")
             elif send_failed:
                 # The daemon judges no window after a failed send: "never seen" would read
                 # as a clean result.
-                print(f"  -       forbid {check['pattern']!r}: not judged")
+                print(f"  -       forbid {_quoted(check['pattern'])}: not judged")
             else:
-                print(f"  ok      forbid {check['pattern']!r}: never seen")
+                print(f"  ok      forbid {_quoted(check['pattern'])}: never seen")
         if res["status"] == "empty":
             print("EMPTY  the window held no lines, so nothing was judged (wrong -p, --session "
                   "or --chan, or a silent board?); --allow-empty accepts it")
@@ -2229,6 +2238,11 @@ def assert_(
                 print(f"note: the board's tick went back {n} time{'s' if n != 1 else ''} in the "
                       "window, so it may have reset (mcu lines --chan sys says when)")
     raise typer.Exit(code)
+
+
+def _quoted(pattern: str) -> str:
+    """A pattern as the caller typed it: repr() would double its backslashes."""
+    return f"'{one_line(pattern)}'"
 
 
 session_app = typer.Typer(help="Name a span of the capture so a run can be queried later.")
@@ -2942,6 +2956,10 @@ def can_ids(
     from_: str | None = FROM_OPTION,
     to: str | None = TO_OPTION,
     session: str | None = SESSION_OPTION,
+    gap_ms: int | None = typer.Option(
+        None, "--gap-ms", min=0, max=MAX_WINDOW_MS,
+        help="Also show each id's longest gap, when it ended, and how many were over N ms.",
+    ),
 ) -> None:
     """List every CAN id seen: how many frames, how often, and when last.
 
@@ -2950,7 +2968,8 @@ def can_ids(
     s = settings_of(ctx)
     params = _can_params(s, None, bus, session)
     since_ts, until_ts = _clock_bounds(from_, to)
-    for name, value in (("last_ms", last_ms), ("since_ts", since_ts), ("until_ts", until_ts)):
+    for name, value in (("last_ms", last_ms), ("since_ts", since_ts), ("until_ts", until_ts),
+                        ("gap_ms", gap_ms)):
         if value is not None:
             params[name] = value
     body = Client(s).get("/can/ids", params=params)
@@ -3860,561 +3879,23 @@ def config_path(ctx: typer.Context) -> None:
 
 # -- ai-guide -------------------------------------------------------------------------
 
-AI_GUIDE = """\
-mcu: hardware debug bridge CLI (talks to the mcuscoped daemon over 127.0.0.1)
-
-RECIPES (start here; `mcu status` first: exit 3 means `mcu daemon start`)
-  The patterns ("app: ready", PANIC), the names (state, vbus) and the alias board are
-  examples: use your firmware's own. With several boards attached add -p ALIAS.
-
-  1. AFTER FLASHING: did the new firmware boot, and stay up?
-     If the flasher uses this same UART, flash between these two; what the board prints
-     meanwhile is not captured, so it needs one more reset afterwards:
-       mcu release board
-       mcu reconnect board
-     Mark just before what boots the new firmware: that extra reset, or else the flash itself.
-       mcu mark "flashing"
-     prints "marker N". Reset or flash (check the flasher's own exit code), then:
-       mcu wait --since-id N --match "app: ready" --timeout 10000 --json
-     Exit 0: it booted, however fast; note the "id" in "line" as L. Best match a text only the
-     new build prints, such as its version: the old firmware's lines after N count too.
-     Exit 2: the line was not seen; go to the last command. (A board whose own USB is the
-     serial port drops it at reset, so its first lines can be lost: try `mcu cmd ping`, and
-     add --expect-reset to an assert from N.)
-     After exit 0 watch for 5 s more:
-       mcu assert --since-id N --forbid "PANIC|HardFault" --timeout 5000
-       mcu assert --since-id L --forbid "app: ready" --allow-empty
-       mcu cmd ping
-     All exit 0: no fault since N, no second boot since L, and the board still answers. A
-     fault or reset slower than your watch is not seen: raise --timeout, or use recipe 2.
-     Without the monitor firmware ping times out (exit 2) on a healthy board too: check
-     instead that new lines still arrive. On any failure read what the board said:
-       mcu lines --since-id N --no-data --limit 500
-
-  2. "IT SOMETIMES CRASHES": what comes before each reset?
-       mcu session start soak
-     Let it run until it has crashed a few times, then:
-       mcu session stop soak
-       mcu lines --session soak --match "target reset|PANIC|HardFault" -C 10 --no-data
-     shows each reset or fault (">") with the 10 lines on both sides. "target reset" is the
-     daemon's own row, written when the board's tick goes back; firmware that sends no
-     ticks (!p, !ps, !can, !m @tick) gets none, so add its boot banner to the pattern.
-     What the plotted values did just before one of them, with its time in --from and --to
-     (today's; for another day 2026-09-01T14:02:10):
-       mcu lines --session soak --from 14:02:10 --to 14:02:20 --no-data --names state \
---names vbus --changes --deadband vbus=1 --limit 5000
-     One crash shows a candidate, not a cause: look for what precedes every reset and is
-     absent elsewhere. To check a fix, soak again; all three must hold:
-       mcu assert --session soak --forbid "PANIC|HardFault"
-       mcu assert --session soak --chan sys --forbid "target reset" --allow-empty
-       mcu cmd ping
-     The first fails a fault, a board that said nothing, or one whose port disconnected (its
-     own USB does at every reset). The second passes any board that sends no ticks: forbid
-     its boot banner in the first instead. Neither sees a board
-     that hung after its last line; ping does (for firmware without the monitor, see 1).
-
-  3. A NOISY BOARD: read it without the plot and CAN lines
-       mcu lines --no-data
-     is the newest 100 of the other lines (--limit N for more). What the hidden ones carry,
-     one row per plot value and per CAN id:
-       mcu plot channels
-       mcu can ids
-     The text plus the values that matter, printed only when they change:
-       mcu lines --last-ms 60000 --limit 5000 --no-data --names state --names vbus \
---changes --deadband vbus=1
-     Here the plot and CAN lines count towards --limit: "results truncated" on stderr means
-     the 60 s were not all read, so raise it.
-
-WHAT IT IS
-  mcuscoped owns the serial link to an MCU running the "monitor" firmware and logs
-  every line to SQLite. `mcu` is a thin client.
-  Use --json for an answer you parse or branch on (status, ports, cmd, wait, assert). Read
-  log lines (lines, tail, log export) as text: --json is about three times the size.
-  Who is on the other end: mcu cmd ping (prints "monitor 1 <board name>"), mcu cmd info
-  (uptime, can=N buses, firmware tokens). gpio/adc/spi names (led, vbat, imu below) are
-  the firmware's own; they are examples, not a list.
-
-EXIT CODES (contract)
-  0 success / match    1 error (bus ERR, HTTP error, bad usage, a daemon that stopped answering)
-  2 timeout the board or the wait reported     3 daemon unreachable
-  A closed or full stdout/stderr never changes the code; unwritable output (a full disk, a
-  stdout closed at start) turns 0 into 1.
-
-PITFALLS (read before writing your own commands)
-  - Writes need -p when more than one port is attached (cmd, send, break, sysrq, can tx,
-    wait/assert --send): refused, exit 1, listing the aliases. Reads without -p (lines,
-    tail, wait, log export, can dump) span EVERY port; their text rows then carry [port]
-    whenever more than one board is attached or has stored rows, whatever the result
-    holds (not can dump's; tail -f also from the first row of a board attached during
-    it); the daemon's own rows show [-]. A detached board's history stays readable with -p.
-  - -p X on reads (lines, tail, log export, --json streams) also returns the daemon's own
-    rows: markers made without -p, session boundaries, daemon notices. wait and assert
-    judge only X's rows, so `mcu -p X mark ...` when a verdict should see the marker.
-  - An unknown -p is refused (exit 1, "no such port") by every command, reads and
-    status/session included, except ai-guide, config and daemon, which ignore it. An
-    empty -p is refused by every command (exit 1).
-  - `send` writes a raw line with no seq; the monitor ignores it. Use `cmd` (or
-    wait/assert --send) for monitor commands; `send` is for other consoles and bootloaders.
-  - `wait` sees only lines that arrive after it starts, unless --since-id N names an older
-    line to start from: without it a board that booted while the command started is missed.
-    To know a port is up, read `mcu ports --json` (ports[].connected) first.
-  - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed
-    or not stored in time") may have missed its match: retry rather than trust the timeout.
-  - wait/assert judge only lines the board sent: their own --send, earlier tx rows, markers
-    and sys notices are neither matched nor counted unless --chan names their channel
-    (--chan cmd, marker or sys). A silent board plus a `mcu mark` is still "empty".
-  - A --send the monitor refuses (ERR) or never answers ends `wait` at once: status
-    "send_failed", exit 1, cmd_result says which (ERR on stderr). On `assert` it is a
-    FAILED verdict, and its --forbid lines print "not judged": nothing was.
-  - A verdict over a window that held no lines is "empty", exit 1 (a --forbid over nothing
-    proves nothing); --allow-empty accepts it. A window with lines missing is
-    "incomplete", exit 1, unless a --forbid matched or there is no --forbid and every
-    --expect matched (a missing line may have been the forbidden or the expected one).
-    "dropped" > 0: the live feed shed them, so retry. "gaps" (list of texts): the capture
-    itself lacks them (dropped before storage, a port disconnected or the daemon stopped
-    part way, or a --session trimmed by retention; session list marks it "(trimmed)"), so a
-    stored window stays incomplete and only --allow-dropped judges it anyway. Without -p
-    every port counts, except one that was down throughout. A retrospective
-    assert with no --session or --last-ms judges the whole capture.
-  - A board whose own USB is the serial port disconnects at every reset. For a reset you
-    planned add --expect-reset: one disconnect that begins in the window and is back within
-    10 s is accepted. Without it, or with a second one (a bootloader that opens the port
-    too), the answer is "incomplete". Lines printed before the port reopened (up to about
-    a second after the board reappears) are not judged; firmware that waits for the USB port to be
-    opened before it prints loses none.
-  - PowerShell splits an unquoted a,b into two arguments: quote it (--names "state,vbat") or
-    repeat the option.
-  - An option taking one value is refused when given twice (exit 1). Repeatable: --chan (on
-    lines, tail, log export), --names, --deadband, --expect, --forbid and can dump --id.
-  - `lines` returns the newest 100 by default and --limit (or -n) counts raw rows before
-    --changes/--names filter. For a whole run use `log export` (every row by default).
-  - --limit 0 / -n 0 differs by command: `lines` returns no rows, only "truncated";
-    `log export` returns every row; `session list` lists none; `tail -n 0 -f` and
-    `can dump -n 0 -f` follow with no backfill.
-  - A JSONL stream cut short (tail -n, can dump -n, log export --limit) says so only on
-    stderr ("note: results truncated at N rows"); `lines --json` has "truncated". Text
-    `tail` prints no such note: it shows the last N, as asked.
-  - mark and send take a text starting with '-' as it is (mcu mark "-pwm duty 50"), except
-    one that reads as a global option (--json, --version, --help, -pNAME); there, and
-    elsewhere, put `--` before a positional argument that starts with '-'.
-  - Prompts (purge, session delete --data) are refused unless stdin is a terminal, before
-    any count is shown: pass -y, or see the count first with `purge --dry-run`.
-  - An empty value (`--session "$RUN"` with RUN unset) is refused for --session, --from,
-    --to, --expect, --forbid, `wait --match`, `can dump --id` and `attach --alias` (exit 1);
-    an empty --chan, --names or `lines --match` counts as not given, but `plot export`
-    refuses an empty --names (left out, it means every channel).
-  - Numbers are ASCII decimal: other scripts' digits, `_` and `+` are refused (exit 1).
-  - Text output shows line boundaries inside a line or a name (\\x0b, \\u2028) escaped
-    everywhere, so one row stays one line; on a terminal other control bytes too (\\x1b,
-    \\x07) and text direction characters (\\u202e), colour (SGR) kept. --json carries
-    the text as captured; --csv does too, except for an apostrophe before a leading
-    = + - @ (a spreadsheet would run it as a formula), so parse a number like -12.5 from
-    --json.
-
-GLOBAL OPTIONS (any position; before `--`)
-  --json            one JSON object per command; tail, log export and can dump print JSONL
-                    (one object per row, -f or not), a fatal error as the last line
-  -p, --port ALIAS  choose a port (see PITFALLS)
-  --url URL         daemon base URL; else env MCUSCOPE_URL, else the config's [server]
-                    host and port (the default config, or env MCUSCOPED_CONFIG; a 0.0.0.0
-                    host is reached on 127.0.0.1), else http://127.0.0.1:8558
-  --token TOKEN     access token for a remote daemon (or env MCUSCOPE_TOKEN)
-  --version         client version and interpreter (honours --json)
-  A daemon older than this mcu is refused (exit 1, naming both versions): upgrade it with
-  mcu daemon restart. A dev build must match exactly. The `mcu daemon` commands work
-  against any version.
-  A --json error is {"error", "kind", "exit_code"}; "kind" says what to do next:
-    ambiguous_port (add -p), no_such_port (see mcu ports), port_disconnected (wait for
-    the reconnect), no_such_session (see mcu session list), bad_regex (fix --match or the
-    pattern), usage (fix the command line; also an interrupt, "interrupted" or
-    "aborted"), unreachable (exit 3: start the daemon),
-    daemon_error (the daemon failed or refused; read "error")
-
-HEALTH
-  mcu status                      daemon + port health, the capture's size on disk (and
-                                  its cap), the web UI address; each port shows its state
-                                  (connected / disconnected (REASON) / held (disconnected
-                                  on request), the `manual` reason below / DEGRADED: N
-                                  write failures since HH:MM:SS: RX flows, writes do not) and
-                                  target=<name> from the monitor's ping at connect
-    A connected port with no new lines says what it is doing (mcu ports too):
-    silent 10m                     no byte for that long (rx_idle_s, last_rx_ts)
-    nothing received               not one byte since it was attached (rx_idle_s null)
-    N bytes received with no line ending: TEXT   waiting at a prompt (rx_pending); not
-                                   captured until the line ends
-    N bytes received with no line ending (wrong baud rate?)   not readable text: attach
-                                   again with another --baud
-    Shown only when non-zero or set (--json: the field names):
-    trimmed= / expired=            lines deleted by the size cap / for age (lines_trimmed,
-                                   lines_expired)
-    CAPTURE STOPPED: <why>         capture_error: the capture file was replaced or deleted,
-                                   or its lock lost; nothing is saved until a restart
-                                   (mcu daemon restart). When <why> contains "move
-                                   <db>-wal and <db>-shm aside before restarting", do
-                                   that first.
-                                   <db>-wal.stale-<stamp> / -shm.stale-<stamp> files are a
-                                   replaced capture's leftovers, safe to delete
-    LINES NOT SAVED                write_errors: lines received and lost since the daemon
-                                   started, and why the last one was
-                                   (write_error_detail); often a full disk. `mcu purge`
-                                   needs about 10 MB free there before it can free more
-    CAPTURE UNREADABLE: <why>      db_read_error: the capture could not be read, so its size
-                                   and session are not shown
-    config warning: <text>         config_warnings: a setting the daemon refused or did not
-                                   know, and runs without
-    CAPTURE BLOCKED since T        db_locked_since: another program holds a write lock on
-                                   the capture; close it
-    DISK FILLING UP                disk_full_in_s: at the rate the capture grows it fills its
-                                   disk within 3 days (disk_free_bytes: what is free).
-                                   Nothing is deleted for it: tell the user, who can free
-                                   space, `mcu purge` or set storage.max_db_bytes
-    dropped= rx_replaced= plot_name_refused=   per port (status and ports): rx lines shed
-                                   before storage; stored with U+FFFD for a byte above
-                                   0x7F; plot lines (!p, !ps) past the 256 plot names
-                                   per port (stored on chan debug)
-    plot_undecodable=              per port: plot lines the daemon could not read, so
-                                   they drew nothing (the sys rows say why)
-    can_undecodable=               per port: !can lines that did not decode
-    resets=                        per port: times the board's tick (!p, !ps, !can, !m @tick)
-                                   went back, which a reset does; a sys row says when:
-                                   "tick went back A -> B (target reset?)". Ticks in units
-                                   other than ms can miss one or invent one, and a boot loop
-                                   that always prints the same tick shows none
-  disconnect_reason (--json, and in brackets above):
-    connecting    no open attempt has resolved yet; wait one retry interval
-    no_device     board powered off or unplugged: fix power/cable
-    open_failed   present but will not open (another program has it, named in
-                  disconnect_detail where visible; or permissions), or
-                  for socket:// the far end is down; retried every few seconds on its own
-                  (`mcu reconnect ALIAS` only skips the wait); disconnect_detail has the
-                  OS error, shown in brackets by status and ports
-    read_error    the link dropped mid-session; the daemon is retrying on its own
-    manual        closed by `mcu release ALIAS`; resume with `mcu reconnect ALIAS`
-  Waiting for a (re)connect: check `mcu ports --json` first; only if still disconnected,
-    mcu wait --chan sys --match "port board connected" --timeout 60000
-  mcu ports                       list attached ports (says so when there are none)
-  mcu devices                     host serial devices: device, description, vid:pid, serial
-  mcu attach socket://127.0.0.1:9900 --alias board [--baud N] [--eol none|lf|crlf]
-                                  --alias names it (default: the device's basename, or
-                                  "board" for a URL; an existing alias is retargeted, with
-                                  a note); --baud default 115200; --eol what the port
-                                  appends to every line it sends (default lf). Waits up to
-                                  1 s for the open and prints "(connected)" or "not open:
-                                  <OS error>" with a hint, exit 0 either way: read
-                                  port.connected and port.disconnect_detail in --json
-  mcu attach DEV --save           also write it to the config (exit 1 if that fails, the port
-                                  staying attached), so every daemon start attaches it;
-                                  without it the port is gone after a stop, though not after
-                                  `mcu daemon restart`. --no-identify skips the ping sent on
-                                  connect (--identify is the default), for firmware that is
-                                  not the monitor. Another saved alias of the same device
-                                  stops attaching at start (a note on stderr names it)
-  mcu attach --serial 0672FF3 --alias board
-                                  by USB serial number (4th column of `mcu devices`),
-                                  re-resolved on every open; a device or --serial, not both
-  mcu detach board                (an alias never contains '/')
-  mcu release board               close the port so a flasher on the same UART can use it
-                                  (any other program gets "busy" while it is attached);
-                                  then `mcu reconnect board` opens it again and says whether
-                                  it did, as attach does (it also skips a retry wait).
-                                  Another alias waiting for the same device is released too
-                                  ("also_released"), and stays so until its own reconnect
-
-THE CORE LOOP (send, wait, query)
-  mcu cmd "i2c rd 48 2"           send a monitor command, print its data ("ok" when it has
-                                  none); ERR -> stderr, exit 1; no response -> exit 2
-                                  ("timeout: no response to ... within N ms", then what the
-                                  port did: sent nothing (power, wiring), sent bytes with no
-                                  line ending (baud rate), or sent lines but has not
-                                  answered as a monitor since the daemon started (none in
-                                  the firmware: use send; or it hangs). --json: rx_lines,
-                                  rx_bytes, ever_answered)
-  mcu cmd ... --timeout 500 --retry-ms 500   --timeout: response wait in ms; --retry-ms
-                                  keeps retrying `ERR 6 busy` for that long
-  mcu send "boot 0"               write one raw line, no seq, no response wait (see
-                                  PITFALLS); --json "line_id" is the stored tx row: pass
-                                  it as --since-id to read the board's answer
-  mcu wait --match "^!can" --timeout 2000        block until a line matches; exit 2 on
-                                  timeout (the message names the pattern, how long it
-                                  waited, after --send how many sends went out, and a
-                                  watched port that is not connected);
-                                  exit 3 if the daemon stops during the wait; a daemon at
-                                  its subscriber cap ("too many subscribers") is exit 1:
-                                  it is running, so retry rather than restart it. A daemon
-                                  that accepts the wait but never answers is exit 1, not 2
-  mcu wait --since-id N --match "boot ok" --timeout 10000   look through the lines stored
-                                  after line N first, then wait: `mcu mark "flashing"`
-                                  before a flash or reset prints N (--json "line_id").
-                                  Refused with --send, and when N is above the newest line.
-                                  "trimmed": true (a stderr warning): the lines after N
-                                  are gone, so a timeout proves nothing
-  mcu wait --send "can tx 300 AABB" --match "301 AABB"   send then wait for the reply
-                                  (an ERR or unanswered send: "send_failed", exit 1)
-  --raw                           with wait/assert --send: write the line verbatim instead
-                                  of as a monitor command (no seq, no response matching);
-                                  refused without --send, as --eol is
-  mcu wait --send "" --repeat-ms 50 --match "=>" --timeout 30000
-      resend the line every 50 ms until it matches, to catch a bootloader's autoboot window
-      start it BEFORE powering the target: writes to a disconnected port are counted, not fatal
-  mcu lines --last-ms 5000 --chan event --match "1A3"    query the capture (the workhorse)
-  mcu tail -f --chan debug        follow live output; exit 3 if the daemon stops under it,
-                                  exit 1 at the subscriber cap ("too many subscribers")
-  mcu -p board mark "starting test"   drop an annotation into the log (without -p it is
-                                  the daemon's own row, which wait/assert -p skip)
-  --eol none|lf|crlf              line ending for one send (cmd/send/wait/assert); the
-                                  port's own setting applies when omitted. `--eol none`
-                                  appends nothing, which is how a bare control character
-                                  is sent: mcu send --eol none $'\\x03'   (Ctrl-C, bash)
-                                  PowerShell: mcu send --eol none ([char]3)
-                                  To a monitor, follow it with `mcu send ""` (a bare line
-                                  end), or the next `cmd` starts with that byte and times out
-  mcu break --ms 250              serial break (line held low), 1..2000 ms
-  mcu sysrq b                     break, then one ASCII character with no terminator: Linux
-                                  magic SysRq (b reboot, t tasks, w blocked tasks). Needs
-                                  the target's kernel sysrq enabled and its console on
-                                  this UART; one character only. On a monitor port, follow
-                                  it with `mcu send ""`, as for `--eol none`
-  `cmd` and `--send` take the monitor's own grammar, not the `mcu` sugar: a CAN frame is
-  `can tx ID DATA [x][r]` (x = extended id, r = RTR), on bus 2 `can2 tx ...`. `--ext` is
-  sugar only: `mcu can tx C0103 B400 --ext` sends `can tx C0103 B400 x`.
-
-READING THE CAPTURE (lines, tail and log export)
-  Windows: --last-ms N (0 to 10^15, back from the daemon's clock, or with an ended
-    --session back from its newest line), --session NAME, and wall-clock bounds
-    --from HH:MM[:SS[.mmm]] --to HH:MM[:SS[.mmm]]   today, local time; give the date for
-    another day (2026-09-01T19:53:35); --from after --to is refused. Bounds intersect.
-  Size: `lines` gives the newest --limit/-n (default 100; --limit 0 returns no rows, only
-    `truncated`); `log export` gives EVERY row (--limit N = the newest N). tail takes -n.
-    A text `log export` over more than one day puts the date before each line's time.
-    A stderr note says when more rows exist (from tail only with --json).
-  Polling: mcu lines --since-id N --limit 500   the next 500 rows ABOVE id N; when the note
-    (or --json "truncated") says more exist, call again with the newest id returned
-  Context: mcu lines --match "PANIC" -C 5   each match with 5 lines before and after it
-    (-C/--context, at most 100): ">" starts a match, "--" parts groups. --chan, --no-data
-    and the window choose those lines too, and --limit counts matches. --json rows carry
-    "match" and "group". To page on with --since-id, continue from the --limit-th match
-    (oldest first), not from the newest row, which is context. Refused without --match, and
-    with --changes or --names
-  Order: text is oldest first; `lines --json` is newest first (--order asc|desc overrides
-    either); the JSONL of tail, log export and can dump is oldest first
-  Filters: --chan debug|event|cmd|resp|sys|marker (repeat it for several channels),
-    --match REGEX (matches the raw line, never the --decode text), --no-data (leaves out
-    the plot and CAN data lines !p, !pd, !ps and !can, which bury a busy board's text; with
-    --names a sample carrying a named field stays)
-  mcu log export --csv -o run.csv   the window as CSV (time,id,ts,port,dir,chan,seq,raw);
-    --csv refuses --json, --limit and --decode. -o FILE writes the file and prints a count
-  Decoding plot samples (the readable timeline for a test run):
-    --decode        render !ps/!p samples as named fields from the firmware's !pd definition:
-                    "s0 state=CHARGING vbat=25.54V io=robot|relay|bat" (enum labels, bit-lane
-                    names, units resolved; the !pd rows themselves are hidden)
-    --changes       print a stream's sample only when a rendered field changed (implies --decode)
-    --names a,b     render only these fields (implies --decode); a lane name selects its
-                    whole group, so --changes then prints for the other lanes too; a name no
-                    sample in the window carries is warned about on stderr
-    --deadband vbus=1,imot=2   with --changes: a numeric move of V or less, counted from
-                    the last value printed, is no change; a name that banded no rendered
-                    number is warned about on stderr
-                    Values show 6 significant digits, and --changes compares them as shown;
-                    `mcu plot export` has them in full
-  mcu log export --session run-3 --no-data --names state --changes
-                                  the whole run's text and state changes
-  mcu lines --last-ms 60000 --limit 5000 --no-data --names state,vbus --changes --deadband vbus=1
-                                  the quiet view: firmware text plus state changes
-                                  (--limit counts the samples read, so raise it)
-  mcu lines --from 19:53:35 --to 19:54:00 --decode --names state,vbat
-  mcu tail -f --no-data --names state --changes          the same, live. Without --names an
-                                  analog value prints at nearly every sample, and without
-                                  --no-data so does every CAN frame
-  mcu lines --match "^!e"         firmware error notices: "!e plot 3 badarg def" means the
-                                  monitor rejected plot stream 3; the stream never appears.
-                                  "!e event p overflow": !p lines over 255 bytes are being
-                                  cut at a space (trailing pairs lost). Later cut lines
-                                  carry no notice; "!e event p overflow cut=<n>" ends the
-                                  run with its count, at a !p that fits, a cut of another
-                                  type, or 1 s with no cut. A cut keeping nothing past the
-                                  type or a marker's @<tick> is not sent at all; a !p whose
-                                  first pair does not fit arrives as "!p <tick>".
-                                  "!e can bus <n> dropped": a frame for a bus above the
-                                  build's MON_CAN_BUSES was dropped (sent once per init).
-                                  "!e txdrop <n>": n monitor lines (plots, CAN, events,
-                                  replies) did not fit the board's TX buffer and were lost
-                                  since the previous such notice. The first comes right
-                                  after the loss; while losses go on, one every 1 to 16 s.
-                                  The firmware's own printf text is not counted
-  Every --json row carries the decoded text in "decoded" (and in "raw") when decoding.
-
-VERDICTS (one pass/fail answer instead of a log to read)
-  `wait` asks "did this line appear?"; `assert` asks "did this run pass?".
-  Exit 0 = pass, 1 = fail (or empty). Several conditions at once, negative ones included.
-  mcu assert --session boot-test --expect "CALIB DONE" --forbid "ERR|retry" --json
-                                  judge a stored run after the fact (no --timeout:
-                                  --session is retrospective only)
-  mcu assert --send "selftest" --expect "SELFTEST OK" --forbid "PANIC" --timeout 5000
-                                  live: send, then judge the window that follows
-  mcu assert --last-ms 10000 --forbid "PANIC"   judge the last 10 s
-  mcu assert --since-id N --expect "BOOT OK" --forbid "PANIC" --timeout 10000
-                                  everything since line N (a mark made before a flash),
-                                  then live; without --timeout only what is stored
-  mcu assert --expect "BOOT OK" --forbid "ERR" --min-window 10000 --timeout 20000
-                                  boot within 20 s AND stay clean for at least 10 s
-  mcu assert --send reboot --expect-reset --expect "ready" --forbid "ERR" --timeout 15000
-                                  a planned reset of a board on its own USB; begin the
-                                  window before the reset (--send, or --since-id N)
-  PITFALL: --expect, --forbid and --match read the line as it came over the wire, not what
-  --decode prints. `--forbid "state=FAULT"` always passes on a !ps stream, whose lines are
-  "!ps 0 1234 3": match that form, or have the firmware print the state as text. A
-  --decode --match query that finds no line says so on stderr.
-  Live windows close as soon as every --expect is met; --min-window holds one open so
-  --forbid covers it. With no --expect the whole window is used. --chan, --raw and --eol
-  work as in wait; --allow-empty and --allow-dropped as in PITFALLS. At most 16 --expect
-  and --forbid patterns in total. A pattern matches a line as captured or without its
-  colour codes, so --forbid '^<err>' also sees a red "<err>" line.
-  status (--json): pass (exit 0); fail, empty, incomplete (exit 1); "reason" says why.
-  "disconnects": when a port was not open in the window ("expected": --expect-reset took it).
-  "resets": times the board's tick went back in the window, so it may have restarted. It
-  never changes the verdict (a PASS in text adds a note); to fail on one, also run
-  mcu assert --chan sys --forbid "target reset" --allow-empty over the window.
-
-SESSIONS (name a run, then query just that run)
-  The daemon opens an "auto-<timestamp>" session when it starts and again whenever a
-  named one stops; naming one carves your run out of that, and it survives a restart.
-  Names need not be unique: --session NAME (and session export/delete, purge --session)
-  takes the newest of that name; an id (--session 2, from session list) reaches any.
-  id:2 is the id and nothing else: use it when a bare 2 is refused as ambiguous (an older
-  capture can hold a session named 2). session start refuses a name that is a number.
-  Retention: min_sessions protects the newest N ended sessions; a daemon left running is
-  one session, and its lines older than retention_days expire (counted as expired=).
-  mcu session start boot-test [--note "..."]     everything captured from now belongs to it;
-                                  a named session it ends is named on stderr and in "closed"
-                                  (--json: {"id", "name"}, else null)
-  mcu session stop [boot-test]    close it; with a name or id, refused (exit 1) when another
-                                  session is the running one. Name yours when the board is
-                                  shared: a bare stop ends whichever runs
-  mcu session list [--limit N]    recent runs with their line counts ("auto" vs "named")
-  --session boot-test             scopes lines, log export, plot export, can dump, assert
-  mcu session export boot-test -o run.db         archive it as a standalone capture DB
-  mcu session export boot-test --bundle -o run.zip   everything about the run: the .db, the
-                                  lines as text, a CSV per plot stream, the CAN frames as CSV
-                                  and as a candump log per port, and manifest.json (each plot
-                                  column's unit; "lost": notices of lost lines, {} when none)
-  mcu session delete boot-test --data -y         drop the label, and its lines with --data
-
-DELETING CAPTURE (not recoverable)
-  mcu purge (--session S | --before-days N | --id-from A --id-to B | --all) [--dry-run] [-y]
-      the prompt shows the count; --dry-run only reports it; -y (--yes) skips the prompt;
-      with no terminal on stdin and no -y it refuses before counting (see PITFALLS);
-      it spans every port, so any -p is refused (exit 1)
-
-PLOTS (numeric channels the firmware emits as `!p <tick> name=value`)
-  mcu plot channels [--active 60] channels with unit, last value, age, count (-p: one board;
-                                  --active S: only those seen in the last S seconds); at
-                                  most 1000, the most recently sampled ("truncated": true
-                                  and a stderr note when more exist)
-  mcu plot export --last-ms 10000 [--names vbat,temp] -o run.csv [--wide]
-      every channel without --names; CSV columns time,ts,tick_ms,sid,name,value,port,unit;
-      -p PORT scopes it to one board; --wide gives one row per sample tick; --from/--to,
-      --session bound it; --decode (enum labels, bit lanes as <channel>.<lane> columns),
-      --changes with --decode (a row only when a value moved), --deadband vbat=0.05 with
-      --changes (a smaller move is none); --json without -o: {"names", "format", "rows":
-      [{"time", "ts", "tick_ms", "sid", "name", "value", "port", "unit"}, ...]} (--wide:
-      time, ts, tick_ms, one key per channel, port); an enum label that is a decimal number
-      (9600) comes back as a number
-  mcu plotjuggler on [host:port] [--save]   mirror points to PlotJuggler's UDP Server; off
-                                  stops, no args shows state; alias pj
-
-BUS SUGAR (all wrap `cmd`)
-  mcu can tx 1A3 DEADBEEF [--ext] [--bus 2] [--retry-ms 500]
-  mcu can tx 1A3 --rtr 4          a remote frame asking for 4 bytes; takes no DATA
-  mcu can dump --id 100 -f        decoded CAN frames, live; --bus N one controller; -n N
-                                  newest frames (-n 0 -f: follow only); polls failing for
-                                  30 s end it: exit 3 unreachable, 1 if it kept erroring
-  mcu can dump -i 100 -i 200 --from 19:53 --to 19:54 --csv -o frames.csv
-                                  -i/--id repeatable; --csv streams every matching frame
-                                  (no -n, no follow); --candump instead writes the log
-                                  can-utils, python-can and SavvyCAN read (one port, -p);
-                                  --last-ms, --session bound it too;
-                                  --to is refused with -f (--follow)
-  mcu can ids [--session S]       which ids are on the bus: one line per port, bus and id
-                                  with n= frames, period=, last= seen, age= and the newest
-                                  data; an old age= is a node that went quiet. --bus,
-                                  --last-ms, --from, --to narrow it; --json: {"ids": [...],
-                                  "truncated"}, where can_id is decimal
-  mcu can stat / mcu can filter all           both take --bus N
-  DATA is hex, together or spaced (AABB or AA BB), two digits a byte: `1 2` is refused
-  mcu i2c scan / mcu i2c rd 48 2 --reg 00 (wrrd) / mcu i2c wr 50 0011AA
-  mcu spi xfer imu 00FF / mcu gpio set led 1 / mcu gpio get led / mcu adc read vbat
-
-TYPICAL AGENT PATTERN
-  1. mcu ports --json                         (which boards, and are they connected?)
-  2. mcu -p board cmd "..." --json            (act; check "status": ok|err|timeout)
-  3. mcu -p board wait --send "..." --match "..." --json   (send-and-wait for the effect;
-                                              "status": match|timeout|send_failed)
-  4. mcu -p board lines --last-ms N --no-data (inspect what happened, as text)
-  5. mcu -p board assert --last-ms N --expect ... --forbid ...   (pass/fail on an exit code)
-
-TIMING-CRITICAL WORK (anything faster than about 1 Hz)
-  Every `mcu` call is a new process (about 200 ms). The daemon's REST API is the same
-  thing without the start-up; two primitives:
-    POST http://127.0.0.1:8558/send   {"port": "board", "line": "...", "eol": "none|lf|crlf"}
-    GET  http://127.0.0.1:8558/lines?since_id=N&order=asc&limit=1000
-         rows with id > N, oldest first; set N to the last id returned and repeat at once
-         while "truncated" is true, so no row is skipped
-  Check `mcu wait --repeat-ms` first: it runs a send-until-match loop inside the daemon.
-
-DAEMON CONTROL
-  mcu daemon status                  exit 0 running, 3 when nothing answers
-  mcu daemon start [--sim] [-c/--config PATH] [-t/--timeout S] [--open]
-                                     serves the address of --url or MCUSCOPE_URL when
-                                     given, else the config's [server] (the --config file,
-                                     a 0.0.0.0 bind included); prints the serving pid
-                                     ("pid N; launcher M" under a Windows venv
-                                     launcher: act on N); the pid record
-                                     then names this start, even after a race, so
-                                     `daemon stop` works on a LAN URL;
-                                     exit 1 "daemon already running" if one answers, so
-                                     check status first (with --open its web UI is opened
-                                     instead, exit 0, or 1 when it runs without the --sim
-                                     or --config given); exit 1 "another daemon is already
-                                     serving" when the answer is not its own daemon's (this
-                                     start's own process is stopped at once, or named
-                                     with "could not be stopped"); Ctrl-C after the
-                                     spawn names a still-running process; --sim:
-                                     in-process simulator;
-                                     --config: a missing file is refused, exit 1,
-                                     "no such config file: <path>"; --timeout: readiness wait (env
-                                     MCUSCOPE_START_TIMEOUT), a daemon that never answers
-                                     is stopped and its stderr tail shown; one building an
-                                     older capture's indexes (a one-time stderr note) is
-                                     waited for, then given a fresh --timeout; past 600 s
-                                     of building, exit 1 "still building index", left
-                                     running; --open: browser
-  mcu daemon stop                    POST /shutdown; a pid is signalled only when a local
-                                     pid record names the one /status reports, never for
-                                     a remote daemon
-  mcu daemon restart [start options] stop if running, then start on the same config and
-                                     sim port unless overridden. Attached ports are attached
-                                     again, one line each ("ports" in --json: alias, device,
-                                     result attached|released|config|renamed|new|failed); a
-                                     released one stays released; renamed: the config has the
-                                     same device under "now_alias"; exit 1 ("ok": false) if
-                                     one failed, with its `mcu attach` line on stderr
-  A daemon refusing with 401/403/429 is running: exit 1 naming it, no spawn. `start`
-  knows its own daemon by the id it hands it (X-Mcuscope-Start-Id, on refusals too):
-  one refusing is started, exit 0 with a note that it wants a token
-  mcu config path                    where the default config.toml lives
-  env MCUSCOPE_DATA_DIR | MCUSCOPE_CONFIG_DIR | MCUSCOPE_CACHE_DIR name those directories
-  mcu --install-completion / --show-completion   shell completion (only right after `mcu`)
-"""
-
-
 @app.command("ai-guide")
-def ai_guide(ctx: typer.Context) -> None:
-    """Print a compact usage guide written for an AI agent."""
+def ai_guide(
+    ctx: typer.Context,
+    topics: list[str] | None = typer.Argument(  # noqa: B008 - typer option factory
+        None, metavar="[TOPIC]...",
+        help=f"One or more of: {TOPIC_NAMES}; or all. Without one, the start page.",
+    ),
+) -> None:
+    """Print a usage guide written for an AI agent: a start page, or the page on a topic."""
+    text = guide(topics or [])
+    if text is None:
+        die(f"no such topic: {' '.join(topics or [])}; the topics are {TOPIC_NAMES} and all", 1)
     if settings_of(ctx).json_out:
         # SPEC 4: with --json every command prints exactly one JSON object, no prose.
-        out_json({"guide": AI_GUIDE})
+        out_json({"guide": text, "topics": list(TOPICS)})
         return
-    print(AI_GUIDE)
+    print(text)
 
 
 # -- entry point ----------------------------------------------------------------------

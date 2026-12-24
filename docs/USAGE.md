@@ -242,6 +242,7 @@ mcu can dump -n 20                # the 20 newest received frames
 mcu can dump --id 100 -f          # follow one id live
 mcu can dump --csv --last-ms 60000 -o can.csv
 mcu can ids                       # every id seen: frames, period, last seen
+mcu can ids --gap-ms 150          # and its longest gap, when, and how many over 150 ms
 mcu can filter 100 700            # software receive filter: id 0x100, mask 0x700
 mcu can filter all
 ```
@@ -414,7 +415,7 @@ Exit codes are the same for every command:
 `--url` or `MCUSCOPE_URL` point it at another one; see [How mcu finds the daemon](CONFIGURATION.md#how-mcu-finds-the-daemon).
 
 An AI agent uses the same commands.
-`mcu ai-guide` prints a reference written for agents, and [CLAUDE_SNIPPET.md](CLAUDE_SNIPPET.md) is a block to paste into a project's `CLAUDE.md`.
+`mcu ai-guide` prints a start page written for agents and `mcu ai-guide TOPIC` the page on one subject, and [CLAUDE_SNIPPET.md](CLAUDE_SNIPPET.md) is a block to paste into a project's `CLAUDE.md`.
 
 ## The simulator
 

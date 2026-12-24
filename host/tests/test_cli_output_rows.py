@@ -47,7 +47,8 @@ def test_assert_check_lines_keep_each_device_line_on_one_line(monkeypatch, capsy
             return httpx.Response(200, json={
                 "status": "fail", "checked_lines": 2, "elapsed_ms": 1,
                 "expect": [{"pattern": "a", "matched": True, "line": {"raw": "a b"}}],
-                "forbid": [{"pattern": "x", "matched": True, "line": {"raw": "x\x0by"}}],
+                "forbid": [{"pattern": "x", "matched": True,
+                             "line": {"id": 7, "ts": 0.0, "raw": "x\x0by"}}],
             })
         return httpx.Response(200, json={"version": "9.9.9", "uptime_s": 1, "ports": []})
 
@@ -55,4 +56,4 @@ def test_assert_check_lines_keep_each_device_line_on_one_line(monkeypatch, capsy
                                   "assert", "--expect", "a", "--forbid", "x", "--last-ms", "1000")
     assert rc == 1
     assert "  ok      expect 'a': a\\u2028b\n" in out
-    assert "  FAILED  forbid 'x': x\\x0by\n" in err
+    assert "  FAILED  forbid 'x': x\\x0by (line 7, " in err

@@ -7,6 +7,7 @@ import builtins
 import io
 import json
 import os
+import subprocess
 import sys
 
 import httpx
@@ -333,6 +334,15 @@ def test_a_dead_stream_through_a_symlink_keeps_the_file_it_resolves_to(
     assert target.read_text(encoding="utf-8") == "yesterday's complete export\n", \
         "the partial bytes replaced a whole export"
     assert _no_temp_left(tmp_path)
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/stdout"), reason="needs /dev/stdout")
+def test_dev_stdout_is_written_when_it_is_a_pipe() -> None:
+    """Its realpath is then "/proc/N/fd/pipe:[..]", which names no file."""
+    code = ("from mcuscope.cli_output import AtomicOut\n"
+            "out = AtomicOut('/dev/stdout', 'w'); out.fh.write('a,b\\n'); out.commit()\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
+    assert (r.returncode, r.stdout) == (0, b"a,b\n"), r.stderr
 
 
 @pytest.mark.skipif(not os.path.exists("/dev/null") or os.name != "posix", reason="POSIX")

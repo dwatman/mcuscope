@@ -600,7 +600,7 @@ def test_ai_guide() -> None:
     r = subprocess.run([*MCU, "ai-guide"], capture_output=True, **CHILD_TEXT, timeout=20,
                        env=child_env())
     assert r.returncode == 0
-    assert "EXIT CODES" in r.stdout
+    assert "Exit codes: 0" in r.stdout and "TOPICS" in r.stdout
     assert "--json" in r.stdout
 
 
@@ -2400,7 +2400,7 @@ def test_ai_guide_json_is_one_object() -> None:
                        env=child_env())
     assert r.returncode == 0
     obj = json.loads(r.stdout)          # SPEC 4: exactly one JSON object, no prose
-    assert "EXIT CODES" in obj["guide"]
+    assert "Exit codes: 0" in obj["guide"] and "crash" in obj["topics"]
 
 
 def test_unparseable_url_exits_3_without_a_traceback() -> None:

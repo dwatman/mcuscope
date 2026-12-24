@@ -6,6 +6,7 @@ import json
 import time
 
 from mcuscope import cli
+from mcuscope.render import fmt_ts
 from tests.support import UNREACHABLE, recorder
 
 
@@ -33,6 +34,17 @@ def test_each_id_prints_its_count_period_age_and_data(monkeypatch, capsys) -> No
     assert out.out.splitlines()[0].endswith("age=1m dlc=2 data=remote")
     assert out.out.splitlines()[1].endswith("age=1m dlc=2 data=BEEF")
     assert "[a]" not in out.out and out.err == ""
+
+
+def test_gap_ms_prints_the_longest_gap_and_the_count(monkeypatch, capsys) -> None:
+    at = time.time() - 60
+    rows = [_row(0x100, max_gap_ms=489, max_gap_ts=at, gaps_over=9),
+            _row(0x200, max_gap_ms=None, max_gap_ts=None, gaps_over=0)]
+    seen, out = _run(monkeypatch, capsys, {"ids": rows, "truncated": False}, "--gap-ms", "150")
+    assert seen[0].url.params["gap_ms"] == "150"
+    first, second = out.out.splitlines()
+    assert first.endswith(f"data=BEEF gap=489ms at {fmt_ts(at)} over=9")
+    assert second.endswith("data=BEEF gap=- over=0")
 
 
 def test_two_boards_are_named(monkeypatch, capsys) -> None:

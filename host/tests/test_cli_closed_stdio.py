@@ -40,7 +40,7 @@ def test_a_command_with_stdout_closed_at_start_exits_1(args) -> None:
 def test_the_same_command_with_stdout_open_exits_0() -> None:
     """Positive control: the shell wrapper alone changes nothing."""
     r = _run("", "ai-guide")
-    assert r.returncode == 0 and "EXIT CODES" in r.stdout
+    assert r.returncode == 0 and "Exit codes:" in r.stdout
 
 
 @posix_only
