@@ -40,10 +40,10 @@ uv venv --python 3.13               # first-time; a bare `uv venv` may pick a <3
 uv pip install -e '.[dev]'          # first-time setup into .venv
 
 # Run tests
-uv run python -m pytest                                # full suite (~4 min)
+uv run python -m pytest -n 4 --dist worksteal          # full suite (~3 min; ~10 without -n)
 uv run python -m pytest tests/test_e2e.py::test_status # a single test
 uv run python -m pytest -k can                         # tests matching a name
-uv run python -m pytest tests/test_webui_js.py         # web UI JS only (needs node 18+)
+uv run python -m pytest tests/test_webui_js.py         # web UI JS only (needs node 22+)
 
 # Lint (must be clean; ruff config lives in pyproject.toml, line length 100)
 uv run python -m ruff check .
@@ -59,6 +59,7 @@ mcu cmd 'i2c scan'
 ```
 
 The suite runs in random order (pytest-randomly): failures spread across unrelated files usually mean one test leaked process state (an fd, a global); run the files alone to confirm, then bisect with `-p no:randomly`.
+`-n 4` (pytest-xdist) runs tests in four processes, so a test must not use a fixed port or a shared path.
 Tests are cross-platform and need no hardware and no subprocess daemon by default: the e2e/CLI suites spin up sim+daemon in background threads, see `host/tests/support.py`.
 The port they drive opens a `link.SourceLink` onto the simulator core in process, so there is no serial listener.
 `socket://` and the TCP listener keep a deliberate set of their own (`test_sim_tcp.py`, `test_sim_pty.py`, one case in `test_break.py`).
@@ -96,7 +97,7 @@ It ships in the package (console script `mcu-sim`; `mcuscoped --sim` runs it in-
 `firmware/monitor/` holds the portable C monitor module (SPEC section 5): `monitor.h`, `monitor.c`, `monitor_cmds.c`, a port-shim template and `INTEGRATION.md`.
 Host-compiled tests live in `firmware/tests/` (gcc), wired into pytest via `host/tests/test_firmware_monitor.py`, which skips cleanly with no C compiler present.
 
-The web UI JavaScript is tested the same way: `host/tests/test_webui_js.py` shells out to `node --test` over `host/tests/webui_js/`, skipping cleanly without node 18+.
+The web UI JavaScript is tested the same way: `host/tests/test_webui_js.py` shells out to `node --test` over `host/tests/webui_js/`, skipping cleanly without node 22+.
 No npm packages; the DOM is a stub in `dom_stub.mjs`.
 The stub cannot fake a laid-out canvas (`clientWidth` is always 0), so anything reached only through one is out of its range.
 Put that logic in a DOM-free module and test it there, as `timewindow.js` does for the time-to-pixel projection.

@@ -22,8 +22,9 @@ from tests.support import CHILD_TEXT
 
 JS_TESTS = Path(__file__).resolve().parent / "webui_js"
 
-# `node --test` and the `node:test` module both land in 18; nothing here needs anything newer.
-MIN_NODE_MAJOR = 18
+# Node 18 reads the shipped `.js` modules as CommonJS and cannot load them, and two pane tests
+# fail on 20. CI runs 22.
+MIN_NODE_MAJOR = 22
 
 
 def _node_major() -> int | None:
@@ -46,7 +47,7 @@ pytestmark = [
     pytest.mark.skipif(_MAJOR is None, reason="no node on PATH"),
     pytest.mark.skipif(
         _MAJOR is not None and _MAJOR < MIN_NODE_MAJOR,
-        reason=f"node {_MAJOR} predates the built-in test runner (need {MIN_NODE_MAJOR}+)",
+        reason=f"node {_MAJOR} cannot run this suite (need {MIN_NODE_MAJOR}+)",
     ),
 ]
 

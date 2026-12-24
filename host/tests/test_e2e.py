@@ -87,12 +87,13 @@ def test_shutdown_refused_from_non_loopback(stack: Stack) -> None:
         transport = httpx.ASGITransport(
             app=stack._server.config.app, client=("203.0.113.5", 4444)
         )
-        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
             return await c.post("/shutdown")
 
     r = asyncio.run(go())
     assert r.status_code == 403
-    assert "error" in r.json()
+    # The Host and Origin guards answer 403 too: this names the refusal under test.
+    assert "local operation" in r.json()["error"]
 
 
 def test_devices_shape(stack: Stack) -> None:
@@ -348,7 +349,9 @@ def test_lines_chan_and_match_filters(stack: Stack) -> None:
 def test_lines_since_id_and_limit_cap(stack: Stack) -> None:
     with stack_client(stack) as c:
         top = c.get("/lines", params={"limit": 1}).json()["lines"][0]["id"]
+        added = c.post("/marker", json={"text": "newer"}).json()["line_id"]
         newer = c.get("/lines", params={"since_id": top, "limit": 1000}).json()["lines"]
+        assert added in [row["id"] for row in newer]
         assert all(row["id"] > top for row in newer)
         # Over-asking must not error. The cap itself cannot be observed here - this fixture
         # holds tens of lines, so `<= 1000` would hold at any cap - and is pinned against a
