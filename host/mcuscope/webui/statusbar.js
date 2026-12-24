@@ -126,6 +126,11 @@ function captureFaults(s) {
     out.push(["capture blocked", "locked by another program",
               `Since ${new Date(s.db_locked_since * 1000).toLocaleString()}. New lines wait to be saved; close that program.`]);
   }
+  if (Number.isFinite(s.disk_full_in_s)) {   // a warning: nothing is lost yet
+    const free = Number.isFinite(s.disk_free_bytes) ? `${fmtBytes(s.disk_free_bytes)} free. ` : "";
+    out.push(["disk filling up", `full in about ${fmtAge(s.disk_full_in_s)}`,
+              `${free}Estimated from how fast the capture is growing. Free some space, delete old sessions, or set a size cap in Settings.`]);
+  }
   return out;
 }
 
@@ -140,6 +145,7 @@ function renderCaptureFault(s) {
     scheduleResizeRedraw();   // the bar may wrap, which changes the workspace row's height
   }
   el.title = faults.map(([what, why, then]) => `${what}: ${userText(why)}\n${then}`).join("\n");
+  el.classList.toggle("warn", !!faults.length && faults[0][0] === "disk filling up");
   el.hidden = !faults.length;
 }
 

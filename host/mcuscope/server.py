@@ -1476,6 +1476,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # The cap the store is enforcing, not the one config asked for: they are set
             # together today, but a health surface must report what is applied.
             "db_max_bytes": store.max_db_bytes(),
+            # Free space beside the capture (null when it cannot be read), and the seconds until
+            # the capture has used it up, null while that is more than 3 days off.
+            "disk_free_bytes": store.disk_free_bytes(),
+            "disk_full_in_s": store.disk_full_in_s,
             "lines_trimmed": store.lines_trimmed,
             # Lines the retention sweep deleted for age (retention_days).
             "lines_expired": store.lines_expired,

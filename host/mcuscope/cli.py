@@ -273,6 +273,12 @@ def status(ctx: typer.Context) -> None:
     if isinstance(body.get("db_locked_since"), (int, float)):
         print(f"  CAPTURE BLOCKED: another process has held a write lock on the capture "
               f"since {fmt_datetime(body['db_locked_since'])}; close it")
+    if isinstance(body.get("disk_full_in_s"), (int, float)):
+        free = body.get("disk_free_bytes")
+        room = f" ({fmt_size(free)} free)" if isinstance(free, int) else ""
+        print(f"  DISK FILLING UP: full in about {fmt_age(body['disk_full_in_s'])} at the rate the "
+              f"capture is growing{room}; free some space, delete old lines (mcu purge) or set "
+              f"storage.max_db_bytes")
     # The daemon runs on with a default in place of what it refused, so a rejected size cap
     # is no cap at all.
     warnings = body.get("config_warnings")
@@ -4058,6 +4064,10 @@ HEALTH
                                    know, and runs without
     CAPTURE BLOCKED since T        db_locked_since: another program holds a write lock on
                                    the capture; close it
+    DISK FILLING UP                disk_full_in_s: at the rate the capture grows it fills its
+                                   disk within 3 days (disk_free_bytes: what is free).
+                                   Nothing is deleted for it: tell the user, who can free
+                                   space, `mcu purge` or set storage.max_db_bytes
     dropped= rx_replaced= plot_name_refused=   per port (status and ports): rx lines shed
                                    before storage; stored with U+FFFD for a byte above
                                    0x7F; plot lines (!p, !ps) past the 256 plot names

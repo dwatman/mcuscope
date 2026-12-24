@@ -17,6 +17,7 @@ import collections
 import contextlib
 import errno
 import functools
+import itertools
 import json
 import logging
 import math
@@ -38,10 +39,10 @@ from typing import Any, cast
 # patterns elsewhere in the package stay on `re`. See _make_regexp.
 import regex
 
-from . import dirs
+from . import dirs, diskfull
 from . import protocol as p
 from .disconnects import Disconnect
-from .render import DATA_TOKENS, one_line, without_sgr
+from .render import DATA_TOKENS, fmt_age, one_line, without_sgr
 
 
 async def _wait_for(aw: Any, timeout: float) -> Any:
@@ -426,6 +427,7 @@ def _reclaim_pages(conn: sqlite3.Connection) -> None:
 _WRITE_QUEUE_MAX = 10_000  # bound the write queue so a stalled writer cannot eat RAM forever
 _SIZE_CHECK_S = 60         # seconds between size-cap checks (see _retention_loop)
 _RETENTION_TICKS = 60      # size-cap ticks per age sweep, i.e. hourly
+_DISK_ROW_S = 86400        # between two sys rows about a disk that is filling up
 MAX_SUBSCRIBERS = 256      # cap fan-out queues so connect/disconnect churn cannot eat RAM
 # The CLI maps a 503 to exit 3 by the `daemon is shutting down` prefix; keep it.
 SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
@@ -619,6 +621,12 @@ DISK_FULL_ADVICE = ("a purge needs some room to work in, so free about 10 MB on 
                     "other means first")
 
 
+def _disk_free(path: str) -> int:
+    """Free space on the disk that holds the file at `path`. A link's target is what grows,
+    and SQLite keeps the -wal beside that."""
+    return shutil.disk_usage(os.path.dirname(os.path.realpath(path))).free
+
+
 def disk_full_advice(exc: BaseException, path: str) -> str:
     """DISK_FULL_ADVICE to end the message of `exc` with, if a full disk is why; else "".
 
@@ -628,7 +636,7 @@ def disk_full_advice(exc: BaseException, path: str) -> str:
     full = getattr(exc, "errno", None) == errno.ENOSPC or "disk is full" in str(exc)
     if not full and "disk I/O error" in str(exc):
         with contextlib.suppress(OSError):
-            if shutil.disk_usage(os.path.dirname(path) or ".").free < 1 << 20:
+            if _disk_free(path) < 1 << 20:
                 return f"; the disk is full: {DISK_FULL_ADVICE}"
     return f"; {DISK_FULL_ADVICE}" if full else ""
 
@@ -1082,6 +1090,12 @@ class Store:
         self._side_identity: dict[str, tuple[int, int] | None] = {}
         self._wal_stuck_ticks = 0     # consecutive ticks a checkpoint left the WAL long
         self._wal_announced = False
+        # Seconds until the capture fills its disk at the rate it grows, None while that is
+        # not in sight (see _check_disk).
+        self.disk_full_in_s: float | None = None
+        self._disk_forecast = diskfull.DiskForecast()
+        self._expired_seen = 0   # lines_expired at the forecast's last sample
+        self._disk_row_at = -math.inf   # monotonic time of the last sys row about it
         self._unclean: str | None = None   # _unclean_stop_notice's row, queued by start()
         self._expiry_cutoff = 0.0   # the last age sweep's cutoff, for its sys row
         # Writes the writer task could not persist, reported on /status (SPEC 3.4). The
@@ -1222,6 +1236,7 @@ class Store:
         if self.capture_error is not None:
             return
         self.capture_error = reason
+        self.disk_full_in_s = None   # it has stopped growing
         log.error("%s; restart the daemon to capture again", reason)
         task = self._writer_task
         if task is not None and not task.done():
@@ -5166,6 +5181,14 @@ class Store:
                 self._age_sweep_due = age_due
             else:
                 log.error("retention sweep failed: %s", exc)
+        # Apart, so a refused sweep neither skips a sample nor leaves an old answer standing.
+        next_sweep = 1 if self._age_sweep_due else _RETENTION_TICKS - tick % _RETENTION_TICKS
+        try:
+            await self._check_disk(next_sweep * _SIZE_CHECK_S)
+        except ReadStopped:
+            pass   # the daemon is stopping
+        except Exception as exc:
+            log.error("disk space check failed: %s", exc)
         return trimmed
 
     async def _check_wal(self) -> None:
@@ -5194,6 +5217,74 @@ class Store:
                f"{wal / 1048576:.1f} MB and cannot be checkpointed until that read ends")
         log.warning("capture %s: %s", self._db_path, raw[len("storage: "):])
         await self.add_line(ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=raw)
+
+    def disk_free_bytes(self) -> int | None:
+        """Free space on the disk holding the capture, None when there is none to read."""
+        if self._db_path in (":memory:", ""):
+            return None
+        try:
+            return _disk_free(self._db_path)
+        except OSError:
+            return None
+
+    def _expiry_ahead(
+        self, conn: sqlite3.Connection, cutoff: float, protected: tuple[int, int], content: int
+    ) -> list[float]:
+        """Bytes of today's content the coming age sweeps will have deleted, after each: the
+        next deletes what is older than `cutoff`, each later one an hour more. At the average
+        size of a line; rows are counted, since ids have gaps wherever lines were deleted."""
+        total = conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+        out = [0.0] * diskfull.SWEEPS
+        for k, n in conn.execute(
+            "SELECT CASE WHEN ts < :cut THEN 0 "
+            "ELSE CAST((ts - :cut) / :hour AS INTEGER) + 1 END AS k, "
+            "COUNT(*) FROM lines INDEXED BY idx_lines_ts "
+            "WHERE ts < :cut + :hour * :later AND id NOT BETWEEN :lo AND :hi GROUP BY k",
+            {"cut": cutoff, "hour": diskfull.SWEEP_S, "later": diskfull.SWEEPS - 1,
+             "lo": protected[0], "hi": protected[1]},
+        ):
+            out[min(k, len(out) - 1)] += n * content / total
+        return list(itertools.accumulate(out))
+
+    async def _disk_forecast_s(self, next_sweep_s: float, free: int) -> float | None:
+        """Sample the capture's size and forecast when it fills its disk, `free` bytes being
+        left there."""
+        assert self._conn is not None
+        page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+        freelist = self._conn.execute("PRAGMA freelist_count").fetchone()[0]
+        content = self.content_bytes()
+        deleted, self._expired_seen = self.lines_expired != self._expired_seen, self.lines_expired
+        self._disk_forecast.sample(time.monotonic(), content, deleted=deleted)
+        retention_s = self._retention_days * 86400
+        # Freed pages are room too: new lines fill them before the file grows.
+        full_in = functools.partial(
+            self._disk_forecast.full_in, free + freelist * page_size, cap=self._max_db_bytes,
+            next_sweep_s=next_sweep_s, retention_s=retention_s)
+        if full_in() is None:
+            return None
+        # Only now is it worth counting what will expire first.
+        return full_in(freed=await self._offload(
+            self._expiry_ahead, cutoff=time.time() + next_sweep_s - retention_s,
+            protected=self.retention_span() or (0, -1), content=content))
+
+    async def _check_disk(self, next_sweep_s: float) -> None:
+        """Forecast when the capture fills its disk, with a sys row a day while that is in
+        sight. Nothing is deleted for it: the size cap is opt-in."""
+        free, left = self.disk_free_bytes(), None
+        try:
+            if free is not None and self.capture_error is None:
+                left = await self._disk_forecast_s(next_sweep_s, free)
+        finally:
+            self.disk_full_in_s = left   # None after a failed read, not the old answer
+        now = time.monotonic()
+        if free is None or left is None or self.db_locked_since is not None \
+                or now - self._disk_row_at < _DISK_ROW_S:
+            return
+        raw = (f"storage: the disk holding the capture will be full in about {fmt_age(left)} "
+               f"at the rate the capture is growing ({free / 1048576:.0f} MB free)")
+        log.warning("capture %s: %s", self._db_path, raw[len("storage: "):])
+        await self.add_line(ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=raw)
+        self._disk_row_at = now   # only once stored: a failed row is tried again
 
     def db_size_bytes(self) -> int:
         """Bytes the capture occupies on disk: the database plus its write-ahead log.

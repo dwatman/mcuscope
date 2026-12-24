@@ -16,6 +16,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     The ingest path splits each rx line once and uses the `*_tokens` entry points (`parse_can_event_tokens`, `feed_tokens`, `points_from_tokens`); the `raw` forms normalise, split and delegate to them.
     Plot points travel as `PlotPoint` tuples `(tick_ms, sid, name, value)`, in `plot_points` column order.
     A `!ps` sample names its stream by a sid carried inside the line, so a caller given only `decode_plot_sample(raw, definition)` would have to reimplement the grammar to find that sid before it could look the definition up.
+- **`diskfull.py`** - the I/O-free estimate of when the capture fills its disk; the store feeds it one sample a minute (`_check_disk`, SPEC 3.2).
 - **`store.py`** - SQLite capture (WAL, FK cascade).
   - A **single async writer task** drains a queue and is the only writer.
     It allocates `lines.id` itself so a whole batch goes in with one `executemany`, and callers await a future to get the inserted row back.

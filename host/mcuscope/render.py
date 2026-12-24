@@ -65,6 +65,15 @@ def _local_second(sec: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sec))
 
 
+def fmt_age(seconds: float) -> str:
+    """A duration as one coarse unit: 12s, 5m, 3h, 2d."""
+    seconds = max(0.0, seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{int(seconds // size)}{unit}"
+    return f"{int(seconds)}s"
+
+
 def same_day(a: float, b: float) -> bool:
     """Whether two stamps fall on one local date."""
     return time.localtime(a)[:3] == time.localtime(b)[:3]

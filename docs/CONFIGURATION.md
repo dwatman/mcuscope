@@ -53,6 +53,7 @@ max_db_bytes = 0          # 0: no size cap
 ```
 
 - With `max_db_bytes` set, the oldest lines are trimmed once the capture passes that size.
+- Without it nothing is deleted for size. When the capture would fill the disk within 3 days at the rate it is growing, `mcu status` and the web UI say so.
 - A relative `db_path` is resolved against the config file's directory.
 - `mcu status` prints the database path in use.
 

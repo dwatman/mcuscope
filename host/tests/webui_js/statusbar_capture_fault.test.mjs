@@ -54,6 +54,20 @@ test("of several faults the worst is the text and the hover lists them all", asy
   assert.match(plain(badge().title), /unreadable[^]*blocked: locked/);
 });
 
+test("a disk filling up is a warning, and ranks below every fault", async () => {
+  await poll({ disk_full_in_s: null, disk_free_bytes: 5 * 1024 * 1024 });
+  assert.equal(badge().hidden, true);
+  const filling = { disk_full_in_s: 18500, disk_free_bytes: 5 * 1024 * 1024 };
+  await poll(filling);
+  assert.equal(plain(badge().textContent), "disk filling up: full in about 5h");
+  assert.match(badge().title, /5\.0 MB free/);
+  assert.equal(badge().classList.contains("warn"), true);
+  await poll({ ...UNREAD, ...filling });
+  assert.equal(plain(badge().textContent), "capture unreadable: disk I/O error");
+  assert.match(plain(badge().title), /unreadable[^]*disk filling up/);
+  assert.equal(badge().classList.contains("warn"), false);
+});
+
 test("the badge is written only when its text changes", async () => {
   await poll({});
   const el = badge();
