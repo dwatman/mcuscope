@@ -155,7 +155,7 @@ def test_retry_ms_retries_busy_until_the_deadline(monkeypatch, capsys) -> None:
 
 def test_plot_channels_shows_age_and_active_filters(monkeypatch, capsys) -> None:
     now = time.time()
-    body = {"channels": [
+    body = {"now": now, "channels": [
         {"name": "vbat", "sid": "0", "type": "u2", "unit": "V", "last_value": 25.5,
          "last_tick": 1, "last_ts": now - 5, "count": 100},
         {"name": "present", "sid": "1", "type": "u1", "unit": None, "last_value": 0.0,
