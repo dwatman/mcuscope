@@ -1093,7 +1093,8 @@ def test_daemon_stop_reports_removing_a_stale_pid_record(tmp_path) -> None:
 
 @pytest.fixture
 def moved(data_dir, tmp_path, monkeypatch):
-    """A config that names a dead address, and a way to run daemons recorded at others."""
+    """A config that names a dead address, and a way to run daemons recorded at others, up
+    for an hour: the config was written after they started."""
     monkeypatch.delenv("MCUSCOPE_URL", raising=False)
     monkeypatch.delenv("MCUSCOPED_CONFIG", raising=False)
     cfg = tmp_path / "cfg"
@@ -1108,12 +1109,12 @@ def moved(data_dir, tmp_path, monkeypatch):
         threading.Thread(target=proc.wait, daemon=True).start()
         procs.append(proc)
         fake = _FakeDaemon(proc.pid, lambda: pid_running(proc.pid), accept=False,
-                           config_path=str(config_path), **status)
+                           **{"config_path": str(config_path), "uptime_s": 3600, **status})
         fakes.append(fake)
         port = fake.httpd.server_address[1]
         path = data_dir / f"mcuscoped-127.0.0.1-{port}.pid"
         path.write_text(str(record or proc.pid), encoding="utf-8", newline="")
-        return types.SimpleNamespace(proc=proc, url=fake.url, record=path)
+        return types.SimpleNamespace(proc=proc, url=fake.url, record=path, port=port)
 
     yield types.SimpleNamespace(run=run, config=config, tmp=tmp_path)
     for fake in fakes:
@@ -1217,6 +1218,122 @@ def test_the_unreachable_message_names_the_running_daemon(moved, capsys) -> None
     assert ours.url in capsys.readouterr().out
 
 
+def test_json_status_names_the_daemons_running_elsewhere(moved, monkeypatch, capsys) -> None:
+    def status(*argv: str) -> dict:
+        assert cli.main([*argv, "--json", "daemon", "status"]) == 3
+        return json.loads(capsys.readouterr().out)
+
+    assert status() == {"running": False, "elsewhere": []}
+    d, silent = moved.run(), moved.run("config.toml")
+    found = status()
+    assert found["running"] is False
+    assert sorted(found["elsewhere"], key=lambda r: r["pid"]) == sorted([
+        {"url": d.url, "pid": d.proc.pid, "config_path": str(moved.config)},
+        {"url": silent.url, "pid": silent.proc.pid, "config_path": None},
+    ], key=lambda r: r["pid"])
+    assert status("--url", f"http://127.0.0.1:{free_port()}") == {"running": False}
+
+
+@pytest.mark.parametrize("argv", [("daemon", "stop"), ("daemon", "restart")])
+def test_a_daemon_given_its_port_by_hand_is_only_named(moved, started, capsys, argv) -> None:
+    """The config was not changed since it started, so its address is no leftover."""
+    d = moved.run(uptime_s=0)
+    before = time.time() - 60
+    os.utime(moved.config, (before, before))
+    err = _nothing_stopped(capsys, d, argv=argv)
+    assert "nothing was stopped" in err and d.url in err and not started
+
+
+def _config(path, port: int):
+    path.write_text(f'[server]\nport = {port}\n[storage]\ndb_path = "{path.stem}.db"\n',
+                    encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def started(monkeypatch) -> list:
+    """The config each `daemon restart` went on to start with, the start itself left out."""
+    configs: list = []
+    monkeypatch.setattr(cli, "_start_daemon", lambda ctx, config, *a, **kw: configs.append(config))
+    return configs
+
+
+def test_restart_of_another_config_leaves_the_default_configs_daemon(
+    moved, started, capsys,
+) -> None:
+    main, other = moved.run(), _config(moved.tmp / "other.toml", free_port())
+    assert cli.main(["daemon", "restart", "-c", str(other)]) == 0, capsys.readouterr().err
+    assert started == [str(other)]
+    assert main.proc.poll() is None and main.record.exists(), "the default config's was stopped"
+
+
+def test_restart_finds_the_daemon_of_the_config_it_names(moved, started, capsys) -> None:
+    other = _config(moved.tmp / "other.toml", free_port())
+    main, theirs = moved.run(), moved.run(other)
+    assert cli.main(["daemon", "restart", "-c", str(other)]) == 0, capsys.readouterr().err
+    assert started == [str(other)] and theirs.proc.wait(5) is not None
+    assert main.proc.poll() is None
+
+
+def test_restart_leaves_a_daemon_at_the_named_configs_address_to_the_start(
+    moved, started, capsys,
+) -> None:
+    """The start refuses it as already running."""
+    other = moved.tmp / "other.toml"
+    theirs = moved.run(other)
+    _config(other, theirs.port)
+    assert cli.main(["daemon", "restart", "-c", str(other)]) == 0, capsys.readouterr().err
+    assert started == [str(other)] and theirs.proc.poll() is None
+
+
+def test_restart_is_refused_when_the_named_configs_capture_is_held(
+    moved, started, capsys,
+) -> None:
+    other = _config(moved.tmp / "other.toml", free_port())
+    d = moved.run(moved.tmp / "third.toml", db_path=str(moved.tmp / "other.db"))
+    err = _nothing_stopped(capsys, d, argv=("daemon", "restart", "-c", str(other)))
+    assert d.url in err and not started
+
+
+@pytest.mark.parametrize("host", ["203.0.113.5", "2001:db8::5", "bench.invalid"])
+def test_a_record_naming_another_machine_is_not_asked(data_dir, monkeypatch, host) -> None:
+    """The question would carry the token there."""
+    from mcuscope.pidfile import pid_file_path
+
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, *a, **kw: real(
+        "203.0.113.5" if h == "bench.invalid" else h, *a, **kw))
+    with open(pid_file_path(host, 8600), "w", encoding="utf-8", newline="") as fh:
+        fh.write(str(os.getpid()))
+    asked: list = []
+    monkeypatch.setattr(cli_client.Client, "probe_status",
+                        lambda self, *a, **kw: asked.append(self.s.url) or (0, None, {}))
+    s = Settings(url="http://127.0.0.1:1", json_out=False, port=None, token="secret")
+    assert cli_daemonctl._running_daemons(s) == [] and asked == []
+
+
+def test_a_daemon_of_this_machine_is_asked_and_stopped_past_a_proxy(
+    moved, monkeypatch, capsys,
+) -> None:
+    """An address of this machine that is not loopback; the test has only loopback for sure,
+    so the exemption loopback has of its own is taken away."""
+    d = moved.run()
+    proxy = _FakeDaemon(1, lambda: False, accept=False)
+    asked: list = []
+    monkeypatch.setattr(proxy.httpd, "verify_request", lambda *a: asked.append(a) or True)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", proxy.url)
+    monkeypatch.setattr(cli_daemonctl, "bypasses_proxy", lambda url: False)
+    monkeypatch.setattr(cli_client, "bypasses_proxy", lambda url: f":{d.port}" not in url)
+    try:
+        rc = cli.main(["--token", "secret", "daemon", "stop"])
+    finally:
+        proxy.close()
+    assert rc == 0, capsys.readouterr().err
+    assert asked == [] and d.proc.wait(5) is not None
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::1", "::", "my-board.local"])
 def test_a_records_name_gives_back_the_address_it_was_made_from(
     data_dir, monkeypatch, host
@@ -1231,6 +1348,9 @@ def test_a_records_name_gives_back_the_address_it_was_made_from(
         asked.append(self.s)
         return cli_client.HUNG, None, {}
 
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, *a, **kw: real(
+        "127.0.0.1" if h == "my-board.local" else h, *a, **kw))    # this machine's name
     monkeypatch.setattr(cli_client.Client, "probe_status", probe)
     s = Settings(url="http://127.0.0.1:1", json_out=False, port=None)
     (found,) = cli_daemonctl._running_daemons(s)

@@ -63,6 +63,7 @@ from .cli_daemonctl import (
     daemon_elsewhere,
     port_restore_line,
     require_bindable,
+    running_elsewhere,
 )
 from .cli_group import McuGroup
 from .cli_output import (
@@ -3817,7 +3818,8 @@ def daemon_restart(
         die("--open cannot be combined with --json", 1)   # before anything is stopped
     from .config import default_config_path
 
-    elsewhere = daemon_elsewhere(s, restarting=True)
+    config = _named_config(config)   # refused before anything is probed or stopped
+    elsewhere = daemon_elsewhere(s, restarting=True, config=config)
     running = elsewhere or s
     body = _status_body(running, timeout=5.0, refuse_hung=True)
     # Same daemon again: its config file and sim port are carried unless overridden, or a
@@ -3825,7 +3827,6 @@ def daemon_restart(
     # Not the default path, which a daemon started without one reports: forwarding it would
     # refuse a restart that should come back on defaults.
     carried = body.get("config_path") if body is not None else None
-    config = _named_config(config)   # refused before anything is stopped
     if config is None and carried and carried != str(default_config_path()):
         # The daemon reports the path absolute (resolved at its startup), so the check
         # here is on the file it runs on, from any directory. Only a 0.4.0 daemon reports
@@ -3922,7 +3923,10 @@ def daemon_status(ctx: typer.Context) -> None:
     if body is None:
         code = decided(3)
         if s.json_out:
-            out_json({"running": False})
+            absent: dict[str, Any] = {"running": False}
+            if s.url_from in ("config", "default"):     # as start_hint
+                absent["elsewhere"] = [r.as_json() for r in running_elsewhere(s).found]
+            out_json(absent)
         else:
             print("not running" + start_hint(s))
         raise typer.Exit(code)

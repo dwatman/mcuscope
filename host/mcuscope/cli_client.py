@@ -70,6 +70,9 @@ class Settings:
     # The config's [server] host when `url` came from it: `0.0.0.0` is connected to on
     # 127.0.0.1 but keys the daemon's pid record by the host it binds.
     bind_host: str | None = None
+    # Never through a proxy: a daemon of this machine, reached at an address that is not
+    # loopback (cli_daemonctl._running_daemons).
+    direct: bool = False
 
     def headers(self) -> dict[str, str]:
         if self.token:
@@ -326,7 +329,7 @@ class Client:
             return httpx.Client(
                 transport=self._transport, event_hooks={"response": [check]},
                 verify=verify if verify is not None else httpx.create_ssl_context(),
-                trust_env=not bypasses_proxy(self.s.url))
+                trust_env=not (self.s.direct or bypasses_proxy(self.s.url)))
         except (ImportError, OSError, ValueError) as exc:
             # A SOCKS proxy without its package, an unreadable SSL_CERT_FILE, a malformed
             # proxy url: the environment's fault, and no daemon was asked.
