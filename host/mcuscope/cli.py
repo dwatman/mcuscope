@@ -99,6 +99,7 @@ from .cli_output import (
     fmt_ts,
     guard_stdout,
     hex_bytes,
+    is_own_stdout,
     json_mode,
     note_truncated,
     number_field,
@@ -2389,10 +2390,18 @@ def session_export(
     # 3.5 minutes, so the default 300 s of silence is not a stall here. A daemon that dies
     # closes the connection, which ends the wait at once.
     written = client.download(path, out_file, timeout=SESSION_BUILD_TIMEOUT_S)
-    if s.json_out:
-        out_json({"file": out_file, "bytes": written})
+    _report_written(s, f"{written} bytes", {"file": out_file, "bytes": written})
+
+
+def _report_written(s: Settings, count: str, summary: dict[str, Any]) -> None:
+    """What an export's -o file received; on stderr when that was stdout, which holds the export."""
+    path = summary["file"]
+    if is_own_stdout(path):
+        err(f"wrote {count} to {path}")
+    elif s.json_out:
+        out_json(summary)
     else:
-        print(f"wrote {written} bytes to {out_file}")
+        print(f"wrote {count} to {path}")
 
 
 def _resolve_session(client: Client, name: str) -> dict[str, Any]:
@@ -2695,10 +2704,9 @@ def log_export(
         count, size = _stream_export(Client(s), "/lines/export", params, out_file)
         if csv:
             count = max(count - 1, 0)  # the header is not a captured line
-        if out_file and s.json_out:
-            out_json({"file": out_file, "lines": count, "bytes": size, "truncated": False})
-        elif out_file:
-            print(f"wrote {count} lines to {out_file}")
+        if out_file:
+            _report_written(s, f"{count} lines", {
+                "file": out_file, "lines": count, "bytes": size, "truncated": False})
         return
     params = _lines_params(
         s, chan, match, limit, None, session, since_ts, until_ts=until_ts,
@@ -2756,10 +2764,8 @@ def log_export(
                 # A daemon that dies mid-walk (typer.Exit, not OSError) left a short file
                 # that reads as a whole one. Same guard as plot export and Client.download.
                 out.discard()
-        if s.json_out:
-            out_json({"file": out_file, "lines": count, "bytes": size, "truncated": truncated})
-        else:
-            print(f"wrote {count} lines to {out_file}")
+        _report_written(s, f"{count} lines", {
+            "file": out_file, "lines": count, "bytes": size, "truncated": truncated})
     else:
         # Stdout gets the -o file's bytes: untranslated, as on the streamed path.
         _stdout_untranslated()
@@ -2925,10 +2931,9 @@ def can_dump(
         params["format"] = export.removeprefix("--")
         rows, size = _stream_export(client, "/can/frames", params, out_file)
         frames_written = max(rows - csv, 0)   # a CSV's header is no frame
-        if out_file and s.json_out:
-            out_json({"file": out_file, "frames": frames_written, "bytes": size})
-        elif out_file:
-            print(f"wrote {frames_written} frames to {out_file}")
+        if out_file:
+            _report_written(s, f"{frames_written} frames", {
+                "file": out_file, "frames": frames_written, "bytes": size})
         return
     # Read before the frames, so a capture replaced in between is noticed by the follow.
     capture = _capture_token(client) if follow else None
@@ -3386,10 +3391,7 @@ def plot_export(
     newlines, size = _stream_export(client, "/plot/export", params, out_file)
     if out_file:
         rows = max(newlines - 1, 0)  # minus the header
-        if s.json_out:
-            out_json({"file": out_file, "rows": rows, "bytes": size})
-        else:
-            print(f"wrote {rows} rows to {out_file}")
+        _report_written(s, f"{rows} rows", {"file": out_file, "rows": rows, "bytes": size})
 
 
 _LONG_TEXT = ("name", "port", "time", "unit")   # of a long plot CSV

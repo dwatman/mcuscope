@@ -285,7 +285,7 @@ class AtomicOut:
         self._real = real
         self.tmp: str | None = None
         try:
-            if os.name == "posix" and st is not None and _is_stdout(st):
+            if is_own_stdout(path):
                 sys.stdout.flush()
                 self.fh = open(os.dup(1), mode, **kw)  # noqa: SIM115 - closed by commit/discard
                 return
@@ -335,10 +335,11 @@ class AtomicOut:
             self.tmp = None
 
 
-def _is_stdout(st: os.stat_result) -> bool:
+def is_own_stdout(path: str) -> bool:
+    """Whether `path` is what this process's stdout is open on (`/dev/stdout`), POSIX only."""
     try:
-        return os.path.samestat(st, os.fstat(1))
-    except OSError:      # stdout is closed
+        return os.name == "posix" and os.path.samestat(os.stat(path), os.fstat(1))
+    except OSError:      # no such file, or stdout is closed
         return False
 
 

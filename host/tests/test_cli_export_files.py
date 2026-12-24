@@ -16,6 +16,7 @@ import pytest
 from mcuscope import cli
 from mcuscope.cli_output import AtomicOut
 from tests.support import UNREACHABLE, canned, paths, recorder, symlink_or_skip
+from tests.test_cli import run_mcu
 
 # -- C4 / C9: the session export output path -------------------------------------------
 
@@ -348,6 +349,22 @@ def test_dev_stdout_goes_where_stdout_goes(tmp_path) -> None:
     with open(log, "ab") as fh:     # the shell's `>> log.txt`: the file is not replaced
         r = subprocess.run([sys.executable, "-c", code], stdout=fh, timeout=60)
     assert r.returncode == 0 and log.read_bytes() == b"earlier\na,b\n"
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/stdout"), reason="needs /dev/stdout")
+@pytest.mark.parametrize("as_json", [False, True])
+def test_an_export_to_dev_stdout_holds_only_the_export(stack, as_json) -> None:
+    assert run_mcu(stack, "mark", "here").returncode == 0     # rows no later event adds to
+    argv = ["log", "export", "--csv", "--chan", "marker"]
+    plain = run_mcu(stack, *argv)
+    assert plain.returncode == 0 and plain.stdout.startswith("time,id")
+    flags = ["--json"] if as_json else []
+    if as_json:
+        argv = ["plot", "export", "--last-ms", "0"]
+        plain = run_mcu(stack, *argv)
+    r = run_mcu(stack, *flags, *argv, "-o", "/dev/stdout")
+    assert (r.returncode, r.stdout) == (0, plain.stdout), r.stderr
+    assert "wrote " in r.stderr
 
 
 @pytest.mark.skipif(not os.path.exists("/dev/null") or os.name != "posix", reason="POSIX")
