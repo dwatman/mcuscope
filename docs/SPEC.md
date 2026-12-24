@@ -816,7 +816,7 @@ SQLite keeps freed pages for reuse rather than returning them all at once, so th
 `lines_expired` counts the lines the retention sweep deleted for age (`retention_days`).
 `db_locked_since` is when another process began holding the capture's write lock, null while none does; captured lines wait meanwhile.
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
-`db_read_error` is why SQLite refused the reads this answer needs (an I/O error, say), null when it did not: `db_content_bytes` is then 0 and `session` null, and every other field still holds.
+`db_read_error` is why SQLite refused the reads this answer needs (an I/O error, say), null when it did not: of `db_content_bytes` and `session`, the one it could not read is then 0 or null, and every other field still holds.
 `rx_bytes` counts every byte a port read, ending in a line or not, and like `lines_rx` it survives a re-attach.
 `last_rx_ts` is when the last one came and `rx_idle_s` how long ago that was (measured without the wall clock), both null until this attachment reads one.
 `rx_pending` is what arrived since the last line ending, once no byte has come for 1 s or it is longer than a line (2.1): `bytes`, and `text`, the text after the last CR that has any, in its last 80 characters, without terminal codes, null when that is not printable ASCII or was discarded over the byte cap.
@@ -2082,6 +2082,12 @@ Panels:
   - Once the cap has trimmed lines the size shows in the bar itself as a warning.
   - `rx_dropped` surfaces as a warning on the port chip, since a capture with holes otherwise looks clean.
   - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two.
+- **Capture fault**: a badge in the critical colour, `capture stopped: <capture_error>`, `capture unreadable: <db_read_error>` or `capture blocked: locked by another program` (`db_locked_since`), while `/status` reports one.
+  - The first of those that holds is the text; the hover lists each with what it means.
+  - A lock is not listed beside `capture_error`: a stopped capture has no lines waiting.
+  - A `db_content_bytes` of 0 beside `capture_error` or `db_read_error` is not a reading, so no size shows.
+  - A null `session` beside `db_read_error` is not one either: the session button keeps the run last seen, or the one it has started since.
+- **Session button**: a stop names its run (`id`), so a button that is behind cannot end a run another client started.
 - **Command box**: single input with a cmd/raw mode toggle.
   - cmd mode posts to `POST /cmd` (timeout field, default 1000 ms) and renders the response inline (ok/err/timeout distinct); raw mode posts to `POST /send`.
     cmd mode trims the typed text; raw mode sends the line exactly as typed, an empty line included.

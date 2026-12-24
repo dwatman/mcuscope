@@ -89,7 +89,8 @@ function renderDaemon(s) {
     + (content ? `, db ${content}${cap}` + (disk ? ` (${disk} on disk)` : "") : ""),
   DAEMON_TITLE].join("\n");
   renderDbSize(s);
-  renderSession(s.session);
+  renderCaptureFault(s);
+  renderSession(s.session, s.db_read_error);
   renderUpdate(s);
   renderReload(s.version);
 }
@@ -103,6 +104,43 @@ let pageVersion = stamped && stamped !== "__MCUSCOPE_VERSION__" ? stamped : null
 function renderReload(version) {
   if (pageVersion === null) pageVersion = version;
   $("reloadBadge").hidden = version === pageVersion;
+}
+
+// ---- capture fault badge -------------------------------------------------------------
+//
+// Why the capture is not being stored or cannot be read: its empty panes otherwise look like
+// a capture with nothing in it. The worst fault gives the text, the hover has them all, in the
+// order `mcu status` prints them.
+
+function captureFaults(s) {
+  const out = [];
+  if (s.capture_error) {
+    out.push(["capture stopped", s.capture_error,
+              "Nothing more is saved until the daemon is restarted (mcu daemon restart)."]);
+  }
+  if (s.db_read_error) {
+    out.push(["capture unreadable", s.db_read_error,
+              "Stored lines, sessions and exports may fail to load, or be missing here."]);
+  }
+  if (!s.capture_error && Number.isFinite(s.db_locked_since)) {   // once stopped, nothing waits
+    out.push(["capture blocked", "locked by another program",
+              `Since ${new Date(s.db_locked_since * 1000).toLocaleString()}. New lines wait to be saved; close that program.`]);
+  }
+  return out;
+}
+
+function renderCaptureFault(s) {
+  const el = $("captureBadge");
+  if (!el) return;
+  const faults = captureFaults(s);
+  // Written only when it changes: a status role announces every write, and this runs per poll.
+  const text = faults.length ? `${faults[0][0]}: ${userText(faults[0][1])}` : "";
+  if (el.textContent !== text) {
+    el.textContent = text;
+    scheduleResizeRedraw();   // the bar may wrap, which changes the workspace row's height
+  }
+  el.title = faults.map(([what, why, then]) => `${what}: ${userText(why)}\n${then}`).join("\n");
+  el.hidden = !faults.length;
 }
 
 // ---- "update available" badge (SPEC 3.6) ---------------------------------------------
@@ -172,8 +210,14 @@ function renderUpdateBadge(version) {
 let activeSession = null;
 
 const SESSION_STARTS_MAX = 20;
-function renderSession(session) {
+// `unread` is why the daemon could not read the session, whose null then says nothing: the run
+// last seen keeps its stop button, or the next click would offer to start another over it.
+function renderSession(session, unread = null) {
   state.sessionKnown = true;
+  if (unread && !session) {
+    if (!activeSession) $("sessionBtn").title = `The running session could not be read: ${userText(unread)}`;
+    return;
+  }
   const starts = state.sessionStarts;   // what a chart's session window runs from (timewindow.js)
   if (session && Number.isFinite(session.started_ts) && !starts.includes(session.started_ts)) {
     starts.push(session.started_ts);
@@ -211,8 +255,9 @@ async function toggleSession() {
   if (!activeSession) { openSessionDialog(); return; }
   const g = failGen;
   try {
-    const body = await api("POST", "/sessions/stop", {});
+    const body = await api("POST", "/sessions/stop", { id: activeSession.id });   // the run named on the button
     clearFailureSince(g);
+    renderSession(null);   // not left to the poll, which may not be able to read it
     if (body && body.session) offerEnded(body.session);
   } catch (e) {
     flashDaemonError("session: " + e.message);
@@ -313,8 +358,9 @@ async function startSession() {
   btn.disabled = true;
   const g = failGen, gen = sesGen;
   try {
-    await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
+    const body = await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
+    if (body && body.session) renderSession(body.session);   // as in toggleSession
     setEndedHidden(true);
     preferSession(null);   // Export preselects the open run: this one
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
@@ -331,7 +377,8 @@ async function startSession() {
 // The cap is enforced against db_content_bytes, which is what sits beside it; the file on disk
 // keeps freed pages and reads larger after a trim, so it is only ever the "on disk" aside.
 function dbFigures(s) {
-  return { content: fmtBytes(s.db_content_bytes),
+  // A capture that is stopped or unread is sent as 0, which is not a size.
+  return { content: s.capture_error || (s.db_read_error && !s.db_content_bytes) ? "" : fmtBytes(s.db_content_bytes),
            cap: s.db_max_bytes ? " / " + fmtBytes(s.db_max_bytes) : "",
            disk: fmtBytes(s.db_size_bytes) };
 }
@@ -672,6 +719,7 @@ async function pollStatus() {
     // "connected" chip and a stale size beside a "daemon unreachable" version string.
     renderPorts([], 0, false, false);
     renderDbSize({});
+    renderCaptureFault({});
     return;
   } finally {
     clearTimeout(timer);
