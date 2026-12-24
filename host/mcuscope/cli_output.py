@@ -28,8 +28,8 @@ import typer
 from . import protocol as p
 
 # fmt_line is re-exported for cli.py; the daemon imports it from render directly.
+from .render import fmt_age, fmt_ts, one_line
 from .render import fmt_line as fmt_line
-from .render import fmt_ts, one_line
 
 if TYPE_CHECKING:
     from .cli_client import Settings
@@ -473,15 +473,6 @@ def emit_stream(text: str) -> None:
 def fmt_datetime(ts: float) -> str:
     """Date and time, for listings that can span days (sessions, notably)."""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
-
-
-def fmt_age(seconds: float) -> str:
-    """A duration as one coarse unit: 12s, 5m, 3h, 2d."""
-    seconds = max(0.0, seconds)
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{int(seconds // size)}{unit}"
-    return f"{int(seconds)}s"
 
 
 def fmt_size(n: int) -> str:

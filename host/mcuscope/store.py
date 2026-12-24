@@ -41,7 +41,8 @@ import regex
 from . import dirs
 from . import protocol as p
 from .disconnects import Disconnect
-from .render import DATA_TOKENS, one_line, without_sgr
+from .diskfull import DiskForecast
+from .render import DATA_TOKENS, fmt_age, one_line, without_sgr
 
 
 async def _wait_for(aw: Any, timeout: float) -> Any:
@@ -426,6 +427,7 @@ def _reclaim_pages(conn: sqlite3.Connection) -> None:
 _WRITE_QUEUE_MAX = 10_000  # bound the write queue so a stalled writer cannot eat RAM forever
 _SIZE_CHECK_S = 60         # seconds between size-cap checks (see _retention_loop)
 _RETENTION_TICKS = 60      # size-cap ticks per age sweep, i.e. hourly
+_DISK_ROW_S = 86400        # between two sys rows about a disk that is filling up
 MAX_SUBSCRIBERS = 256      # cap fan-out queues so connect/disconnect churn cannot eat RAM
 # The CLI maps a 503 to exit 3 by the `daemon is shutting down` prefix; keep it.
 SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
@@ -1082,6 +1084,11 @@ class Store:
         self._side_identity: dict[str, tuple[int, int] | None] = {}
         self._wal_stuck_ticks = 0     # consecutive ticks a checkpoint left the WAL long
         self._wal_announced = False
+        # Seconds until the capture fills its disk at the rate it grows, None while that is
+        # not in sight (see _check_disk).
+        self.disk_full_in_s: float | None = None
+        self._disk_forecast = DiskForecast()
+        self._disk_row_at = -math.inf   # monotonic time of the last sys row about it
         self._unclean: str | None = None   # _unclean_stop_notice's row, queued by start()
         self._expiry_cutoff = 0.0   # the last age sweep's cutoff, for its sys row
         # Writes the writer task could not persist, reported on /status (SPEC 3.4). The
@@ -1222,6 +1229,7 @@ class Store:
         if self.capture_error is not None:
             return
         self.capture_error = reason
+        self.disk_full_in_s = None   # it has stopped growing
         log.error("%s; restart the daemon to capture again", reason)
         task = self._writer_task
         if task is not None and not task.done():
@@ -5159,6 +5167,7 @@ class Store:
             # rather than by whether this tick happened to trim anything.
             self._reclaim_backlog()
             await self._check_wal()
+            await self._check_disk()
         except Exception as exc:  # a sweep failure must not kill the daemon
             # Another process's write lock joins its lock episode (db_locked_since and
             # the clearing sys row) and retries a due age sweep next tick; not an error.
@@ -5192,6 +5201,38 @@ class Store:
         self._wal_announced = True
         raw = (f"storage: another process is holding a read open on the capture; the WAL is "
                f"{wal / 1048576:.1f} MB and cannot be checkpointed until that read ends")
+        log.warning("capture %s: %s", self._db_path, raw[len("storage: "):])
+        await self.add_line(ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=raw)
+
+    def disk_free_bytes(self) -> int | None:
+        """Free space on the disk holding the capture, None when there is none to read."""
+        if self._db_path in (":memory:", ""):
+            return None
+        try:
+            return shutil.disk_usage(os.path.dirname(self._db_path) or ".").free
+        except OSError:
+            return None
+
+    async def _check_disk(self) -> None:
+        """Forecast when the capture fills its disk, with a sys row a day while that is in
+        sight. Nothing is deleted for it: the size cap is opt-in."""
+        free = self.disk_free_bytes()
+        if free is None:
+            self.disk_full_in_s = None
+            return
+        assert self._conn is not None
+        page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+        freelist = self._conn.execute("PRAGMA freelist_count").fetchone()[0]
+        now = time.monotonic()
+        # Freed pages are room too: new lines fill them before the file grows.
+        self.disk_full_in_s = left = self._disk_forecast.update(
+            now, self.content_bytes(), free + freelist * page_size, cap=self._max_db_bytes,
+            retention_s=self._retention_days * 86400, expiring=self.lines_expired > 0)
+        if left is None or now - self._disk_row_at < _DISK_ROW_S:
+            return
+        self._disk_row_at = now
+        raw = (f"storage: the disk holding the capture will be full in about {fmt_age(left)} "
+               f"at the rate the capture is growing ({free / 1048576:.0f} MB free)")
         log.warning("capture %s: %s", self._db_path, raw[len("storage: "):])
         await self.add_line(ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=raw)
 

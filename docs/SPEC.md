@@ -529,6 +529,12 @@ This keeps IRQ context out of the monitor entirely.
    - The cap is measured against live content (allocated pages minus the freelist), not the file size, because SQLite reuses freed pages rather than shrinking.
      - A file-size cap would keep reading "too big" after each trim and delete until the capture was empty.
    - Age retention is the primary bound; the size cap is an opt-in disk-space guard.
+   - A capture on its way to filling its disk is warned about, and nothing is deleted for it.
+     - Once a minute the daemon estimates the time until the disk is full: the free space (freed pages in the file included) over the rate the live content grew, from any stretch of the last 2 hours, the soonest answer counting.
+       A rate is projected at most 60 times the stretch it was measured over, so a flood is warned about within a minute or two and a steady stream within about an hour.
+     - It warns when that is within 3 days, unless the size cap or `retention_days` stops the growth first.
+       Once lines are expiring, growth is measured over whole hours, sweep to sweep, unless the disk would fill within one.
+     - The warning is `disk_full_in_s` on `/status` (3.4), and one `sys` row a day while it lasts: `storage: the disk holding the capture will be full in about <time> at the rate the capture is growing (<n> MB free)`.
    - Both sweeps delete in committed chunks and count each chunk as it lands, so a sweep cut short (another process's write lock, a stop) still counts and records what it deleted; its row ends `; the sweep stopped early: <reason>`.
      A row that cannot be queued is folded into the next sweep's.
 6. Own the capture database exclusively: exactly one daemon may write one capture.
@@ -787,7 +793,7 @@ A long soak is watched with repeated calls rather than one held request, so a st
 
 ```json
 {"version": ..., "pid": n, "ppid": n, "uptime_s": ..., "now": ts, "db_path": ..., "config_path": ..., "config_warnings": ["..."], "db_size_bytes": ...,
- "db_content_bytes": n, "db_max_bytes": n, "lines_trimmed": n, "lines_expired": n, "write_errors": n, "write_error_detail": "..." | null,
+ "db_content_bytes": n, "db_max_bytes": n, "disk_free_bytes": n | null, "disk_full_in_s": s | null, "lines_trimmed": n, "lines_expired": n, "write_errors": n, "write_error_detail": "..." | null,
  "db_locked_since": ts | null, "capture_error": "..." | null, "db_read_error": "..." | null,
  "writer_alive": true, "ws_dropped": n, "capture": "hex", "session": {...} | null,
  "update": {"latest": "0.2.0", "available": true, "checked_at": ts, "url": "..."} | null,
@@ -813,6 +819,8 @@ A long soak is watched with repeated calls rather than one held request, so a st
 `db_content_bytes` is live content, allocated pages minus the freelist, and it is the figure `db_max_bytes` is enforced against.
 SQLite keeps freed pages for reuse rather than returning them all at once, so the two differ after a trim and comparing the wrong one makes a working cap read as broken.
 `db_max_bytes` is the size cap in force (0 = none) and `lines_trimmed` counts the oldest lines it has removed.
+`disk_free_bytes` is the free space on the disk holding the capture, null when it cannot be read.
+`disk_full_in_s` is the estimated time until the capture has filled that disk, null while that is more than 3 days off (3.2).
 `lines_expired` counts the lines the retention sweep deleted for age (`retention_days`).
 `db_locked_since` is when another process began holding the capture's write lock, null while none does; captured lines wait meanwhile.
 `capture_error` says why the store stopped writing (the capture file replaced or removed, or its lock lost), null while it writes.
@@ -1465,7 +1473,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 
 | Command | Behavior |
 |---|---|
-| `mcu status` | Daemon + port health, with the capture's size on disk (`db_size_bytes`; under a size cap also `db_content_bytes` of `db_max_bytes`) and the web UI address; beside the size cap's `trimmed=` it shows, each only when non-zero or set, `expired=` (`lines_expired`), `LINES NOT SAVED: write_errors=N since the daemon started; the last: <write_error_detail>`, one `config warning: ...` line per `config_warnings` entry, `CAPTURE STOPPED: <capture_error>; restart the daemon` (`then restart` when the cause says to move the WAL aside first), `CAPTURE BLOCKED: ... since <db_locked_since>`, `CAPTURE UNREADABLE: <db_read_error>`, and per port `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=`, `can_undecodable=` and `resets=`, then what a connected port with no new lines is doing: `N bytes received with no line ending: <text>` (`(wrong baud rate?)` in place of text that is not readable), `nothing received`, `silent 10m` from 10 s on (as `mcu ports` does) |
+| `mcu status` | Daemon + port health, with the capture's size on disk (`db_size_bytes`; under a size cap also `db_content_bytes` of `db_max_bytes`) and the web UI address; beside the size cap's `trimmed=` it shows, each only when non-zero or set, `expired=` (`lines_expired`), `LINES NOT SAVED: write_errors=N since the daemon started; the last: <write_error_detail>`, one `config warning: ...` line per `config_warnings` entry, `CAPTURE STOPPED: <capture_error>; restart the daemon` (`then restart` when the cause says to move the WAL aside first), `CAPTURE BLOCKED: ... since <db_locked_since>`, `DISK FILLING UP: full in about <disk_full_in_s> ... (<disk_free_bytes> free)`, `CAPTURE UNREADABLE: <db_read_error>`, and per port `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=`, `can_undecodable=` and `resets=`, then what a connected port with no new lines is doing: `N bytes received with no line ending: <text>` (`(wrong baud rate?)` in place of text that is not readable), `nothing received`, `silent 10m` from 10 s on (as `mcu ports` does) |
 | `mcu ports` / `mcu attach (DEV \| --serial SN) [--baud N] [--alias A] [--eol none\|lf\|crlf] [--no-identify] [--save]` / `mcu detach A` | Port management; `attach` waits up to 1 s for the first open and prints its result, exit `0` either way, since attaching a board that has no power yet is supported: `attached A -> DEV (connected)`, or `attached A -> DEV, not open: <OS error>; MCUscope keeps retrying` with a hint for a permission error or a busy port (`--json`: `port.connected`, `port.disconnect_reason`, `port.disconnect_detail`, `saved`); `--no-identify` skips the connect-time ping; `--save` also writes the port to the config, replacing a saved entry of that alias, and exits `1` when that fails, the port staying attached; without it a note on stderr says what the next daemon start does; `--eol` sets what the port appends to outgoing lines (default `lf`); `--serial SN` attaches by USB serial number (3.3), re-resolved on every open so a replug under another name still attaches; a device and `--serial` together, or neither, is a usage error; re-pointing an existing alias at another target prints `note: <alias> was attached to <old>; it now names <new>` on stderr, a serial binding written `serial <SN>`; `detach` refuses an alias containing `/`; `mcu ports` shows `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=` and `resets=` per port when non-zero |
 | `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back; a waiting alias of the same device is released with it and named (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
 | `mcu cmd "i2c rd 48 2" [--timeout MS] [--retry-ms MS] [--eol E]` | Send monitor command, print response data (`ok` when it has none; ERR to stderr); no response is exit `2` with `timeout: no response to '<cmd>' [on port P] within N ms; <what the port did>; raise --timeout, or check the port with 'mcu status'`, where the middle is `the port sent nothing meanwhile`, `it sent N bytes with no line ending (wrong baud rate?)` or `it sent N other lines`, the last followed, when `ever_answered` is false, by `, but has not answered as a monitor since the daemon started; for a plain console use 'mcu send'`; `--retry-ms` retries `ERR 6 busy` until the deadline |
@@ -2083,6 +2091,7 @@ Panels:
   - `rx_dropped` surfaces as a warning on the port chip, since a capture with holes otherwise looks clean.
   - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two.
 - **Capture fault**: a badge in the critical colour, `capture stopped: <capture_error>`, `capture unreadable: <db_read_error>` or `capture blocked: locked by another program` (`db_locked_since`), while `/status` reports one.
+  - Last of them, in the warning colour, `disk filling up: full in about <time>` (`disk_full_in_s`), with the free space in its hover.
   - The first of those that holds is the text; the hover lists each with what it means.
   - A lock is not listed beside `capture_error`: a stopped capture has no lines waiting.
   - A `db_content_bytes` of 0 beside `capture_error` or `db_read_error` is not a reading, so no size shows.

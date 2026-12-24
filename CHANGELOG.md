@@ -11,6 +11,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Added
 
+- A capture that would fill its disk within 3 days, at the rate it is growing, is warned about: `mcu status` says `DISK FILLING UP` with the time left, the web UI shows a badge, and a `sys` row records it once a day (`disk_full_in_s` and `disk_free_bytes` on `/status`). Nothing is deleted for it.
 - `mcu ai-guide` opens with three worked recipes: after flashing, a board that sometimes crashes, and a quiet view of a noisy board. The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
 - A board that restarts unnoticed is now pointed out: when its tick goes back, a `sys` row says `tick went back A -> B (target reset?)`, `mcu status` and `mcu ports` show `resets=`, and `mcu assert` reports `resets` with a note after a `PASS`. The verdict does not change. It needs firmware that sends ticks (`!p`, `!ps`, `!can` or `!m @tick`).
 - `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.

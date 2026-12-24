@@ -89,6 +89,15 @@ def test_a_port_without_new_lines_says_why(monkeypatch, capsys, argv, fields, sa
     assert rc == 0 and line.endswith(tail + said), line
 
 
+@pytest.mark.parametrize(("free", "room"), [(1_300_000_000, " (1.2 GB free)"), (None, "")])
+def test_a_disk_that_is_filling_up_says_when(monkeypatch, capsys, free, room) -> None:
+    rc, out, _ = _status(monkeypatch, capsys, disk_full_in_s=18_500.0, disk_free_bytes=free)
+    assert ("  DISK FILLING UP: full in about 5h at the rate the capture is growing"
+            f"{room}; free some space") in out
+    rc, out, _ = _status(monkeypatch, capsys, disk_full_in_s=None, disk_free_bytes=free)
+    assert "DISK" not in out
+
+
 def test_a_move_aside_cause_says_then_restart(monkeypatch, capsys) -> None:
     cause = f"x; move /d-wal and /d-shm {cli.MOVE_ASIDE}"
     rc, out, _ = _status(monkeypatch, capsys, capture_error=cause)
