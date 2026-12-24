@@ -35,7 +35,7 @@ def rehearse(tmp_path):
                               "device": board.device, "monitor": True, "ticks": True,
                               "mon": hw_check_sim.VERSION} | facts, board)
         run.patience = 8.0
-        run.notice_wait = 6.0
+        run.notice_wait = 3.0
         opened.append((run, board))
         run.one(next(c for c in hw_check.BOARD_CHECKS if c.name == name))
         return run.results[name]
@@ -70,8 +70,76 @@ def test_a_check_fails_on_a_board_with_that_fault(rehearse, name, kind, fault, s
 
 def test_a_board_that_sends_no_ticks_is_still_checked_for_a_reset(rehearse):
     got = rehearse("reset", "adapter", "no-ticks", ticks=False)
-    # Without ticks only the user can say when it was, and nobody pressed anything here.
-    assert not [x for x in got["failed"] if "first boot line" not in x]
+    assert (got["status"], got["failed"]) == ("pass", [])
+
+
+def test_a_board_that_boots_slowly_still_has_its_monitor_found(rehearse):
+    assert rehearse("connect", "adapter", "slow-boot")["status"] == "pass"
+
+
+def test_a_silent_board_without_the_monitor_does_not_pass_as_alive(rehearse):
+    got = rehearse("restart", "adapter", "falls-silent", monitor=False)
+    assert "the board still sends after the restart" in got["failed"]
+
+
+class Scripted(hw_check.Ui if (TOOLS / "hw_check.py").exists() else object):
+    """Answers by the first text the prompt contains; anything else is a test failure."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = answers
+
+    def ask(self, prompt, default=""):
+        for part, answer in self.answers.items():
+            if part in prompt:
+                return answer or default
+        raise AssertionError(f"unexpected prompt: {prompt}")
+
+
+def test_a_real_run_goes_from_the_list_of_ports_to_a_report(tmp_path, monkeypatch, capsys):
+    """The path no rehearsal takes: choose the port, connect, resume without asking again."""
+    board = hw_check_sim.Board("adapter")
+    real = hw_check.Daemon.mcu
+
+    def mcu(self, *args, **kw):
+        ran = real(self, *args, **kw)
+        if args != ("devices",):
+            return ran
+        assert ran.code == 0, ran.why       # listed by a daemon that runs
+        return hw_check.Ran(0, json.dumps({"devices": [
+            {"device": board.device, "by_id": None, "description": "x", "serial_number": None}
+        ]}), "")
+
+    monkeypatch.setattr(hw_check.Daemon, "mcu", mcu)
+    monkeypatch.setattr(hw_check, "Ui", lambda auto=False: Scripted({
+        "safe to reset": "y", "Which number is it": "1", "Baud rate": "", "stay connected": "y",
+        "Still right": "y"}))
+    try:
+        argv = ["--board", "--only", "connect", "--results", str(tmp_path)]
+        assert hw_check.main(argv) == 0
+        assert hw_check.main(["--resume", "--only", "lock", "--results", str(tmp_path)]) == 0
+    finally:
+        board.close()
+    [folder] = tmp_path.iterdir()
+    data = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+    assert data["facts"]["mon"] == hw_check_sim.VERSION
+    assert {n: r["status"] for n, r in data["results"].items()} == {
+        "connect": "pass", "lock": "skip"}
+    assert "on Linux: started" in capsys.readouterr().out or sys.platform == "win32"
+
+
+def test_a_check_for_another_kind_of_run_is_refused(tmp_path, capsys):
+    assert hw_check.main(["--pc", "--only", "lock", "--results", str(tmp_path)]) == 1
+    assert "Not a check for this: lock" in capsys.readouterr().out
+
+
+def test_a_port_that_is_gone_is_not_called_locked(tmp_path, monkeypatch):
+    run = hw_check.Run(hw_check.Ui(auto=True), tmp_path, {"device": "no-such-port", "baud": 9600})
+    monkeypatch.setattr(run.daemon, "board", dict)
+    if sys.platform != "win32":
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    run.port_is_locked("now")
+    assert len(run.bad) == 1
 
 
 @pytest.mark.parametrize("name", ["pc-second", "pc-export"])
@@ -102,7 +170,8 @@ def test_the_script_runs_from_its_command_line(tmp_path, capsys):
 
 
 def _data(what, kind, system, status="pass", rehearsal=False, drop=0):
-    facts = {"what": what, "kind": kind, "system": system, "rehearsal": rehearsal}
+    facts = {"what": what, "kind": kind, "system": system, "rehearsal": rehearsal,
+             "monitor": True}
     names = [c.name for c in hw_check.checks_for(facts)]
     return Path(), {"facts": facts, "results": {
         n: {"status": status} for n in names[:len(names) - drop]}}
@@ -115,8 +184,17 @@ def test_the_round_says_what_is_still_owed():
         _data("board", "native", "Linux", rehearsal=True),
         _data("pc", "", "Windows", status="fail"),
     ])
-    assert [x.rsplit(": ", 1)[1] for x in lines] == [
-        "done", "started", "still to do", f"done, {len(hw_check.PC_CHECKS)} failed"]
+    assert [x.split(": ", 1)[1].split(",")[0] for x in lines] == [
+        "done", "started", "still to do", "done; failed: pc-tests"]
+
+
+def test_a_finished_run_is_not_undone_by_a_later_short_one():
+    full, short = _data("pc", "", "Windows"), _data("pc", "", "Windows", drop=3)
+    assert hw_check.coverage([full, short])[3].endswith(": done")
+
+
+def test_a_run_that_only_skipped_is_not_done():
+    assert hw_check.coverage([_data("pc", "", "Windows", status="skip")])[3].endswith(": started")
 
 
 def test_an_unknown_check_is_refused(capsys):

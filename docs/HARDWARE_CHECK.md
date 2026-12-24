@@ -18,9 +18,9 @@ A board takes about 10 minutes, a computer (`--pc`) about 10.
 On Linux run it as a normal user, because root gets past the port lock.
 
 - **What the board sees:** `ping` and `info` only, never a command that drives a pin or a bus. Opening the port can still reset a board, and you are asked to cut its power, so disconnect loads that must not switch.
-- **Your own setup:** untouched. The script starts its own daemon with its own port number, config and capture. If your daemon has the board's port open, run `mcu release NAME` first.
+- **Your own setup:** untouched. The script starts its own daemon with its own port number, config and capture. If your daemon uses the board's port, the script tells you what to run so that it lets go.
 - **Flash first:** the board should run the monitor files of this checkout. A board with no monitor gets the checks that need only text.
-- **Stopping:** Ctrl-C skips a check or quits. `--resume` goes on with the newest unfinished run, and `--resume --only lock,reset` repeats checks in the newest run.
+- **Stopping:** Ctrl-C asks whether to skip the check, repeat it or quit. `--resume` goes on with the newest unfinished run, and `--resume --only lock,reset` repeats those checks in the newest run that has them. A check you skipped counts as done, so repeat it that way too.
 - **Results:** `~/mcuscope-hw-check/<date>-<what>/report.md`. The folder also has the capture and the daemon's logs, to look into a failure. It is outside the repository because it holds your board's output.
 
 ## A full round

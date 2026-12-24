@@ -53,6 +53,7 @@ ALIAS = "board"
 WINDOWS = sys.platform == "win32"
 TEXT = {"encoding": "utf-8", "errors": "replace"}
 DATA_LINE = re.compile(r"^!(p|pd|ps|can\d?) ")
+NOT_ASCII = "25 \u00b0C, 120 \u03a9"      # a marker for the export check
 TICK_LINE = re.compile(r"^!(p|ps|can\d?) |^!m @")
 
 # The second program of the port lock checks. It holds the port until its stdin closes.
@@ -102,16 +103,17 @@ class Ui:
         except EOFError:
             raise Quit from None
 
-    def choose(self, prompt: str, options: dict[str, str], default: str) -> str:
-        """One of `options` (key: meaning) by its first letter or key."""
+    def choose(self, prompt: str, options: dict[str, str], default: str = "") -> str:
+        """One key of `options` (key: meaning). Without a default, Enter asks again."""
         listed = ", ".join(f"{k} = {v}" for k, v in options.items())
+        listed += f"; Enter = {default}" if default else ""
         while True:
-            answer = self.ask(f"{prompt} [{listed}; Enter = {default}]", default).lower()
+            answer = self.ask(f"{prompt} [{listed}]", default).lower()
             if answer in options:
                 return answer
             self.say(f"  Please answer one of: {', '.join(options)}")
 
-    def yes(self, prompt: str, default: str = "y") -> bool:
+    def yes(self, prompt: str, default: str = "") -> bool:
         """A yes or no question; s skips the check, q quits."""
         answer = self.choose(prompt, {"y": "yes", "n": "no", "s": "skip", "q": "quit"}, default)
         if answer == "s":
@@ -141,7 +143,9 @@ class Ran:
     @property
     def why(self) -> str:
         """The error for a report, on one line."""
-        text = self.json.get("error") or self.err.strip() or self.out.strip()
+        found = self.json
+        text = (found.get("error") or found.get("reason") or found.get("status")
+                or self.err.strip() or self.out.strip())
         return f"exit {self.code}: " + " ".join(str(text).split())[:300]
 
 
@@ -157,6 +161,7 @@ class Daemon:
     def __init__(self, home: Path) -> None:
         self.home = home
         home.mkdir(parents=True, exist_ok=True)
+        self.started = False
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.env = {k: v for k, v in os.environ.items()
@@ -181,20 +186,40 @@ class Daemon:
         except (OSError, ValueError, http.client.HTTPException):
             return None
 
+    def now(self) -> dict[str, Any]:
+        """/status, for a check that cannot go on without it."""
+        for _ in range(3):
+            if (found := self.status()) is not None:
+                return found
+        raise Failed("the daemon does not answer")
+
     def board(self) -> dict[str, Any]:
         """The board's entry in /status; {} when there is none."""
         ports = (self.status() or {}).get("ports", [])
         return next((p for p in ports if p["alias"] == ALIAS), {})
 
+    def board_now(self) -> dict[str, Any]:
+        found = next((p for p in self.now()["ports"] if p["alias"] == ALIAS), None)
+        if found is None:
+            raise Failed("the port is not attached")
+        return found
+
     def start(self, *args: str) -> None:
         if self.status() is None:
+            self.started = True
             ran = self.mcu("daemon", "start", *args)
             if ran.code:
                 raise Failed(f"the daemon did not start: {ran.why}")
 
-    def stop(self) -> None:
-        if self.status() is not None:
-            self.mcu("daemon", "stop")
+    def stop(self) -> str:
+        """Stop it if it runs. Returns what to do by hand when that fails, else ""."""
+        if not self.started:
+            return ""
+        ran = self.mcu("daemon", "stop")
+        if ran.code in (0, 3):      # 3: none was running
+            return ""
+        return (f"The test daemon could not be stopped ({ran.why}). It may still hold the port. "
+                f"Try: mcu --url {self.url} daemon stop")
 
     def mark(self, text: str) -> int:
         ran = self.mcu("mark", text)
@@ -237,7 +262,7 @@ class Run:
         self.bad: list[str] = []
         self.notes: list[str] = []
         self.patience = 180.0       # seconds given to a person before asking again
-        self.notice_wait = 25.0     # a txdrop notice waits up to 16 s after the one before it
+        self.notice_wait = 17.0     # a txdrop notice waits up to 16 s after the one before it
 
     # -- recording
 
@@ -312,6 +337,11 @@ class Run:
     def connected(self) -> bool:
         return bool(self.daemon.board().get("connected"))
 
+    def gone(self) -> bool:
+        """The port is known to be closed; a daemon slow to answer is not that."""
+        port = self.daemon.board()
+        return bool(port) and not port.get("connected")
+
     def attach(self, *args: str) -> Ran:
         where = args or (self.device,)
         return self.daemon.mcu("attach", *where, "--alias", ALIAS, "--baud",
@@ -334,11 +364,13 @@ class Run:
     def answers(self, within: float = 10.0) -> bool:
         """Whether the board answers a ping within `within` seconds, as one that boots does."""
         if not self.facts.get("monitor"):
-            return bool(self.until(lambda: self.daemon.board().get("lines_rx"), within))
+            asked = time.time()
+            return bool(self.until(
+                lambda: (self.daemon.board().get("last_rx_ts") or 0) > asked, within))
         return bool(self.until(lambda: self.daemon.mcu("cmd", "ping").code == 0, within))
 
     def alive(self, when: str) -> None:
-        what = "answers a ping" if self.facts.get("monitor") else "sends lines"
+        what = "answers a ping" if self.facts.get("monitor") else "still sends"
         self.expect(self.answers(), f"the board {what} {when}")
 
     def info(self) -> dict[str, str]:
@@ -371,8 +403,14 @@ class Run:
     def port_is_free(self, when: str) -> None:
         if not self.real:
             return
-        with self.other_program() as (opened, _pid, text):
-            self.expect(opened, f"another program can open the port {when}", text)
+        end = time.monotonic() + 3      # the system may still be closing it
+        while True:
+            with self.other_program() as (opened, _pid, text):
+                pass
+            if opened or time.monotonic() > end:
+                break
+            time.sleep(0.3)
+        self.expect(opened, f"another program can open the port {when}", text)
 
     def port_is_locked(self, when: str) -> None:
         if not self.real:
@@ -381,7 +419,10 @@ class Run:
             self.note("the lock was not tried: root gets past it. Run this as a normal user.")
             return
         with self.other_program() as (opened, _pid, text):
-            self.expect(not opened, f"another program cannot open the port {when}", text)
+            # Refused as in use, not for some other reason such as a name that is gone.
+            busy = re.search(r"Errno 1[16]\b|PermissionError\(13|exclusively lock", text)
+            self.expect(not opened and busy,
+                        f"another program cannot open the port {when}", text or "no answer")
 
     def reset_seen(self, do: str, act: Callable[[], None] | None) -> None:
         """A reset behind an adapter: found by the ticks, or told by the user without them."""
@@ -393,6 +434,9 @@ class Run:
                         "`mcu status` counts the reset")
         else:
             self.ui.say(f"\n  >>> {do}")
+            if self.sim is not None and act is not None:
+                act()
+                time.sleep(1)
             self.ui.ask("      Press Enter when the board has started again.")
             pivot = self.daemon.mark("hw-check reset done")
         time.sleep(2)
@@ -413,6 +457,7 @@ class Run:
         names = [s["name"] for s in self.daemon.mcu("session", "list").json.get("sessions", [])]
         if "run" not in names:
             self.daemon.mcu("session", "start", "run")
+            self.daemon.mcu("mark", NOT_ASCII)
             time.sleep(3)
             self.daemon.mcu("session", "stop", "run")
 
@@ -443,8 +488,9 @@ class Run:
                 if answer == "r":
                     continue
                 status, reason = "skip", "skipped by the user"
-            except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError,
-                    KeyError) as exc:
+            except Quit:
+                raise
+            except Exception as exc:    # one broken check must not end the run
                 self.expect(False, f"the check broke off: {type(exc).__name__}: {exc}")
             if self.bad:
                 status = "fail"
@@ -456,10 +502,15 @@ class Run:
             self.ui.say(f"  {status.upper()}" + (f": {reason}" if status == "skip" else ""))
             if status != "fail":
                 return
-            answer = self.ui.choose("  Next?", {
-                "c": "go on", "r": "run this check again", "q": "quit"}, "c")
+            options = {"c": "go on", "r": "run this check again", "q": "quit"}
+            if check.name == "connect" and self.sim is None:
+                options["p"] = "choose the port and baud rate again"
+            answer = self.ui.choose("  Next?", options, "c")
             if answer == "q":
                 raise Quit
+            if answer == "p":
+                self.daemon.mcu("detach", ALIAS)
+                self.facts |= ask_board(self.ui, self.daemon)
             if answer == "c":
                 return
 
@@ -469,24 +520,31 @@ class Run:
 
 def check_connect(run: Run) -> None:
     """Lines arrive, the monitor answers, and which monitor it is."""
-    port = run.until(lambda: (p := run.daemon.board()).get("rx_bytes") and p, 10)
-    run.expect(port, "bytes arrive from the board",
-               "" if port else "nothing in 10 s: check the wiring, or press its reset button")
-    ran = run.daemon.mcu("cmd", "ping")
-    run.facts["monitor"] = ran.code == 0
-    if ran.code:
-        run.note(f"no monitor answers, so only the plain text checks run: {ran.why}")
-    else:
+    # A board that resets when the port opens can take seconds before it answers.
+    ran = run.until(lambda: (r := run.daemon.mcu("cmd", "ping")).code == 0 and r, 15)
+    heard = run.until(lambda: run.daemon.board().get("rx_bytes"), 5)
+    run.need(heard, "bytes arrive from the board",
+             "" if heard else "none in 20 s: check the wiring and the port")
+    if ran:
+        run.facts["monitor"] = True
         info = run.info()
         run.facts["mon"] = info.get("mon", "")
         want = shipped_monitor()
         run.expect(info.get("mon") == want, f"the board runs the monitor files of {want}",
                    f"it says mon={info.get('mon', '(none, so older than 0.6.0)')}")
         run.note("mon= cannot tell apart two copies of one version: build from fresh files")
+    else:
+        run.need(not run.ui.yes("  No answer to `ping` in 15 s. Does this board run the MCUscope "
+                                "monitor?"),
+                 "the monitor answers a ping", "check the board's RX wire and the baud rate")
+        run.facts["monitor"] = False
+        run.note("a board without the monitor: only the checks that need plain text run in full")
+    before = run.daemon.board_now()
     time.sleep(3)
-    port = run.daemon.board()
-    run.expect(not port.get("rx_replaced"), "no unreadable bytes",
-               f"rx_replaced={port.get('rx_replaced')}: wrong baud rate?")
+    port = run.daemon.board_now()
+    junk = port["rx_replaced"] - before["rx_replaced"]
+    run.expect(not junk, "no unreadable bytes", f"{junk} lines in 3 s: wrong baud rate?" if junk
+               else "")
     if port.get("rx_pending"):
         run.note(f"the port holds text with no line ending: {port['rx_pending']}")
     recent = [r["raw"] for r in run.daemon.mcu("lines", "--last-ms", "8000", "--limit",
@@ -500,7 +558,7 @@ def check_connect(run: Run) -> None:
 
 def check_traffic(run: Run) -> None:
     """A minute of normal use: nothing dropped, every command answered."""
-    before = run.daemon.board()
+    before = run.daemon.board_now()
     since = run.daemon.mark("hw-check traffic")
     seconds = 5 if run.sim else 60
     run.ui.say(f"  Leave the board alone for {seconds} s.")
@@ -513,7 +571,7 @@ def check_traffic(run: Run) -> None:
             else:
                 waits.append(ran.json["latency_ms"])
         time.sleep(0.5)
-    after = run.daemon.board()
+    after = run.daemon.board_now()
     if run.facts.get("monitor"):
         run.expect(not lost, f"all {len(waits) + len(lost)} pings are answered",
                    f"{len(lost)} lost, the first with {lost[0]}" if lost else
@@ -582,7 +640,7 @@ def check_kill(run: Run) -> None:
              "" if not saved.code else saved.why)
     run.need(run.until(run.connected, 15), "the port is connected")
     kept = run.daemon.mark("hw-check before the kill")
-    pid = run.daemon.status()["pid"]
+    pid = run.daemon.now()["pid"]
     # Ours: started by this run, and /status has just named it. SIGTERM ends it at once on
     # Windows; elsewhere it would be a clean stop.
     os.kill(pid, signal.SIGTERM if WINDOWS else signal.SIGKILL)
@@ -597,7 +655,7 @@ def check_kill(run: Run) -> None:
 
 def check_locked_stop(run: Run) -> None:
     """The daemon stops, and lets go of the port, while another program blocks the capture."""
-    capture = sqlite3.connect(run.daemon.status()["db_path"], isolation_level=None, timeout=10)
+    capture = sqlite3.connect(run.daemon.now()["db_path"], isolation_level=None, timeout=10)
     try:
         capture.execute("BEGIN IMMEDIATE")
         try:
@@ -626,7 +684,7 @@ def check_unplug(run: Run) -> None:
     for turn in ("once", "a second time"):
         since = run.daemon.mark(f"hw-check unplug {turn}")
         run.person(f"Unplug the USB cable of the serial port ({turn}).",
-                   lambda: not run.connected(), run.sim and run.sim.unplug)
+                   run.gone, run.sim and run.sim.unplug)
         reason = run.daemon.board().get("disconnect_reason")
         run.expect(reason in ("read_error", "no_device", "open_failed", "connecting"),
                    "MCUscope noticed", str(reason))
@@ -644,14 +702,18 @@ def check_socket(run: Run) -> None:
     serial_number = run.facts.get("serial_number")
     if not serial_number:
         raise Skip("the port has no USB serial number")
+    first = run.daemon.board_now()["resolved_device"]
     ran = run.attach("--serial", serial_number)
     run.need(ran.code == 0, "`mcu attach --serial` attaches it", "" if not ran.code else ran.why)
     try:
         run.need(run.until(run.connected, 15), "the port is connected")
-        was = run.daemon.board().get("resolved_device")
-        run.person("Unplug the USB cable of the serial port.", lambda: not run.connected())
+        was = run.daemon.board_now()["resolved_device"]
+        if was != first:
+            raise Skip(f"two ports share this serial number ({first} and {was}), so it cannot "
+                       "say which one is meant")
+        run.person("Unplug the USB cable of the serial port.", run.gone)
         run.person("Plug it into a different USB socket.", run.connected)
-        now = run.daemon.board().get("resolved_device")
+        now = run.daemon.board_now()["resolved_device"]
         run.expect(True, "the port is open again", f"{was}, now {now}")
         run.alive("in the other socket")
     finally:
@@ -664,47 +726,40 @@ def check_socket(run: Run) -> None:
 
 
 def show_boot(run: Run, since: int, pivot: int) -> None:
-    """Let the user find the firmware's first boot line among the lines around a reset, then
-    look for it the way a flash script does."""
+    """Whether the firmware's first boot line was captured. Only the user knows that line, so
+    they pick it from the lines around the reset, or type some of it."""
     rows = [r for r in run.daemon.lines(since, "--no-data") if r["dir"] == "rx"]
-    before = [r for r in rows if r["id"] < pivot][-12:]
-    shown = before + [r for r in rows if r["id"] > pivot][:20 - min(len(before), 12)]
-    if not shown:
-        run.note("the board printed no text around the reset, so early lines were not judged")
-        return
-    run.ui.say("\n  What the board said around the reset:")
+    # Boot text is before the pivot when that is the first tick, after it on a board's own USB.
+    shown = ([r for r in rows if r["id"] < pivot][-25:]
+             + [r for r in rows if r["id"] > pivot][:15])
+    run.ui.say(f"\n  What the board said around the reset ({len(shown)} of {len(rows)} lines):")
     for number, row in enumerate(shown, 1):
         text = "".join(c if c.isprintable() else "?" for c in row["raw"])[:90]
         run.ui.say(f"   {number:3}  {text}")
-    default = "0"
-    if run.sim:
-        default = str(next((i for i, r in enumerate(shown, 1)
-                            if r["raw"] == hw_check_sim.FIRST_LINE), 0))
-    while True:
-        answer = run.ui.ask("  Which number is the very first line your firmware prints at boot?\n"
-                            "  (0 = it is missing or cut, Enter = it prints none)",
-                            default if run.sim else "none")
-        if answer == "none":
-            run.note("the firmware prints nothing at boot, so early lines were not judged")
+    default = hw_check_sim.FIRST_LINE if run.sim else run.facts.get("first_line", "")
+    run.ui.say("\n  What is the very first line your firmware prints at boot?")
+    answer = run.ui.ask(
+        "  Type its number, or some of its words if it is not in the list "
+        f"(Enter = {repr(default) if default else 'it prints nothing at boot'}):", default)
+    if not answer:
+        run.note("the firmware prints nothing at boot, so early lines were not judged")
+        return
+    if answer.isdigit() and 0 < int(answer) <= len(shown):
+        # The longest plain run of it: an argument cannot hold every byte a board can send.
+        answer = max(re.findall(r"[ -~]+", shown[int(answer) - 1]["raw"]), key=len, default="")
+        if not answer.strip():
+            run.note("that line has no plain text to look for, so early lines were not judged")
             return
-        if answer.isdigit() and int(answer) <= len(shown):
-            break
-    if answer == "0":
-        if run.facts["kind"] == "native":
-            run.note("the first boot line was lost. That is expected on a board's own USB unless "
-                     "the firmware waits for the port to be opened (docs/FIRMWARE.md)")
-        else:
-            run.expect(False, "the first boot line is in the capture")
+    run.facts["first_line"] = answer
+    # The way a flash script finds it: after the fact, from a mark made before.
+    ran = run.daemon.mcu("wait", "--since-id", str(since), "--match", re.escape(answer),
+                         "--timeout", "2000")
+    if ran.code == 2 and run.facts["kind"] == "native":
+        run.note(f"the first boot line was lost: {answer!r}. That is expected on a board's own "
+                 "USB unless the firmware waits for the port to be opened (docs/FIRMWARE.md)")
         return
-    run.expect(True, "the first boot line is in the capture")
-    # The longest plain run of it: an argument cannot hold every byte a board can send.
-    plain = max(re.findall(r"[ -~]+", shown[int(answer) - 1]["raw"]), key=len, default="")
-    if not plain.strip():
-        return
-    pattern = re.escape(plain)
-    ran = run.daemon.mcu("wait", "--since-id", str(since), "--match", pattern, "--timeout", "2000")
-    run.expect(ran.code == 0, "`mcu wait --since-id` finds it after the fact",
-               "" if not ran.code else ran.why)
+    run.expect(ran.code == 0, "the first boot line is captured, and `mcu wait --since-id` "
+               "finds it", repr(answer) if ran.code == 0 else f"{answer!r}: {ran.why}")
 
 
 def tick_rows(run: Run, since: int) -> list[dict[str, Any]]:
@@ -726,7 +781,6 @@ def check_power(run: Run) -> None:
 def check_native_reset(run: Run) -> None:
     """A reset of a board that is its own serial port: one planned disconnect is accepted."""
     since = run.daemon.mark("hw-check native reset")
-    began = time.time()
 
     def back() -> int:
         """The id of the row that says the port came back; 0 before that."""
@@ -739,41 +793,53 @@ def check_native_reset(run: Run) -> None:
                        run.sim and run.sim.reset)
     run.alive("after the reset")
     time.sleep(2)
-    window = ("assert", "--since-id", str(since), "--forbid", "hw-check never printed")
+    never = "hw-check never printed"
+    window = ("assert", "--since-id", str(since), "--forbid", never)
     ran = run.daemon.mcu(*window)
     run.expect(ran.code == 1 and ran.json.get("status") == "incomplete",
                "`mcu assert` alone calls the window incomplete", ran.json.get("status") or ran.why)
-    ran = run.daemon.mcu(*window, "--expect-reset")
-    run.expect(ran.code == 0 and ran.json.get("status") == "pass",
-               "`mcu assert --expect-reset` accepts the reset",
-               ran.json.get("reason") or ran.json.get("status") or ran.why)
-    for gap in ran.json.get("disconnects", []):
+    away = ran.json.get("disconnects", [])
+    for gap in away:
         if gap.get("seconds") is not None:
             run.note(f"the port was away for {gap['seconds']:.2f} s")
     if run.facts.get("ticks"):
         run.expect(run.until(lambda: tick_rows(run, since), 5), "the ticks show the reset too")
     show_boot(run, since, pivot)
+    if len(away) > 1:
+        run.note(f"one reset closed the port {len(away)} times, as a boot loader with a USB port "
+                 "of its own does. --expect-reset accepts one by design, so it was not judged")
+        return
+    ran = run.daemon.mcu(*window, "--expect-reset")
+    run.expect(ran.code == 0 and ran.json.get("status") == "pass",
+               "`mcu assert --expect-reset` accepts the reset",
+               ran.json.get("reason") or ran.json.get("status") or ran.why)
 
     # The same, judged while it happens.
+    seconds = 8 if run.sim else 30
+    run.ui.ask(f"\n  Once more, live. Press Enter, then press reset within {seconds // 2} s.")
     live = subprocess.Popen(
         [sys.executable, "-m", "mcuscope.cli", "--json", "assert", "--since-id",
-         str(run.daemon.mark("hw-check live reset")), "--forbid", "hw-check never printed",
-         "--expect-reset", "--timeout", "8000" if run.sim else "30000"],
+         str(run.daemon.mark("hw-check live reset")), "--forbid", never, "--expect-reset",
+         "--timeout", str(seconds * 1000)],
         env=run.daemon.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, **TEXT)
     try:
-        since = run.daemon.mark("hw-check second reset")
-        run.person("Press reset once more, within 15 s.", back, run.sim and run.sim.reset)
-        run.ui.say("  Waiting for the verdict (up to 30 s). Do not touch the board.")
-        out = live.communicate(timeout=60)[0]
-        got = Ran(live.returncode, out, "")
-        run.expect(got.code == 0, "a live `mcu assert --expect-reset` passes over a reset",
-                   got.json.get("reason") or got.json.get("status") or got.why)
+        run.ui.say("  >>> Press the board's reset button once.")
+        if run.sim:
+            time.sleep(1)
+            run.sim.reset()
+        run.ui.say(f"      The verdict comes after {seconds} s. Do not touch the board after that "
+                   "one reset.")
+        out = live.communicate(timeout=seconds + 30)[0]
     finally:
         if live.poll() is None:
             live.kill()
             live.communicate()
-    run.note(f"two resets took {time.time() - began:.0f} s")
+    got = Ran(live.returncode, out, "")
+    run.need(got.json.get("disconnects"), "the reset came within that time",
+             "" if got.json.get("disconnects") else "no disconnect seen, so nothing was judged")
+    run.expect(got.code == 0, "a live `mcu assert --expect-reset` passes over a reset",
+               got.json.get("reason") or got.json.get("status") or got.why)
 
 
 def check_txdrop(run: Run) -> None:
@@ -782,7 +848,20 @@ def check_txdrop(run: Run) -> None:
         raise Skip("needs the monitor")
     if not run.facts.get("mon"):
         raise Skip("the board's monitor is older than 0.6.0, which has no txdrop notice")
+    # A loss is announced up to 16 s after it happened: let the earlier ones be told first.
     before = run.info()
+    for _ in range(3):
+        if not (told_later := int(before.get("txdrop", 0))):
+            break
+        run.ui.say(f"  The board has lost lines before. Waiting {run.notice_wait:.0f} s for it to "
+                   "announce them.")
+        time.sleep(run.notice_wait)
+        before = run.info()
+        if int(before.get("txdrop", 0)) == told_later:
+            break
+    else:
+        raise Failed("the board keeps losing lines in normal use, so a burst proves nothing: "
+                     "raise its baud rate or its transmit buffer, or send less")
     lost_before = int(before.get("txdrop", 0))
     since = run.daemon.mark("hw-check txdrop")
     if run.facts["kind"] == "native":
@@ -811,7 +890,7 @@ def check_txdrop(run: Run) -> None:
     def agrees() -> bool:
         return told() == int(run.info().get("txdrop", 0)) - lost_before
 
-    same = run.until(agrees, run.notice_wait)
+    same = run.until(agrees, run.notice_wait + 5)
     lost = int(run.info().get("txdrop", 0)) - lost_before
     if not lost:
         raise Skip("no line was lost, so there was nothing to announce: the board sends too few "
@@ -864,7 +943,7 @@ def check_pc_tests(run: Run) -> None:
 def check_pc_second(run: Run) -> None:
     """A second daemon on the same capture is refused."""
     run.sim_daemon()
-    pid = run.daemon.status()["pid"]
+    pid = run.daemon.now()["pid"]
     child = subprocess.Popen([sys.executable, "-m", "mcuscope.daemon", "--port",
                               str(free_port()), "--sim"], env=run.daemon.env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -882,21 +961,24 @@ def check_pc_second(run: Run) -> None:
 
 
 def check_pc_export(run: Run) -> None:
-    """An export sent to a file by the shell has the bytes of one written with -o."""
+    """An export redirected to a file has the bytes of one written with -o."""
     run.sim_daemon()
     run.sim_session()
     shell, written = run.folder / "shell.csv", run.folder / "written.csv"
     command = [sys.executable, "-m", "mcuscope.cli", "log", "export", "--session", "run", "--csv"]
+    # As a user's shell runs it: with this computer's own code page.
+    env = {k: v for k, v in run.daemon.env.items() if k != "PYTHONIOENCODING"}
     with shell.open("wb") as out:
-        done = subprocess.run(command, env=run.daemon.env, stdout=out, stderr=subprocess.PIPE,
+        done = subprocess.run(command, env=env, stdout=out, stderr=subprocess.PIPE,
                               stdin=subprocess.DEVNULL, timeout=120, check=False)
-    run.need(done.returncode == 0, "the export to the shell's file succeeds")
+    run.need(done.returncode == 0, "the redirected export succeeds")
     ran = run.daemon.mcu("log", "export", "--session", "run", "--csv", "-o", str(written),
                          json_out=False)
     run.need(ran.code == 0, "the export with -o succeeds", "" if not ran.code else ran.why)
     size = f"{shell.stat().st_size} and {written.stat().st_size} bytes"
     run.expect(shell.stat().st_size > 200 and filecmp.cmp(shell, written, shallow=False),
                "the two files are the same", size)
+    run.expect(NOT_ASCII.encode() in shell.read_bytes(), "text outside ASCII arrives whole")
 
 
 def check_pc_stalled(run: Run) -> None:
@@ -913,10 +995,10 @@ def check_pc_stalled(run: Run) -> None:
                  "a simulated board floods a second daemon")
         run.ui.say("  Stalling a client for 20 s.")
         with stalled_client(home.port) as client:
-            pid = home.status()["pid"]
+            pid = home.now()["pid"]
             base = memory_mb(pid)
             time.sleep(20)
-            dropped, grown = home.status()["ws_dropped"], memory_mb(pid) - base
+            dropped, grown = home.now()["ws_dropped"], memory_mb(pid) - base
             run.expect(dropped > 0, "the daemon drops lines for it and counts them", f"{dropped}")
             run.expect(grown < 400, "its memory stays bounded", f"{grown:+.0f} MB in 20 s")
             run.expect(hears_gap(client), "the client is told of the gap when it reads again")
@@ -1083,25 +1165,30 @@ def saved_runs(root: Path) -> list[tuple[Path, dict[str, Any]]]:
 
 
 def finished(data: dict[str, Any]) -> bool:
-    return all(c.name in data["results"] for c in checks_for(data["facts"]))
+    known = data["facts"]["what"] == "pc" or "monitor" in data["facts"]
+    return known and all(c.name in data["results"] for c in checks_for(data["facts"]))
 
 
 def coverage(runs: list[tuple[Path, dict[str, Any]]]) -> list[str]:
-    """One line per part of a round: done, done with failures, or still owed."""
+    """One line per part of a round: done (and what failed or was skipped), or still owed. The
+    newest finished run counts, whatever was started after it."""
     lines = []
     for text, what, kind, system in ROUND:
-        state = "still to do"
+        done, state = False, "still to do"
         for _path, data in runs:
-            facts = data["facts"]
+            facts, results = data["facts"], data["results"]
             if (facts["rehearsal"] or facts["what"] != what or facts.get("kind", "") != kind
                     or system not in ("", facts["system"])):
                 continue
-            if not finished(data):
+            by = {s: [n for n, r in results.items() if r["status"] == s]
+                  for s in ("pass", "fail", "skip")}
+            if finished(data) and (by["pass"] or by["fail"]):
+                done, state = True, "done"
+                state += f"; failed: {', '.join(by['fail'])}" if by["fail"] else ""
+                state += f"; skipped: {', '.join(by['skip'])}" if by["skip"] else ""
+            elif not done:
                 state = "started"
-            else:
-                bad = sum(r["status"] == "fail" for r in data["results"].values())
-                state = f"done, {bad} failed" if bad else "done"
-        lines.append(f"  [{'x' if state.startswith('done') else ' '}] {text}: {state}")
+        lines.append(f"  [{'x' if done else ' '}] {text}: {state}")
     return lines
 
 
@@ -1126,8 +1213,12 @@ def base_facts(what: str, rehearsal: bool) -> dict[str, Any]:
 
 def ask_board(ui: Ui, daemon: Daemon) -> dict[str, Any]:
     """Which port, which baud rate, and how the board hangs on it."""
+    daemon.start()      # it is the daemon that lists the ports
     while True:
-        found = daemon.mcu("devices").json.get("devices", [])
+        ran = daemon.mcu("devices")
+        if ran.code:
+            raise Failed(f"`mcu devices` failed: {ran.why}")
+        found = ran.json.get("devices", [])
         ui.say("\nSerial ports of this computer:")
         for number, dev in enumerate(found, 1):
             ui.say(f"  {number}  {dev['device']}  {dev.get('description') or ''}  "
@@ -1144,7 +1235,8 @@ def ask_board(ui: Ui, daemon: Daemon) -> dict[str, Any]:
         ui.say("  A number, please.")
     kind = ui.choose("When the board resets, does this serial port stay connected?", {
         "y": "yes, it is a USB adapter or a debug probe",
-        "n": "no, it is the board's own USB"}, "y")
+        "n": "no, it is the board's own USB"})
+    other_daemon(ui, dev)
     return {"device": dev.get("by_id") or dev["device"], "baud": int(baud),
             "serial_number": dev.get("serial_number"),
             "kind": "adapter" if kind == "y" else "native"}
@@ -1156,23 +1248,34 @@ These checks open and close the port many times, kill and restart their own daem
 to reset, power off and unplug the board. MCUscope sends it only `ping` and `info`, but opening
 the port resets some boards. Disconnect anything that must not switch or lose power meanwhile
 (loads, motors, batteries).""")
-    if ui.choose("Is the board safe to reset at any moment?", {"y": "yes", "n": "no, stop here"},
-                 "n") == "n":
+    if ui.choose("Is the board safe to reset at any moment?", {
+            "y": "yes", "n": "no, stop here"}) == "n":
         raise Quit
 
 
-def other_daemon(ui: Ui) -> None:
-    """The user's own daemon would hold the port: say so before the first check fails on it."""
-    done = subprocess.run([sys.executable, "-m", "mcuscope.cli", "--json", "ports"],
-                          capture_output=True, stdin=subprocess.DEVNULL, timeout=60, check=False,
-                          **TEXT)
-    open_ports = [p for p in Ran(done.returncode, done.stdout, "").json.get("ports", [])
-                  if p.get("connected")]
-    if open_ports:
-        names = ", ".join(f"{p['alias']} ({p['device']})" for p in open_ports)
-        ui.say(f"\nYour own MCUscope daemon has these ports open: {names}")
-        ui.ask("If the board is one of them, run `mcu release NAME` in another terminal. "
-               "Then press Enter.")
+def other_daemon(ui: Ui, dev: dict[str, Any]) -> None:
+    """The user's own daemon takes the board at every replug if it knows it: have it let go."""
+    names = {os.path.realpath(d).lower() if "/" in d else d.lower()
+             for d in (dev["device"], dev.get("by_id")) if d}
+    while True:
+        done = subprocess.run([sys.executable, "-m", "mcuscope.cli", "--json", "ports"],
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
+                              check=False, **TEXT)
+        taking = []
+        for port in Ran(done.returncode, done.stdout, "").json.get("ports", []):
+            its = [d for d in (port.get("device"), port.get("resolved_device")) if d]
+            same = any((os.path.realpath(d).lower() if "/" in d else d.lower()) in names
+                       for d in its)
+            serial = port.get("serial_number")
+            if not port.get("held") and (same or serial and serial == dev.get("serial_number")):
+                taking.append(port["alias"])
+        if not taking:
+            return
+        ui.say("\nYour own MCUscope daemon uses this port. In another terminal, run:")
+        for alias in taking:
+            ui.say(f"  mcu release {alias}        (and `mcu reconnect {alias}` when we are done)")
+        if ui.choose("Done?", {"y": "yes, look again", "q": "quit"}, "y") == "q":
+            raise Quit
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1224,8 +1327,9 @@ def guided(ui: Ui, args: argparse.Namespace, only: list[str]) -> int:
     results: dict[str, Any] = {}
     sim = None
     if args.resume:
-        left = [(p, d) for p, d in saved_runs(args.results)
-                if (only or not finished(d)) and not d["facts"]["rehearsal"]]
+        left = [(p, d) for p, d in saved_runs(args.results) if not d["facts"]["rehearsal"]
+                and (set(only) <= {c.name for c in checks_for(d["facts"])} if only
+                     else not finished(d))]
         if not left:
             ui.say("There is no run to go on with.")
             return 1
@@ -1243,32 +1347,50 @@ def guided(ui: Ui, args: argparse.Namespace, only: list[str]) -> int:
         folder = args.results / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}"
         if args.rehearse:
             facts |= {"kind": args.rehearse, "baud": 115200, "serial_number": None}
+    if wrong := set(only) - {c.name for c in (checks_for(facts) if "kind" in facts else
+                                             PC_CHECKS if facts["what"] == "pc" else
+                                             BOARD_CHECKS)}:
+        ui.say(f"Not a check for this: {', '.join(sorted(wrong))} (see --list)")
+        return 1
     if facts["what"] == "board" and not facts["rehearsal"]:
         warn_user(ui)
-        other_daemon(ui)
     run = Run(ui, folder, facts)
+    trouble = ""
     try:
         if facts["rehearsal"]:
             sim = run.sim = hw_check_sim.Board(facts["kind"])
             facts["device"] = sim.device
-        elif facts["what"] == "board" and "device" not in facts:
+        elif facts["what"] == "board" and ("device" not in facts or ui.choose(
+                f"The board is on {facts['device']} at {facts['baud']} baud. Still right?",
+                {"y": "yes", "n": "no, choose again"}, "y") == "n"):
             facts |= ask_board(ui, run.daemon)
         run.results = results
         run.save()
         # The others go by what connect finds out about the board.
-        first = {"connect"} - results.keys()
+        first = set() if "monitor" in facts else {"connect"}
         todo = [c for c in checks_for(facts)
-                if (c.name in {*only, *first} if only else c.name not in results)]
+                if (c.name in {*only, *first} if only else
+                    c.name in first or c.name not in results)]
         stopped = False
         try:
             for check in todo:
                 run.one(check)
+                if check.name == "connect" and "monitor" not in facts:
+                    ui.say("\nThe other checks need a board that talks.")
+                    raise Quit
         except (Quit, KeyboardInterrupt):
             stopped = True
     finally:
-        run.daemon.stop()
-        if sim is not None:
-            sim.close()
+        # A second Ctrl-C must not leave the daemon behind, holding the port.
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            trouble = run.daemon.stop()
+            if sim is not None:
+                sim.close()
+        finally:
+            signal.signal(signal.SIGINT, before)
+        if trouble:
+            ui.say(trouble)
     failed = [n for n, r in run.results.items() if r["status"] == "fail"]
     ui.say("\n" + ("Stopped. Go on later with --resume." if stopped else "All checks were run."))
     ui.say(f"{sum(r['status'] == 'pass' for r in run.results.values())} passed, "

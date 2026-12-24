@@ -23,7 +23,8 @@ class Board:
     """`kind` is adapter (the link outlives a reset) or native (it does not).
 
     `faults` breaks it on purpose, so that a test can see a check fail: silent-drop,
-    no-first-line, stays-away, no-ticks, deaf-after-burst.
+    no-first-line, stays-away, no-ticks, deaf-after-burst, slow-boot (3 s without a word),
+    falls-silent (at the first time the link closes).
     """
 
     def __init__(self, kind: str, faults: tuple[str, ...] = ()) -> None:
@@ -37,6 +38,7 @@ class Board:
             self._port = probe.getsockname()[1]
         self.device = f"socket://127.0.0.1:{self._port}"
         self._back_at: float | None = None
+        self._silent = False
         self._boot()
         self.plug()
         self._stop = threading.Event()
@@ -120,9 +122,10 @@ class Board:
             self._dropped += 1
 
     def _step(self) -> None:
-        if not self._opened:
-            return
         now = self._ms
+        if not self._opened or self._silent or ("slow-boot" in self.faults and now < 3000):
+            self._rx.clear()
+            return
         if self._reply is not None:
             if self._put(self._reply):
                 self._reply = None
@@ -204,3 +207,4 @@ class Board:
         except OSError:
             self._link.close()
             self._link = None
+            self._silent = "falls-silent" in self.faults
