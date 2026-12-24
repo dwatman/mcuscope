@@ -263,9 +263,10 @@ SEND, THEN WAIT FOR THE EFFECT
   - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed, lost
     or not stored in time") may have missed its match: retry rather than trust the timeout.
   - A --send the monitor refuses (ERR) or never answers ends `wait` at once: status
-    "send_failed", exit 1, cmd_result says which (ERR on stderr). Its status "disconnected":
-    the command went out and the port dropped before an answer, as a reboot can do. On `assert` it is a
+    "send_failed", exit 1, cmd_result says which (ERR on stderr). On `assert` it is a
     FAILED verdict, and its --forbid lines print "not judged": nothing was.
+  - A port that drops before the answer, as at a reboot, is cmd_result "disconnected": the
+    command went out. `wait` ends with "send_failed"; `assert` goes on and judges the window.
   - --chan cmd, marker or sys makes wait and assert look at those rows instead.
   - While another program holds a write lock on the capture, sends are refused ("nothing was
     sent", exit 1): retry when it is released. "not_recorded" in an answer (a stderr warning)
