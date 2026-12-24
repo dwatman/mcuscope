@@ -747,3 +747,28 @@ def test_a_wait_from_a_stored_line_counts_what_was_lost_since_it(c, monkeypatch)
     out = _wait(c, monkeypatch, b"hello\n", port="b", since_id=since)
     assert (out["status"], out["dropped"]) == ("timeout", 1), out
     assert _wait(c, monkeypatch, b"hello\n", port="b", since_id=later)["dropped"] == 0
+
+
+def test_a_line_cut_off_by_a_disconnect_is_no_reason_to_doubt_a_wait(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+
+    def cut(before: bytes = b""):
+        async def feed() -> None:
+            port._on_bytes(time.time(), before + b"half a li")
+            port._on_disconnect()
+            port._on_connect("sim://x")
+            await _stored(port)
+        return feed
+
+    def wait(feed, **body) -> dict:
+        fed = on_subscribe(monkeypatch, feed)
+        out = c.post("/wait", json={"match": "NEVER", "timeout_ms": 300, "port": "b", **body})
+        fed.result(5)
+        return out.json()
+
+    since = c.post("/marker", json={"text": "x"}).json()["line_id"]
+    assert wait(cut())["dropped"] == 0
+    # A line lost whole beside it still counts, live and from the stored lines.
+    assert wait(cut(LONG))["dropped"] == 1
+    out = wait(cut(), since_id=since)
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out

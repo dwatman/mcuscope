@@ -2128,7 +2128,7 @@ class SerialPort:
             _discard_pending_future(fut)
             if pend.answer is None:
                 return await self._no_answer(pend, tx_row, lines_before, bytes_before)
-            resp, row = pend.answer.resp, self._unstored(pend.answer)
+            resp, row = pend.answer.resp, await self._late_row(pend.answer)
         except BaseException:
             # Same cleanup for the non-timeout exits. CancelledError (client
             # disconnect, uvicorn cancelling the handler, Ctrl-C) is a BaseException
@@ -2140,6 +2140,8 @@ class SerialPort:
         # To the response line's arrival, not to its commit: the figure is the board's.
         latency = max(0.0, row["ts"] - pend.sent_ts) * 1000.0
         result = {"seq": seq, "latency_ms": latency, "line_id": row["id"]}
+        if "not_recorded" not in row:   # a loaded writer can commit it just after the answer's
+            await self._row_landed(tx_row)
         if why := row.get("not_recorded") or self._tx_unrecorded(tx_row):
             result["not_recorded"] = why
         if resp is None:
@@ -2160,6 +2162,19 @@ class SerialPort:
             **result,
         }
 
+    async def _row_landed(self, row: asyncio.Future) -> None:
+        """Give a row in the write queue the time of a commit, unless a lock holds it up."""
+        if not row.done() and self._store.lock_text() is None:
+            await asyncio.wait({row}, timeout=TX_ROW_WAIT_S)
+
+    async def _late_row(self, answer: _RxPrep) -> dict[str, Any]:
+        """The row of an answer received by the deadline and not stored by then."""
+        await self._row_landed(answer.future)
+        if not answer.future.done():
+            return self._unstored(answer)
+        exc = asyncio.CancelledError() if answer.future.cancelled() else answer.future.exception()
+        return answer.future.result() if exc is None else self._unstored(answer, exc)
+
     async def _no_answer(
         self, pend: _Pending, tx_row: asyncio.Future, lines_before: int, bytes_before: int
     ) -> dict[str, Any]:
@@ -2175,8 +2190,7 @@ class SerialPort:
             "rx_bytes": self.rx_bytes - bytes_before,
             "ever_answered": self.answered,
         }
-        if self._store.lock_text() is None:     # a short deadline can pass within a commit
-            await asyncio.wait({tx_row}, timeout=TX_ROW_WAIT_S)
+        await self._row_landed(tx_row)
         held = self._store.lock_text()
         if held and result["rx_lines"] and self._rx_out < self._rx_in:
             # They wait unread behind the ones the capture holds up: one can be the answer.

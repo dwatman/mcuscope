@@ -3114,22 +3114,25 @@ async def _while_client(
     and a command cut off would let the next one overlap its answer.
     """
     gone = asyncio.ensure_future(_client_left(request))
-    # A daemon that was suspended finds the request and its client's leaving together, and the
-    # leaving is read a pass or two later: looked for first, or a command nobody waits for
-    # any more would go out.
-    for _ in range(_LEFT_PASSES):
-        await asyncio.sleep(0)
-    if gone.done():
-        aw.close()
-        return _client_gone()
-    work = asyncio.ensure_future(aw)
+    work: asyncio.Future | None = None
     try:
+        # A daemon that was suspended finds the request and its client's leaving together, and
+        # the leaving is read a pass or two later: looked for first, or a command nobody waits
+        # for any more would go out.
+        for _ in range(_LEFT_PASSES):
+            await asyncio.sleep(0)
+        if gone.done():
+            return _client_gone()
+        work = asyncio.ensure_future(aw)
         await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
         if not work.done():
             await quiet.wait()   # set again however the send ends
     finally:
         gone.cancel()
-        await _end_work(work)
+        if work is None:
+            aw.close()
+        else:
+            await _end_work(work)
     return _client_gone() if work.cancelled() else work.result()
 
 
@@ -3714,7 +3717,16 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
     started = loop.time()
     trimmed = False
     losses = _Losses(ports, watch)
+    cuts_before = ports.cuts(watch.port, before=True)
     stored_lost = 0
+
+    def counted() -> tuple[dict[str, int], dict[str, int]]:
+        """Per now: the lines lost, and those of them that a disconnect cut off part way. A
+        reset does that, and a line that never ended is no reason to doubt a timeout."""
+        cuts = cuts_before if watch.start is None else watch.start.cuts
+        return losses.lost(), {alias: n - cuts.get(alias, 0)
+                               for alias, n in ports.cuts(watch.port).items()}
+
     try:
         if body.since_id is None:
             watch.open()
@@ -3734,7 +3746,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
             if from_board:
                 _, stored_lost = await _losses_in(store, ports, watch.port, {
                     "id_from": body.since_id, "id_to": watch.opened_at, "floor_ts": None,
-                    "ceil_ts": None})
+                    "ceil_ts": None}, skip_cut=True)
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
         raise
     except StoreError as exc:
@@ -3792,7 +3804,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     }
 
         deadline = window[-1] + body.timeout_ms / 1000.0
-        watch.on_end = losses.lost
+        watch.on_end = counted
         watch.end_at(deadline)
         unjudged = 0
         while True:
@@ -3823,7 +3835,8 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                 break
         lost = stored_lost
         if from_board:
-            lost += sum(n for n in losses.at_end().values() if n > 0)
+            seen, cut = watch.end.seen if watch.end is not None else counted()
+            lost += sum(max(0, n - cut.get(alias, 0)) for alias, n in losses.at_end(seen).items())
         return {
             "status": "timeout",
             "line": None,

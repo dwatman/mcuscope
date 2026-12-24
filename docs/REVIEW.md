@@ -1180,6 +1180,16 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-23, Ctrl-C on `mcu wait --repeat-ms` left the daemon writing to the board for up to 5 minutes, and a queued command went out after its client had been told it failed.
 - Sweep: every `async def` endpoint that awaits longer than a read: through `_while_client`, `_for_client` or `_client_left`, or ruled short or shared.
 
+### 119. Evidence one verdict path weighs and its sibling does not
+- Invariant: `/wait`, live `/assert`, stored `/assert` and the bundle manifest answer from the same evidence: lines lost, lines held back, a trimmed start, a failed capture.
+- Bit: 2026-12-24, a stored `/assert` passed while a write lock held the newest lines, which the live one reports; `/wait` said a clean timeout over lines `/assert` counts as lost; a bundle called a trimmed run whole.
+- Sweep: for each reason `/assert` can be `incomplete`, name what the other three say of it, or why it cannot apply.
+
+### 120. A name or number used as an identity it does not carry alone
+- Invariant: a lookup is keyed by everything that makes the thing unique: a channel by port, stream and name, a session id by its capture, a daemon by its config and capture.
+- Bit: 2026-12-24, decoded exports gave a column the name of another stream's channel; the Settings dialog deleted a session of a new capture by an old id; `daemon restart -c OTHER` stopped the default config's daemon.
+- Sweep: every map or request keyed by `name`, `sid`, `alias` or `id` alone, and every page state that keeps an id across `captureGen`.
+
 ## Fix batches
 
 When fixes are delegated to parallel agents, partition batches by file so no two agents touch one file; each batch's new tests go in its own file; shared documents (SPEC) are assigned by section, with re-read-and-retry on a failed edit anchor; the fix-diff leg runs after every batch has landed, over the round's whole diff.

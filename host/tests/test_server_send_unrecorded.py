@@ -209,3 +209,39 @@ def test_a_wait_whose_board_dropped_before_answering_says_it_was_sent(client) ->
     body = r.json()
     assert (body["status"], body["cmd_result"]) == ("send_failed", {"status": "disconnected"})
     assert (body["sends"], body["line"]) == (1, None) and written == [b">1 reset\n"], body
+
+
+def _slow_commits(client, monkeypatch, seconds: float) -> None:
+    store = client.app.state.store
+    real = store._insert_when_unlocked
+
+    async def slow(batch) -> None:
+        await asyncio.sleep(seconds)
+        await real(batch)
+
+    monkeypatch.setattr(store, "_insert_when_unlocked", slow)
+
+
+def test_an_answer_whose_row_lands_just_after_the_deadline_is_recorded(client, monkeypatch) -> None:
+    _answering(client, b"<1 OK there\n")
+    _slow_commits(client, monkeypatch, 0.2)
+    body = client.post("/cmd", json={"cmd": "ping", "timeout_ms": 100}).json()
+    assert body["status"] == "ok" and body["line_id"] and "not_recorded" not in body, body
+
+
+def test_a_command_whose_own_row_lands_after_its_answer_is_recorded(client, monkeypatch) -> None:
+    # Under load the answer can be queued a commit ahead of the command's own row.
+    _answering(client, b"<1 OK there\n")
+    _slow_commits(client, monkeypatch, 0.1)
+    port = client.app.state.ports.get("b")
+    real = port._record_tx
+
+    def later(*a):
+        async def record():
+            await asyncio.sleep(0.15)
+            return await real(*a)
+        return asyncio.ensure_future(record())
+
+    monkeypatch.setattr(port, "_record_tx", later)
+    body = client.post("/cmd", json={"cmd": "ping"}).json()
+    assert body["status"] == "ok" and body["line_id"] and "not_recorded" not in body, body

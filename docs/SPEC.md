@@ -1056,6 +1056,7 @@ Closing only the sending half of the connection counts as disconnecting.
   A non-zero `dropped` means the window has holes: a `timeout`, or a `forbid` that did not match, has not been judged over what it claims to cover, and the caller should retry rather than treat it as a negative result.
   `/wait` judges what had been received by its timeout, as a live `/assert` does (see its `gaps`), and counts the lines not stored within 500 ms of it in `dropped`.
   A `/wait` that ends as `timeout` also counts there the received lines its window lost before storage (`rx_dropped`'s causes, in the named port or in any without one, `chan` `cmd` and `sys` exempt), and with `since_id` each notice of such a loss after that line.
+  Not a partial line that a disconnect cut off, which every reset can leave.
   A row stored while its port still held lines received before the window opened cannot be placed yet; one still in that state when the call answers is counted in `dropped` as well (both endpoints).
   A scan still running 1 s past the window's end is abandoned and its rows are counted in `dropped` too, so a call answers near its own deadline however busy the matcher is.
 

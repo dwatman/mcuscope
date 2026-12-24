@@ -1,5 +1,27 @@
 # Review round log
 
+## 2026-12-24 - The merged code as a whole, Linux
+
+Ten agents of two models, split by what joins the parts rather than by area: the API contract, daemon features in pairs, the protocol in Python, JavaScript, simulator and firmware, the web UI while the daemon changes, long-lived data, failures from end to end, duplicated Python, duplicated JavaScript and tests, docs, comments.
+No finding was a captured line lost. About 45 faults, small ones included, each with a test that fails without its fix; `CHANGELOG.md` has them as a user sees them. New classes 119 and 120. The worst:
+
+- `mcu assert` over stored lines passed while another program's write lock held back the line that should have failed it.
+- `mcu daemon restart`, the advice after a capture failure, lost the ports attached by hand.
+- `mcu cmd` reported a failure for a command the board had carried out, so a retry repeated it.
+- An open Settings dialog could delete a session of a new capture.
+
+Two fresh agents then reviewed the fixes and found eight faults in them, all repaired, among them a false "not recorded" on a busy healthy board and a `restart -c OTHER` that stopped the wrong daemon.
+
+Held up:
+
+- 95,000 plot, CAN and marker lines, valid and malformed, decoded the same in Python and JavaScript.
+- 180,000 commands and 20,000 events, the firmware against the simulator: two differences, both fixed in the simulator.
+- About 7,700 numbered lines per run under reconnects, detaches, sessions and commands on two ports: each stored once, on the right port. About 850 verdicts under the same storm: no false pass.
+- About 4,000 stored asserts against boards at 3,000 to 6,000 lines/s: no false `incomplete`.
+- Text, JSONL, CSV, candump, database and bundle exports of one scope agree with each other and with `/lines`, across midnight, a clock change and a capture from 0.5.0.
+
+Not run: Windows by hand, a real board.
+
 ## 2026-12-24 - AI agents doing real jobs with `mcu` and its guide, Linux
 
 Eight fake boards, each with a hidden fault or task: a brown-out set off by a CAN frame, new firmware in a watchdog loop, a node that drops off the bus, a U-Boot setting, a wrong EEPROM calibration, a late heartbeat, a pass/fail script for a charger, two soak runs to compare.
