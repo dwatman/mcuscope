@@ -116,6 +116,7 @@ from .store import (
     Store,
     StoreError,
     compile_user_regex,
+    disk_full_advice,
     fold_breaks,
     session_name_refusal,
     wait_for,
@@ -630,8 +631,9 @@ def create_app(
                 )
             except StoreError as exc:
                 # A full disk opens fine and fails here, on the first commit.
-                raise CaptureUnreadable(
-                    f"cannot write capture {resolve_db_path(config)}: {exc}") from None
+                path = resolve_db_path(config)
+                raise CaptureUnreadable(f"cannot write capture {path}: {exc}"
+                                        f"{disk_full_advice(exc, path)}") from None
             open_session = store.active_session()
             if open_session is not None and not open_session["auto"]:
                 # A named run outlives the daemon process: a restart mid-bench (config

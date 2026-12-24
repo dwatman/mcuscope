@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import errno
 import functools
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -609,6 +611,26 @@ def _is_busy(exc: sqlite3.OperationalError) -> bool:
     if code is not None:
         return code & 0xFF in (5, 6)
     return "database is locked" in str(exc) or "database is busy" in str(exc)
+
+
+# SQLite writes to its log before it frees a page, and first moves what the log holds (about
+# 4 MB) into the main file: a delete on a full disk fails, however little it takes away.
+DISK_FULL_ADVICE = ("a purge needs some room to work in, so free about 10 MB on that disk by "
+                    "other means first")
+
+
+def disk_full_advice(exc: BaseException, path: str) -> str:
+    """DISK_FULL_ADVICE to end the message of `exc` with, if a full disk is why; else "".
+
+    `path` is the capture: SQLite reports an existing one on a full disk as a plain I/O error,
+    from creating its -shm, so the free space is what tells that from a failing disk.
+    """
+    full = getattr(exc, "errno", None) == errno.ENOSPC or "disk is full" in str(exc)
+    if not full and "disk I/O error" in str(exc):
+        with contextlib.suppress(OSError):
+            if shutil.disk_usage(os.path.dirname(path) or ".").free < 1 << 20:
+                return f"; the disk is full: {DISK_FULL_ADVICE}"
+    return f"; {DISK_FULL_ADVICE}" if full else ""
 
 
 def _stop_reason(exc: BaseException) -> str:
@@ -1328,7 +1350,8 @@ class Store:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
-            raise CaptureUnreadable(f"cannot open capture {self._db_path}: {exc}") from exc
+            raise CaptureUnreadable(f"cannot open capture {self._db_path}: {exc}"
+                                    f"{disk_full_advice(exc, self._db_path)}") from exc
 
     def _read_capture(self) -> None:
         self._conn = conn = self._open_writer()
@@ -4799,7 +4822,7 @@ class Store:
                         "by another process") from None
                 with contextlib.suppress(Exception):
                     self._conn.rollback()
-                why = _stop_reason(exc)
+                why = _stop_reason(exc) + disk_full_advice(exc, self._db_path)
                 log.warning("storage: purge stopped after deleting %d lines: %s", total, why)
                 if isinstance(exc, Exception):
                     raise StoreError(

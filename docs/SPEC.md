@@ -574,6 +574,7 @@ This keeps IRQ context out of the monitor entirely.
    At start:
    - A capture SQLite cannot read fails the start with `capture <path> is unreadable (<sqlite error>): move it aside or set storage.db_path`; nothing past the file header is written.
    - One it cannot open for writing (write-locked by another process for the 5 s it waits, read-only, a directory) fails the start with `cannot open capture <path>: <sqlite error>`, and a disk too full for the first row with `cannot write capture <path>: <reason>`.
+     On a full disk both add that a purge needs about 10 MB free first: SQLite writes before it frees anything, so a purge fails there too.
      Each is one line and exit 3: a daemon that cannot record does not start, where one already running waits a write lock out.
    - When the capture's newest lifecycle row is `daemon start` (the previous run never wrote `daemon stop`: a kill, a crash, power loss), a `sys` row records `previous run ended without a clean stop after line <id> (<local time>); lines in flight were lost`.
    - On POSIX a new capture is created 0600, which its `-wal` and `-shm` take on, and missing parent directories 0700; existing files and directories keep their modes.
@@ -1115,7 +1116,7 @@ A non-finite `before_ts` (JSON `NaN`, `Infinity`, `-Infinity`) is a 400 saying `
 `id_from`/`id_to` report the lowest and highest id among them, and the delete takes no row above that `id_to`, so a line committed during the purge is not deleted outside the span reported.
 Returns `{"deleted":, "id_from":, "id_to":, "dry_run":}`.
 Deleting is chunked and commits per chunk, and freed pages are returned to the filesystem where the database was created with incremental auto-vacuum.
-A purge cut short (another process's write lock) answers 500 `purge stopped after deleting <n> lines: <reason>`; the chunks before it stay deleted.
+A purge cut short (another process's write lock, a full disk) answers 500 `purge stopped after deleting <n> lines: <reason>`; the chunks before it stay deleted.
 
 `GET /sessions/{id|name}/export` : Download one session as a **standalone capture database**: same schema, ids preserved, the session row carried across.
 The archive of a run is therefore queryable with exactly the same tools as the live capture instead of being a dead format.

@@ -21,6 +21,7 @@ from mcuscope import sim as mcu_sim
 from mcuscope.config import Config, PortConfig
 from mcuscope.lockfile import CaptureLock
 from mcuscope.server import create_app
+from mcuscope.store import DISK_FULL_ADVICE
 from tests.support import UNOPENABLE, free_port
 
 
@@ -389,21 +390,26 @@ def test_port_conflict_is_detected_on_every_platform() -> None:
     assert _port_conflict("127.0.0.1", busy) is None
 
 
-def test_a_lock_dir_that_cannot_be_written_is_a_startup_failure(tmp_path, monkeypatch,
-                                                                capsys) -> None:
+@pytest.mark.parametrize("fault, advice", [
+    (OSError(errno.EROFS, "Read-only file system"), False),
+    (OSError(errno.ENOSPC, "No space left on device"), True),
+])
+def test_a_lock_dir_that_cannot_be_written_is_a_startup_failure(tmp_path, monkeypatch, capsys,
+                                                                fault, advice) -> None:
     """Only LockError was handled, so a read-only or full data dir left an OSError
     traceback at the user instead of the one-line startup failure every other cause gets."""
     from mcuscope import daemon as daemon_mod
     from mcuscope.lockfile import CaptureLock
 
     def raise_oserror(self, timeout: float = 2.0) -> None:
-        raise OSError(30, "Read-only file system")
+        raise fault
 
     monkeypatch.setattr(CaptureLock, "acquire", raise_oserror)
     (tmp_path / "empty-config.toml").touch()   # a named config must exist
     monkeypatch.setenv("MCUSCOPED_CONFIG", str(tmp_path / "empty-config.toml"))
     assert daemon_mod.main(["--port", "8558"]) == 1
-    assert capsys.readouterr().err.startswith("mcuscoped: cannot claim ")
+    err = capsys.readouterr().err
+    assert err.startswith("mcuscoped: cannot claim ") and (DISK_FULL_ADVICE in err) is advice
 
 
 def test_port_override_is_bounded_like_the_config_key(tmp_path, monkeypatch, capsys) -> None:

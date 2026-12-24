@@ -163,7 +163,9 @@ def test_a_first_row_that_cannot_be_written_names_the_capture(tmp_path, monkeypa
         with _client(_app(tmp_path)):
             pass
     assert str(info.value) == (
-        f"cannot write capture {tmp_path / 'cap.db'}: commit failed: database or disk is full")
+        f"cannot write capture {tmp_path / 'cap.db'}: commit failed: database or disk is full; "
+        "a purge needs some room to work in, so free about 10 MB on that disk by other means "
+        "first")
 
 
 def test_saving_an_enabled_stream_the_runtime_would_refuse_is_refused(tmp_path) -> None:

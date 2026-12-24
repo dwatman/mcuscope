@@ -42,7 +42,7 @@ from .config import (
 from .lockfile import CaptureLock, LockError
 from .protocol import int_arg
 from .server import MAX_BODY_BYTES, create_app
-from .store import CaptureUnreadable
+from .store import CaptureUnreadable, disk_full_advice
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -493,7 +493,8 @@ def main(argv: list[str] | None = None) -> int:
         # A data dir that is read-only, full, or on a filesystem without locking: the lock
         # file cannot be created at all. That is a startup failure like any other, not a
         # traceback at the user, and --ignore-capture-lock does not make it survivable.
-        _stdio._note(f"mcuscoped: cannot claim {lock.path}: {exc}")
+        _stdio._note(f"mcuscoped: cannot claim {lock.path}: {exc}"
+                     f"{disk_full_advice(exc, db_path)}")
         return 1
     # Everything from the pid claim onward runs inside the try: an exception in the
     # sim start or app construction must still reach the finally, or the pid record

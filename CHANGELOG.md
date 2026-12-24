@@ -118,6 +118,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - A PlotJuggler destination whose name does not resolve no longer holds up the daemon's start, and Ctrl-C no longer waits for a stalled name lookup.
 - A `server.host` that cannot be a host name is refused when saved or given as `--host`, instead of crashing the next start, and `mcuscoped --config ""` is refused instead of running on the default config.
 - A start that fails on its address, on a locked, read-only or damaged capture, on a full disk or on an unreadable config directory says why in one line. "Already in use" is said only when it is.
+- On a full disk, a daemon that cannot start and an `mcu purge` that fails say that a purge needs about 10 MB free first. Neither said how to get out of it.
 - The daemon no longer serves the generated `/docs` and `/redoc` pages, which loaded a script from the internet; `/openapi.json` stays.
 - Firmware: a plot definition that did not fit the TX buffer is sent as soon as it fits, not 5 s later. With several streams and a small buffer, some definitions never arrived and their plots stayed empty.
 - Firmware: a command's reply that did not fit the TX buffer is held for up to 250 ms instead of lost, so a busy link no longer turns a command that ran into a timeout.

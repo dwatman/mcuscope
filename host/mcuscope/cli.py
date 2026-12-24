@@ -4050,7 +4050,8 @@ HEALTH
                                    replaced capture's leftovers, safe to delete
     LINES NOT SAVED                write_errors: lines received and lost since the daemon
                                    started, and why the last one was
-                                   (write_error_detail); often a full disk
+                                   (write_error_detail); often a full disk. `mcu purge`
+                                   needs about 10 MB free there before it can free more
     CAPTURE UNREADABLE: <why>      db_read_error: the capture could not be read, so its size
                                    and session are not shown
     config warning: <text>         config_warnings: a setting the daemon refused or did not
