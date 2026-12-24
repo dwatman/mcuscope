@@ -36,6 +36,15 @@ function open() {
   return sock;
 }
 
+// One fresh pane, the page holding lines 1 to `n` of capture `name`.
+async function load(name, n) {
+  panes.length = 0; panes.push(makePane());
+  capture = name; stored = rows(1, n, "new");
+  open().onmessage({ data: JSON.stringify([{ capture: name }]) });
+  await settle();
+  assert.equal(state.maxId, n, "setup");
+}
+
 test("a reconnect to a new capture drops the old rows at once, target silent", async () => {
   panes.length = 0; panes.push(makePane());
   stored = rows(1, 50, "old");
@@ -66,6 +75,7 @@ test("rows staged while the new capture is seeded are kept, once each", async ()
 });
 
 test("the same capture is backfilled from the watermark, as ever", async () => {
+  await load("three", 31);
   stored = rows(1, 40, "new"); asked = [];
   open();
   await settle();
@@ -96,6 +106,7 @@ test("a row that comes while the new capture's first page is out waits for it", 
 });
 
 test("rows staged while /status is out do not hide the new capture's history", async () => {
+  await load("four", 31);
   const pane = panes[0];
   const { charts } = await import(webuiUrl("plots.js"));
   capture = "five";

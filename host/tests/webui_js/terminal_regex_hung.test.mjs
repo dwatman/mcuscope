@@ -73,6 +73,7 @@ test("a pane with every chip off is kept so; unknown names alone are no choice",
 });
 
 test("a gap divider is not counted as a line, drawn or new", () => {
+  T.applyRegex(fine, "");
   buffer.length = 0;
   buffer.push(makeRow(1), { id: 5, ts: 1, port: "", chan: "gap", raw: "gap: 4 lines not loaded" }, makeRow(6));
   state.maxId = 6;
