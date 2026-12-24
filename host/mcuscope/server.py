@@ -47,7 +47,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -92,6 +92,7 @@ from .serial_link import (
     PortDropped,
     PortError,
     PortManager,
+    RxMark,
     SerialPort,
     cached_comports,
     learn_stored_plot_defs,
@@ -104,17 +105,22 @@ from .store import (
     MATCH_BUDGET_S,
     MATCH_TIMEOUT_S,
     STOP_FLUSH_S,
+    AmbiguousSession,
     CaptureLocked,
     CaptureMark,
+    CaptureUnreadable,
     MatchBudgetExceeded,
     PatternTooLarge,
     ReadBudgetExceeded,
+    ReadStopped,
     Store,
     StoreError,
     compile_user_regex,
     fold_breaks,
+    session_name_refusal,
+    wait_for,
 )
-from .update_check import UpdateChecker
+from .update_check import UpdateChecker, in_daemon_thread
 
 log = logging.getLogger("mcuscope.server")
 
@@ -254,6 +260,9 @@ UrlFloat = Annotated[
 UrlBool = Annotated[bool, _url_grammar("true|false|1|0", "true, false, 1 or 0")]
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
 class _Body(BaseModel):
     """Every request body. An unknown field is a 422 naming it, not dropped: a misspelled
     `session` or `timeout_ms` would otherwise answer over a window the caller did not select
@@ -261,6 +270,16 @@ class _Body(BaseModel):
     integer still fills a float field."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _encodable(cls, value: Any) -> Any:
+        """Refuse a lone surrogate (`"\\ud800"`), which SQLite and a UTF-8 answer both raise
+        on. Pydantic does so itself only for a field with a bound or a pattern."""
+        for item in value if isinstance(value, list) else (value,):
+            if isinstance(item, str) and _SURROGATE_RE.search(item):
+                raise PydanticCustomError("lone_surrogate", "must not hold a lone surrogate")
+        return value
 
 
 # The line ending appended to an outgoing line. A closed domain like SendMode below, and
@@ -378,6 +397,12 @@ def _space_stripped(v: str) -> str:
     return v
 
 
+def _not_an_id(name: str) -> str:
+    if refusal := session_name_refusal(name):
+        raise ValueError(refusal)
+    return name
+
+
 class MarkerBody(_Body):
     port: str | None = None
     # Bounded like SessionBody.note. Unbounded, a handful of loopback requests could write
@@ -391,7 +416,8 @@ class MarkerBody(_Body):
 class SessionBody(_Body):
     # min_length judges the name before it is stripped, so "   " passed and was stored as
     # an empty name. Stripped here, with str.strip, the same whitespace the store sees.
-    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped)]
+    name: Annotated[str, Field(min_length=1, max_length=128), AfterValidator(_stripped),
+                    AfterValidator(_not_an_id)]
     note: str = Field(default="", max_length=1024)
 
 
@@ -480,6 +506,22 @@ def auto_session_name() -> str:
 
 # -- app assembly ---------------------------------------------------------------------
 
+PJ_START_WAIT_S = 1.0   # how long startup waits for the configured PlotJuggler name
+
+
+async def _start_plotjuggler(app: FastAPI) -> None:
+    """Enable the configured stream, or record in `config_warnings` why it is off."""
+    pj: pjstream.PlotJugglerStreamer = app.state.pj
+    try:
+        # Resolved once ahead of the lock: a dead resolver must not hold up config saves.
+        await in_daemon_thread(pjstream._resolve, pj.dest)
+        async with app.state.config_write_lock:
+            await in_daemon_thread(pj.configure, True)
+    except (ValueError, OSError) as exc:
+        msg = f"plotjuggler: cannot enable for {pj.dest!r}: {exc}"
+        log.warning("%s", msg)
+        app.state.config_warnings.append(msg)
+
 
 def create_app(
     config: Config,
@@ -534,23 +576,23 @@ def create_app(
         ports: PortManager | None = None
         checker: UpdateChecker | None = None
         pj: pjstream.PlotJugglerStreamer | None = None
+        pj_start: asyncio.Task | None = None
         try:
             # The loader's warnings for `config`, logged once by the caller (GET /status),
             # plus what startup itself could not apply.
             app.state.config_warnings = list(config_warnings or [])
+            # Serializes read-modify-write config saves (SPEC 3.3.1).
+            app.state.config_write_lock = asyncio.Lock()
             # PlotJuggler stream (SPEC 3.7), created before the manager so every port
-            # it builds carries it. Enabling resolves the dest, so it runs off-loop
-            # (a dead resolver must not stall startup) and a bad configured dest only
-            # warns: the capture does not depend on the viewer.
+            # it builds carries it. A bad configured dest only warns, and a resolver slower
+            # than PJ_START_WAIT_S finishes in the background: the capture does not depend
+            # on the viewer.
             pj = pjstream.PlotJugglerStreamer(dest=config.plotjuggler.dest)
             app.state.pj = pj
             if config.plotjuggler.enabled:
-                try:
-                    await asyncio.to_thread(pj.configure, True)
-                except (ValueError, OSError) as exc:
-                    msg = f"plotjuggler: cannot enable for {config.plotjuggler.dest!r}: {exc}"
-                    log.warning("%s", msg)
-                    app.state.config_warnings.append(msg)
+                pj_start = asyncio.create_task(_start_plotjuggler(app))
+                await asyncio.wait({pj_start}, timeout=PJ_START_WAIT_S)
+            app.state.pj_start = pj_start
             ports = PortManager(store, loop, open_link_fn=open_link_fn, pj=pj)
             app.state.store = store
             app.state.ports = ports
@@ -559,8 +601,6 @@ def create_app(
             app.state.config_path = (
                 Path(config_path) if config_path else default_config_path()
             )
-            # Serializes read-modify-write config saves (SPEC 3.3.1).
-            app.state.config_write_lock = asyncio.Lock()
             # Serializes stop + automatic reopen: the store's lock covers neither the
             # "is it mine to stop?" check nor the session opened after the stop.
             app.state.session_stop_lock = asyncio.Lock()
@@ -584,9 +624,14 @@ def create_app(
             checker = UpdateChecker(enabled=config.update.check)
             app.state.update_checker = checker
             checker.maybe_check()
-            await store.add_line(
-                ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
-            )
+            try:
+                await store.add_line(
+                    ts=time.time(), port="", dir="-", chan="sys", seq=None, raw=DAEMON_START_ROW
+                )
+            except StoreError as exc:
+                # A full disk opens fine and fails here, on the first commit.
+                raise CaptureUnreadable(
+                    f"cannot write capture {resolve_db_path(config)}: {exc}") from None
             open_session = store.active_session()
             if open_session is not None and not open_session["auto"]:
                 # A named run outlives the daemon process: a restart mid-bench (config
@@ -624,6 +669,10 @@ def create_app(
             if checker is not None:
                 with suppress(Exception):
                     await checker.aclose()
+            if pj_start is not None:
+                pj_start.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await pj_start
             if pj is not None:
                 with suppress(Exception):
                     pj.close()
@@ -662,6 +711,8 @@ def create_app(
 
     app = FastAPI(
         title="mcuscoped", version=__version__, lifespan=lifespan,
+        # The documentation pages load a script from a CDN into the daemon's own origin.
+        docs_url=None, redoc_url=None,
         dependencies=[Depends(_refuse_undeclared_query)],
     )
 
@@ -705,11 +756,20 @@ def create_app(
         # A failed capture (file replaced, lock lost) refuses every read with its cause:
         # a 503 the client can act on, not a traceback per request. Sent inside the app
         # middleware, which adds the version and framing headers (class 87).
-        if isinstance(exc, CaptureLocked):
+        # A read cut short says why: the daemon is stopping, or the capture failed.
+        if isinstance(exc, (CaptureLocked, ReadStopped)):
             return JSONResponse(status_code=503, content={"error": str(exc)})
         if request.app.state.store.capture_error is None:
             raise exc   # a real fault: ServerErrorMiddleware logs it and answers 500
         return JSONResponse(status_code=503, content={"error": str(exc)})
+
+    @app.exception_handler(AmbiguousSession)
+    async def _ambiguous_session(request: Request, exc: AmbiguousSession):
+        return _bad_request(str(exc))
+
+    @app.exception_handler(ClientLeft)
+    async def _client_left_error(request: Request, exc: ClientLeft):
+        return _client_gone()
 
     _register_routes(app)
     _mount_webui(app)
@@ -748,6 +808,8 @@ def _hostname_of(host: bytes) -> str | None:
         return None
     if not h:
         return None
+    if "@" in h:                             # user info has no place in a Host header
+        return None
     if h.startswith("["):                    # [::1]:8558 -> ::1
         end = h.find("]")
         return None if end < 0 else h[1:end]
@@ -767,17 +829,21 @@ def _host_allowed(host: bytes, bind_host: str) -> bool:
     address. An IP literal cannot be rebound, so literals are accepted, along with
     `localhost` and whatever name the daemon was configured to bind. Everything else -
     `evil.example` pointed at 127.0.0.1 - is refused before it reaches any route.
+
+    The unspecified address (0.0.0.0, ::) names no host: it is accepted only from a daemon
+    bound to it.
     """
     name = _hostname_of(host)
     if name is None:
         return False
     if name in _ALWAYS_ALLOWED_HOSTS:
         return True
+    bound = bind_host.strip().lower()
     try:
-        ipaddress.ip_address(name)
+        address = ipaddress.ip_address(name)
     except ValueError:
-        return name == bind_host.strip().lower()
-    return True
+        return name == bound
+    return not address.is_unspecified or name == bound.strip("[]")
 
 
 def _is_ui_path(path: str) -> bool:
@@ -1363,6 +1429,20 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         ports = _ports(request)
         cfg: Config = request.app.state.config
+        read_error = None
+
+        def reading(read: Callable[[], Any], failed: Any) -> Any:
+            """`read()`, or `failed` when the capture cannot be read: the health surface has
+            to answer then of all times, with every field that needs no read."""
+            nonlocal read_error
+            try:
+                return read()
+            except sqlite3.Error as exc:
+                read_error = str(exc) or type(exc).__name__
+                return failed
+
+        content_bytes = reading(store.content_bytes, 0)
+        session = reading(store.active_session, None)
         return {
             "version": __version__,
             # The serving process itself. The pid file can name a launcher shim instead
@@ -1388,7 +1468,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # was enforcing correctly read as broken: 24 MB against a 2 MiB cap, while the
             # enforced figure sat at 2.0 MB the whole time. db_content_bytes excludes the
             # freelist, which is what the trim converges on.
-            "db_content_bytes": store.content_bytes(),
+            "db_content_bytes": content_bytes,
             # The cap the store is enforcing, not the one config asked for: they are set
             # together today, but a health surface must report what is applied.
             "db_max_bytes": store.max_db_bytes(),
@@ -1400,6 +1480,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Why the store stopped writing (the capture file replaced or its lock lost),
             # null while it writes.
             "capture_error": store.capture_error,
+            # Why SQLite refused this request's own reads (db_content_bytes and session are
+            # then 0 and null), null when it answered them.
+            "db_read_error": read_error,
             # Lines the capture was handed and could not store. Non-zero means received
             # lines were lost, which no other field on this response reveals.
             "write_errors": store.write_errors,
@@ -1414,7 +1497,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Identity of the capture's id space (SPEC 3.4): a client compares it to decide
             # whether the ids it holds still name the same rows.
             "capture": store.capture_id,
-            "session": store.active_session(),
+            "session": session,
             # Starts a release check if one is owed (SPEC 3.6); it runs detached, so this
             # response carries the previous answer, not this request's. That is why the
             # field is null on a fresh daemon's first status and populated on the next.
@@ -1655,8 +1738,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # Turning it on mid-run starts covering the capture now rather than at the next
         # restart; turning it off leaves the current automatic session to close normally,
         # since ending it early would fragment the run for no benefit.
-        if body.auto_session and store.active_session() is None:
-            await store.start_session(auto_session_name(), auto=True)
+        if body.auto_session:
+            await store.open_auto_session(auto_session_name())
         saved_view = Config(
             storage=StorageConfig(db_path=db_path), base_dir=config_dir(_cfg_path(request))
         )
@@ -1692,7 +1775,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             if body.enabled:
                 # The runtime's own check (unicast, resolvable), or a saved `enabled = true`
                 # comes back from a restart as a stream that is off.
-                await asyncio.to_thread(pjstream._resolve, body.dest)
+                await in_daemon_thread(pjstream._resolve, body.dest)
         except (ValueError, OSError) as exc:
             return _bad_request(str(exc))
         try:
@@ -1725,7 +1808,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # with the other's resolved address, and every surface then reports a
             # destination the datagrams do not go to.
             async with request.app.state.config_write_lock:
-                await asyncio.to_thread(pj.configure, body.enabled, body.dest)
+                await in_daemon_thread(pj.configure, body.enabled, body.dest)
+                if request.app.state.pj_start is not None:
+                    # This request outranks a start still resolving the configured dest.
+                    request.app.state.pj_start.cancel()
         except (ValueError, OSError) as exc:
             # ValueError is a malformed dest; OSError a dest whose host will not resolve.
             # Both are this request's fault and leave the previous state in force.
@@ -1738,11 +1824,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return denied
         seen: set[str] = set()
         entries: list[PortConfig] = []
-        # A save that omits `identify` or `eol` (an older client, or a hand-built body) must
-        # not flip a hand-written `identify = false` or `eol` back to the default.
-        saved = await asyncio.to_thread(load_config, _cfg_path(request), warnings=[])
-        saved_identify = {pc.alias: pc.identify for pc in saved.ports}
-        saved_eol = {pc.alias: pc.eol for pc in saved.ports}
         for entry in body.ports:
             if entry.alias in seen:
                 return _bad_request(f"duplicate alias: {entry.alias}")
@@ -1765,19 +1846,20 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                     device=device,
                     serial_number=serial_number,
                     baud=entry.baud,
-                    eol=(
-                        entry.eol if entry.eol is not None
-                        else saved_eol.get(entry.alias, PortConfig.eol)
-                    ),
                     autoconnect=entry.autoconnect,
-                    identify=(
-                        entry.identify if entry.identify is not None
-                        else saved_identify.get(entry.alias, True)
-                    ),
                 )
             )
         try:
             async with request.app.state.config_write_lock:
+                # A save that omits `identify` or `eol` (an older client, or a hand-built
+                # body) must not flip a hand-written `identify = false` or `eol` back to the
+                # default. Read under the lock, or it undoes a save that lands in between.
+                saved = await asyncio.to_thread(load_config, _cfg_path(request), warnings=[])
+                kept = {pc.alias: pc for pc in saved.ports}
+                for pc, entry in zip(entries, body.ports, strict=True):
+                    old = kept.get(pc.alias, pc)
+                    pc.eol = old.eol if entry.eol is None else entry.eol
+                    pc.identify = old.identify if entry.identify is None else entry.identify
                 revision = await asyncio.to_thread(
                     save_ports, _cfg_path(request), entries, body.revision
                 )
@@ -1797,8 +1879,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if name is not None:
             # One indexed lookup (idx_sessions_name), so a client resolving a reference does
             # not have to page the list and hope the session is on the page it asked for.
-            # `name` is a session ref, resolved like `session=` everywhere else: a numeric
-            # id first, then the newest session of that name.
+            # `name` is a session ref, resolved like `session=` everywhere else
+            # (Store.resolve_session).
             session = store.resolve_session(name)
             sessions = []
             if session is not None:
@@ -1809,7 +1891,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # Off the loop: the per-session count steps every id in that session's range, so the
         # cost follows the capture and `limit` reaches 1000.
         return {
-            "sessions": await store.list_sessions_safe(limit),
+            "sessions": await _for_client(request, store.list_sessions_safe(limit)),
             "active": store.active_session(),
         }
 
@@ -1874,11 +1956,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if data:
             end_id = session["end_id"] if session["end_id"] is not None else store.max_id()
             deleted = await store.delete_range(session["start_id"], end_id)
-        store.delete_session(session_id)
-        if store.active_session() is None and request.app.state.config.storage.auto_session:
-            # The deleted session was the running one. Reopen as POST /sessions/stop does, or
-            # the run carries on with no active session and no retention floor protecting it.
-            await store.start_session(auto_session_name(), auto=True)
+        # If the deleted session was the running one, reopen as POST /sessions/stop does, or
+        # the run carries on with no active session and no retention floor protecting it.
+        auto = request.app.state.config.storage.auto_session
+        await store.remove_session(session_id, auto_session_name() if auto else None)
         return {"ok": True, "lines_deleted": deleted}
 
     @app.get("/sessions/{ref}/export")
@@ -2183,11 +2264,13 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
+        quiet = _quiet()
         try:
-            return await _until_stopped(
-                _store(request), port.send_command(body.cmd, body.timeout_ms, body.eol),
+            return await _while_client(request, quiet, _until_stopped(
+                _store(request),
+                _send_cmd(port, body.cmd, body.timeout_ms, body.eol, quiet),
                 _CMD_SHUTDOWN_MSG,
-            )
+            ))
         except PortError as exc:
             return _bad_request(str(exc))
         except CaptureStopped:
@@ -2223,10 +2306,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_lines_safe(
+            rows, truncated = await _for_client(request, store.query_lines_safe(
                 port=port, chans=chan, match=match, since_id=since_id, limit=limit,
                 order=order, data=data, context=context, **win.scope,
-            )
+            ))
         except MatchBudgetExceeded as exc:
             return _bad_request(str(exc))
         body = {"lines": rows, "truncated": truncated}
@@ -2338,7 +2421,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 media_type=media,
                 headers=_attachment(export_filename("can", win.name, win.lo, win.hi, ext)),
             )
-        rows, truncated, next_since_id = await store.can_frames_page_safe(limit=limit, **window)
+        rows, truncated, next_since_id = await _for_client(
+            request, store.can_frames_page_safe(limit=limit, **window))
         return {"frames": rows, "truncated": truncated, "next_since_id": next_since_id}
 
     @app.get("/can/ids")
@@ -2360,9 +2444,9 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         store = _store(request)
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
-            rows, truncated = await store.query_can_ids_safe(
+            rows, truncated = await _for_client(request, store.query_can_ids_safe(
                 port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
-            )
+            ))
         except ReadBudgetExceeded as exc:
             return _bad_request(str(exc))
         return {"ids": rows, "truncated": truncated}
@@ -2452,10 +2536,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return bad
         span = _session_range(_store(request), session)
         id_from, id_to = span.id_from, _upper_bound(span.id_to, id_to)
-        points = await _store(request).query_plot_series_safe(
+        points = await _for_client(request, _store(request).query_plot_series_safe(
             name=name, port=port, last_ms=last_ms, since_id=since_id,
             id_from=id_from, id_to=id_to, limit=limit, decimate=decimate,
-        )
+        ))
         return {"name": name, "port": port, "points": points}
 
     @app.get("/plot/history")
@@ -2595,24 +2679,11 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.post("/wait")
     async def wait(request: Request, body: WaitBody):
-        # 400, not 408 or 500: the fault is the submitted pattern, and the CLI must map it
-        # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
-        # and conflating a killed pattern with a real timeout would corrupt scripted flows.
-        try:
-            return await _do_wait(request, body)
-        except MatchBudgetExceeded as exc:
-            return _bad_request(str(exc))
-        except CaptureStopped:
-            return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+        return await _judge(request, body, _do_wait)
 
     @app.post("/assert")
     async def assert_(request: Request, body: AssertBody):
-        try:
-            return await _do_assert(request, body)
-        except MatchBudgetExceeded as exc:
-            return _bad_request(str(exc))
-        except CaptureStopped:
-            return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+        return await _judge(request, body, _do_assert)
 
     @app.post("/marker")
     async def marker(request: Request, body: MarkerBody):
@@ -2669,7 +2740,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 rows: list[Any] = []
                 stopping = False
                 try:
-                    rows.append(await asyncio.wait_for(q.get(), timeout=WS_KEEPALIVE_S))
+                    rows.append(await wait_for(q.get(), timeout=WS_KEEPALIVE_S))
                 except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
                     # Idle keepalive (see WS_KEEPALIVE_S). An empty array is a well-formed
                     # frame under SPEC 3.4 - every client already loops over the rows - so
@@ -2933,7 +3004,7 @@ async def _live_scan(fn: Callable[..., Any], *args: Any, deadline: float) -> Any
     loop = asyncio.get_running_loop()
     work = loop.run_in_executor(_pool("live-match", LIVE_MATCH_WORKERS), fn, *args)
     try:
-        return await asyncio.wait_for(
+        return await wait_for(
             work, timeout=max(0.0, deadline - loop.time()) + LIVE_SCAN_GRACE_S
         )
     except asyncio.TimeoutError:   # not builtin TimeoutError on 3.10
@@ -2956,17 +3027,95 @@ async def _until_stopped(store: Store, aw: Awaitable[Any], msg: str) -> Any:
         await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop.cancel()
-        if not work.done():
-            work.cancel()
-            with suppress(asyncio.CancelledError):
-                await work
-        elif not work.cancelled():
-            # Retrieved on every exit: when the caller was cancelled in the tick `work`
-            # failed, nothing else reads it and asyncio logs it as never retrieved.
-            work.exception()
+        await _end_work(work)
     if work.cancelled():
         raise CaptureStopped(msg)
     return work.result()
+
+
+async def _end_work(work: asyncio.Future) -> None:
+    """Cancel `work` if it still runs, and wait until it has cleaned up."""
+    if not work.done():
+        work.cancel()
+        await asyncio.wait({work})
+    if not work.cancelled():
+        # Retrieved on every exit: when the caller was cancelled in the tick `work`
+        # failed, nothing else reads it and asyncio logs it as never retrieved.
+        work.exception()
+
+
+def _quiet() -> asyncio.Event:
+    """Clear while a request has a line of its own on the wire (see _while_client)."""
+    quiet = asyncio.Event()
+    quiet.set()
+    return quiet
+
+
+async def _while_client(request: Request, quiet: asyncio.Event, aw: Awaitable[Any]) -> Any:
+    """Await `aw`, cancelling it once the client has left: uvicorn does not, and a request
+    nobody waits for would go on writing to the board and holding its subscriber slot.
+
+    Not while `quiet` is clear: a write cut off would leave a line on the wire with no tx row,
+    and a command cut off would let the next one overlap its answer.
+    """
+    work = asyncio.ensure_future(aw)
+    gone = asyncio.ensure_future(_client_left(request))
+    try:
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            await quiet.wait()   # set again however the send ends
+    finally:
+        gone.cancel()
+        await _end_work(work)
+    return _client_gone() if work.cancelled() else work.result()
+
+
+async def _send_cmd(
+    port: SerialPort, cmd: str, timeout_ms: int, eol: str | None, quiet: asyncio.Event,
+    window: list[float] | None = None, watch: CaptureWatch | None = None,
+) -> dict[str, Any]:
+    """send_command, with `quiet` clear from when it goes out until it is over, and that
+    moment appended to `window`, where `watch` opens again."""
+    def locked() -> None:
+        quiet.clear()
+        if window is not None:
+            window.append(asyncio.get_running_loop().time())
+        if watch is not None:
+            watch.reopen()
+
+    try:
+        return await port.send_command(cmd, timeout_ms, eol, locked=locked)
+    finally:
+        quiet.set()
+
+
+async def _send_raw(
+    port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event, log: bool = True
+) -> dict[str, Any] | None:
+    """send_raw, with `quiet` clear throughout: it waits for nothing longer than a write."""
+    quiet.clear()
+    try:
+        return await port.send_raw(line, eol, log=log)
+    finally:
+        quiet.set()
+
+
+async def _judge(
+    request: Request, body: WaitBody | AssertBody, handler: Callable[..., Awaitable[Any]]
+) -> Any:
+    """Run /wait or /assert. The watch is closed here, however the handler ends."""
+    watch = CaptureWatch(_store(request), chan=body.chan, ports=_ports(request))
+    try:
+        return await _while_client(request, watch.quiet, handler(request, body, watch))
+    except MatchBudgetExceeded as exc:
+        # 400, not 408 or 500: the fault is the submitted pattern, and the CLI must map it
+        # to exit 1. Exit 2 already means "pattern valid, nothing matched in the window",
+        # and conflating a killed pattern with a real timeout would corrupt scripted flows.
+        return _bad_request(str(exc))
+    except CaptureStopped:
+        return JSONResponse(status_code=503, content={"error": _SHUTDOWN_MSG})
+    finally:
+        watch.close()
 
 
 class CaptureStopped(Exception):
@@ -2993,13 +3142,58 @@ def _in_rows(row: dict[str, Any], terms: dict[str, Any]) -> bool:
     )
 
 
+# How long past its end a live window waits until what the ports had received by then is
+# stored: two commit holds of the store, with room for a slow disk.
+WINDOW_SETTLE_S = 0.5
+_SETTLE_POLL_S = 0.01
+# A port settles its marks a loop pass or two after its rows are broadcast: a row is kept
+# back that long before it is handed out behind later ones.
+_SETTLE_PASSES = 5
+
+
+class _WindowStart(NamedTuple):
+    """What had been received when a live window opened: none of it is in the window."""
+
+    marks: dict[str, RxMark]         # per port, what it had received
+    queued: asyncio.Future | None    # Store.barrier: the rows already handed to the store
+    cuts: dict[str, int]             # PortManager.cuts then
+
+
+class _WindowEnd(NamedTuple):
+    """What had been received when a live window ended."""
+
+    last_id: int                 # with no `queued`: the newest id a row handed over can get
+    marks: dict[str, RxMark]     # per port, what it still held
+    queued: asyncio.Future | None   # Store.barrier: the rows already handed to the store
+    host: bool                   # whether `chan` judges the host's own rows
+    seen: Any                    # CaptureWatch.on_end's
+
+    def unsettled(self) -> dict[str, int]:
+        """Lines not stored yet, per port; "" for the host's own rows."""
+        left = {alias: mark.left for alias, mark in self.marks.items() if mark.left}
+        done = not self.host or self.queued is None or self.queued.done()
+        return left if done else {**left, "": 1}
+
+    def holds(self, row: dict[str, Any]) -> bool:
+        """Whether `row` was received by then. Asked of rows already broadcast, so with
+        `queued` not done they were all ahead of that barrier."""
+        mark = self.marks.get(row["port"]) if row["dir"] == "rx" else None
+        if mark is not None and mark.cut is not None:
+            return row["id"] <= mark.cut
+        if self.queued is None:
+            return row["id"] <= self.last_id
+        return not self.queued.done() or row["id"] <= self.queued.result()
+
+
 class CaptureWatch:
     """A live view of the rows committed after the watch opened, for /wait and /assert.
 
     Both endpoints watch the same feed and differ only in the verdict they reach, so the
     ordering rules that make the watch correct live here rather than in each handler:
     the watermark is read before subscribing, a burst is drained past the deadline, the
-    shed-row count follows the subscriber, and the subscription is always released.
+    shed-row count follows the subscriber, and a window is judged over what was received
+    from when it opened (unless it continues a stored search) until it ended by the clock,
+    whenever that was stored. `_judge` closes it.
     """
 
     def __init__(
@@ -3009,9 +3203,22 @@ class CaptureWatch:
         port: str | None = None,
         chan: str | None = None,
         maxsize: int = 2000,
+        ports: PortManager | None = None,
     ) -> None:
         self._store = store
-        self._port = port
+        self._ports = ports
+        self.quiet = _quiet()
+        self.port = port
+        # Read as the window ends, by the clock: a verdict takes its counters from there.
+        self.on_end: Callable[[], Any] = lambda: None
+        self.end: _WindowEnd | None = None
+        self._end_at: float | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._held: list[dict[str, Any]] = []   # rows that came since `end`
+        self.start: _WindowStart | None = None
+        self._continues = False
+        self._early: list[dict[str, Any]] = []  # stored, their side of `start` not known yet
+        self.unsettled: dict[str, int] = {}     # what last_batch could not wait for
         self._rows = _verdict_rows(chan)
         self._maxsize = maxsize   # only the drop-accounting tests pass a small one
         self._q: asyncio.Queue[dict[str, Any]] | None = None
@@ -3020,12 +3227,62 @@ class CaptureWatch:
         self._stopped = False
 
     def open(self) -> None:
-        """Subscribe. Raises StoreError, which both callers answer with a 503."""
+        """Subscribe. Raises StoreError, which both callers answer with a 503.
+
+        The window opens here unless it continues a stored search (open_after): a line
+        received before this is not in it, however late the store commits it (a commit is
+        held up to 100 ms, a write lock longer)."""
         # Read the watermark BEFORE subscribing: subscribe can only enqueue newer ids, so a
         # line committed between the two calls is still delivered. The other order could
         # enqueue a row and then read a max_id that already covers it, dropping a real match.
         self._start_id = self._store.max_id()
-        self._q = self._store.subscribe(self._port, maxsize=self._maxsize, own_rows=False)
+        self._q = self._store.subscribe(self.port, maxsize=self._maxsize, own_rows=False)
+        self._store.watching += 1
+        self._store.hurry()     # a hold already running was set at the longer interval
+        if not self._continues:
+            self._mark_start()
+
+    def _mark_start(self) -> None:
+        ports = self._ports
+        self.start = _WindowStart(
+            ports.mark_rx(self.port) if ports is not None else {}, self._store.barrier(),
+            ports.cuts(self.port) if ports is not None else {})
+
+    def reopen(self) -> None:
+        """The window opens only now (a queued command got its turn): what came since open()
+        is not in it either. Nothing for a window that continues a stored search."""
+        q = self._q
+        if q is None or self.start is None:
+            return
+        while not q.empty():
+            if q.get_nowait() is None:     # store.stop_subscribers()'s sentinel
+                self._stopped = True
+        self._store.take_dropped(q)        # shed ahead of the window: not a hole in it
+        self._early = []
+        self._start_id = self._store.max_id()
+        self._mark_start()
+
+    def _sift(self) -> list[dict[str, Any]]:
+        """Take from `_early` the rows whose side of the start is known; those in the window."""
+        early, self._early, rows = self._early, [], []
+        for row in early:
+            since = self._from_start(row)
+            if since is None:
+                self._early.append(row)
+            elif since:
+                rows.append(row)
+        return rows
+
+    def _from_start(self, row: dict[str, Any]) -> bool | None:
+        """Whether `row`, just broadcast, came since the window opened; None when its port
+        has not yet stored everything it had received by then."""
+        if self.start is None:
+            return True
+        mark = self.start.marks.get(row["port"]) if row["dir"] == "rx" else None
+        if mark is not None:
+            return None if mark.cut is None else row["id"] > mark.cut
+        queued = self.start.queued
+        return queued is None or (queued.done() and row["id"] > queued.result())
 
     async def open_after(
         self, since_id: int, search: Callable[[dict[str, Any]], Awaitable[bool]]
@@ -3038,12 +3295,13 @@ class CaptureWatch:
         added. With next_batch's rows that is every candidate above `since_id`, once each.
         """
         async def done(id_from: int, id_to: int) -> bool:
-            scope = {"port": self._port, **self._rows, "id_from": id_from, "id_to": id_to}
+            scope = {"port": self.port, **self._rows, "id_from": id_from, "id_to": id_to}
             return id_from <= id_to and await self.until_stopped(search(scope))
 
         top = self._store.max_id()
         if await done(since_id + 1, top):
             return top
+        self._continues = True    # the window began at `since_id`
         self.open()
         await done(max(since_id, top) + 1, self._start_id)
         return self._start_id
@@ -3051,7 +3309,55 @@ class CaptureWatch:
     def close(self) -> None:
         if self._q is not None:
             self._store.unsubscribe(self._q)
+            self._store.watching -= 1
             self._q = None
+        self._withdraw_end()
+
+    def _withdraw_end(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+        if self.end is not None and self.end.queued is not None:
+            self.end.queued.cancel()
+        self._timer = self.end = self._end_at = None
+
+    def end_at(self, when: float) -> None:
+        """The window ends at loop time `when`. On a timer, since the handler can be in a scan
+        then; one that is over and is given a later end goes on as if it had not been."""
+        if when == self._end_at:
+            return
+        self._withdraw_end()
+        self._end_at = when
+        self._timer = asyncio.get_running_loop().call_at(when, self._fix_end)
+
+    def _fix_end(self) -> None:
+        if self.end is not None:    # once: the handler can get here ahead of the timer
+            return
+        chans = self._rows["chans"] or ()
+        host = any(c in ("cmd", "sys", "marker") for c in chans)
+        board = self._ports is not None and not any(c in ("cmd", "sys") for c in chans)
+        self.end = _WindowEnd(
+            # A store that has stopped writing holds nothing back.
+            self._store.max_queued_id() if self._store.writer_alive else MAX_LINE_ID,
+            self._ports.mark_rx(self.port) if board else {},
+            self._store.barrier(), host, self.on_end())
+
+    async def last_batch(self) -> list[dict[str, Any]]:
+        """The candidates still to judge of a window that has ended: next_batch's, once what
+        had been received by the end is stored (`unsettled`: what was not in time), and none
+        received later."""
+        loop = asyncio.get_running_loop()
+        if self.end is None:
+            self._fix_end()
+        assert self.end is not None
+        until = loop.time() + WINDOW_SETTLE_S
+        while True:
+            self.unsettled = self.end.unsettled()
+            # After that look, so what it found stored is in the queue. Kept drained
+            # meanwhile, or a busy port's later rows shed the ones waited for.
+            await self.next_batch(0)
+            if not (self.unsettled or self._early) or self._stopped or loop.time() >= until:
+                return [r for r in self._held if self.end.holds(r)]
+            await asyncio.sleep(_SETTLE_POLL_S)
 
     def dropped_total(self) -> int:
         """Rows the feed shed for this subscriber, collecting anything shed since the last take.
@@ -3066,7 +3372,8 @@ class CaptureWatch:
         """
         if self._q is not None:
             self._dropped += self._store.take_dropped(self._q)
-        return self._dropped
+        # And the rows stored with their side of the window's start still not known.
+        return self._dropped + len(self._early)
 
     async def until_stopped(self, aw: Awaitable[Any]) -> Any:
         """Await `aw` (the call's send), raising CaptureStopped if the capture closes first."""
@@ -3083,17 +3390,23 @@ class CaptureWatch:
         actually matched.
 
         An empty list is not None: rows arrived but none cleared the watermark and channel
-        filter, so the window is still live and the caller keeps waiting.
+        filter, so the window is still live and the caller keeps waiting. Rows that came after
+        the window's end are kept for last_batch, which tells what was received before it.
         """
         q = self._q
         if q is None:
             raise RuntimeError("CaptureWatch.next_batch before open()")
+        if self.end is None and self._held:   # the end they came after was withdrawn
+            held, self._held = self._held, []
+            return held
         if self._stopped:
             raise CaptureStopped(_SHUTDOWN_MSG)
         rows: list[dict[str, Any]] = []
+        if self._early:     # looked at again shortly: their port wakes after this handler
+            remaining = min(remaining, _SETTLE_POLL_S)
         if remaining > 0:
             with suppress(asyncio.TimeoutError):  # not builtin TimeoutError on 3.10
-                rows.append(await asyncio.wait_for(q.get(), timeout=remaining))
+                rows.append(await wait_for(q.get(), timeout=remaining))
         while True:
             try:
                 rows.append(q.get_nowait())
@@ -3109,9 +3422,24 @@ class CaptureWatch:
             rows = rows[:rows.index(None)]
             if not rows:
                 raise CaptureStopped(_SHUTDOWN_MSG)
-        if not rows:
+        if not rows and not self._early:
             return None
-        return [r for r in rows if r["id"] > self._start_id and _in_rows(r, self._rows)]
+        self._early += [r for r in rows if r["id"] > self._start_id and _in_rows(r, self._rows)]
+        rows = self._sift()
+        for _ in range(_SETTLE_PASSES):
+            if not self._early:
+                break
+            await asyncio.sleep(0)
+            rows += self._sift()
+            rows.sort(key=lambda r: r["id"])
+        shed = len(self._early) - self._maxsize
+        if shed > 0:    # counted, as the queue's own are
+            del self._early[:shed]
+            self._dropped += shed
+        if self.end is not None:
+            self._held += rows
+            return []
+        return rows
 
 
 class _SendTally:
@@ -3131,7 +3459,7 @@ class _SendTally:
 
 async def _repeat_send(
     ports: PortManager, alias: str, line: str, period_s: float, tally: _SendTally,
-    eol: str | None = None,
+    eol: str | None, quiet: asyncio.Event,
 ) -> None:
     """Write `line` now, then every `period_s`, until cancelled.
 
@@ -3153,7 +3481,7 @@ async def _repeat_send(
         try:
             if port is None:   # detached mid-wait
                 raise PortError(f"no such port: {alias}")
-            await port.send_raw(line, eol, log=tally.sends == 0)
+            await _send_raw(port, line, eol, quiet, log=tally.sends == 0)
         except Exception as exc:
             # Not PortError alone: send_raw reaches store.add_line, whose StoreError is a
             # plain RuntimeError. A write that fails is this tick's failure, not the loop's
@@ -3211,17 +3539,16 @@ async def _stored_match(
     return found[0] if found else None
 
 
-async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
+async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any:
     store = _store(request)
     ports = _ports(request)
     loop = asyncio.get_running_loop()
 
     port_obj = None
-    port_filter = None
     if body.port is not None or body.send is not None:
         try:
             port_obj = _resolve_port(ports, body.port)
-            port_filter = port_obj.alias
+            watch.port = port_obj.alias
         except PortError as exc:
             return _bad_request(str(exc))
 
@@ -3242,7 +3569,6 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
     if bad is not None:
         return bad
 
-    watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     started = loop.time()
     trimmed = False
     try:
@@ -3262,16 +3588,12 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
         else:
             trimmed = store.trimmed_above(body.since_id)   # after the search, which it can cut
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
-        watch.close()
         raise
     except StoreError as exc:
-        watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
-    except BaseException:
-        watch.close()
-        raise
     repeater: asyncio.Task | None = None
     tally = _SendTally()
+    window = [started]   # when the window opens: `started`, or a queued command's turn
     try:
         cmd_result = None
         if body.send is not None and port_obj is not None:
@@ -3288,17 +3610,20 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                 repeater = asyncio.create_task(
                     _repeat_send(
                         ports, port_obj.alias, body.send, body.repeat_ms / 1000.0, tally,
-                        body.eol,
+                        body.eol, watch.quiet,
                     )
                 )
             else:
                 try:
                     if body.send_mode == "raw":
-                        await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
+                        await watch.until_stopped(
+                            _send_raw(port_obj, body.send, body.eol, watch.quiet))
                     else:
-                        cmd_result = await watch.until_stopped(
-                            port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                        )
+                        # The window counts from the command's turn, not from a wait
+                        # behind another client's command.
+                        cmd_result = await watch.until_stopped(_send_cmd(
+                            port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                            window, watch))
                 except PortError as exc:
                     return _bad_request(str(exc))
                 tally.sends = 1
@@ -3316,11 +3641,15 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                         "send_failures": tally.failures,
                     }
 
-        deadline = started + body.timeout_ms / 1000.0
+        deadline = window[-1] + body.timeout_ms / 1000.0
+        watch.end_at(deadline)
         unjudged = 0
         while True:
             remaining = deadline - loop.time()
-            candidates = await watch.next_batch(remaining)
+            if remaining > 0:
+                candidates = await watch.next_batch(remaining)
+            else:
+                candidates = await watch.last_batch()
             if candidates:
                 idx = await _live_scan(
                     _search_batch, pattern, [r["raw"] for r in candidates], deadline=deadline
@@ -3339,32 +3668,28 @@ async def _do_wait(request: Request, body: WaitBody) -> dict[str, Any]:
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
-            # Window spent, or the blocking get timed out with nothing to show for it.
-            if remaining <= 0 or candidates is None:
+            if remaining <= 0:
                 break
         return {
             "status": "timeout",
             "line": None,
             "waited_ms": (loop.time() - started) * 1000.0,
             "cmd_result": cmd_result,
-            "dropped": watch.dropped_total() + unjudged,
+            "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()),
             "trimmed": trimmed,
             "sends": tally.sends,
             "send_failures": tally.failures,
         }
     finally:
-        # Consumed on every exit, the exceptional ones included (class 39): a client
-        # disconnect cancels this handler, and a repeater left running would keep writing
-        # to the port long after the response it belonged to.
-        try:
-            if repeater is not None:
-                repeater.cancel()
-                # A repeater that died of anything but cancellation must not re-raise over
-                # the response this handler already built, nor skip the close below.
-                with suppress(Exception, asyncio.CancelledError):
-                    await repeater
-        finally:
-            watch.close()
+        # Consumed on every exit, the exceptional ones included (class 39): _while_client
+        # cancels this handler when its client leaves, and a repeater left running would keep
+        # writing to the port long after the response it belonged to.
+        if repeater is not None:
+            repeater.cancel()
+            # A repeater that died of anything but cancellation must not re-raise over
+            # the response this handler already built.
+            with suppress(Exception, asyncio.CancelledError):
+                await repeater
 
 
 # Session export and bundle builds run on their own pool, never the default executor: a few
@@ -3595,6 +3920,32 @@ async def _client_left(request: Request) -> None:
         pass
 
 
+class ClientLeft(Exception):
+    """The client disconnected before its answer; nobody reads the 499 this becomes."""
+
+
+async def _for_client(request: Request, read: Awaitable[Any]) -> Any:
+    """Await a stored read, stopping it (the store does, on a cancel) if the client leaves
+    first: uvicorn does not cancel the handler, and each scan holds one of a few workers.
+
+    For a read made for this request alone. /plot/channels is not one: its rebuild is shared,
+    and one cut by every impatient client would never finish.
+    """
+    work = asyncio.ensure_future(read)
+    gone = asyncio.ensure_future(_client_left(request))
+    try:
+        await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            raise ClientLeft
+        return work.result()
+    finally:
+        gone.cancel()
+        if not work.done():
+            work.cancel()
+        elif not work.cancelled():
+            work.exception()   # retrieved, also when this was cancelled as `work` failed
+
+
 def _client_gone() -> JSONResponse:
     return JSONResponse(status_code=499, content={"error": "client disconnected"})
 
@@ -3688,7 +4039,7 @@ async def _compile_patterns(patterns: list[str]) -> tuple[list[Any] | None, str]
     return out, ""
 
 
-async def _do_assert(request: Request, body: AssertBody) -> Any:
+async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) -> Any:
     """Judge a capture window against expected and forbidden patterns (SPEC 3.4).
 
     Two modes, one verdict shape. With `timeout_ms = 0` the assertion is retrospective:
@@ -3836,12 +4187,10 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     if body.timeout_ms == 0:
         if bad := _unknown_port(request, body.port):
             return bad
-        # Retrospective. One window for every pattern and the count: each query would
-        # otherwise re-anchor at its own now, and the verdict spans them all.
+        # Retrospective. One window for every pattern and the count, up to the newest line
+        # now: each is a query of its own, and lines go on being stored between them.
         win = await _resolve_window(
-            store, body.session, None, None, None, body.last_ms,
-            freeze=body.last_ms is not None,
-        )
+            store, body.session, None, None, None, body.last_ms, freeze=True)
         id_from, id_to, floor_ts, ceil_ts = (
             win.scope[k] for k in ("id_from", "id_to", "floor_ts", "ceil_ts")
         )
@@ -3876,10 +4225,9 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
     if body.port is not None or body.send is not None:
         try:
             port_obj = _resolve_port(ports, body.port)
-            port_filter = port_obj.alias
+            port_filter = watch.port = port_obj.alias
         except PortError as exc:
             return _bad_request(str(exc))
-    watch = CaptureWatch(store, port=port_filter, chan=body.chan)
     # Before the stored search: a loss while it runs is past what it reads, and has no row yet.
     lost_before = ports.rx_dropped_before(port_filter)
     cuts_before = ports.cuts(port_filter, before=True)
@@ -3935,48 +4283,66 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             stored_uncut = stored_gaps if not body.expect_reset else await _stored_gaps(
                 request, body, win, from_board, skip_cut=True)
             if any(h is not None for h in forbid_hits):
-                watch.close()
                 return verdict(checked, (loop.time() - started) * 1000.0, gaps=stored_gaps,
                                resets=reset_count(), down=down_now())
     except MatchBudgetExceeded:   # a StoreError too, but the pattern's 400
-        watch.close()
         raise
     except StoreError as exc:
-        watch.close()
         return JSONResponse(status_code=503, content={"error": str(exc)})
-    except BaseException:
-        watch.close()
-        raise
-    def live_gaps(down: list[Disconnect]) -> list[str]:
-        """The stored part's, then from the counters, not the sys rows: an episode writes no
-        row per lost line."""
-        if not from_board:
-            return stored_gaps
-        lost = {alias: n - lost_before.get(alias, 0)
+
+    def lost_at_start() -> dict[str, int]:
+        """rx_dropped per port without the window's own losses. A window that opened at the
+        call has a mark per port, which also follows the lines received before it."""
+        marks = watch.start.marks if watch.start is not None else {}
+        return {**lost_before, **{alias: mark.dropped for alias, mark in marks.items()}}
+
+    def counted() -> tuple[list[Disconnect], dict[str, int], dict[str, int]]:
+        """Per now: the window's disconnects, and the lines lost and cut off per port."""
+        before, cuts = lost_at_start(), cuts_before if watch.start is None else watch.start.cuts
+        lost = {alias: n - before.get(alias, 0)
                 for alias, n in ports.rx_dropped(port_filter).items()}
-        if accepts(down):
-            for alias, n in ports.cuts(port_filter).items():
-                lost[alias] = lost.get(alias, 0) - n + cuts_before.get(alias, 0)
         for pt in watched:   # a line counted before the window, still arriving inside it
             if pt.discarded_at >= opened:
                 lost[pt.alias] = max(lost.get(pt.alias, 0), 1)
-        return [*(stored_uncut if accepts(down) else stored_gaps), *(
-            f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
-            "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
+        return down_now(), lost, {alias: n - cuts.get(alias, 0)
+                                  for alias, n in ports.cuts(port_filter).items()}
+
+    def live_gaps(seen: tuple[list[Disconnect], dict[str, int], dict[str, int]]) -> list[str]:
+        """The stored part's, then from the counters, not the sys rows: an episode writes no
+        row per lost line."""
+        down, lost, cut = seen
+        gaps = stored_uncut if accepts(down) else stored_gaps
+        if from_board:
+            lost = {alias: n - (cut.get(alias, 0) if accepts(down) else 0)
+                    for alias, n in lost.items()}
+            gaps = [*gaps, *(
+                f"port {alias} lost {n} received line{'s' if n != 1 else ''} in the window "
+                "(mcu lines --chan sys says why)" for alias, n in lost.items() if n > 0)]
+        why = ("another process holds the capture's write lock"
+               if store.db_locked_since is not None
+               else f"waited {WINDOW_SETTLE_S * 1000:g} ms for them")
+        late = [f"port {alias}: {n} line{'s' if n != 1 else ''} received" if alias
+                else "rows the host wrote" for alias, n in watch.unsettled.items()]
+        return [*gaps, *(f"{what} in the window not stored in time to be judged ({why})"
+                         for what in late)]
 
     unjudged = 0
     cmd_result = None
+    window = [started]   # when the window opens: `started`, or a queued command's turn
     # Stored lines can have met every expectation: what queued behind them is still judged.
     undrained = body.since_id is not None
     try:
         if body.send is not None and port_obj is not None:
             try:
                 if body.send_mode == "raw":
-                    await watch.until_stopped(port_obj.send_raw(body.send, body.eol))
+                    await watch.until_stopped(
+                        _send_raw(port_obj, body.send, body.eol, watch.quiet))
                 else:
-                    cmd_result = await watch.until_stopped(
-                        port_obj.send_command(body.send, body.timeout_ms, body.eol)
-                    )
+                    # The window counts from the command's turn, not from a wait behind
+                    # another client's command.
+                    cmd_result = await watch.until_stopped(_send_cmd(
+                        port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                        window, watch))
             except PortDropped as exc:
                 if not from_board:    # rows of the host's own say nothing of what came of it
                     return _bad_request(str(exc))
@@ -3986,14 +4352,16 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             except PortError as exc:
                 return _bad_request(str(exc))
             if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
-                down = down_now()
+                seen = counted()
                 return verdict(
                     0, (loop.time() - started) * 1000.0, watch.dropped_total(), cmd_result,
-                    live_gaps(down), reset_count(), down,
+                    live_gaps(seen), reset_count(), seen[0],
                 )
 
-        deadline = started + body.timeout_ms / 1000.0
-        min_deadline = started + body.min_window_ms / 1000.0
+        deadline = window[-1] + body.timeout_ms / 1000.0
+        min_deadline = window[-1] + body.min_window_ms / 1000.0
+        watch.on_end = counted
+        held_open = False       # past its last expectation, so its end is the clock's
         while True:
             now = loop.time()
             # Every expectation met: the window has served its purpose, unless a minimum
@@ -4007,17 +4375,24 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             if away and disconnects.planned_reset(away, or_lasting=True):
                 until = max(until, min(deadline, now + max(
                     0.0, (away[0].start_ts or 0) + disconnects.RESET_LIMIT_S - time.time())))
-            if expects_met and now >= until and not undrained:
+            if expects_met and now >= until and not undrained and not held_open:
                 break
-            undrained = False
             # Wake at the minimum's end rather than the timeout's, so a quiet window that
             # has already satisfied its expectations returns then instead of hanging on
             # for the full timeout waiting for a row that may never come.
-            remaining = (min(deadline, until) if expects_met else deadline) - now
+            end = min(deadline, until) if expects_met else deadline
+            remaining = end - now
             # Judge the batch even once the window is spent: `send` gets the same timeout
             # as the whole window, so a command that consumes it leaves a match already
             # queued. One watch for both loops, because only /wait had this.
-            candidates = await watch.next_batch(remaining)
+            if remaining > 0:
+                watch.end_at(end)
+                candidates = await watch.next_batch(remaining)
+            elif expects_met and not held_open:
+                candidates = await watch.next_batch(0)
+            else:
+                candidates = await watch.last_batch()
+            held_open, undrained = expects_met, False
             if candidates:
                 texts = [r["raw"] for r in candidates]
                 if forbid_pats:
@@ -4050,10 +4425,17 @@ async def _do_assert(request: Request, body: AssertBody) -> Any:
             # batch is the minimum elapsing rather than the end, so re-evaluate instead.
             if remaining <= 0:
                 break
-        down = down_now()
+        if watch.end is None:
+            seen = counted()
+        else:       # as the window ended, and what was lost since of the lines it had
+            seen = watch.end.seen
+            before = lost_at_start()
+            seen[1].update({alias: max(seen[1].get(alias, 0),
+                                       mark.dropped - before.get(alias, 0))
+                            for alias, mark in watch.end.marks.items()})
         return verdict(
             checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, live_gaps(down), reset_count(), down,
+            cmd_result, live_gaps(seen), reset_count(), seen[0],
         )
     finally:
         watch.close()

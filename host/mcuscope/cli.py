@@ -262,6 +262,9 @@ def status(ctx: typer.Context) -> None:
         print(f"  CAPTURE STOPPED: {one_line(cause)}; {then} the daemon (mcu daemon restart)")
     elif body.get("writer_alive", True) is False:
         print("  CAPTURE STOPPED: the store writer is not running; no lines are being saved")
+    if body.get("db_read_error"):
+        # db_content_bytes is 0 and session null then, which reads like an empty capture.
+        print(f"  CAPTURE UNREADABLE: {one_line(str(body['db_read_error']))}")
     if body.get("write_errors"):
         # A count over the daemon's life, so it does not claim the failure is still on.
         why = body.get("write_error_detail")
@@ -327,6 +330,7 @@ _LOSS_FIELDS = (
     ("rx_replaced", "rx_replaced"),        # rx lines with a byte above 0x7F, stored as U+FFFD
     ("plot_name_refused", "plot_name_refused"),   # !p/!ps lines past the plot name cap
     ("plot_undecodable", "plot_undecodable"),     # plot lines the daemon could not read
+    ("can_undecodable", "can_undecodable"),       # !can lines that did not decode
     ("resets", "resets"),                  # times the board's tick went back
 )
 
@@ -1994,7 +1998,7 @@ def wait(
     # A wait whose feed shed rows has not seen the whole window, so a "timeout" from it is
     # not a clean negative. Always to stderr, so --json stdout stays one document (SPEC 4).
     if res.get("dropped"):
-        err(f"warning: {res['dropped']} lines were shed while waiting; "
+        err(f"warning: {res['dropped']} lines were shed or not stored in time; "
             "the result may be a false negative, so retry rather than trust it")
     if res.get("trimmed"):
         err(f"warning: the lines after line {since_id} were lost to retention or a purge; "
@@ -2360,7 +2364,7 @@ def session_export(
     client = Client(s)
     # By id: a session name is free text, and `/`, `?` or `#` in it would restructure the path.
     ref = _resolve_session(client, name)["id"]
-    path = f"/sessions/{ref}/{'bundle' if bundle else 'export'}"
+    path = f"/sessions/id:{ref}/{'bundle' if bundle else 'export'}"   # a bare number can be a name
     # The daemon builds the whole file before its first byte: a 3-million-line bundle took
     # 3.5 minutes, so the default 300 s of silence is not a stall here. A daemon that dies
     # closes the connection, which ends the wait at once.
@@ -3948,8 +3952,8 @@ PITFALLS (read before writing your own commands)
   - `wait` sees only lines that arrive after it starts, unless --since-id N names an older
     line to start from: without it a board that booted while the command started is missed.
     To know a port is up, read `mcu ports --json` (ports[].connected) first.
-  - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed")
-    may have shed its match: retry the wait rather than trust the timeout.
+  - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed
+    or not stored in time") may have missed its match: retry rather than trust the timeout.
   - wait/assert judge only lines the board sent: their own --send, earlier tx rows, markers
     and sys notices are neither matched nor counted unless --chan names their channel
     (--chan cmd, marker or sys). A silent board plus a `mcu mark` is still "empty".
@@ -4047,6 +4051,8 @@ HEALTH
     LINES NOT SAVED                write_errors: lines received and lost since the daemon
                                    started, and why the last one was
                                    (write_error_detail); often a full disk
+    CAPTURE UNREADABLE: <why>      db_read_error: the capture could not be read, so its size
+                                   and session are not shown
     config warning: <text>         config_warnings: a setting the daemon refused or did not
                                    know, and runs without
     CAPTURE BLOCKED since T        db_locked_since: another program holds a write lock on
@@ -4057,6 +4063,7 @@ HEALTH
                                    per port (stored on chan debug)
     plot_undecodable=              per port: plot lines the daemon could not read, so
                                    they drew nothing (the sys rows say why)
+    can_undecodable=               per port: !can lines that did not decode
     resets=                        per port: times the board's tick (!p, !ps, !can, !m @tick)
                                    went back, which a reset does; a sys row says when:
                                    "tick went back A -> B (target reset?)". Ticks in units
@@ -4262,6 +4269,8 @@ SESSIONS (name a run, then query just that run)
   named one stops; naming one carves your run out of that, and it survives a restart.
   Names need not be unique: --session NAME (and session export/delete, purge --session)
   takes the newest of that name; an id (--session 2, from session list) reaches any.
+  id:2 is the id and nothing else: use it when a bare 2 is refused as ambiguous (an older
+  capture can hold a session named 2). session start refuses a name that is a number.
   Retention: min_sessions protects the newest N ended sessions; a daemon left running is
   one session, and its lines older than retention_days expire (counted as expired=).
   mcu session start boot-test [--note "..."]     everything captured from now belongs to it;

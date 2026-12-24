@@ -279,7 +279,7 @@ async function downloadEnded() {
   btn.disabled = true;   // which drops its focus
   const g = failGen;
   try {
-    const err = await downloadPath(`/sessions/${run.id}/bundle`, "bundle.zip", "bundle export");
+    const err = await downloadPath(`/sessions/id:${run.id}/bundle`, "bundle.zip", "bundle export");
     if (err) { flashDaemonError(err); return; }
     clearFailureSince(g);
     if (ended === run) setEndedHidden(true);

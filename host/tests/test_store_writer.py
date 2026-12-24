@@ -14,6 +14,7 @@ import time
 
 import pytest
 
+from mcuscope import store as store_mod
 from mcuscope.store import _MAX_BATCH_ROWS, _SLOW_COMMIT_S, Store, StoreError, _WriteReq
 from tests.support import T0_FIXED, CommitBoom, add_row, add_sys, started_store
 
@@ -22,6 +23,78 @@ async def _submit(store: Store, raw: str, plot=None):
     return await store.submit_line(
         ts=time.time(), port="t", dir="rx", chan="debug", seq=None, raw=raw, plot=plot
     )
+
+
+async def test_a_barrier_says_where_the_rows_queued_before_it_end(tmp_path, monkeypatch) -> None:
+    """Exactly, whatever the writer adds or refuses on the way: the lock notice takes an id
+    in the first batch, and a refused row spends none."""
+    store = await started_store(tmp_path / "bar.db")
+    lock = sqlite3.connect(tmp_path / "bar.db", timeout=5, isolation_level=None)
+    try:
+        assert (await store.barrier()) == store.max_id()
+        lock.execute("BEGIN IMMEDIATE")
+        first = await _submit(store, "in hand")
+        while store.db_locked_since is None:
+            await asyncio.sleep(0.005)
+        bad = store.submit_line_nowait(
+            ts=T0_FIXED, port="b", dir="rx", chan="no such channel", seq=None, raw="refused")
+        before = await _submit(store, "before")
+        barrier = store.barrier()
+        after = await _submit(store, "after")
+        assert not barrier.done()
+        lock.rollback()
+        newest = await barrier
+        with pytest.raises(sqlite3.IntegrityError):
+            await bad
+        ids = [(await f)["id"] for f in (first, before, after)]
+        assert ids[1] <= newest < ids[2] and ids[1] == ids[0] + 2, (ids, newest)
+        monkeypatch.setattr(store._queue, "full", lambda: True)
+        assert store.barrier() is None
+    finally:
+        lock.close()
+        await store.stop()
+
+
+async def test_a_cancel_wins_over_a_wait_that_has_just_finished() -> None:
+    """asyncio.wait_for of 3.10 and 3.11 returns the result and drops the cancel: the task
+    runs on, and whoever cancelled it waits for an end that does not come."""
+    event, reached = asyncio.Event(), []
+
+    async def held() -> None:
+        await store_mod._wait_for(event.wait(), 30)
+        reached.append("ran on")
+
+    task = asyncio.ensure_future(held())
+    await asyncio.sleep(0)
+    event.set()
+    for _ in range(2):          # the wait is over, and its caller has not run yet
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.wait({task}, timeout=5)
+    assert task.cancelled() and not reached
+    with pytest.raises(asyncio.TimeoutError):
+        await store_mod._wait_for(asyncio.Event().wait(), 0.01)
+    assert await store_mod._wait_for(asyncio.sleep(0, "done"), 5) == "done"
+
+
+@pytest.mark.parametrize("passes", range(6))
+async def test_a_capture_failure_as_a_hold_ends_stops_the_writer(tmp_path, passes) -> None:
+    store = await started_store(tmp_path / "hold.db")
+    try:
+        await _submit(store, "first")
+        await store.drain_writes()
+        store._hold_off_until = 0
+        hold = await _submit(store, "held")
+        await asyncio.sleep(0.02)           # the writer is in its hold
+        store.hurry()
+        for _ in range(passes):
+            await asyncio.sleep(0)
+        failing = asyncio.ensure_future(store._fail_capture("capture was replaced"))
+        done, _ = await asyncio.wait({failing}, timeout=5)
+        assert done and store._writer_task.done()
+        await asyncio.gather(hold, return_exceptions=True)
+    finally:
+        await store.stop()
 
 
 async def test_a_writer_that_dies_fails_what_is_still_queued(
@@ -239,6 +312,98 @@ def test_writer_splits_a_backlog_across_capped_commits(tmp_path) -> None:
             await store.stop()
 
     asyncio.run(run())
+
+
+async def test_a_batch_is_capped_by_plot_points_too(tmp_path, monkeypatch) -> None:
+    # A plot point is a row of its own: a legal `!ps` line carries about 90, so a batch
+    # capped by lines alone was 94,000 inserts in one stall of the loop.
+    monkeypatch.setattr(store_mod, "_MAX_BATCH_POINTS", 50)
+    monkeypatch.setattr(store_mod, "_COMMIT_INTERVAL_S", 30.0)
+    store = Store(str(tmp_path / "points.db"))
+    await store.start()
+    try:
+        sizes: list[int] = []
+        real_insert = store._insert_batch
+        store._insert_batch = lambda batch: sizes.append(len(batch)) or real_insert(batch)
+        futs = [store.submit_line_nowait(
+            ts=time.time(), port="t", dir="rx", chan="event", seq=None, raw=f"!p {i}",
+            plot=[(i, None, f"n{k}", 1.0) for k in range(10)]) for i in range(18)]
+        futs.append(store.submit_line_nowait(
+            ts=time.time(), port="t", dir="rx", chan="debug", seq=None, raw="last"))
+        # The cut-off rows are a backlog: the 30 s hold is not spent on them.
+        await asyncio.wait_for(asyncio.gather(*futs), 5)
+        assert sizes == [5, 5, 5, 4], sizes
+    finally:
+        await store.stop()
+
+
+async def test_rows_lost_to_an_automatic_rollback_are_not_reported_stored(tmp_path) -> None:
+    # SQLITE_FULL at a statement rolls the whole transaction back by itself. The row-by-row
+    # fallback went on as if only that row had failed, so the rows inserted before it were
+    # resolved, broadcast and counted in the plot summary, and were not in the capture.
+    store = Store(str(tmp_path / "full.db"))
+    await store.start()
+    try:
+        def submit(i: int) -> asyncio.Future:
+            return store.submit_line_nowait(
+                ts=time.time(), port="A", dir="rx", chan="event", seq=None,
+                raw="x" * 100 + str(i), plot=[(i, None, "n", float(i))])
+
+        await asyncio.gather(*[submit(i) for i in range(300)])
+        pages = store._conn.execute("PRAGMA page_count").fetchone()[0]
+        store._conn.execute(f"PRAGMA max_page_count={pages + 20}")   # the database is full soon
+        seen = store.subscribe(maxsize=10_000)
+        res = await asyncio.gather(*[submit(i) for i in range(300, 2300)],
+                                   return_exceptions=True)
+        ok = {r["id"] for r in res if isinstance(r, dict)}
+        failed = [r for r in res if not isinstance(r, dict)]
+        assert ok and failed, "the capture took some of them and filled up"
+        stored = {r[0] for r in store._conn.execute("SELECT id FROM lines WHERE id > 300")}
+        assert ok == stored
+        assert store.write_errors == len(failed)
+        broadcast = set()
+        while not seen.empty():
+            broadcast.add(seen.get_nowait()["id"])
+        assert broadcast == stored
+        (chan,) = await store.query_plot_channels_safe()
+        assert chan["count"] == 300 + len(stored)
+    finally:
+        await store.stop()
+
+
+class _FullAtPoint:
+    """Connection proxy on which the plot point valued 13 does not fit: SQLite's own answer
+    to a full database, the transaction rolled back and the statement refused."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def executemany(self, sql, rows):
+        rows = list(rows)
+        if "plot_points" in sql and any(r[-1] == 13.0 for r in rows):
+            self._conn.rollback()
+            raise sqlite3.OperationalError("database or disk is full")
+        return self._conn.executemany(sql, rows)
+
+
+async def test_a_rollback_at_a_child_row_fails_the_rows_before_it(tmp_path) -> None:
+    store = Store(str(tmp_path / "child.db"))
+    await store.start()
+    store._conn = _FullAtPoint(store._conn)
+    try:
+        futs = [store.submit_line_nowait(
+            ts=time.time(), port="A", dir="rx", chan="event", seq=None, raw=f"!p {v}",
+            plot=[(1, None, "n", v)]) for v in (11.0, 12.0, 13.0, 14.0, 15.0)]
+        res = await asyncio.gather(*futs, return_exceptions=True)
+        assert [isinstance(r, dict) for r in res] == [False, False, False, True, True], res
+        stored = [r[0] for r in store._conn.execute("SELECT raw FROM lines ORDER BY id")]
+        assert stored == ["!p 14.0", "!p 15.0"]
+        assert store.write_errors == 3
+    finally:
+        await store.stop()
 
 
 class _SlowCommit:

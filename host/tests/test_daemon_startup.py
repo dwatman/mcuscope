@@ -8,6 +8,8 @@ which used to be reached over a loopback listener and is now a link.
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
 import socket
 import threading
 
@@ -146,6 +148,20 @@ def test_the_serving_path_is_seen_by_the_thread_name_check() -> None:
         assert any(t.name == mcu_sim.SERVE_THREAD_NAME for t in threading.enumerate())
     finally:
         handle.stop()
+
+
+@pytest.mark.parametrize("code", [errno.EADDRNOTAVAIL, errno.EACCES])
+def test_a_bind_refused_for_another_reason_is_not_called_in_use(monkeypatch, code) -> None:
+    class Refusing(socket.socket):
+        def bind(self, _addr) -> None:
+            raise OSError(code, "the reason")
+
+    monkeypatch.setattr(socket, "socket", Refusing)
+    msg = daemon_mod._port_conflict("127.0.0.1", 80)
+    if os.name == "nt" and code == errno.EACCES:
+        assert "already in use" in msg   # what an exclusive holder answers there
+    else:
+        assert msg == "cannot bind 127.0.0.1:80: the reason"
 
 
 def test_a_lingering_time_wait_socket_is_not_a_port_conflict() -> None:

@@ -1,12 +1,14 @@
-"""Store session lookups: a ref is an id or a name, never a fallback between them, and
+"""Store session lookups: a ref is an id or a name, refused when it is both, and
 session reads stay bounded (SPEC 3.4)."""
 
 from __future__ import annotations
 
 import asyncio
 
-from mcuscope.store import Store
-from tests.support import add_sys
+import pytest
+
+from mcuscope.store import AmbiguousSession, Store, session_name_refusal
+from tests.support import add_sys, started_store
 from tests.test_store_lines_plan import stats_present
 
 
@@ -139,3 +141,44 @@ def test_active_session_does_not_read_every_session_when_none_is_running(tmp_pat
             await store.stop()
 
     asyncio.run(run())
+
+
+async def test_a_number_that_is_an_id_and_another_sessions_name_is_refused(tmp_path) -> None:
+    # The id used to win unsaid, so an assert or a purge of the run named 1 took session 1.
+    store = await started_store(tmp_path / "c.db")
+    try:
+        gap = await store.start_session("gap\nrun")
+        named = await store.start_session(str(gap["id"]))   # as an older capture can hold it
+        with pytest.raises(AmbiguousSession) as exc:
+            store.resolve_session(str(gap["id"]))
+        assert str(exc.value) == (
+            "session 1 is ambiguous: it is the id of session 1 (gap\\x0arun) and the name of "
+            "session 2; give id:1 or id:2")
+        assert store.resolve_session("id:1") == store.get_session(gap["id"])
+        assert store.resolve_session("id:2") == store.get_session(named["id"])
+        assert store.resolve_session("id:3") is None
+        own = await store.start_session("3")                # its own id: one session, no doubt
+        assert own["id"] == 3 and store.resolve_session("3") == store.get_session(3)
+        # The session itself is still opened and closed by its id.
+        assert (await store.stop_session())["id"] == 3
+    finally:
+        await store.stop()
+
+
+async def test_a_number_past_sqlites_integers_is_a_name(tmp_path) -> None:
+    store = await started_store(tmp_path / "c.db")
+    try:
+        for ref in (str(2**63), "9" * 20, f"id:{2**63}"):
+            assert store.resolve_session(ref) is None
+        big = await store.start_session(str(2**63))
+        assert store.resolve_session(str(2**63))["id"] == big["id"]
+        assert store.resolve_session(str(2**63 - 1)) is None
+    finally:
+        await store.stop()
+
+
+def test_a_name_that_reads_as_an_id_is_refused() -> None:
+    for name in ("7", "007", "9" * 40, "id:7"):
+        assert session_name_refusal(name), name
+    for name in ("run-7", "7a", "1.5", "id:", "id:x", "\u0663", "\u00b2"):
+        assert session_name_refusal(name) is None, name

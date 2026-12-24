@@ -444,3 +444,13 @@ def test_load_config_still_logs_without_a_sink(tmp_path: Path, caplog) -> None:
         config_mod.load_config(cfg)
     assert len(sink) == 1 and "prot" in sink[0]
     assert len(_unknown(caplog.records)) == 1
+
+
+def test_a_config_that_may_not_be_looked_up_is_not_an_absent_one(tmp_path, monkeypatch) -> None:
+    # A directory without search permission: exists() raises, or answers False on 3.14.
+    def denied(self):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(ConfigError, match=r"config\.toml: cannot read: .*Permission denied"):
+        load_config(tmp_path / "config.toml")

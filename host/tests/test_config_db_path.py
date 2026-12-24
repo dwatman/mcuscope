@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import os
 
+import pytest
 from fastapi.testclient import TestClient
 
-from mcuscope.config import Config, StorageConfig, load_config, resolve_db_path
+from mcuscope.config import Config, ConfigError, StorageConfig, load_config, resolve_db_path
 from mcuscope.server import create_app
 
 
@@ -74,3 +75,12 @@ def test_an_in_memory_db_path_is_not_taken_as_a_file_name(tmp_path, monkeypatch)
     # Positive control: a name that only resembles it is still a file beside the config.
     _write(home / "config.toml", '[storage]\ndb_path = "memory:"\n')
     assert resolve_db_path(load_config(home / "config.toml")) == str(home / "memory:")
+
+
+def test_a_db_path_with_a_control_character_refuses_the_load(tmp_path) -> None:
+    # Refused, not defaulted: the default is another capture. "\\t" is how "C:\\temp" reads.
+    path = tmp_path / "config.toml"
+    for raw in ('"a\\u0000b"', '"C:\\temp.db"'):
+        _write(path, f"[storage]\ndb_path = {raw}\n")
+        with pytest.raises(ConfigError, match=r"config\.toml.*db_path holds a control character"):
+            load_config(path)

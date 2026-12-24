@@ -63,29 +63,6 @@ async def test_ended_sessions_stay_protected_and_lines_after_them_do_not(tmp_pat
         await store.stop()
 
 
-async def test_the_size_cap_spends_the_running_session_before_a_protected_run(tmp_path) -> None:
-    store = Store(str(tmp_path / "c.db"))
-    await store.start(retention_days=10, min_sessions=1)
-    try:
-        await store._initial_sweep_task
-        await store.start_session("kept")
-        for i in range(5):
-            await _old(store, f"kept {i}", 0)
-        await store.stop_session()
-        await store.start_session("running")
-        for i in range(5):
-            await _old(store, f"run {i}", 0)
-        span = store.retention_span()
-        assert span is not None
-        while store._delete_oldest_chunk(2, span):
-            pass
-        raws = _raws(store)
-        assert [r for r in raws if r.startswith("kept ")] == [f"kept {i}" for i in range(5)]
-        assert not any(r.startswith("run ") for r in raws)
-    finally:
-        await store.stop()
-
-
 async def test_a_span_that_lost_its_top_walks_everything_again(tmp_path) -> None:
     # Forgetting the newest protected session lowers the span's top: its rows lose their
     # protection however old they are, so the next sweep cannot start at the last cutoff.

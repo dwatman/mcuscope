@@ -4,6 +4,7 @@ parameters, lax types, and integers or strings outside the bounds the handlers r
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
 import httpx
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from mcuscope.config import Config, ServerConfig, StorageConfig
 from mcuscope.server import MAX_DEVICE_LEN, MAX_SERIAL_LEN, MIN_LINE_ID, create_app
-from tests.support import UNOPENABLE, Stack, mk_app, stack_client
+from tests.support import UNOPENABLE, Stack, mk_app, on_loop, stack_client
 
 
 @pytest.fixture
@@ -348,6 +349,33 @@ def test_session_names_still_strip_every_whitespace(client) -> None:
     assert client.post("/sessions", json={"name": "\t\n"}).status_code == 422
 
 
+def test_a_session_name_that_reads_as_an_id_is_refused(client) -> None:
+    for name in ("2041", " 2041 ", "id:3"):
+        r = client.post("/sessions", json={"name": name})
+        assert r.status_code == 422 and "would read as a session id" in _error(r), (name, r.text)
+
+
+def test_an_ambiguous_session_reference_is_a_400_wherever_one_is_taken(client) -> None:
+    store = client.app.state.store
+    first = client.post("/sessions", json={"name": "gap"}).json()["session"]["id"]
+    on_loop(client, store.start_session(str(first)))   # a name only an older capture holds
+    for ref, status in ((str(first), 400), (f"id:{first}", 200), (str(2**63), None)):
+        answers = [
+            client.get("/lines", params={"session": ref}),
+            client.get("/can/ids", params={"session": ref}),
+            client.get("/plot/series", params={"session": ref, "name": "x"}),
+            client.get(f"/sessions/{ref}/export", params={"check": 1}),
+            client.post("/purge", json={"session": ref, "dry_run": True}),
+            client.post("/assert", json={"session": ref, "forbid": ["x"]}),
+        ]
+        assert {r.status_code for r in answers} == {status or 400}, (ref, answers)
+        if status != 200:
+            what = "is ambiguous" if status else "no such session"
+            assert all(what in _error(r) for r in answers), [r.text for r in answers]
+        listed = client.get("/sessions", params={"name": ref})
+        assert listed.status_code == (status or 200), listed.text
+
+
 def test_send_mode_without_send_is_refused_on_wait_and_assert(c) -> None:
     refusal = "send_mode applies to send; set send too"
     for path, body in (
@@ -430,3 +458,20 @@ def test_every_numeric_and_bool_url_param_carries_its_grammar(c) -> None:
                     bare.append(f"{route.path} {f.name}")
     assert seen >= 36, seen   # positive control: the walk reaches the parameters
     assert bare == []
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/send", {"port": "@", "line": "x"}), ("/cmd", {"port": "@", "cmd": "x"}),
+    ("/break", {"port": "@"}), ("/wait", {"match": "@", "timeout_ms": 50}),
+    ("/wait", {"match": "@", "timeout_ms": 50, "since_id": 0}),
+    ("/assert", {"expect": ["ok", "@"]}), ("/assert", {"forbid": ["@"], "timeout_ms": 50}),
+    ("/assert", {"expect": ["x"], "session": "@"}), ("/purge", {"session": "@"}),
+])
+def test_a_lone_surrogate_is_the_callers_422(c, path, body) -> None:
+    raw = json.dumps(body).replace("@", "\\ud800")
+    r = c.post(path, content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 422 and "lone surrogate" in _error(r), r.text
+    # Positive control: a pair is an ordinary character.
+    r = c.post("/assert", content='{"expect": ["\\ud83d\\ude00"]}',
+               headers={"content-type": "application/json"})
+    assert r.status_code == 200, r.text

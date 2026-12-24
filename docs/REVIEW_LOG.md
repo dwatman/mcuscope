@@ -1,5 +1,52 @@
 # Review round log
 
+## 2026-12-23 - The daemon: load, corrupted input, fault injection, Linux
+
+Seven agents, one per area (serial link, store, server, protocol and ingest, load, startup and config, faults across module seams), on the code of PR 26. Each finding was reproduced before it was fixed, and each fix has a test that fails without it.
+About 35 faults fixed; `CHANGELOG.md` has them as a user sees them. The worst:
+
+- Two ports over 4000 lines/s each lost about 1000 lines/s for good after one 3 s stall. Now 0 (class 116).
+- `Store.stop()` crashed the process (class 114), up to 6 of 8 stops with a slow read running. Now 0 of 40.
+- Wrong verdicts: lines received but not stored at a live window's end (class 115), a send queued behind another command, a stored `/assert` judging each pattern at a different moment.
+- `/wait` with `since_id` leaked its subscription; at 256 every live call was refused.
+- The size cap deleted the running session's newest lines before older protected ones.
+
+Measured, before and after:
+
+| | Before | After |
+|---|---|---|
+| `/cmd` on a port at 1000 lines/s, median `latency_ms` | 170 | 0.2 |
+| the same with `timeout_ms` 100, timeouts of 30 | 30 | 0 |
+| disk writes per line at 50 lines/s | 22.7 kB | 5.6 kB |
+| `mcuscoped --sim`, idle | 129 GB/day | 76 GB/day |
+| a cheap read behind four abandoned scans | 28.8 s | 4 ms |
+| two `match` scans at once, 600k lines | 16.4 s | 2.2 s |
+
+Five independent reviews of the merged fixes followed, each by a fresh agent:
+
+- The first found 9 more faults, among them the start of a live window (class 115) and scans fighting over the GIL.
+- The second found that the commit hold at low rates lost the last lines of a printing port at every detach (84 of 1026 lines; now 0), that it held up `/wait`, and that lines a stopped port left with the store were placed wrong in a window.
+- The third found that a window opened with `since_id` could wait out a commit hold already running, and that a disconnect, error or reconnect row could be stored ahead of the lines received before it (12 of 12 with a crash message at the unplug; now 0). It also found two small faults in the marks and two tests that failed under load. 40 CLI commands and the stop times matched `develop`.
+- The fourth found that the fix for the row order could still swap link rows on a port that dropped twice behind a backlog. Every row that waits for received lines now goes through one queue: 60 random flap and stop runs stored in order.
+- The fifth found nothing new in those fixes, and two older faults that need a stalled store: a cut line recorded twice after a detach, and a window with `since_id` at a disconnect's own row that passed.
+
+Held up:
+
+- Corrupted input: about 960,000 lines, 1 to 100% of them damaged, stored exactly and in order or counted; 3.7 million mutated lines against a second decoder written from the SPEC, no mismatch.
+- `kill -9` at 20 random moments: 126 to 207 ms of lines lost each time, always announced, no duplicate.
+- Disk full, a 42 s foreign write lock, clock steps from -1 h to +40 days, storms of attach, detach, purge and session changes: every lost line counted, integrity ok.
+- 22,000 `/lines`, `/can` and `/plot` queries against a brute-force oracle, no mismatch.
+- Three boards at about 5300 lines/s together for 106 minutes: 34 million lines received, none dropped, no write error, 32 million trimmed by the size cap. Threads and file descriptors stayed flat; memory went from 211 to 234 MB, slowing. This ran before the fixes of the last four reviews.
+
+Left as they are:
+
+- A line reaches live readers up to 200 ms after it arrives; 100 ms would need ports to wait for the next commit before handing over.
+- An answer still in the reader thread when the next command registers can be taken for that command's, with firmware that numbers its answers wrongly.
+- A capture on a full disk refuses the start, so `mcu purge` cannot make room.
+- pyserial discards what a `socket://` target sends before the open completes (SPEC 3.2).
+
+Not run: Windows by hand, a real board, `rfc2217://`.
+
 ## 2026-12-23 - The web UI from five angles, Linux
 
 Five readers drove the page against the simulator in Chromium, one each on the live stream and reconnects, the terminal, the charts and the CAN table, speed and memory, and accessibility and layout.

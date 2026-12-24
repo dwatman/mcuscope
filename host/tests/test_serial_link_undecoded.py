@@ -40,7 +40,9 @@ async def test_the_row_names_the_token(port, line, why) -> None:
     await _ingest(port, line.encode() + b"\n")
     assert _notices(port) == [f"port board: {why}"]
     assert _rows(port._store, "event") == [line]            # still stored
-    assert port.status()["plot_undecodable"] == (0 if line.startswith("!can") else 1)
+    is_can = line.startswith("!can")
+    assert port.status()["plot_undecodable"] == (0 if is_can else 1)
+    assert port.status()["can_undecodable"] == (1 if is_can else 0)
 
 
 async def test_a_sample_that_disagrees_with_its_definition(port) -> None:

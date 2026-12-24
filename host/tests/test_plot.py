@@ -224,6 +224,24 @@ async def test_ingest_restart_recovers_defs(tmp_path) -> None:
         await store.stop()
 
 
+async def test_a_restart_gives_a_shared_name_to_the_last_stream_declared(tmp_path) -> None:
+    # SPEC 2.5: where two streams declare one name, the last definition seen has it. Primed
+    # newest first, the stored defs came out in reverse and the oldest stream won.
+    store = await _fresh_store(tmp_path)
+    try:
+        live = SerialPort(store, asyncio.get_running_loop(), "board")
+        await _feed(live, "!pd 0 v:u1", "!pd 0 v:u1:=0=OFF,1=ON", "!pd 1 v:u2*0.001:V",
+                    "!pd 2 w:u1")
+        assert live.plot_decoder.channel_meta()["v"]["sid"] == "1"
+        restarted = SerialPort(store, asyncio.get_running_loop(), "board")
+        await restarted.prime_plot_defs()
+        assert restarted.plot_decoder.channel_meta() == live.plot_decoder.channel_meta()
+        # And each sid has its newest stored definition, not its first.
+        assert restarted.plot_decoder.definition("0") == live.plot_decoder.definition("0")
+    finally:
+        await store.stop()
+
+
 def _bump_max_id(store: Store, new_id: int) -> None:
     """Park one row at `new_id` so the store's head jumps without 20k real inserts."""
     store._conn.execute(

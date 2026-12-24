@@ -10,6 +10,7 @@ with an atomic replace.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import logging
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import tomlkit
-from tomlkit.items import AoT
+from tomlkit.items import AoT, Table, Whitespace
 
 from . import pjstream
 from . import protocol as p
@@ -71,6 +72,10 @@ def check_host(host: str) -> str:
     host = host.strip()
     if not host or any(c.isspace() or not c.isprintable() for c in host):
         raise ValueError(f"must be a host name or address, not {host!r}")
+    try:
+        host.encode("idna")   # what getaddrinfo does first; it raises on "a..b"
+    except UnicodeError:
+        raise ValueError(f"must be a host name or address, not {host!r}") from None
     return host
 
 
@@ -238,11 +243,11 @@ def read_config(
 ) -> tuple[Config, str]:
     """`load_config` plus the revision of the bytes it parsed (one read, so they agree)."""
     cfg_path = Path(path) if path is not None else default_config_path()
-    if not cfg_path.exists():
-        return Config(), ""
     _warn_sink.set(warnings)   # read by _warn in every loader helper below
     try:
-        raw = cfg_path.read_bytes()
+        raw = _read_bytes(cfg_path)
+        if raw is None:
+            return Config(), ""
         # utf-8-sig, not utf-8: a byte-order mark makes the parser fail on the first
         # character ("Empty key at line 1 col 0"), naming neither the cause nor the fix.
         # Rare on Linux, but on Windows it is what the ordinary tools produce - PowerShell's
@@ -256,12 +261,21 @@ def read_config(
     except tomlkit.exceptions.TOMLKitError as exc:
         raise ConfigError(f"{cfg_path}: invalid TOML: {exc}") from exc
     except OSError as exc:
-        # Unreadable, a directory, or replaced between exists() and read_text(): a startup
-        # failure naming the file, like every other config problem, not a traceback.
+        # Unreadable or a directory: a startup failure naming the file, like every other
+        # config problem, not a traceback.
         # _read_doc on the write path already converts the same way.
         raise ConfigError(f"{cfg_path}: cannot read: {exc}") from exc
     except (TypeError, ValueError, AttributeError) as exc:
         raise ConfigError(f"{cfg_path}: invalid value: {exc}") from exc
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    """The file's bytes, None when there is no file. Not `path.exists()` first: that raises,
+    or from Python 3.14 answers False, for a directory this user may not search."""
+    try:
+        return path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _as_bool(table: dict, key: str, default: bool, where: str, strict: bool = True) -> bool:
@@ -482,8 +496,14 @@ def _from_dict(data: dict) -> Config:
         host=host,
         port=_as_int(server_d, "port", ServerConfig.port, "server", 1, 65535),
     )
+    db_path = _as_str(storage_d, "db_path", StorageConfig.db_path, "storage")
+    if any(ord(c) < 0x20 for c in db_path or ""):
+        # Refused, not defaulted: the default is another capture. Usually "C:\temp\new.db",
+        # where TOML reads the backslashes as escapes.
+        raise ValueError(f"[storage] db_path holds a control character: {db_path!r} (write a "
+                         "path with backslashes in single quotes)")
     storage = StorageConfig(
-        db_path=_as_str(storage_d, "db_path", StorageConfig.db_path, "storage"),
+        db_path=db_path,
         # Bounded below because the sweep computes `now - retention_days * 86400`, so a zero
         # or negative value puts the cutoff in the future and the first sweep deletes the
         # entire capture. The write-back API already bounds this (ge=1); a hand-edited file
@@ -514,11 +534,18 @@ def _from_dict(data: dict) -> Config:
         enabled=_as_bool(pj_d, "enabled", PlotJugglerConfig.enabled, "plotjuggler"),
         dest=pj_dest,
     )
+    ports = list(_load_ports(ports_d).values())
+    return Config(server=server, storage=storage, update=update, plotjuggler=plotjuggler,
+                  ports=ports)
+
+
+def _load_ports(entries: list[dict]) -> dict[int, PortConfig]:
+    """The [[ports]] entries the daemon uses, by their position in the file. The rest are
+    skipped with a warning; save_ports keeps those."""
     from .link import validate_device  # local: keeps pyserial out of config-only importers
 
-    ports: list[PortConfig] = []
-    kept: set[str] = set()
-    for i, entry in enumerate(ports_d):
+    ports: dict[int, PortConfig] = {}
+    for i, entry in enumerate(entries):
         alias = entry.get("alias")
         if not alias:
             # A port without an alias is unusable; say so instead of vanishing it.
@@ -587,30 +614,26 @@ def _from_dict(data: dict) -> Config:
                 bad_flag = True
         if bad_flag:
             continue
-        if alias in kept:
+        if earlier := [k for k, pc in ports.items() if pc.alias == alias]:
             # The later entry is the one that ran (attach replaces), so it stays.
             _warn("config: port alias %r is repeated, skipping the earlier entry", alias)
-            ports = [pc for pc in ports if pc.alias != alias]
-        kept.add(alias)
-        ports.append(
-            PortConfig(
-                alias=alias,
-                device=device,
-                serial_number=serial_number,
-                # `baud = true` became **1 baud**, a port that can never talk to anything.
-                # Not strict, because one bad entry must not take the whole file down
-                # (class 16).
-                baud=_as_int(entry, "baud", PortConfig.baud, f"ports.{alias}", 1, MAX_BAUD,
-                             strict=False),
-                identify=_as_bool(entry, "identify", PortConfig.identify,
-                                  f"ports.{alias}", strict=False),
-                autoconnect=_as_bool(entry, "autoconnect", PortConfig.autoconnect,
-                                     f"ports.{alias}", strict=False),
-                eol=_as_choice(entry, "eol", PortConfig.eol, f"ports.{alias}", p.EOL_BYTES),
-            )
+            del ports[earlier[0]]
+        ports[i] = PortConfig(
+            alias=alias,
+            device=device,
+            serial_number=serial_number,
+            # `baud = true` became **1 baud**, a port that can never talk to anything.
+            # Not strict, because one bad entry must not take the whole file down
+            # (class 16).
+            baud=_as_int(entry, "baud", PortConfig.baud, f"ports.{alias}", 1, MAX_BAUD,
+                         strict=False),
+            identify=_as_bool(entry, "identify", PortConfig.identify,
+                              f"ports.{alias}", strict=False),
+            autoconnect=_as_bool(entry, "autoconnect", PortConfig.autoconnect,
+                                 f"ports.{alias}", strict=False),
+            eol=_as_choice(entry, "eol", PortConfig.eol, f"ports.{alias}", p.EOL_BYTES),
         )
-    return Config(server=server, storage=storage, update=update, plotjuggler=plotjuggler,
-                  ports=ports)
+    return ports
 
 
 # -- write-back (SPEC 3.3.1) -----------------------------------------------------------
@@ -624,7 +647,7 @@ def _read_doc(path: Path, revision: str | None = None) -> tomlkit.TOMLDocument:
     """The file as a document. A `revision` other than the file's refuses with
     ConfigConflict; compared on the bytes parsed, so nothing lands between the two."""
     try:
-        raw = path.read_bytes() if path.exists() else None
+        raw = _read_bytes(path)
     except OSError as exc:
         raise ConfigError(f"{path}: cannot read: {exc}") from exc
     if revision is not None and revision != config_revision(raw):
@@ -634,7 +657,10 @@ def _read_doc(path: Path, revision: str | None = None) -> tomlkit.TOMLDocument:
     try:
         # utf-8-sig for the same reason as load_config; _write_doc then writes the file
         # back without the BOM, which is what TOML wants anyway.
-        return tomlkit.parse(raw.decode("utf-8-sig"))
+        text = raw.decode("utf-8-sig")
+        if text and not text.endswith("\n"):
+            text += "\n"   # or the last line runs into what a save adds after it
+        return tomlkit.parse(text)
     except Exception as exc:  # tomlkit raises its own parse error hierarchy
         raise ConfigError(f"{path}: cannot rewrite invalid TOML: {exc}") from exc
 
@@ -674,6 +700,9 @@ def write_new_file(tmp: Path, data: bytes, like: Path) -> None:
 
 def _write_doc(path: Path, doc: tomlkit.TOMLDocument) -> str:
     """Write atomically; returns the new revision."""
+    # The file a link names (a dotfiles checkout), or the replace would swap the link for a
+    # plain file and leave its target behind.
+    path = Path(os.path.realpath(path))
     make_private_dirs(str(path.parent))
     # A crashed write leaks its pid-suffixed temp (nothing sweeps them; accepted, the
     # alternative of unlinking siblings can race a live writer's replace).
@@ -684,8 +713,13 @@ def _write_doc(path: Path, doc: tomlkit.TOMLDocument) -> str:
     # CRLF on Windows, so a single settings save from the web UI rewrote every line of a
     # hand-edited config file.
     data = tomlkit.dumps(doc).encode("utf-8")
-    write_new_file(tmp, data, like=path)
-    replace_atomic(tmp, path)
+    try:
+        write_new_file(tmp, data, like=path)
+        replace_atomic(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return config_revision(data)
 
 
@@ -699,11 +733,40 @@ def _table(doc: tomlkit.TOMLDocument, name: str):
     return section
 
 
+def _take_tail(table: Table) -> str:
+    """Cut the blank and comment lines after `table`'s last key and return them.
+
+    tomlkit files what stands above a header under the table before it, so without this a
+    key added to that table lands below the next section's heading comment, and dropping the
+    table drops the comment.
+    """
+    body = table.value.body
+    i = len(body)
+    while i and body[i - 1][0] is None:
+        i -= 1
+    text = "".join(item.as_string() for _key, item in body[i:])
+    del body[i:]
+    return text
+
+
+def _put_tail(table: Table, text: str) -> None:
+    if text:
+        table.value.body.append((None, Whitespace(text)))
+
+
+def _set_keys(section, **values: object) -> None:
+    """Set `values`, a key the section lacks after its last one, not after the comment that
+    heads the next section."""
+    tail = _take_tail(section) if isinstance(section, Table) else ""
+    for key, value in values.items():
+        section[key] = value
+    if tail:
+        _put_tail(section, tail)
+
+
 def save_server(path: Path, host: str, port: int, revision: str | None = None) -> str:
     doc = _read_doc(path, revision)
-    section = _table(doc, "server")
-    section["host"] = host
-    section["port"] = port
+    _set_keys(_table(doc, "server"), host=host, port=port)
     return _write_doc(path, doc)
 
 
@@ -713,19 +776,16 @@ def save_storage(
     auto_session: bool = StorageConfig.auto_session, revision: str | None = None,
 ) -> str:
     doc = _read_doc(path, revision)
-    section = _table(doc, "storage")
-    section["db_path"] = db_path
-    section["retention_days"] = retention_days
-    section["max_db_bytes"] = max_db_bytes
-    section["min_sessions"] = min_sessions
-    section["auto_session"] = auto_session
+    _set_keys(
+        _table(doc, "storage"), db_path=db_path, retention_days=retention_days,
+        max_db_bytes=max_db_bytes, min_sessions=min_sessions, auto_session=auto_session,
+    )
     return _write_doc(path, doc)
 
 
 def save_update(path: Path, check: bool, revision: str | None = None) -> str:
     doc = _read_doc(path, revision)
-    section = _table(doc, "update")
-    section["check"] = check
+    _set_keys(_table(doc, "update"), check=check)
     return _write_doc(path, doc)
 
 
@@ -733,9 +793,7 @@ def save_plotjuggler(
     path: Path, enabled: bool, dest: str, revision: str | None = None
 ) -> str:
     doc = _read_doc(path, revision)
-    section = _table(doc, "plotjuggler")
-    section["enabled"] = enabled
-    section["dest"] = dest
+    _set_keys(_table(doc, "plotjuggler"), enabled=enabled, dest=dest)
     return _write_doc(path, doc)
 
 
@@ -744,25 +802,58 @@ def save_ports(path: Path, ports: list[PortConfig], revision: str | None = None)
 
     A port whose alias the file already has keeps its table, so keys this version does not
     model and comments inside it survive; the list takes `ports`' order and membership.
+    Entries the loader skipped follow them unchanged: a client never saw those, so leaving
+    one out is not a request to drop it. An earlier entry of a repeated alias is dropped, or
+    it would come back when the alias is removed.
     An inline `ports = [{...}]` is rewritten as [[ports]] tables: its keys survive, its
     comments cannot.
     """
     doc = _read_doc(path, revision)
     value = doc.get("ports")
-    if isinstance(value, AoT):
-        aot, entries = value, list(value)
+    aot = value if isinstance(value, AoT) else None
+    if aot is not None:
+        entries = list(aot)
     else:
         # Absent, a shape the loader refuses, or an inline array: written afresh, each inline
         # table copied into a [[ports]] table so its keys survive.
-        aot = None
         inline = value if isinstance(value, list) else []
         entries = [_as_table(t) for t in inline if isinstance(t, dict)]
-    # The last table per alias, the one the loader reads.
+    raw = [t.unwrap() for t in entries]
+    token = _warn_sink.set([])   # already reported when the file was loaded
+    try:
+        loaded = _load_ports(raw)
+        # Usable by itself: skipped only for a later entry with its alias.
+        skipped = [t for i, t in enumerate(entries)
+                   if i not in loaded and not _load_ports([raw[i]])]
+    finally:
+        _warn_sink.reset(token)
+    # The table per alias the loader reads, else the last one it skipped.
     saved = {t["alias"]: t for t in entries if isinstance(t.get("alias"), str)}
+    saved |= {pc.alias: entries[i] for i, pc in loaded.items()}
+    kept = {id(saved[pc.alias]) for pc in ports if pc.alias in saved}
+    kept |= {id(t) for t in skipped}
+
+    # What stands above each kept table, a dropped one's comments going to the next. The
+    # first table's is outside the array and stays there.
+    indents = {id(t): t.trivia.indent for t in entries}
+    heads: dict[int, str] = {}
+    head = ""
+    for i, table in enumerate(entries):
+        if i and id(table) in kept:
+            heads[id(table)], head = head, ""
+        tail = _take_tail(_last_table(table))
+        head = head + tail if head.strip() else tail
+
     tables = [_port_table(saved.get(pc.alias), pc) for pc in ports]
-    if not ports:
+    listed = {id(t) for t in tables}
+    tables += [t for t in skipped if id(t) not in listed]
+    if not tables:
         # An empty array-of-tables renders as nothing; drop the key entirely.
-        if "ports" in doc:
+        if aot is not None:
+            slot = next(i for i, (_key, item) in enumerate(doc.body) if item is aot)
+            del doc["ports"]
+            doc.body[slot] = (None, Whitespace(head.lstrip("\r\n")))
+        elif "ports" in doc:
             del doc["ports"]
         return _write_doc(path, doc)
     if aot is None:
@@ -770,7 +861,19 @@ def save_ports(path: Path, ports: list[PortConfig], revision: str | None = None)
     aot.clear()
     for table in tables:
         aot.append(table)
+    for i, table in enumerate(tables):
+        above = heads.get(id(table), "\n") if i else heads.get(id(table), "").lstrip("\r\n")
+        table.trivia.indent = above + indents.get(id(table), "")
+    _put_tail(_last_table(tables[-1]), head)
     return _write_doc(path, doc)
+
+
+def _last_table(table: Table) -> Table:
+    """`table`, or the sub-table written last inside it: where its trailing lines are."""
+    key, last = table.value.body[-1] if table.value.body else (None, None)
+    if key is not None and isinstance(last, AoT) and last.body:
+        return _last_table(last.body[-1])
+    return _last_table(last) if key is not None and isinstance(last, Table) else table
 
 
 def _as_table(inline):

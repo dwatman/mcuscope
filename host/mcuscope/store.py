@@ -22,10 +22,11 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, cast
@@ -38,13 +39,34 @@ import regex
 from . import dirs
 from . import protocol as p
 from .disconnects import Disconnect
-from .render import DATA_TOKENS, without_sgr
+from .render import DATA_TOKENS, one_line, without_sgr
+
+
+async def _wait_for(aw: Any, timeout: float) -> Any:
+    """asyncio.wait_for for Python 3.10 and 3.11, where it swallows a cancel that arrives in
+    the loop pass `aw` finishes in: the caller then runs on, and whoever cancelled it and
+    waits for it to end waits for good. Here the cancel always wins. Not for an `aw` whose
+    result must not be dropped (a lock's acquire)."""
+    task = asyncio.ensure_future(aw)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if done:
+        return task.result()
+    task.cancel()
+    raise asyncio.TimeoutError
+
+
+wait_for = asyncio.wait_for if sys.version_info >= (3, 12) else _wait_for
 
 # An event row whose first token is not a plot or CAN data token (render.is_data_row is the
-# same rule in Python).
+# same rule in Python). Token by token, because SQLite's substr() ends at a NUL: a line
+# `!p\0 1 a=1`, which is noise, would pass for `!p`.
 NOT_DATA_SQL = (
-    "chan = 'event' AND substr(raw, 1, instr(raw || ' ', ' ') - 1) NOT IN ("
-    + ",".join(f"'{t}'" for t in DATA_TOKENS) + ")"
+    "chan = 'event' AND NOT ("
+    + " OR ".join(f"raw = '{t}' OR raw GLOB '{t} *'" for t in DATA_TOKENS) + ")"
 )
 
 SCHEMA = """
@@ -89,7 +111,9 @@ CREATE INDEX IF NOT EXISTS idx_lines_host ON lines(id) WHERE dir <> 'rx';
 -- `data=0` read seeks them here instead of walking every sample. `port` is carried so a
 -- port filter is answered from the index. The WHERE is NOT_DATA_SQL, filled in below: a
 -- query uses a partial index only when it repeats that text.
-CREATE INDEX IF NOT EXISTS idx_lines_plain_event ON lines(id, port) WHERE {NOT_DATA_SQL};
+CREATE INDEX IF NOT EXISTS idx_lines_text_event ON lines(id, port) WHERE {NOT_DATA_SQL};
+-- The same with another WHERE, which IF NOT EXISTS would have kept under one name.
+DROP INDEX IF EXISTS idx_lines_plain_event;
 
 CREATE TABLE IF NOT EXISTS can_frames(
   line_id INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
@@ -143,9 +167,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_name ON sessions(name, id);
 -- Partial, so it holds at most one row and costs nothing to maintain.
 CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(id) WHERE ended_ts IS NULL;
 
--- Small key/value side table. Its only key so far is `capture`: an opaque token
--- identifying this id space, handed to every client so none of them has to guess from id
--- arithmetic whether the rows it holds still belong to the stream it is reading (SPEC 3.4).
+-- Small key/value side table. `capture` is an opaque token identifying this id space,
+-- handed to every client so none of them has to guess from id arithmetic whether the rows
+-- it holds still belong to the stream it is reading (SPEC 3.4). `next_id` is where the id
+-- sequence stood when ids had been spent on rows that were not stored (Store._mark_ids).
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -245,7 +270,11 @@ def _in_schema(conn: sqlite3.Connection, name: str) -> bool:
 
 _EXPORT_CHUNK = 10_000     # rows per page of a streamed plot export
 _EXPORT_PAGE = 1000        # rows per page when a streaming export pages on the id cursor
-_RETENTION_CHUNK = 5_000   # rows deleted per retention DELETE, committed one chunk at a time
+_RETENTION_CHUNK = 5_000   # most rows one DELETE takes, committed one chunk at a time
+# A chunk runs on the loop, and what a row costs depends on the plot points under it (16 of
+# them: about 7 times a plain row), so each chunk is sized by the time the last one took.
+_RETENTION_CHUNK_MIN = 500
+_RETENTION_CHUNK_S = 0.03
 # Pause between delete chunks. sleep(0) only yielded one loop iteration, which the writer
 # used to take a single batch off the queue; 5 ms lets it drain what a chunk delayed.
 _CHUNK_YIELD_S = 0.005
@@ -279,8 +308,6 @@ RX_DROPPED = "port {port}: dropped "                     # + what, and why
 RX_OVERFLOW = "port {port}: rx queue overflow"
 RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
 RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
-# The second row of such a line, once its place is known.
-RX_CUT_PLACED = RX_DROPPED + "the partial line cut off above"
 # Closes an episode whose later losses the opening row did not count: "dropped N more
 # received lines between A and B".
 RX_MORE = " more received line"
@@ -400,6 +427,11 @@ _RETENTION_TICKS = 60      # size-cap ticks per age sweep, i.e. hourly
 MAX_SUBSCRIBERS = 256      # cap fan-out queues so connect/disconnect churn cannot eat RAM
 # The CLI maps a 503 to exit 3 by the `daemon is shutting down` prefix; keep it.
 SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
+READ_STOPPED_MSG = "daemon is shutting down; the read was cut short"
+# VM steps between looks at a worker read's stop flag (see _ReadConn): a few ms of scanning,
+# and few enough that taking the GIL for each costs a long read nothing.
+_READ_CHECK_STEPS = 100_000
+_READ_STOP_WAIT_S = 1.0    # what stop() gives cut reads to return before it closes the writer
 
 # Rows one commit may absorb. The writer runs on the event loop by design (that residency
 # is what keeps broadcasts after commit, the Python-owned id sequence uninterleaved, and
@@ -408,6 +440,9 @@ SUBSCRIBERS_CLOSED_MSG = "daemon is shutting down; no new watch can start"
 # queue happens to be, up to _WRITE_QUEUE_MAX; with it the insert half is bounded by
 # construction. A backlog is not delayed, only split across successive iterations.
 _MAX_BATCH_ROWS = 1_000
+# And plot points, each a row of its own in `plot_points`: a legal `!ps` line of packed
+# fields carries about 90 of them, so 1000 such lines were 94,000 inserts in one stall.
+_MAX_BATCH_POINTS = 10_000
 
 # Warn when one commit exceeds this. The cap above bounds the insert half only: a commit
 # can still spike when SQLite checkpoints the WAL (wal_autocheckpoint, default 1000 pages,
@@ -417,25 +452,27 @@ _MAX_BATCH_ROWS = 1_000
 _SLOW_COMMIT_S = 0.1
 
 # Commit coalescing. Every commit rewrites the hot tail page of each index, so a commit per
-# small batch wrote the WAL at about 20x the captured bytes. Above this ingest rate the
-# writer holds a commit until `_COMMIT_INTERVAL_S` after the previous one; below it, and
-# whenever a full batch is already waiting, it commits at once. A hold that collected
-# nothing means the writes come from a caller awaiting each row in turn, which a hold only
-# slows, so holds then stop for `_HOLD_BACKOFF_S`.
-# The rate is an exponential average over `_RATE_TAU_S`, not one commit's lines over the
-# gap since the last: two commits a few ms apart (an awaited row beside a 50 lines/s
-# stream, or a 15.6 ms Windows monotonic tick reading 0) measured thousands of lines/s.
-_COALESCE_RATE = 200.0      # lines/s
-_RATE_TAU_S = 0.5
+# small batch wrote the WAL at about 20x the captured bytes, and a commit per line at about
+# 350x. The writer therefore holds a commit until `_COMMIT_INTERVAL_S` after the previous
+# one, at any rate: the first row after a quiet spell commits at once, the rows behind it
+# together. It does not hold
+# - a full batch, which is a backlog;
+# - while `Store.no_hold()` is entered (a port with lines queued behind the batch it handed
+#   over, a command in flight): the store's own queue does not show those;
+# - a row its caller awaits (`add_line`, `drain_writes`), which ends a running hold too.
+# A hold that ran out with nothing more queued here or received by a port means the rows
+# come from a caller awaiting each in turn, which a hold only slows, so holds then stop for
+# `_HOLD_BACKOFF_S`.
 _COMMIT_INTERVAL_S = 0.1
 _HOLD_BACKOFF_S = 1.0
+_LIVE_INTERVAL_S = 0.01   # while a live window waits for rows (Store.watching)
 
 
-def _commit_hold(rate: float, since_commit: float, queued: int) -> float:
-    """Seconds the writer waits before its next batch (see _COALESCE_RATE)."""
-    if rate <= _COALESCE_RATE or queued >= _MAX_BATCH_ROWS:
+def _commit_hold(since_commit: float, queued: int, live: bool = False) -> float:
+    """Seconds the writer waits before its next batch (see _COMMIT_INTERVAL_S)."""
+    if queued >= _MAX_BATCH_ROWS:
         return 0.0
-    return max(0.0, _COMMIT_INTERVAL_S - since_commit)
+    return max(0.0, (_LIVE_INTERVAL_S if live else _COMMIT_INTERVAL_S) - since_commit)
 
 # SQLite's largest INTEGER, standing in for the upper bound of a session still running.
 # COALESCE(end_id, this) keeps that bound a constant the planner can seek to; `end_id IS
@@ -462,11 +499,20 @@ class StoreError(RuntimeError):
 
 
 class CaptureUnreadable(StoreError):
-    """The capture file exists but SQLite cannot read it (corrupt, or not a database)."""
+    """The capture cannot be used: corrupt, not a database, or not openable for writing."""
 
 
 class CaptureLocked(StoreError):
     """Another process's write lock refused a delete; the rows before it stay deleted."""
+
+
+class ReadStopped(StoreError):
+    """A read on a worker cut short: the daemon is stopping, the capture failed, or nobody
+    waits for its answer any more."""
+
+
+class AmbiguousSession(ValueError):
+    """A session reference that is one session's id and another one's name: a 400."""
 
 
 class ReadBudgetExceeded(StoreError):
@@ -480,6 +526,27 @@ class MatchBudgetExceeded(StoreError):
     become a CLI exit 2, which for `mcu wait` already means "pattern valid, nothing
     matched in the window" - conflating the two would corrupt scripted flows.
     """
+
+
+class _ReadConn(sqlite3.Connection):
+    """One worker thread's cached read connection (see Store._on_read_conn).
+
+    The flags change only under Store._read_conns_lock. Closing a connection while another
+    thread steps a statement on it is a use after free, so a busy one is never closed: it is
+    cut and `retired`, and its worker closes it when the read returns.
+    """
+
+    busy = False      # its worker is running a read on it
+    cut = False       # that read is to end now
+    retired = False   # closed, or closed by its worker once the read returns
+
+
+class _ReadCall:
+    """One offloaded read, for stopping it whether it is still queued or running."""
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self.conn: _ReadConn | None = None
 
 
 class _FailedConn:
@@ -524,15 +591,16 @@ class _Drain:
     been inserted and have their ids.
 
     Not a write, so it never reaches the database and is never counted as a lost line.
-    `start_session` is what needs it (see `drain_writes`).
+    `start_session` is what needs it (see `drain_writes`). The future's result is the newest
+    id then: no row queued ahead of the barrier is past it, every row behind it is.
     """
 
     future: asyncio.Future
 
 
-def _resolve_drain(item: _Drain) -> None:
+def _resolve_drain(item: _Drain, newest: int) -> None:
     if not item.future.done():
-        item.future.set_result(None)
+        item.future.set_result(newest)
 
 
 def _is_busy(exc: sqlite3.OperationalError) -> bool:
@@ -621,6 +689,7 @@ def _schema_statement(marker: str) -> str:
 
 
 MATCH_WORKERS = 4          # size of the dedicated regex pool (see match_executor)
+READ_WORKERS = 4           # size of the pool for the other offloaded reads (see read_executor)
 # Ceiling on one `search()` call. This is what actually kills a catastrophic pattern, so it
 # is small: no honest single-line match on a <=255-byte protocol line comes near it.
 MATCH_TIMEOUT_S = 0.25
@@ -766,24 +835,25 @@ def compile_user_regex(pattern: str) -> regex.Pattern[str]:
         raise regex.error(f"{exc} (user patterns always compile as ASCII)") from None
 
 _match_pool: ThreadPoolExecutor | None = None
-_match_pool_lock = threading.Lock()
+_read_pool: ThreadPoolExecutor | None = None
+_pool_lock = threading.Lock()
 
 
 def match_executor() -> ThreadPoolExecutor:
-    """The bounded thread pool that runs every user-supplied regex.
+    """The bounded thread pool that runs the stored-line regex scans (`match=` on /lines, the
+    patterns of a stored /assert).
 
-    All regex work the API accepts (`match=` on /lines and /wait, the /assert patterns) is
-    user text, and the heavy analytical reads (`_offload`) share the pool. Keeping them
-    off the default executor is the point: a burst of slow scans there would stall every
-    other piece of thread work the daemon does. (The serial reader join, the one wait that
-    must never queue, has its own pool in `serial_link`.)
+    All of it is user text, and one scan can take its whole budget (MATCH_BUDGET_S), so it
+    shares no pool: not the default executor, which every other piece of thread work uses,
+    nor read_executor. (The serial reader join, the one wait that must never queue, has its
+    own pool in `serial_link`.)
 
     Process-wide and never explicitly shut down: the daemon owns it for its lifetime, and
-    the threads are idle between queries. A query still running at interpreter exit delays
-    exit until it finishes (ThreadPoolExecutor joins its workers via atexit).
+    the threads are idle between queries. ThreadPoolExecutor joins its workers via atexit,
+    so Store.stop() cuts what still runs.
     """
     global _match_pool
-    with _match_pool_lock:
+    with _pool_lock:
         if _match_pool is None:
             _match_pool = ThreadPoolExecutor(
                 max_workers=MATCH_WORKERS, thread_name_prefix="mcu-match"
@@ -791,7 +861,75 @@ def match_executor() -> ThreadPoolExecutor:
         return _match_pool
 
 
-def _make_regexp(budget_s: float = MATCH_BUDGET_S):
+def read_executor() -> ThreadPoolExecutor:
+    """The pool for the reads that run no user pattern (`_offload`), kept like
+    match_executor and apart from it: a 5 ms read must not wait out four regex scans."""
+    global _read_pool
+    with _pool_lock:
+        if _read_pool is None:
+            _read_pool = ThreadPoolExecutor(
+                max_workers=READ_WORKERS, thread_name_prefix="mcu-read"
+            )
+        return _read_pool
+
+
+SCAN_SLICE_S = 0.02
+
+
+class _ScanTurn:
+    """Scans on match_executor take turns at their rows. Each row is a call into Python and
+    a `regex` search that releases the GIL, so scans side by side spend their time handing
+    the GIL to each other: two took 13 times as long as one, three ran out their budget.
+
+    One scans for SCAN_SLICE_S, then the one waiting longest goes. A holder that has not
+    asked again a slice after its own ended (rows no pattern is run on, an exit that did
+    not release) loses the turn, so nothing can keep it without scanning.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._waiting: collections.deque[object] = collections.deque()
+        self.owner: object | None = None
+        self.until = 0.0     # the end of the owner's slice
+
+    def take(self, me: object, stopped: Callable[[], bool]) -> float:
+        """Called by a scan that is not the owner inside its slice; seconds it waited.
+        Raises InterruptedError once `stopped()` while it waits."""
+        start = now = time.monotonic()
+        with self._cond:
+            if self.owner is me:
+                if not self._waiting:
+                    self.until = now + SCAN_SLICE_S
+                    return 0.0
+                self.owner = None
+            self._waiting.append(me)
+            try:
+                while self._waiting[0] is not me or (
+                        self.owner is not None and now < self.until + SCAN_SLICE_S):
+                    self._cond.wait(SCAN_SLICE_S)
+                    if stopped():
+                        raise InterruptedError("read stopped")
+                    now = time.monotonic()
+            finally:
+                self._waiting.remove(me)
+                self._cond.notify_all()     # the next in line looks again
+            self.owner, self.until = me, now + SCAN_SLICE_S
+            return now - start
+
+    def release(self, me: object) -> None:
+        with self._cond:
+            if self.owner is me:
+                self.owner = None
+                self._cond.notify_all()
+
+
+_scan_turn = _ScanTurn()
+
+
+def _make_regexp(
+    budget_s: float = MATCH_BUDGET_S, stopped: Callable[[], bool] = lambda: False,
+    turn: _ScanTurn | None = None,
+):
     """A cached-pattern, time-budgeted REGEXP implementation for SQLite (`raw REGEXP ?`).
 
     User-supplied patterns run here, so this has to survive a hostile one. Running match
@@ -812,20 +950,33 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
     caller as a generic OperationalError, and the flag is what tells a real budget stop
     from an unrelated SQL error. `window_spent` says which limit it was, because the two
     need different remedies (see _budget_error).
+
+    `stopped` ends the scan between two rows, budget or no budget (see _ReadConn.cut).
+
+    With `turn` the scan takes turns with the others that have it (see _ScanTurn), and the
+    caller calls `release()` however the query ends. Time spent waiting is not the scan's.
     """
     cache: dict[str, regex.Pattern[str]] = {}
     deadline: list[float | None] = [None]
+    me = object()
 
     def regexp(pattern: str, value: str | None) -> bool:
         if value is None:
             return False
+        if stopped():
+            raise InterruptedError("read stopped")
         pat = cache.get(pattern)
         if pat is None:
             pat = compile_user_regex(pattern)
             cache[pattern] = pat
+        now = time.monotonic()
         if deadline[0] is None:
-            deadline[0] = time.monotonic() + budget_s
-        remaining = deadline[0] - time.monotonic()
+            deadline[0] = now + budget_s
+        if turn is not None and (turn.owner is not me or now >= turn.until):
+            waited = turn.take(me, stopped)
+            deadline[0] += waited
+            now += waited
+        remaining = deadline[0] - now
         if remaining <= 0:
             regexp.timed_out = regexp.window_spent = True
             raise TimeoutError("match budget exceeded")
@@ -846,6 +997,7 @@ def _make_regexp(budget_s: float = MATCH_BUDGET_S):
 
     regexp.timed_out = False
     regexp.window_spent = False
+    regexp.release = (lambda: None) if turn is None else (lambda: turn.release(me))
     return regexp
 
 
@@ -859,6 +1011,18 @@ def _budget_error(rx: Callable[..., bool]) -> MatchBudgetExceeded:
     return MatchBudgetExceeded(
         "match pattern exceeded the matching time budget; simplify the regex"
     )
+
+
+SESSION_ID_PREFIX = "id:"
+
+
+def session_name_refusal(name: str) -> str | None:
+    """Why a session cannot be called `name`: it would read as an id wherever a session is
+    named (resolve_session). None when it can."""
+    digits = name.removeprefix(SESSION_ID_PREFIX)
+    if not (digits.isascii() and digits.isdecimal()):
+        return None
+    return "a session name cannot be a number or id:<number>: it would read as a session id"
 
 
 class Store:
@@ -882,6 +1046,7 @@ class Store:
         self._trim_unannounced = 0
         self._trim_caps: list[int] = []   # the caps the pending lines were trimmed under
         self._expire_unannounced = 0
+        self._chunk = 1_000           # rows the next delete chunk takes (see _chunk_rows)
         self._age_sweep_due = False   # an age sweep a held write lock put off to the next tick
         # time.time() when another process's write lock first refused a batch, None while
         # writes go through (see _insert_when_unlocked).
@@ -922,10 +1087,18 @@ class Store:
         # Next `lines.id` to hand out. The daemon owns this sequence (see _insert_batch);
         # it is seeded from the file at start() and only ever moves up (_resync_next_id).
         self._next_id = 1
-        # Commit coalescing state (see _commit_hold): the averaged rate as of the last commit.
-        self._ingest_rate = 0.0
+        # Ids were spent on rows that are not stored (a failed commit), so SQL's MAX(id) no
+        # longer tells a restart where the sequence stands: see _mark_ids.
+        self._ids_unmarked = False
+        # Commit coalescing state (see _commit_hold).
         self._last_commit = 0.0
         self._hold_off_until = 0.0
+        self._hurry = asyncio.Event()   # ends a running hold; cleared once its cause is in hand
+        self.watching = 0    # live windows open
+        self._no_hold = 0               # no_hold() contexts entered
+        # Set by a port that received lines while its last batch was with the writer: a hold
+        # that collected nothing here was still not kept for nothing.
+        self.rx_waiting = False
         # Stamp order (see _check_stamp_order): the newest `ts` stored, and the current
         # episode of rows committing past the window slack behind it.
         self._top_ts = 0.0
@@ -961,12 +1134,12 @@ class Store:
         # no longer counts, so it forces a rebuild. ponytail: grows with the plot names a
         # capture has ever held (the rebuild's own scan holds as many at once).
         self._plot_evicted: set[tuple[str, str]] = set()
-        # One cached read connection per match_executor worker (see _read_conn). The set
-        # exists so stop() can close them all; `_read_epoch` retires the cached handles.
+        # One cached read connection per pool worker (see _on_read_conn), listed so the loop
+        # can stop their reads and close them. `_reads_over` says why no read runs any more.
         self._read_local = threading.local()
-        self._read_conns: set[sqlite3.Connection] = set()
+        self._read_conns: set[_ReadConn] = set()
         self._read_conns_lock = threading.Lock()
-        self._read_epoch = 0
+        self._reads_over: str | None = None
 
     # -- lifecycle --------------------------------------------------------------------
 
@@ -1011,7 +1184,7 @@ class Store:
                 self._tick_checks_blocking()
             else:
                 await asyncio.get_running_loop().run_in_executor(
-                    match_executor(), self._tick_checks_blocking)
+                    read_executor(), self._tick_checks_blocking)
         except Exception as exc:
             await self._fail_capture(str(exc) or type(exc).__name__)
             return False
@@ -1034,11 +1207,13 @@ class Store:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._fail_queued(reason)
+        self._cut_reads(reason)
         if self._conn is not None:
             # SQLite skips its checkpoint on close once the main file has moved, so the
             # -wal would stay at the path and be replayed into whatever file is there now.
             # Emptying it through the old handle first, before any reader closes, leaves
-            # nothing to replay. An open read (ours or another program's) refuses that;
+            # nothing to replay. An open read (ours are cut, another program's is not)
+            # refuses that;
             # then the -wal and -shm are moved off the path instead (also when stop()
             # cancels the wait).
             emptied = False
@@ -1109,6 +1284,7 @@ class Store:
     async def start(
         self, retention_days: int = 10, max_db_bytes: int = 0, min_sessions: int = 0
     ) -> None:
+        self._reads_over = None
         self._retention_days = retention_days
         self._max_db_bytes = max(0, int(max_db_bytes))
         self._min_sessions = max(0, int(min_sessions))
@@ -1119,9 +1295,8 @@ class Store:
                 self._conn.close()
                 self._conn = None
             if type(exc) is not sqlite3.DatabaseError:
-                # Operational (full, locked, read-only, unopenable) or a code fault
-                # (Integrity, Programming...): the file is not to blame. Corruption and
-                # not-a-database raise the base class itself.
+                # A code fault (Integrity, Programming...): the file is not to blame.
+                # Corruption and not-a-database raise the base class itself.
                 raise
             raise CaptureUnreadable(
                 f"capture {self._db_path} is unreadable ({exc}): move it aside or set "
@@ -1145,11 +1320,26 @@ class Store:
     def _open_capture(self) -> None:
         """Open the writer and read what this run continues from. Every read of the existing
         file is here, so a corrupt one fails as CaptureUnreadable before anything runs."""
+        try:
+            self._read_capture()
+        except (sqlite3.OperationalError, OSError) as exc:
+            # Full, locked, read-only, unopenable: one line naming the file, and no advice to
+            # move it aside, which is for a corrupt one.
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            raise CaptureUnreadable(f"cannot open capture {self._db_path}: {exc}") from exc
+
+    def _read_capture(self) -> None:
         self._conn = conn = self._open_writer()
         # Seed past any id a stored session still refers to, not just past the live rows.
         # Sessions are never deleted by retention or `purge --all`, so an emptied `lines`
         # table would otherwise restart the sequence inside an old session's range.
         self._next_id = max(self._max_id_sql(conn), self._max_session_ref_id()) + 1
+        # And past ids a failed commit spent (see _mark_ids): they were handed out as newest.
+        mark = conn.execute("SELECT value FROM meta WHERE key = 'next_id'").fetchone()
+        if mark is not None and str(mark["value"]).isdecimal():
+            self._next_id = max(self._next_id, int(mark["value"]))
         # A clock stepped back across a restart leaves stored rows ahead of the new ones.
         self._top_ts = conn.execute("SELECT MAX(ts) FROM lines").fetchone()[0] or 0.0
         # The capture identity outlives the daemon process: a restart against the same file
@@ -1360,6 +1550,7 @@ class Store:
             in_hand, gave_up = 0, False
             try:
                 self._queue.put_nowait(None)  # sentinel: flush and exit
+                self.hurry()
             except asyncio.QueueFull:
                 log.error("store writer queue full at shutdown; cancelling writer")
                 # Read before the cancel: a cancelled writer takes the count with it.
@@ -1383,7 +1574,9 @@ class Store:
                 log.error("capture %s %s; stopping without them: %d row%s not saved",
                           self._db_path, why, lost, "" if lost == 1 else "s")
         self.stop_subscribers()
+        await self._cut_reads_returned(_READ_STOP_WAIT_S)
         if self._conn is not None:
+            self._mark_ids()
             self._conn.close()
             self._conn = None
         self._close_read_conns()
@@ -1403,7 +1596,11 @@ class Store:
         Closes the feed too. The capture keeps committing for the graceful wait, and a
         fan-out after the sentinel sheds it from a full queue; a subscriber arriving after
         this call would never be sent one.
+
+        The reads on workers end here as well, so their clients get the shutdown's 503 rather
+        than the graceful wait's cancel, and none is still running when stop() closes up.
         """
+        self._cut_reads(READ_STOPPED_MSG)
         self._subscribers_closed = True
         self._subscribers_stopped.set()
         for q in self._subscribers:
@@ -1413,13 +1610,42 @@ class Store:
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(None)
 
-    def _close_read_conns(self) -> None:
+    def _cut_reads(self, reason: str) -> None:
+        """End every read running on a worker and refuse the later ones, with `reason`."""
         with self._read_conns_lock:
-            conns, self._read_conns = self._read_conns, set()
-            self._read_epoch += 1
-        for c in conns:
+            if self._reads_over is None:
+                self._reads_over = reason
+            for conn in self._read_conns:
+                if conn.busy:
+                    self._cut_locked(conn)
+
+    @staticmethod
+    def _cut_locked(conn: _ReadConn) -> None:
+        # Both: interrupt() reaches a statement at once, one that is a single long VM step
+        # (a bare COUNT(*)) included, and is lost between two statements; the flag is not.
+        conn.cut = True
+        conn.interrupt()
+
+    async def _cut_reads_returned(self, timeout: float) -> None:
+        """Wait up to `timeout` for the cut reads to be off their connections."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._read_conns_lock:
+                if not any(conn.busy for conn in self._read_conns):
+                    return
+            await asyncio.sleep(0.005)
+
+    def _close_read_conns(self) -> None:
+        """Close the idle read connections; a busy one is left to its worker (_ReadConn).
+        Follows _cut_reads, so no worker takes one up again."""
+        with self._read_conns_lock:
+            idle = {conn for conn in self._read_conns if not conn.busy}
+            for conn in self._read_conns:
+                conn.retired = True
+            self._read_conns -= idle
+        for conn in idle:
             with contextlib.suppress(Exception):
-                c.close()
+                conn.close()
 
     def _writer_exited(self, task: asyncio.Task) -> None:
         """Fail what is queued when the writer dies of an unexpected exception.
@@ -1459,7 +1685,7 @@ class Store:
                 # A barrier is not a write: resolve it rather than failing it, or the
                 # counter would report a lost line that never existed. "Everything ahead
                 # of me is done" is true once the queue has been abandoned.
-                _resolve_drain(req)
+                _resolve_drain(req, self._next_id - 1)
                 continue
             rows += 1
             if not req.future.done():
@@ -1509,6 +1735,7 @@ class Store:
         backlog is not held back, it is committed over successive iterations of this loop.
         """
         assert self._queue is not None
+        capped = False
         while True:
             self._in_hand = 0
             req = await self._queue.get()
@@ -1516,25 +1743,30 @@ class Store:
                 return
             self._in_hand = 1
             if isinstance(req, _Drain):
-                _resolve_drain(req)   # nothing is in flight: the last batch is committed
+                # nothing is in flight: the last batch is committed
+                _resolve_drain(req, self._next_id - 1)
                 continue
             now = time.monotonic()
-            hold = 0.0 if now < self._hold_off_until else _commit_hold(
-                self._ingest_rate, now - self._last_commit, self._queue.qsize() + 1
+            hold = 0.0 if self._no_hold or capped or now < self._hold_off_until else _commit_hold(
+                now - self._last_commit, self._queue.qsize() + 1, self.watching > 0
             )
-            if hold:
+            if hold and not self._hurry.is_set():
+                self.rx_waiting = False
                 try:
-                    await asyncio.sleep(hold)
+                    await wait_for(self._hurry.wait(), hold)
+                except asyncio.TimeoutError:   # not builtin TimeoutError on 3.10
+                    if self._queue.empty() and not self.rx_waiting:
+                        self._hold_off_until = time.monotonic() + _HOLD_BACKOFF_S
                 except asyncio.CancelledError:
                     # `req` is off the queue, so _fail_queued cannot reach it.
                     self._fail_write(req, StoreError("store writer exited"))
                     raise
-                if self._queue.empty():
-                    self._hold_off_until = time.monotonic() + _HOLD_BACKOFF_S
             batch = [req]
             stop = False
             drain: _Drain | None = None
-            while len(batch) < _MAX_BATCH_ROWS:  # absorb what is queued, up to the cap
+            points = len(req.plot or ())
+            # absorb what is queued, up to the caps
+            while len(batch) < _MAX_BATCH_ROWS and points < _MAX_BATCH_POINTS:
                 try:
                     nxt = self._queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -1549,6 +1781,11 @@ class Store:
                     drain = nxt
                     break
                 batch.append(nxt)
+                points += len(nxt.plot or ())
+            # Cut at the point cap with rows left: a backlog, which the next pass does not hold.
+            capped = points >= _MAX_BATCH_POINTS and not self._queue.empty()
+            if self._queue.empty():
+                self._hurry.clear()   # whatever asked for it is in this batch
             notice = self._check_stamp_order(batch)
             if notice is not None:
                 batch.append(notice)
@@ -1584,12 +1821,9 @@ class Store:
                     t0 = time.perf_counter()
                     self._conn.commit()  # single durability point for the whole batch
                     elapsed = time.perf_counter() - t0
-                    now = time.monotonic()
-                    self._ingest_rate = (
-                        self._ingest_rate * math.exp(-(now - self._last_commit) / _RATE_TAU_S)
-                        + len(batch) / _RATE_TAU_S
-                    )
-                    self._last_commit = now
+                    self._last_commit = time.monotonic()
+                    if self._ids_unmarked:
+                        self._mark_ids()
                     if elapsed >= _SLOW_COMMIT_S:
                         log.warning(
                             "slow capture commit: %.0f ms for %d rows",
@@ -1601,8 +1835,9 @@ class Store:
                     log.error("batch commit failed: %s", exc)
                     with contextlib.suppress(Exception):
                         self._conn.rollback()
-                    # The rolled-back ids stay spent (a harmless gap). The plot summary is
-                    # untouched: it is fed only after a commit (below).
+                    # The rolled-back ids stay spent (a gap). The plot summary is untouched:
+                    # it is fed only after a commit (below).
+                    self._ids_unmarked = True
                     for item, _row, item_exc in results:
                         self._fail_write(
                             item,
@@ -1637,7 +1872,7 @@ class Store:
                 # Every exit from this batch releases the barrier, failures included: a
                 # waiter that outlived the rows it was waiting for must not hang.
                 if drain is not None:
-                    _resolve_drain(drain)
+                    _resolve_drain(drain, self._next_id - 1)
 
     async def _insert_when_unlocked(self, batch: list[_WriteReq]) -> None:
         """`_insert_batch`, retried with the batch kept while another process holds the
@@ -1829,7 +2064,8 @@ class Store:
 
         Each row is inserted on its own so a single bad one (a CHECK violation, a duplicate
         id) fails alone. Ids still come from the daemon's sequence, resynced first so a
-        foreign row cannot collide again.
+        foreign row cannot collide again. A failure that rolls the transaction back fails
+        every row inserted before it too: they are not there to commit.
         """
         self._resync_next_id()
         results: list[tuple[_WriteReq, dict[str, Any] | None, Exception | None]] = []
@@ -1840,8 +2076,35 @@ class Store:
                 results.append((item, row, None))
             except Exception as exc:  # one bad insert must not lose the others
                 log.warning("line insert failed: %s", exc)
+                assert self._conn is not None
+                if not self._conn.in_transaction:
+                    # SQLite rolled the transaction back by itself (database full, I/O
+                    # error), and the rows inserted before this one went with it.
+                    self._ids_unmarked = True
+                    results = [(it, None, exc if err is None else err)
+                               for it, _row, err in results]
                 results.append((item, None, exc))
         return results
+
+    def _mark_ids(self) -> None:
+        """Record where the id sequence stands, once ids were spent on rows that are not
+        stored. `max_id()` has handed them out as newest, and a restart seeds the sequence
+        from the rows it finds: without the record it gave them to new lines, under the same
+        capture identity, and a `since_id` cursor taken before the restart missed those.
+
+        Tried after the next commit, on the maintenance tick and at stop, until it lands."""
+        if not self._ids_unmarked or self._conn is None:
+            return
+        try:
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('next_id', ?)",
+                               (str(self._next_id),))
+            self._conn.commit()
+        except sqlite3.Error as exc:
+            log.debug("id sequence not recorded yet: %s", exc)
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.rollback()
+            return
+        self._ids_unmarked = False
 
     def _resync_next_id(self) -> None:
         """Move the id sequence past any row another writer put in the file. Never down.
@@ -1875,8 +2138,11 @@ class Store:
         try:
             self._insert_children(line_id, can, plot)
         except Exception:
-            with contextlib.suppress(Exception):
-                self._conn.execute("DELETE FROM lines WHERE id = ?", (line_id,))
+            # Unless the failure rolled the transaction back, line row included: a DELETE
+            # would then open a new one, and hide the rollback from _insert_individually.
+            if self._conn.in_transaction:
+                with contextlib.suppress(Exception):
+                    self._conn.execute("DELETE FROM lines WHERE id = ?", (line_id,))
             raise
         row["id"] = line_id
         return row
@@ -1979,8 +2245,28 @@ class Store:
         return req.future
 
     async def add_line(self, **kwargs: Any) -> dict[str, Any]:
-        """Enqueue a line and return the stored row (with its id): `submit_line` + await."""
-        return await (await self.submit_line(**kwargs))
+        """Enqueue a line and return the stored row (with its id): `submit_line` + await.
+
+        The caller waits for this row, so no commit hold is spent on it (see _commit_hold).
+        """
+        fut = await self.submit_line(**kwargs)
+        self.hurry()
+        return await fut
+
+    def hurry(self) -> None:
+        """The caller waits for a row it has queued: commit it without a hold."""
+        self._hurry.set()
+
+    @contextlib.contextmanager
+    def no_hold(self) -> Iterator[None]:
+        """While entered, the writer holds no commit (see _commit_hold) and ends a running
+        hold: for rows that wait where the write queue does not show them."""
+        self._no_hold += 1
+        self._hurry.set()
+        try:
+            yield
+        finally:
+            self._no_hold -= 1
 
     async def drain_writes(self) -> None:
         """Wait until every line queued before this call has been written and given its id.
@@ -1997,7 +2283,20 @@ class Store:
             return
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         await self._queue.put(_Drain(future=fut))
+        self.hurry()
         await fut
+
+    def barrier(self) -> asyncio.Future | None:
+        """drain_writes without the wait: a future for the newest id once every row queued
+        before this call is written. A row queued later gets an id above it, and no row is
+        broadcast from behind the barrier before the future is done. None with no writer
+        running or no room in the queue."""
+        if self._queue is None or not self.writer_alive or self._queue.full():
+            return None
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._queue.put_nowait(_Drain(future=fut))
+        self.hurry()
+        return fut
 
     # -- WebSocket fan-out ------------------------------------------------------------
 
@@ -2160,7 +2459,12 @@ class Store:
         return self._session_dict(row)
 
     def resolve_session(self, ref: str) -> dict[str, Any] | None:
-        """Look up a session by numeric id or by name (the newest match wins)."""
+        """Look up a session by id (`4` or `id:4`) or by name (the newest match wins).
+
+        A number that is one session's id and another's name raises AmbiguousSession, since a
+        purge or a verdict over the wrong one of them goes unnoticed. New sessions cannot take
+        such a name (`session_name_refusal`), older captures hold them.
+        """
         assert self._conn is not None
         # is_decimal_token(), not isdigit() or isdecimal(). isdigit() is true for e.g. "²",
         # which int() rejects with ValueError - so a session named "²" crashed the lookup
@@ -2170,17 +2474,22 @@ class Store:
         # bounds the length not at all, so a 5000-digit ref raised past CPython's conversion
         # limit - a 500 with a traceback on /sessions/{ref}/export and on every endpoint
         # taking session=.
-        if p.is_decimal_token(ref):
-            row = self._conn.execute(
-                f"SELECT {self._SESSION_COLS} FROM sessions WHERE id = ?", (int(ref),)
-            ).fetchone()
-            if row:
-                return self._session_dict(row)
-        row = self._conn.execute(
+        digits = ref.removeprefix(SESSION_ID_PREFIX)
+        by_id = None
+        if p.is_decimal_token(digits) and int(digits) <= _MAX_LINE_ID:   # else no id
+            by_id = self.get_session(int(digits))
+        if digits != ref and p.is_decimal_token(digits):
+            return by_id
+        by_name = self._session_dict(self._conn.execute(
             f"SELECT {self._SESSION_COLS} FROM sessions WHERE name = ? ORDER BY id DESC LIMIT 1",
             (ref,),
-        ).fetchone()
-        return self._session_dict(row)
+        ).fetchone())
+        if by_id is None or by_name is None or by_id["id"] == by_name["id"]:
+            return by_id or by_name
+        raise AmbiguousSession(
+            f"session {ref} is ambiguous: it is the id of session {by_id['id']} "
+            f"({one_line(by_id['name'][:80])}) and the name of session {by_name['id']}; give "
+            f"{SESSION_ID_PREFIX}{by_id['id']} or {SESSION_ID_PREFIX}{by_name['id']}")
 
     def session_trimmed(self, session: dict[str, Any]) -> bool:
         """Whether retention, the size cap or a purge took this session's oldest lines.
@@ -2268,6 +2577,25 @@ class Store:
             await self.drain_writes()
             return await self._open_session_locked(name, note, auto, self._next_id), None
 
+    async def open_auto_session(self, name: str) -> None:
+        """Open an automatic session, unless one runs once every session change ahead of this
+        call is through: a named one being started must not be closed by it."""
+        async with self._session_lock:
+            await self._open_auto_locked(name)
+
+    async def remove_session(self, session_id: int, reopen_auto: str | None = None) -> None:
+        """delete_session, not while another session change is in the middle of closing it, and
+        with none left running an automatic one named `reopen_auto`."""
+        async with self._session_lock:
+            self.delete_session(session_id)
+            if reopen_auto is not None:
+                await self._open_auto_locked(reopen_auto)
+
+    async def _open_auto_locked(self, name: str) -> None:
+        if self.active_session() is None:
+            await self.drain_writes()
+            await self._open_session_locked(name, "", True, self._next_id)
+
     async def _open_session_locked(
         self, name: str, note: str, auto: bool, start_id: int
     ) -> dict[str, Any]:
@@ -2285,7 +2613,8 @@ class Store:
             ts=time.time(), port="", dir="-", chan="marker", seq=None,
             raw=f"session start: {name}" + (f" ({note})" if note else ""),
         )
-        return self.resolve_session(str(session_id)) or {}
+        assert session_id is not None
+        return self.get_session(session_id) or {}
 
     async def stop_session(
         self, reopen_auto: str | None = None, only_id: int | None = None
@@ -2329,7 +2658,7 @@ class Store:
             (time.time(), row["id"], session["id"]),
         )
         self._conn.commit()
-        closed = self.resolve_session(str(session["id"]))
+        closed = self.get_session(session["id"])
         if closed is not None and closed["auto"] and not self._captured_traffic(closed):
             self.delete_session(closed["id"])
         return closed
@@ -2475,6 +2804,7 @@ class Store:
         over the chunk's own points, so a delete costs O(chunk) rather than a rebuild.
         """
         assert self._conn is not None
+        t0 = time.perf_counter()
         max_before = self._max_id_sql(self._conn)
         gone = self._plot_points_in(select_ids, params)
         cur = self._conn.execute(f"DELETE FROM lines WHERE id IN ({select_ids})", params)
@@ -2486,7 +2816,14 @@ class Store:
             # The newest rows may have gone (a purge after a clock step back); a stale
             # `_top_ts` would count every in-order row after it as late.
             self._top_ts = self._conn.execute("SELECT MAX(ts) FROM lines").fetchone()[0] or 0.0
+        if cur.rowcount >= _RETENTION_CHUNK_MIN:   # a remnant says little about the cost a row
+            took = max(time.perf_counter() - t0, 1e-6)
+            self._chunk = int(cur.rowcount * _RETENTION_CHUNK_S / took)
         return cur.rowcount
+
+    def _chunk_rows(self) -> int:
+        """How many rows the next delete chunk takes (see _RETENTION_CHUNK_S)."""
+        return min(max(self._chunk, _RETENTION_CHUNK_MIN), _RETENTION_CHUNK)
 
     def _plot_points_in(
         self, select_ids: str, params: tuple[Any, ...]
@@ -2820,7 +3157,7 @@ class Store:
                 index = _lines_index(port_value, [chan])
             elif chan == "event":   # only `per_chan`; the text that makes the index usable
                 terms.insert(0, NOT_DATA_SQL)
-                index = " INDEXED BY idx_lines_plain_event"
+                index = " INDEXED BY idx_lines_text_event"
             elif chan is not None:
                 terms.insert(0, "chan = ?")
                 args.insert(0, chan)
@@ -2941,7 +3278,7 @@ class Store:
                 " ORDER BY id", [name, lo, *globs],
             )
             count, first_raw = 0, ""
-            cut = (RX_CUT.format(port=name), RX_CUT_PLACED.format(port=name))
+            cut = RX_CUT.format(port=name)
             for line_id, ts, raw in rows:
                 if skip_cut and raw.startswith(cut):
                     continue
@@ -3108,58 +3445,97 @@ class Store:
             "WHERE p.port IS NOT NULL) SELECT port FROM p WHERE port IS NOT NULL"
         )]
 
-    def _read_on_private_conn(self, reader: Callable[..., Any], **kwargs: Any) -> Any:
+    def _read_on_private_conn(
+        self, reader: Callable[..., Any], *, call: _ReadCall | None = None, **kwargs: Any
+    ) -> Any:
         """Run one read on this worker thread's cached read connection."""
-        return self._on_read_conn(lambda conn: reader(conn=conn, **kwargs))
+        return self._on_read_conn(lambda conn: reader(conn=conn, **kwargs), call)
 
-    def _on_read_conn(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
-        """Call `fn` with this thread's cached read connection, once more on a fresh one if
-        `stop()` closed the handle between the epoch check and the query (the two are not
-        atomic). Every worker-side read goes through here."""
+    def _on_read_conn(
+        self, fn: Callable[[sqlite3.Connection], Any], call: _ReadCall | None = None
+    ) -> Any:
+        """Call `fn` with this thread's cached read connection. Every worker-side read goes
+        through here, so the loop can cut it (`call`, _cut_reads): it then raises ReadStopped."""
+        conn = self._take_read_conn(call)
         try:
-            return fn(self._read_conn())
-        except sqlite3.ProgrammingError:
-            if getattr(self._read_local, "epoch", None) == self._read_epoch:
-                raise
-            return fn(self._read_conn())
+            # Set for each read: query_can_ids puts its own handler in this one's place.
+            conn.set_progress_handler(lambda: conn.cut, _READ_CHECK_STEPS)
+            return fn(conn)
+        except Exception:
+            if conn.cut:
+                raise ReadStopped(self._reads_over or "read stopped") from None
+            raise
+        finally:
+            with self._read_conns_lock:
+                if conn.cut:
+                    # A statement clears the interrupt, which would otherwise refuse the
+                    # checkpoint a close makes and leave the -wal behind.
+                    conn.cut = False
+                    conn.execute("SELECT 1").fetchone()
+                conn.busy = False
+                if call is not None:
+                    call.conn = None
+                if conn.retired:
+                    self._read_conns.discard(conn)
+            if conn.retired:
+                conn.close()
 
-    def _read_conn(self) -> sqlite3.Connection:
-        """This thread's cached read connection, opened on first use and kept until stop().
-
-        One per match_executor worker (threading.local), so an offloaded read no longer
-        pays a connect, the schema parse and a cold page cache per call. `stop()` closes
-        them all from the loop thread (hence check_same_thread=False) and bumps the epoch,
-        so a worker holding a closed handle reopens rather than failing.
-        """
-        local = self._read_local
-        conn = getattr(local, "conn", None)
-        if conn is not None and local.epoch == self._read_epoch:
-            return conn
-        conn = self._open_read_conn()
+    def _take_read_conn(self, call: _ReadCall | None) -> _ReadConn:
+        """This thread's read connection, marked busy. Opened on first use and kept until
+        stop(): one per worker, so a read does not pay a connect, the schema parse and a cold
+        page cache per call."""
+        conn = getattr(self._read_local, "conn", None)
+        if conn is None or conn.retired:
+            if self._reads_over is None:
+                conn = self._read_local.conn = self._open_read_conn()
         with self._read_conns_lock:
-            local.conn, local.epoch = conn, self._read_epoch
-            self._read_conns.add(conn)
-        return conn
+            over = self._reads_over
+            if over is None:
+                self._read_conns.add(conn)
+                if call is None or not call.stopped:
+                    conn.busy, conn.cut = True, False
+                    if call is not None:
+                        call.conn = conn
+                    return conn
+            unlisted = conn is not None and conn not in self._read_conns and not conn.retired
+        if unlisted:   # opened as the reads ended: _close_read_conns will not see it
+            conn.retired = True
+            conn.close()
+        raise ReadStopped(over or "read stopped")
+
+    async def _on_worker(
+        self, pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Run `fn` (which passes its `call=` to _on_read_conn) on `pool`. Cancelling this
+        stops the read too, rather than leaving a worker busy for nobody."""
+        call = _ReadCall()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                pool, functools.partial(fn, *args, call=call, **kwargs))
+        except asyncio.CancelledError:
+            with self._read_conns_lock:
+                call.stopped = True   # one still queued has no connection yet
+                if call.conn is not None:
+                    self._cut_locked(call.conn)
+            raise
 
     async def _offload(self, reader: Callable[..., Any], **kwargs: Any) -> Any:
         """Run an analytical read off the event loop, against its own read connection.
 
         Every heavy read shares one policy, so it is stated here rather than in five
-        near-identical wrappers: the work goes to **match_executor, never the default
-        pool**, because the default pool is what joins the serial reader thread on detach
-        and shutdown and must never queue behind an analytics scan. WAL lets these readers
-        run concurrently with the writer.
+        near-identical wrappers: the work goes to **read_executor, never the default
+        pool**, where it would hold up unrelated thread work, and never match_executor,
+        where it would queue behind regex scans. WAL lets these readers run concurrently
+        with the writer.
 
         An in-memory database cannot be reopened from another thread, so it runs inline.
-        `query_lines_safe` does not come through here: it offloads only when a `match` is
-        present and has to translate the regex budget, which is its own contract.
+        `query_lines_safe` does not come through here: it offloads only some queries and has
+        to translate the regex budget, which is its own contract.
         """
         if self._db_path in (":memory:", ""):
             return reader(**kwargs)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            match_executor(), functools.partial(self._read_on_private_conn, reader, **kwargs)
-        )
+        return await self._on_worker(
+            read_executor(), self._read_on_private_conn, reader, **kwargs)
 
     async def id_ceiling_safe(self, until_ts: float) -> int:
         """_window_id_ceiling, off the loop: an index walk the length of the window."""
@@ -3173,7 +3549,7 @@ class Store:
         """
         return await self._offload(self.count_lines, **kwargs)
 
-    def _open_read_conn(self) -> sqlite3.Connection:
+    def _open_read_conn(self) -> _ReadConn:
         """Open a read connection to the same DB file (WAL allows concurrent readers).
 
         No `regexp` is registered, as on the loop connection (see start()): the connection
@@ -3181,7 +3557,8 @@ class Store:
         query registers its own (`_query_lines_on`).
         """
         self._check_path()
-        conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        # check_same_thread=False: the loop interrupts a read, and closes an idle connection.
+        conn = sqlite3.connect(self._db_path, check_same_thread=False, factory=_ReadConn)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA cache_size=-8000")   # 8 MB of page cache per reader
         return conn
@@ -3235,8 +3612,10 @@ class Store:
             return self.query_lines_context(rx, context, **kwargs)
         return self.query_lines(**kwargs)
 
-    def _query_lines_threadsafe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
-        return self._on_read_conn(lambda conn: self._query_lines_on(conn, **kwargs))
+    def _query_lines_threadsafe(
+        self, *, call: _ReadCall | None = None, **kwargs: Any
+    ) -> tuple[list[dict[str, Any]], bool]:
+        return self._on_read_conn(lambda conn: self._query_lines_on(conn, **kwargs), call)
 
     def _query_lines_on(
         self, conn: sqlite3.Connection, **kwargs: Any
@@ -3244,7 +3623,7 @@ class Store:
         # Arm a fresh budget for THIS query. The connection is cached across queries, and
         # the budget has to be per query, not per connection, or a long-lived connection
         # would carry an already-spent deadline into the next request.
-        rx = _make_regexp()
+        rx = _make_regexp(stopped=lambda: getattr(conn, "cut", False), turn=_scan_turn)
         conn.create_function("regexp", 2, rx, deterministic=True)
         try:
             return self._read_lines(rx, conn=conn, **kwargs)
@@ -3255,6 +3634,8 @@ class Store:
             if rx.timed_out:
                 raise _budget_error(rx) from None
             raise
+        finally:
+            rx.release()
 
     async def query_lines_safe(
         self, *, context: int = 0, **kwargs: Any
@@ -3269,15 +3650,18 @@ class Store:
         because the pattern runs on the `regex` engine, which releases the GIL and honours
         a timeout (see _make_regexp); with stdlib `re` the pool was decoration. Match-free
         queries are cheap and bounded (limit <= 1000), so they run inline on the loop,
-        except with `until_ts`: `ts <= ?` is not sargable under `ORDER BY id`, and rows out
-        of id order after a clock step are read past one by one.
+        except with a time bound, which goes to read_executor: no `ts` term is sargable under
+        `ORDER BY id`, so after a clock step the rows out of time order are read past one by
+        one until `limit` are found.
         Falls back to inline for an in-memory DB, which cannot be reopened from another
         thread - that path still gets a budget, just on the loop connection.
         """
         if context:
             kwargs["context"] = context
+        timed = any(
+            kwargs.get(k) is not None for k in ("last_ms", "floor_ts", "since_ts", "until_ts"))
         offloadable = (
-            bool(kwargs.get("match")) or kwargs.get("until_ts") is not None
+            bool(kwargs.get("match")) or timed
         ) and self._db_path not in (":memory:", "")
         if not offloadable:
             if kwargs.get("match") and self._conn is not None:
@@ -3290,10 +3674,8 @@ class Store:
                         raise _budget_error(rx) from None
                     raise
             return self.query_lines(**kwargs)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            match_executor(), functools.partial(self._query_lines_threadsafe, **kwargs)
-        )
+        pool = match_executor() if kwargs.get("match") else read_executor()
+        return await self._on_worker(pool, self._query_lines_threadsafe, **kwargs)
 
     async def query_can_frames_safe(self, **kwargs: Any) -> tuple[list[dict[str, Any]], bool]:
         """query_can_frames, off the loop (see _offload).
@@ -3445,7 +3827,8 @@ class Store:
         conn = conn if conn is not None else self._conn
         assert conn is not None
         deadline = time.monotonic() + CAN_IDS_BUDGET_S
-        conn.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)
+        conn.set_progress_handler(
+            lambda: time.monotonic() > deadline or getattr(conn, "cut", False), 10_000)
         try:
             return self._can_ids_on(conn, port, bus, since_id, limit, window)
         except sqlite3.OperationalError as exc:
@@ -3544,6 +3927,8 @@ class Store:
             stat = summary.get((port, name))
             if stat is None:
                 summary[(port, name)] = _PlotStat(sid, value, tick_ms, ts, line_id, 1)
+                if self._plot_lock.locked():
+                    continue   # a rebuild's scan adds the older points and applies the cap
                 if (port, name) in self._plot_evicted:
                     self._plot_dirty = True   # its older points are uncounted
                 if self._plot_counts is None:
@@ -3663,7 +4048,8 @@ class Store:
         Everything with id <= `high` is committed when the scan is launched, and the writer
         keeps folding newer lines into a fresh dict meanwhile; the two are disjoint by id,
         so the merge is exact. A delete during the scan re-dirties the summary, and the
-        next read scans again: at most one chunk stale, never rebuilt in a loop.
+        next read scans again: at most one chunk stale, never rebuilt in a loop. A new name
+        does not, evicted before or not: the merge gives it its older points.
         """
         async with self._plot_lock:
             if not self._plot_dirty:
@@ -3682,7 +4068,8 @@ class Store:
                 if base is not None:
                     stat.count += base.count
                 scanned[key] = stat
-            self._plot_evicted.update(_keep_recent_names(scanned))
+            # Every key left is counted in full, so only what this drops is evicted now.
+            self._plot_evicted = set(_keep_recent_names(scanned))
             self._plot_summary = scanned
             self._plot_counts = None
 
@@ -4322,20 +4709,11 @@ class Store:
             return None
         return int(row[0]), int(row[1])
 
-    def _delete_oldest_chunk(self, limit: int, span: tuple[int, int] | None = None) -> int:
-        """Delete up to `limit` of the oldest lines by id and commit (FK cascades children).
-
-        `span` keeps protected sessions out of the delete (see retention_span): the lines
-        below it go first, then those above it. Two statements, because one `id < ? OR
-        id > ?` walks the whole protected span on every chunk once the lines below it are
-        gone.
-        """
-        if span is None:
-            return self._delete_lines("SELECT id FROM lines ORDER BY id LIMIT ?", (limit,))
-        n = self._delete_lines(
-            "SELECT id FROM lines WHERE id < ? ORDER BY id LIMIT ?", (span[0], limit))
-        return n or self._delete_lines(
-            "SELECT id FROM lines WHERE id > ? ORDER BY id LIMIT ?", (span[1], limit))
+    def _delete_oldest_chunk(self, limit: int, id_to: int = _MAX_LINE_ID) -> int:
+        """Delete up to `limit` of the oldest lines by id, none above `id_to`, and commit (FK
+        cascades children)."""
+        return self._delete_lines(
+            "SELECT id FROM lines WHERE id <= ? ORDER BY id LIMIT ?", (id_to, limit))
 
     def _delete_range_chunk(self, id_from: int, id_to: int, limit: int) -> int:
         return self._delete_lines(
@@ -4360,7 +4738,7 @@ class Store:
         if id_to < id_from:
             return 0
         return await self._delete_chunks(
-            lambda: self._delete_range_chunk(id_from, id_to, _RETENTION_CHUNK)
+            lambda: self._delete_range_chunk(id_from, id_to, self._chunk_rows())
         )
 
     async def delete_before_ts(self, before_ts: float, *, max_id: int | None = None) -> int:
@@ -4375,7 +4753,7 @@ class Store:
         """
         keep = None if max_id is None else (max_id + 1, _MAX_LINE_ID)
         return await self._delete_chunks(
-            lambda: self._delete_expired_chunk(before_ts, _RETENTION_CHUNK, keep)
+            lambda: self._delete_expired_chunk(before_ts, self._chunk_rows(), keep)
         )
 
     def before_ts_span(
@@ -4467,11 +4845,12 @@ class Store:
         freelist = self._conn.execute("PRAGMA freelist_count").fetchone()[0]
         return max(0, (page_count - freelist)) * page_size
 
-    async def _trim_oldest(self, want: int, span: tuple[int, int] | None) -> int:
-        """Delete up to `want` of the oldest lines, in loop-yielding chunks."""
+    async def _trim_oldest(self, want: int, id_to: int = _MAX_LINE_ID) -> int:
+        """Delete up to `want` of the oldest lines, none above `id_to`, in loop-yielding
+        chunks."""
         dropped = 0
         while dropped < want:
-            n = self._delete_oldest_chunk(min(_RETENTION_CHUNK, want - dropped), span)
+            n = self._delete_oldest_chunk(min(self._chunk_rows(), want - dropped), id_to)
             if n == 0:
                 break
             dropped += n
@@ -4489,11 +4868,10 @@ class Store:
         time. Only ever removes the oldest lines, so a capture is truncated at its start,
         never sampled or holed in the middle.
 
-        The session floor is honoured where it can be, so a protected run is the last thing
-        to go. It cannot be honoured absolutely, though: if the protected sessions alone
-        exceed the cap, refusing to trim them would quietly turn the cap into no cap at all
-        and let the disk fill. So a second pass ignores the floor and says so loudly - a
-        configured size cap is a hard bound, and the alternative is a silent one.
+        The session floor does not hold here: strictly oldest first, so a protected run goes
+        only once nothing older is left, and before anything newer than it. Sparing it would
+        either turn the cap into no cap at all or spend the run being captured now. Trimming
+        into it is logged.
         """
         async with self._sweep_lock:
             return await self._sweep_size_locked()
@@ -4562,16 +4940,18 @@ class Store:
         excess = used - int(cap * 0.9)
         want = min(rows, max(1, int(excess / bytes_per_row)))
         span = self.retention_span()
-        dropped = await self._trim_oldest(want, span)
-        if dropped < want and span is not None:
-            forced = await self._trim_oldest(want - dropped, None)
-            if forced:
-                dropped += forced
+        dropped = 0
+        if span is not None:
+            dropped = await self._trim_oldest(want, span[0] - 1)
+            protected = await self._trim_oldest(want - dropped, span[1])
+            if protected:
+                dropped += protected
                 log.warning(
-                    "storage: the %d protected session(s) alone exceed the %d byte cap; "
-                    "trimmed %d of their lines to keep the cap a real bound",
-                    self._min_sessions, cap, forced,
+                    "storage: the protected sessions (min_sessions %d) and what came after "
+                    "them exceed the %d byte cap; trimmed %d of their oldest lines to keep "
+                    "the cap a real bound", self._min_sessions, cap, protected,
                 )
+        dropped += await self._trim_oldest(want - dropped)
         if dropped:
             # Return the freed pages to the filesystem where the database was created with
             # incremental auto-vacuum (see start()); a no-op on one that was not, where the
@@ -4644,11 +5024,12 @@ class Store:
                 since = last_cutoff
         total = 0
         while True:
-            n = self._delete_expired_chunk(cutoff, _RETENTION_CHUNK, span, since)
+            limit = self._chunk_rows()
+            n = self._delete_expired_chunk(cutoff, limit, span, since)
             total += n
             self.lines_expired += n   # per committed chunk, as _trim_oldest
             self._expire_unannounced += n
-            if n < _RETENTION_CHUNK:
+            if n < limit:
                 if self._last_age_sweep is start:   # else an old row landed mid-sweep
                     self._last_age_sweep = (cutoff, span)
                 return total
@@ -4711,6 +5092,7 @@ class Store:
         age_due = self._age_sweep_due or tick % _RETENTION_TICKS == 0
         self._age_sweep_due = False
         try:
+            self._mark_ids()
             self._close_lock_episode()
             trimmed = await self._sweep_size_reported()
             if age_due:

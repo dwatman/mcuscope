@@ -292,7 +292,9 @@ async function exportNow(gen) {
   }
   // A function when the window depends on an option (the lanes' ids differ per Port choice).
   const shown = typeof ctx.shown === "function" ? ctx.shown(values) : ctx.shown;
-  const p = params(effective, { watermark: ctx.watermark, shown });
+  // The list's values are ids; a bare number can also be another session's name.
+  const byId = effective.session == null ? effective : { ...effective, session: `id:${effective.session}` };
+  const p = params(byId, { watermark: ctx.watermark, shown });
   const path = ctx.build(p, values);
   saveRange(range);           // remembered on Export only, so Cancel leaves the last one alone
   if (!path) { closeExport(); return; }   // the caller downloaded it itself (CAN snapshot)

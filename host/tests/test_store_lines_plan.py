@@ -124,7 +124,7 @@ async def test_a_read_without_data_lines_seeks_every_channel(store, port, chans,
         plan = _plan(store, lambda o=order: store.query_lines(
             port=port, chans=chans, limit=5, order=o, data=False, **kw))
         reads = [r for r in plan if " lines" in r and "PRIMARY KEY" not in r]
-        event = [r for r in reads if "idx_lines_plain_event" in r]
+        event = [r for r in reads if "idx_lines_text_event" in r]
         assert len(event) >= 1, f"{bound} {order}: {plan}"
         assert all("chan=?" in r for r in reads if r not in event), f"{bound} {order}: {plan}"
         assert not any("TEMP B-TREE" in r for r in plan), plan

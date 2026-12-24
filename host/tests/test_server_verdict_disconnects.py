@@ -95,6 +95,33 @@ def test_a_live_disconnect_is_incomplete_and_names_the_option(c, monkeypatch) ->
     assert (out["status"], out["gaps"], out["disconnects"]) == ("pass", [], [])
 
 
+def test_a_window_from_a_down_row_stored_after_the_return_has_the_gap(c, monkeypatch) -> None:
+    # The store stalls over a whole disconnect, so the port is back before its row has an id.
+    port, store = c.app.state.ports.get("b"), c.app.state.store
+    real = store._insert_when_unlocked
+
+    async def feed() -> None:
+        gate = asyncio.Event()
+
+        async def insert(batch) -> None:
+            await gate.wait()
+            await real(batch)
+
+        monkeypatch.setattr(store, "_insert_when_unlocked", insert)
+        port._on_bytes(time.time(), b"one\ntwo\n")
+        port._on_disconnect()
+        await asyncio.sleep(0.02)
+        port._on_connect("sim://x")
+        gate.set()
+        await _settled(port)
+
+    on_loop(c, feed())
+    row = port.ledger.downs[-1].row_id
+    for live in ({}, {"timeout_ms": 50}):
+        out = _assert(c, since_id=row, allow_empty=True, **live)
+        assert out["status"] == "incomplete" and len(out["disconnects"]) == 1, (live, out)
+
+
 def test_a_planned_reset_passes_and_is_still_reported(c, monkeypatch) -> None:
     out = _live(c, monkeypatch, lambda: _reset(c, before=b"hello\n", after=b"ready\n"),
                 expect=["ready"], expect_reset=True)

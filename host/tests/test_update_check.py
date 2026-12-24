@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
+import threading
 import time
 
 import httpx
@@ -135,9 +137,9 @@ def test_the_check_asks_pypi_for_the_json_with_a_get(tmp_path) -> None:
 
 
 def test_the_client_is_built_off_the_event_loop(tmp_path, monkeypatch) -> None:
-    """Constructing an AsyncClient loads the CA bundle into an SSL context: blocking work."""
+    """Constructing a Client loads the CA bundle into an SSL context: blocking work."""
     built_on_loop: list[bool] = []
-    real = httpx.AsyncClient
+    real = httpx.Client
 
     def recorder(*args, **kwargs):
         try:
@@ -147,7 +149,7 @@ def test_the_client_is_built_off_the_event_loop(tmp_path, monkeypatch) -> None:
             built_on_loop.append(False)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(uc.httpx, "AsyncClient", recorder)
+    monkeypatch.setattr(uc.httpx, "Client", recorder)
 
     async def run() -> None:
         c = checker(tmp_path, transport=mock_transport("0.4.2"))
@@ -472,3 +474,41 @@ def test_the_update_cache_writer_does_not_use_a_fixed_temp_sibling(tmp_path, mon
     assert seen[0].endswith(".tmp"), "the *.tmp glob below would not see this temp"
     assert json.loads(cache.read_text(encoding="utf-8"))["latest"] == "9.9.9"
     assert list(tmp_path.glob("*.tmp")) == [], "the temp file outlived the write"
+
+
+def test_a_stop_does_not_wait_for_a_name_lookup(tmp_path, monkeypatch) -> None:
+    """getaddrinfo cannot be cancelled, and both `asyncio.run` and the interpreter's exit
+    join executor threads: with a dead resolver a Ctrl-C hung, still holding the capture."""
+    looking, release = threading.Event(), threading.Event()
+    waited_out: list[bool] = []
+    daemon: list[bool] = []
+
+    def dead_resolver(*_a, **_k):
+        daemon.append(threading.current_thread().daemon)
+        looking.set()
+        waited_out.append(not release.wait(10))
+        raise socket.gaierror(socket.EAI_AGAIN, "resolver down")
+
+    monkeypatch.setattr(socket, "getaddrinfo", dead_resolver)
+
+    async def run() -> None:
+        c = checker(tmp_path, url="http://pypi.invalid/json")
+        c._task = asyncio.create_task(c.check_once())
+        await asyncio.to_thread(looking.wait, 10)
+        await c.aclose()
+
+    asyncio.run(run())
+    joined = list(waited_out)
+    release.set()
+    assert daemon, "positive control: the lookup ran"
+    assert joined == [], "the stop waited for the lookup"
+    assert daemon == [True], "the interpreter's exit would wait for it"
+
+
+def test_a_deeply_nested_cache_is_ignored(tmp_path) -> None:
+    path = tmp_path / "update.json"
+    path.write_text("[" * 200_000, encoding="utf-8")
+    with pytest.raises(RecursionError):   # positive control: what json makes of it
+        json.loads(path.read_text(encoding="utf-8"))
+    c = checker(tmp_path)
+    assert c.checked_at is None and c.latest is None

@@ -70,7 +70,8 @@ test("E-5: Export pressed before a reset range waits for the fill that owns the 
   newer();
   await settle();
   holdSessions = false;
-  assert.deepEqual(built, ["7"], "the export covers the session the dialog shows");
+  // As id:7: a bare 7 is refused when another session is named "7" (captures from 0.5.0).
+  assert.deepEqual(built, ["id:7"], "the export covers the session the dialog shows");
 });
 
 // ---- F-17 -------------------------------------------------------------------------------

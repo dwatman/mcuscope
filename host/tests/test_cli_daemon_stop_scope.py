@@ -119,7 +119,7 @@ def test_no_record_and_an_accepted_shutdown_is_judged_by_status(victim, data_dir
 def test_a_record_naming_the_pid_still_lets_the_signal_fallback_work(victim, data_dir,
                                                                     capsys) -> None:
     """Positive control: the same refused shutdown, with a local record, stops the pid."""
-    fake = _FakeDaemon(victim.pid, lambda: victim.poll() is None, accept=False)
+    fake = _FakeDaemon(victim.pid, lambda: pid_running(victim.pid), accept=False)
     try:
         record = cli_daemonctl._pid_file(Settings(url=fake.url, json_out=False, port=None))
         with open(record, "w", encoding="utf-8", newline="") as fh:
