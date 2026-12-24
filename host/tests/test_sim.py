@@ -7,6 +7,7 @@ test_sim_tcp.py, the pty in test_sim_pty.py (POSIX only).
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import os
 import re
@@ -157,6 +158,10 @@ def test_an_over_length_command_is_answered_overflow(sim: mcu_sim.Simulator) -> 
     assert mcu_sim._process_incoming(sim, rx, b">4 ping\n") == ["<4 OK monitor 1 sim"]
     # No recoverable seq (not a command at all): discarded in silence, like the firmware.
     assert mcu_sim._process_incoming(sim, rx, b"noise " + b"y" * 400 + b"\n") == []
+    # Spaces before the seq are skipped, as monitor.c's recover_seq() does.
+    out = mcu_sim._process_incoming(sim, rx, b">  5 " + b"x" * 400 + b"\n")
+    assert out == ["<5 ERR 8 overflow"]
+    assert mcu_sim._process_incoming(sim, rx, b">" + b" " * 400 + b"\n") == []
     # A maximal-length line is still accepted (the cap is 255, not 254).
     maximal = ">5 mark " + "z" * (p.MAX_LINE_BYTES - len(">5 mark "))
     assert len(maximal) == p.MAX_LINE_BYTES
@@ -607,9 +612,6 @@ class _DeadListener:
         self._err = err
         self._fd = fd
         self.accepts = 0
-
-    def settimeout(self, _timeout: float) -> None:
-        pass
 
     def fileno(self) -> int:
         return self._fd
@@ -1062,6 +1064,14 @@ def test_can_filter_takes_the_x_flag_and_refuses_the_r_flag() -> None:
         assert resp.err_name == "badarg", bad
 
 
+def test_a_refused_can_filter_leaves_the_old_one_in_force(sim: mcu_sim.Simulator) -> None:
+    """As monitor.c does: both arguments are parsed before either is stored."""
+    assert resp(sim, ">1 can filter 100 7FF").ok
+    before = dataclasses.replace(sim.state.can[1])
+    assert resp(sim, ">2 can filter 200 zz").err_name == "badarg"
+    assert sim.state.can[1] == before
+
+
 # --- sim-only fault controls (SPEC 7) --------------------------------------------------
 
 
@@ -1107,3 +1117,12 @@ def test_sim_fail_counts_down_and_can_be_cancelled(sim: mcu_sim.Simulator) -> No
     assert resp(sim, ">6 gpio get led").err_name == "busy"
     assert resp(sim, ">7 info").err_name == "busy"
     assert resp(sim, ">8 info").ok
+
+
+def test_a_refused_sim_fail_leaves_the_armed_one(sim: mcu_sim.Simulator) -> None:
+    """SPEC 7: a bad argument changes nothing."""
+    assert resp(sim, ">1 sim fail timeout 2").ok
+    assert resp(sim, ">2 sim fail nack 9999").err_name == "badarg"
+    assert resp(sim, ">3 ping").err_name == "timeout"
+    assert resp(sim, ">4 ping").err_name == "timeout"
+    assert resp(sim, ">5 ping").ok

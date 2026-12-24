@@ -186,6 +186,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: hovering a terminal line from before a chart's data put the chart's cursor on the first sample with that sample's time; it now draws none.
 - Web UI: a disconnected port's hover card was hidden behind the toolbar; it shows, and the chip itself carries a short reason (`no device`, `open failed`).
 - Web UI: clicking a CAN id gave an empty pane when the pane showed another port or had events off; the click now sets both, and `unfilter` puts them back.
+- Simulator: a refused `can filter` or `sim fail` no longer changes the filter, or the failure, already in force.
 
 ### Changed
 

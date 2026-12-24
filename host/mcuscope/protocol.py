@@ -315,8 +315,7 @@ def split_tokens(body: str) -> list[str]:
     parser here and the web UI's use.
 
     Only U+0020 separates, so a tab or a 0x1C-0x1F byte is part of its token, where
-    str.split() would split on it. Runs of spaces collapse and leading spaces are skipped;
-    _recover_seq stays stricter, matching monitor.c's recover_seq().
+    str.split() would split on it. Runs of spaces collapse and leading spaces are skipped.
     """
     return [tok for tok in body.split(" ") if tok]
 
