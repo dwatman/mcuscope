@@ -847,7 +847,9 @@ async def test_a_board_silent_in_mid_episode_has_its_losses_recorded(tmp_path, m
         for _ in range(4):
             await _ingest(port, too_long)
         await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
-        assert port._oversized.triggered and port.unrecorded_loss() == []
+        # The row can be read a moment before the port hears that it is stored.
+        await until(lambda: not port.unrecorded_loss())
+        assert port._oversized.triggered
     finally:
         await store.stop()
 
@@ -865,6 +867,7 @@ async def test_a_refused_loss_row_is_tried_again_while_the_board_is_silent(
         await until(lambda: store.write_errors > 0)
         conn.failing = False
         await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
-        assert port.unrecorded_loss() == []
+        # The row can be read a moment before the port hears that it is stored.
+        await until(lambda: not port.unrecorded_loss())
     finally:
         await store.stop()
