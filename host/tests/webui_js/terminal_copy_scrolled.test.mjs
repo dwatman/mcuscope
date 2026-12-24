@@ -4,19 +4,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { installDom, webuiUrl, makeRow, FakeEl } from "./dom_stub.mjs";
+import { installDom, installPaneTpl, webuiUrl, makeRow } from "./dom_stub.mjs";
 
 const env = installDom();
-const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
-  .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
-const tplRoot = new FakeEl("div");
-for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
-  const el = new FakeEl(m[1]);
-  el.className = m[2];
-  tplRoot.appendChild(el);
-}
-env.byId("paneTpl").content.appendChild(tplRoot);
+installPaneTpl(env);
 
 const { state, pushBuffer } = await import(webuiUrl("state.js"));
 const T = await import(webuiUrl("terminal.js"));

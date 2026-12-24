@@ -408,6 +408,23 @@ export function makePane(over = {}) {
   return { ...newPaneModel({ data: true }, els), ...over };   // every row shows, unless a test hides some
 }
 
+// index.html's pane template for createPane, which builds a real pane from it. Flattened, since
+// createPane looks its elements up by class, and with each chip's channel (`data-ch`).
+export function installPaneTpl(env) {
+  const tpl = readFileSync(new URL("index.html", WEBUI), "utf8")
+    .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
+  const root = new FakeEl("div");
+  for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"[^>]*>/g)) {
+    const el = new FakeEl(m[1]);
+    el.className = m[2];
+    const ch = /\bdata-ch="(\w+)"/.exec(m[0]);
+    if (ch) el.dataset.ch = ch[1];
+    root.appendChild(el);
+  }
+  if (!root.children.some((el) => el.dataset.ch)) throw new Error("no channel chip in the pane template");
+  env.byId("paneTpl").content.appendChild(root);
+}
+
 // What elementFromPoint hits over a rendered terminal line: a cell inside the line's `.ln` div,
 // which carries its row as terminal.js's render leaves it.
 export function lineCell(row) {
