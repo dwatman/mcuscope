@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 
+from mcuscope.render import fmt_ts
 from tests.support import Stack
 from tests.test_cli import run_mcu, run_mcu_canned
 
@@ -46,6 +47,35 @@ def test_a_wait_timeout_on_a_connected_port_adds_nothing(monkeypatch, capsys) ->
                                   "-p", "b", "wait", "--match", "x")
     assert rc == 2 and "timeout: no line matched 'x' on port b in 500 ms" in err
     assert "disconnected" not in err
+
+
+def test_a_wait_timeout_at_a_prompt_says_no_pattern_can_match_it(monkeypatch, capsys) -> None:
+    at_prompt = {**UP, "rx_pending": {"bytes": 14, "text": "router login:"}}
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, _answer(TIMEOUT, [at_prompt]),
+                                "wait", "--match", "login:")
+    assert rc == 2 and err.strip().endswith(
+        "; port b holds text with no line ending, which no pattern matches: router login:"), err
+    unreadable = {**UP, "rx_pending": {"bytes": 14, "text": None}}
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, _answer(TIMEOUT, [unreadable]),
+                                "wait", "--match", "login:")
+    assert rc == 2 and "line ending" not in err
+
+
+def test_a_failed_check_names_the_line_and_the_pattern_as_typed(monkeypatch, capsys) -> None:
+    line = {"id": 7, "ts": 0.5, "raw": "boot 2.1"}
+    body = {"status": "fail", "checked_lines": 1, "elapsed_ms": 1, "expect": [],
+            "forbid": [{"pattern": r"2\.1", "matched": True, "line": line}]}
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, _answer(body, [UP]),
+                                "assert", "--forbid", r"2\.1", "--last-ms", "1000")
+    assert rc == 1 and rf"FAILED  forbid '2\.1': boot 2.1 (line 7, {fmt_ts(0.5)})" in err
+
+
+@pytest.mark.parametrize(("code", "name"), [(1, "badcmd"), (2, "badarg")])
+def test_a_command_the_firmware_lacks_gets_a_note(monkeypatch, capsys, code, name) -> None:
+    body = {"status": "err", "err_code": code, "err_name": name, "err_detail": ""}
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, _answer(body, [UP]), "cmd", "help")
+    assert rc == 1 and err.startswith(f"ERR {code} {name}\n")
+    assert ("no such command" in err) == (name == "badcmd")
 
 
 def test_without_p_the_one_attached_port_is_the_one_watched(monkeypatch, capsys) -> None:

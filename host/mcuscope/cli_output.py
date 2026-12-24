@@ -268,16 +268,19 @@ class AtomicOut:
     onto it, so an export that fails or is killed (a signal runs no cleanup) never leaves a
     short file that reads like a whole one, and never truncates what was there. A symlink
     is kept and its target replaced. A FIFO or a device (`/dev/null`) is not a file to
-    replace: it is written in place, as is a file whose directory takes no temp file (a
-    read-only directory), with a warning. A replaced file is a new inode: hard links,
-    owner, ACLs and xattrs are not carried over (SPEC 4).
+    replace: it is written in place, and `/dev/stdout` goes where stdout goes, so a shell's
+    `>> file` keeps what the file held. Written in place too is
+    a file whose directory takes no temp file (a read-only directory), with a warning. A
+    replaced file is a new inode: hard links, owner, ACLs and xattrs are not carried over
+    (SPEC 4).
     """
 
     def __init__(self, path: str, mode: str, newline: str | None = None) -> None:
         self.path = path
         real = os.path.realpath(path)
         try:
-            st: os.stat_result | None = os.stat(real)
+            # Of `path`: `real` of a /dev/stdout that is a pipe is "/proc/N/fd/pipe:[..]", no file.
+            st: os.stat_result | None = os.stat(path)
         except OSError:
             st = None
         # A name stat answered for is judged by its mode: a newer Windows treats some
@@ -287,8 +290,12 @@ class AtomicOut:
         self._real = real
         self.tmp: str | None = None
         try:
+            if is_own_stdout(path):
+                sys.stdout.flush()
+                self.fh = open(os.dup(1), mode, **kw)  # noqa: SIM115 - closed by commit/discard
+                return
             if device or (st is not None and not stat.S_ISREG(st.st_mode)):
-                self.fh = open(real, mode, **kw)  # noqa: SIM115 - closed by commit/discard
+                self.fh = open(path, mode, **kw)  # noqa: SIM115 - closed by commit/discard
                 return
             try:
                 # A short fixed prefix: the target's own name plus a suffix can pass NAME_MAX.
@@ -331,6 +338,14 @@ class AtomicOut:
             with contextlib.suppress(OSError):
                 os.remove(self.tmp)
             self.tmp = None
+
+
+def is_own_stdout(path: str) -> bool:
+    """Whether `path` is what this process's stdout is open on (`/dev/stdout`), POSIX only."""
+    try:
+        return os.name == "posix" and os.path.samestat(os.stat(path), os.fstat(1))
+    except OSError:      # no such file, or stdout is closed
+        return False
 
 
 def _default_mode() -> int:
@@ -878,8 +893,18 @@ def fmt_can_id(row: dict[str, Any], now: float, show_port: bool = False) -> str:
     return (
         f"{port}{tag}id={can_id:X} {'x' if row['ext'] else '-'} n={row['count']} "
         f"period={every} last={fmt_ts(last)} age={fmt_age(now - last)} "
-        f"dlc={row['dlc']} data={data}"
+        f"dlc={row['dlc']} data={data}{_can_gaps(row)}"
     )
+
+
+def _can_gaps(row: dict[str, Any]) -> str:
+    """The gaps a `gap_ms` query asked for, or "" when the row has none of its fields."""
+    if "gaps_over" not in row:
+        return ""
+    if row["max_gap_ms"] is None:
+        return " gap=- over=0"
+    return (f" gap={number_field(row, 'max_gap_ms'):.0f}ms at "
+            f"{fmt_ts(number_field(row, 'max_gap_ts'))} over={row['gaps_over']}")
 
 
 def note_truncated(
@@ -907,7 +932,7 @@ def note_truncated(
     rows = body.get("lines")
     got = len(rows) if isinstance(rows, list) else 0
     remedy = f"raise {opt} or {fallback}" if got == limit else fallback
-    err(f"note: results truncated at {got} {unit}; {beyond} matches exist ({remedy})")
+    err(f"note: results truncated at {got} {unit}; {beyond} {unit} exist ({remedy})")
 
 
 # Typer vendors its own copy of click (`typer._click`), so a control-flow exception raised
@@ -964,6 +989,9 @@ def emit_cmd_result(s: Settings, res: dict[str, Any], text: str, timeout_ms: int
         raise typer.Exit(2)
     if not s.json_out:
         err(cmd_err_text(res))
+        if res.get("err_code") == p.ERROR_CODES["badcmd"]:
+            err("note: the board's firmware has no such command; the standard monitor cannot list "
+                "what it has, see 'mcu ai-guide cmd'")
     raise typer.Exit(1)
 
 

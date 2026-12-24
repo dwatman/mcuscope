@@ -12,7 +12,11 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 ### Added
 
 - A capture that would fill its disk within 3 days, at the rate it is growing, is warned about: `mcu status` says `DISK FILLING UP` with the time left, the web UI shows a badge, and a `sys` row records it once a day (`disk_full_in_s` and `disk_free_bytes` on `/status`). Nothing is deleted for it.
-- `mcu ai-guide` opens with three worked recipes: after flashing, a board that sometimes crashes, and a quiet view of a noisy board. The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
+- **Upgrade:** `mcu ai-guide` prints one page, with the rules and a list of topics, instead of the whole 40 KB guide, which many agents' tools cut off. `mcu ai-guide TOPIC` prints a page on `flash`, `crash`, `console`, `cmd`, `read`, `can`, `plot`, `assert`, `session`, `health` or `daemon`; `mcu ai-guide all` prints everything. New are recipes for a shell or bootloader console, a CAN frame that sometimes stops, comparing two runs, and a check script for every build.
+- The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
+- `mcu can ids --gap-ms N` shows each id's longest gap, when it ended, and how many gaps were longer than N ms (`gap_ms` on `/can/ids`).
+- `mcu wait` says at a timeout when the port holds a prompt with no line ending, which no pattern can match.
+- `ERR 1 badcmd` is followed by a note that the board's firmware has no such command, a failed `--forbid` of `mcu assert` gives the line's id and time, and `mcu plot export --wide` over several streams lists the channels of each.
 - A board that restarts unnoticed is now pointed out: when its tick goes back, a `sys` row says `tick went back A -> B (target reset?)`, `mcu status` and `mcu ports` show `resets=`, and `mcu assert` reports `resets` with a note after a `PASS`. The verdict does not change. It needs firmware that sends ticks (`!p`, `!ps`, `!can` or `!m @tick`).
 - `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.
 - `mcu lines --match RE -C N` shows N lines before and after each match (`context` on `/lines`).
@@ -76,6 +80,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu wait --repeat-ms` stopped sending, or counted its sends as failed, while the capture was locked or its disk was full.
 - `mcu wait --send` says that the port disconnected before an answer, instead of a bare error.
 - A command whose client had given up while the daemon was suspended was still sent to the board.
+- `-o /dev/stdout` failed with `No such file or directory` when stdout was a pipe, and with stdout redirected to a file (`>> log.txt`) it replaced that file.
+- `mcu assert` printed the backslashes of a pattern twice.
 - A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503, unless the client has stopped reading or a finished session file is being sent.
 - Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.

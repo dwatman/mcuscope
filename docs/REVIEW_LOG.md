@@ -1,5 +1,26 @@
 # Review round log
 
+## 2026-12-24 - AI agents doing real jobs with `mcu` and its guide, Linux
+
+Eight fake boards, each with a hidden fault or task: a brown-out set off by a CAN frame, new firmware in a watchdog loop, a node that drops off the bus, a U-Boot setting, a wrong EEPROM calibration, a late heartbeat, a pass/fail script for a charger, two soak runs to compare.
+28 runs by fresh agents of four models, which had `mcu`, its guide and `--help` only: 16 on the old guide, 12 on the new one.
+Every run reached the right answer, and the four check scripts told a good charger from five broken ones.
+So this round is about cost, not wrong answers:
+
+| | Old guide | New guide |
+|---|---|---|
+| guide text read per run | 41 to 125 KB, median 83 | 6 to 63 KB, median 17 |
+
+What tripped them, and what was done:
+
+- No way to see that a CAN id sometimes stops: four runs exported frames and wrote a script. Now `can ids --gap-ms`.
+- `cmd help`, tried in 7 of the first 16 runs, answered a bare `ERR 1 badcmd`. Now a note, and the guide says how to find a board's commands.
+- `wait --match` on a prompt with no line ending can never match. The guide has a console page, and the timeout says so.
+- The `!ps` wire format, needed for a verdict on a plotted state, was not in the guide.
+- `-o /dev/stdout` into a pipe failed.
+
+Left as they are: no per-session min, max and mean of a plotted value, no numeric limit in `assert`, and the first plot samples after a daemon start, before their `!pd`, stay out of an export without a warning (now in the guide).
+
 ## 2026-12-23 - The daemon: load, corrupted input, fault injection, Linux
 
 Seven agents, one per area (serial link, store, server, protocol and ingest, load, startup and config, faults across module seams), on the code of PR 26. Each finding was reproduced before it was fixed, and each fix has a test that fails without it.

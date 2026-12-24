@@ -2460,6 +2460,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         session: str | None = None,
         id_to: UrlUInt | None = Query(default=None, ge=0, le=MAX_LINE_ID),  # noqa: B008
         limit: Annotated[UrlUInt, Query(ge=0, le=MAX_LINE_ID)] = CAN_IDS_MAX,  # noqa: B008
+        gap_ms: UrlUInt | None = Query(default=None, ge=0, le=MAX_MS),  # noqa: B008
     ) -> Any:
         bad = _check_window(since_ts, until_ts) or _unknown_port(request, port)
         if bad is not None:
@@ -2468,7 +2469,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         win = await _resolve_window(store, session, id_to, since_ts, until_ts, last_ms)
         try:
             rows, truncated = await _for_client(request, store.query_can_ids_safe(
-                port=port, bus=bus, since_id=since_id, limit=limit, **win.scope,
+                port=port, bus=bus, since_id=since_id, limit=limit, gap_ms=gap_ms, **win.scope,
             ))
         except ReadBudgetExceeded as exc:
             return _bad_request(str(exc))
@@ -2652,7 +2653,11 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if format == "wide":
             sids = await store.export_sids_safe(names=wanted, port=port, **win.scope)
             if len(sids) > 1:
-                return _bad_request("wide export requires all channels to share one stream")
+                parts = [f"{'ad-hoc !p' if sid is None else f'stream {sid}'}: " + ", ".join(
+                    await store.export_names_safe(port=port, sid=sid, **win.scope))
+                    for sid in sids]
+                return _bad_request("wide export requires all channels to share one stream; "
+                                    + "; ".join(parts))
             stream = sids[0] if sids else None
             if wanted is None:
                 name_list = await store.export_names_safe(

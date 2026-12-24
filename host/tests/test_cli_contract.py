@@ -21,6 +21,7 @@ import typer
 from mcuscope import cli
 from mcuscope import cli as cli_module
 from mcuscope import protocol as p
+from mcuscope.ai_guide import TOPICS
 from tests.support import Stack, canned, recorder
 from tests.test_cli import run_mcu_canned
 
@@ -299,7 +300,7 @@ def test_an_ordinary_400_is_still_exit_1(monkeypatch, capsys) -> None:
 # -- FC-6: the guide says what SPEC 4 says about a wait that is never answered ------------
 
 def test_the_guide_gives_mcu_wait_the_exit_code_spec_4_gives_it() -> None:
-    block = cli.AI_GUIDE.split("THE CORE LOOP")[1].split("mcu lines")[0]
+    block = TOPICS["cmd"]
     assert "never answers is exit 1, not 2" in block, block
 
 
@@ -310,7 +311,7 @@ def test_the_guide_still_names_the_wait_timeout_verdict() -> None:
 
 def test_the_guide_names_the_post_spawn_refusal() -> None:
     """FC-3's behaviour, in the one place an agent reads (SPEC 4 carries the same sentence)."""
-    block = cli.AI_GUIDE.split("DAEMON CONTROL")[1]
+    block = TOPICS["daemon"]
     assert "exit 0 with a note that it wants a token" in block, block
 
 

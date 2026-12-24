@@ -62,6 +62,20 @@ def test_an_id_seen_every_40_s_is_listed_with_its_newest_frame(client) -> None:
     assert rows[0]["count"] == 30 and rows[0]["period_ms"] == 100.0
 
 
+def test_gap_ms_adds_the_longest_gap_and_the_count_over_it(client) -> None:
+    for t in (0, 0.1, 0.2, 0.7, 0.8, 1.1, 1.2):          # gaps of 500 and 300 ms among 100s
+        _frame(client, t, 0x100)
+    _frame(client, 1.3, 0x200)                           # one frame has no gap
+    _frame(client, 2.0, 0x100, port="b")
+    _frame(client, 0.05, 0x100, port="b")                # board b restarted: no gap either
+    rows = {(r["port"], r["can_id"]): r for r in _ids(client, gap_ms=300)}
+    gaps = {k: (r["max_gap_ms"], r["max_gap_ts"], r["gaps_over"]) for k, r in rows.items()}
+    assert gaps == {("a", 0x100): (500, T0 + 0.7, 1), ("a", 0x200): (None, None, 0),
+                    ("b", 0x100): (None, None, 0)}
+    assert _ids(client, gap_ms=299, port="a", since_ts=T0 + 0.75)[1]["gaps_over"] == 1
+    assert "gaps_over" not in _ids(client)[0]
+
+
 def test_port_bus_and_frame_format_keep_ids_apart(client) -> None:
     _frame(client, 0, 0x100, data=b"\x01")
     _frame(client, 1, 0x100, port="b", data=b"\x02")
