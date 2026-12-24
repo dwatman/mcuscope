@@ -835,3 +835,18 @@ async def test_a_long_episode_records_its_losses_while_it_goes_on(tmp_path, monk
         assert sum(x.n for x in port.unrecorded_loss()) == 6 and port.rx_dropped == 12
     finally:
         await store.stop()
+
+
+async def test_a_board_silent_in_mid_episode_has_its_losses_recorded(tmp_path, monkeypatch) -> None:
+    """Only a later line brought the port back to its count, so a board that sent garbage and
+    then nothing left it in memory for as long as it stayed silent."""
+    monkeypatch.setattr(serial_link, "LOSS_ROW_EVERY_S", 0.2)
+    store, port = await _port(tmp_path)
+    too_long = b"x" * (serial_link.RX_SAFETY_CAP + 1) + b"\n"
+    try:
+        for _ in range(4):
+            await _ingest(port, too_long)
+        await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
+        assert port._oversized.triggered and port.unrecorded_loss() == []
+    finally:
+        await store.stop()

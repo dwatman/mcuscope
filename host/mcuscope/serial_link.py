@@ -615,6 +615,7 @@ class SerialPort:
         self._batch_first: int | None = None
         self._holes: deque[_Hole] = deque()
         self._loss_row_at = -math.inf   # monotonic time of the last loss row
+        self._loss_timer: asyncio.TimerHandle | None = None   # for a count not yet due
         self._link_row_sent = False     # one was, since the consumer last let it queue
         self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
         self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
@@ -1097,9 +1098,9 @@ class SerialPort:
         """Write the row of each loss and change of the link whose place is now known, in the
         order they happened, and the count of an episode's further losses: when it is over, and
         every LOSS_ROW_EVERY_S while it goes on, since a killed daemon takes a count held in
-        memory with it and the capture would then read as whole. A stopping port
-        keeps them for stop(), whose rows still land, but for the consumer (`draining`):
-        stop() waits for it, and it stores later lines.
+        memory with it and the capture would then read as whole. A stopping port keeps them for
+        stop(), whose rows still land, but for the consumer (`draining`): stop() waits for it,
+        and it stores later lines.
 
         `newest`: what to place them by when lines ahead of them are still being stored."""
         if self._stop.is_set() and not (stopping or draining):
@@ -1130,6 +1131,13 @@ class SerialPort:
                 f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
                 f"{'s' if loss.n != 1 else ''} between {loss.times()}{loss.where()}",
                 loss, stopping)
+        elif self.ledger.lost is not None and self._loss_timer is None:
+            # A board that goes silent mid-episode sends nothing more to come here by.
+            self._loss_timer = self._loop.call_later(LOSS_ROW_EVERY_S, self._loss_row_due)
+
+    def _loss_row_due(self) -> None:
+        self._loss_timer = None
+        self._record_losses()
 
     def _lost_ahead(self) -> list[_Loss]:
         """The losses that still wait for their place."""
@@ -1381,7 +1389,7 @@ class SerialPort:
             self._shed(excess)
             self._rx_out += excess
             self._shed_in_pass = True
-            # With its count, like every loss row: the closing row has only what came after.
+            # With its count, like every loss row: the later rows have only what came after.
             self._lose(excess, f"{RX_OVERFLOW.format(port=self.alias)}, dropping the oldest "
                                f"{excess} line{'s' if excess != 1 else ''}",
                        self._queue_overflow)

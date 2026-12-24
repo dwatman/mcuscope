@@ -123,3 +123,17 @@ test("a command that waited for a foreign lock is not a step back", () => {
   on(T - 30, { chan: "marker" });               // positive control: behind every other line
   assert.ok(rowFor(0x100).lastTs < T - 40, `not moved: ${rowFor(0x100).lastTs - T}`);
 });
+
+test("a port that cannot prove a step keeps its stamps when /status proves it", () => {
+  C.clearAllCan();
+  const can = (port, ts, tk) => C.canIngest({ id: ++id, ts, port, chan: "event", raw: `!can ${tk} - 300 0${id % 10}` });
+  const entry = (port) => [...C.canRows.values()].find((e) => e.port === port);
+  const now = T - 3600;
+  can("a", T, 1);                                                       // then silent
+  for (let i = 0; i < 20; i++) can("b", now + i * 0.1, 1000 + i * 100);  // new since the step
+  C.noteDaemonNow(now + 2);
+  assert.ok(Math.abs(C.canNow() - entry("b").lastTs - 0.1) < 0.5, `b's age ${C.canNow() - entry("b").lastTs}`);
+  assert.ok(C.canNow() - entry("a").lastTs < 1, `a's age ${C.canNow() - entry("a").lastTs}`);
+  can("b", now + 2, 3000);
+  assert.ok(Math.abs(entry("b").period - 100) < 5, `period ${entry("b").period} ms`);
+});
