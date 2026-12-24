@@ -910,7 +910,7 @@ Feeds the UI attach dialog and future CLI completion.
 Returns `{"ok": true, "line_id": n}`, the id of that stored row: the `since_id` anchor for reading what the board answered.
 A line that went out but whose row was refused, or is not stored within 1 s, answers `line_id` null and `not_recorded`, the reason: the board has it, so it is not to be sent again. The row is still stored if the capture recovers.
 While another process holds the capture's write lock (`db_locked_since`), `/send`, `/break`, `/cmd` and the `send` of `/wait` and `/assert` answer `503 {"error": "the capture is locked by another process since HH:MM:SS; nothing was sent"}`; `repeat_ms` alone goes on writing.
-`POST /marker`, `POST /sessions`, `POST /sessions/stop` and `DELETE /sessions/{id}` are refused the same way, the text after the `;` saying what was not done (`no marker was stored`).
+`POST /marker`, `POST /sessions`, `POST /sessions/stop` and `DELETE /sessions/{id}` are refused the same way once the lock has lasted 0.5 s, the text after the `;` saying what was not done (`no marker was stored`).
 A marker the lock catches on its way in is not lost: after 1 s it answers a 503 that ends `the marker is queued and is stored once it is released`.
 This is the escape hatch for non-monitor firmware.
 

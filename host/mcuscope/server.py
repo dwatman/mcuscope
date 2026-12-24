@@ -1900,7 +1900,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     async def start_session(request: Request, body: SessionBody):
         # `closed` comes from the start itself: a client reading the running session first
         # would miss one that another client started in between.
-        _refuse_unrecorded(_store(request), "no session was started")
+        await _refuse_unrecorded(_store(request), "no session was started")
         session, closed = await _store(request).replace_session(body.name.strip(), body.note)
         named = closed is not None and not closed["auto"]
         return {"session": session,
@@ -1915,7 +1915,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         active = store.active_session()
         if active is not None and not active["auto"]:
             # Ahead of the lock below too: a stop the write lock caught midway holds it.
-            _refuse_unrecorded(store, "the session was not stopped")
+            await _refuse_unrecorded(store, "the session was not stopped")
         async with request.app.state.session_stop_lock:
             active = store.active_session()
             if active is not None and active["auto"]:
@@ -1958,7 +1958,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         session = store.get_session(session_id)
         if session is None:
             return _bad_request(f"no such session: {session_id}")
-        _refuse_unrecorded(store, "nothing was deleted")
+        await _refuse_unrecorded(store, "nothing was deleted")
         deleted = 0
         if data:
             end_id = session["end_id"] if session["end_id"] is not None else store.max_id()
@@ -2737,7 +2737,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if bad := _unknown_port(request, body.port or None):
             return bad
         store = _store(request)
-        _refuse_unrecorded(store, "no marker was stored")
+        await _refuse_unrecorded(store, "no marker was stored")
         row = asyncio.ensure_future(store.add_line(
             ts=time.time(),
             port=body.port or "",
@@ -3159,11 +3159,15 @@ def _refuse_if_locked(store: Store) -> None:
         raise CaptureHeld(f"{why}; nothing was sent")
 
 
-def _refuse_unrecorded(store: Store, outcome: str) -> None:
+async def _refuse_unrecorded(store: Store, outcome: str) -> None:
     """Refuse a write to the capture itself while another process holds the write lock: it
-    would wait for the lock, and be carried out after the client had given up on it."""
-    if why := store.find_lock():
-        raise StarletteHTTPException(503, f"{why}; {outcome}")
+    would wait for the lock, and be carried out after the client had given up on it. A lock
+    that is gone within LOCK_PATIENCE_S, one short write of another program, refuses nothing."""
+    deadline = time.monotonic() + LOCK_PATIENCE_S
+    while why := store.find_lock():
+        if time.monotonic() >= deadline:
+            raise StarletteHTTPException(503, f"{why}; {outcome}")
+        await asyncio.sleep(0.05)
 
 
 def _send_refused(exc: PortError) -> JSONResponse:
@@ -3254,6 +3258,8 @@ def _in_rows(row: dict[str, Any], terms: dict[str, Any]) -> bool:
 # How long past its end a live window waits until what the ports had received by then is
 # stored: two commit holds of the store, with room for a slow disk.
 WINDOW_SETTLE_S = 0.5
+# How long a marker or session change waits for another program's write lock on the capture.
+LOCK_PATIENCE_S = 0.5
 _SETTLE_POLL_S = 0.01
 # A port settles its marks a loop pass or two after its rows are broadcast: a row is kept
 # back that long before it is handed out behind later ones.

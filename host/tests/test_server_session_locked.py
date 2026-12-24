@@ -1,8 +1,9 @@
-"""Markers and session changes while another process has the capture locked (SPEC 3.4): refused at
-once, not carried out after the client has given up."""
+"""Markers and session changes while another process has the capture locked (SPEC 3.4): refused
+soon, not carried out after the client has given up."""
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -106,3 +107,43 @@ def test_looking_for_a_lock_leaves_no_transaction_and_no_episode(stack: Stack) -
         return store.find_lock(), store._conn.in_transaction, store.db_locked_since
 
     assert on_loop(stack, look()) == (None, False, None)
+
+
+def test_a_short_lock_refuses_nothing_and_leaves_no_trace(stack: Stack, lock) -> None:  # noqa: F811
+    store = stack.app.state.store
+    lock.execute("BEGIN IMMEDIATE")
+    with stack_client(stack) as c, ThreadPoolExecutor(1) as pool:
+        asked = pool.submit(c.post, "/marker", json={"text": "brief"})
+        time.sleep(0.15)
+        lock.rollback()
+        assert asked.result(timeout=20).status_code == 200
+        assert len(_markers(c, "brief")) == 1
+        assert store.db_locked_since is None
+        held = c.get("/lines", params={"chan": "sys", "match": "locked by another"}).json()
+        assert held["lines"] == [], "nothing was held up"
+
+
+def test_a_refused_change_leaves_no_lock_episode_open(stack: Stack, lock) -> None:  # noqa: F811
+    """No row waits for the lock, so no commit would come to close one on a quiet board."""
+    lock.execute("BEGIN IMMEDIATE")
+    with stack_client(stack) as c:
+        assert c.post("/marker", json={"text": "x"}).status_code == 503
+        assert c.get("/status").json()["db_locked_since"] is None
+
+
+def test_a_transaction_a_lock_left_open_does_not_hide_the_next_one(
+    stack: Stack, lock,  # noqa: F811
+) -> None:
+    store = stack.app.state.store
+    with stack_client(stack) as c:
+        run = c.post("/sessions", json={"name": "run"}).json()["session"]["id"]
+        lock.execute("BEGIN IMMEDIATE")
+
+        async def caught() -> bool:   # by a lock that came between the look and the write
+            with pytest.raises(sqlite3.OperationalError):
+                store.delete_session(run)
+            return store._conn.in_transaction
+
+        assert on_loop(stack, caught()), "setup: the refused statement left none open"
+        r = c.delete(f"/sessions/{run}")
+        assert r.status_code == 503 and r.json()["error"].endswith("; nothing was deleted"), r.text
