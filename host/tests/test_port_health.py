@@ -13,7 +13,6 @@ import pytest
 import serial
 
 from mcuscope.serial_link import PortError, SerialPort
-from mcuscope.store import StoreError
 from tests.support import UNOPENABLE, Stack
 from tests.test_cli import run_mcu, run_mcu_canned
 
@@ -303,16 +302,14 @@ async def test_identify_can_be_switched_off_per_port() -> None:
             await task
 
     class _NoStore:
-        no_hold = staticmethod(contextlib.nullcontext)
-
         async def add_line(self, **kw):
             return {"id": 1}
 
-        def submit_line_nowait(self, **kw):   # its ping can get this far before the cancel
-            raise StoreError("no store")
+    async def unanswered(*a) -> None:
+        await asyncio.Event().wait()
 
     loud = SerialPort(_NoStore(), loop, "board")
-    loud._write_bytes = lambda data: time.time()
+    loud.send_command = unanswered
     loud._on_connect("/dev/x")
     assert len(identifying(loud)) == 1, "the default pings"
     for task in list(loud._bg_tasks):
