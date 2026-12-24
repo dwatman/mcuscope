@@ -15,9 +15,14 @@ from tests.support import Stack, attach_quiet, on_loop, stack_client
 @pytest.fixture
 def lock(stack: Stack):
     """Another program's write lock on the capture, taken by `lock.execute("BEGIN IMMEDIATE")`."""
-    # The ping sent on connect is over and stored, or its rows would meet the lock.
+    # Nothing else may meet the lock before the test does: not what the ping sent on connect
+    # stores, the row naming the target last, nor the simulator's periodic CAN traffic.
     port = stack.app.state.ports.get(stack.alias)
-    _until(lambda: port.target is not None and not port._cmd_lock.locked())
+    _until(lambda: port.target is not None and not port._bg_tasks)
+    link = stack.sim.links[-1]
+    with link._lock:    # not during a poll
+        link._source._sim.sim.poll_events = lambda: []
+    time.sleep(0.1)     # what the last poll gave is on its way to the writer
     on_loop(stack, stack.app.state.store.drain_writes())
     conn = sqlite3.connect(stack.app.state.store._db_path, timeout=5, isolation_level=None)
     yield conn
