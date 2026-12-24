@@ -6,7 +6,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installDom, webuiUrl, makePane, makeRow, tick } from "./dom_stub.mjs";
+import { installDom, webuiUrl, makePane, makeRow, tick, withSlowRegex } from "./dom_stub.mjs";
 
 const env = installDom();
 globalThis.fetch = async () => { throw new Error("offline in tests"); };
@@ -28,6 +28,11 @@ test("matches applies the port, channel and regex filters", () => {
   pane.port = "p1";
   assert.equal(matches(pane, row({ port: "p1" })), true);
   assert.equal(matches(pane, row({ port: "p9" })), false);
+  // The daemon's own rows (a session boundary, `mcu mark` with no port), as `port=p1` reads them.
+  assert.equal(matches(pane, row({ port: "", chan: "marker" })), true);
+  assert.equal(matches(pane, row({ port: "", chan: "sys" })), true);
+  pane.channels.delete("marker");
+  assert.equal(matches(pane, row({ port: "", chan: "marker" })), false, "the channel filter still applies");
 
   pane.port = "all";
   pane.channels = new Set(["resp", "event"]);
@@ -162,7 +167,8 @@ test("render only builds the visible window", () => {
 // JS has no regex timeout, so the budget below is the guard: a bounded hiccup, then the
 // pattern is dropped, said so, and never run again.
 const EVIL = "(a+)+$";
-const EVIL_LINE = "a".repeat(26) + "b";   // ~1 s per test() against EVIL, well past the budget
+const EVIL_LINE = "a".repeat(26) + "b";   // about a second per match against EVIL
+const EVIL_MS = REGEX_BUDGET_MS + 50;     // what one is charged here (withSlowRegex)
 
 test("a pattern that blows the matching budget is dropped, and the pane says so", () => {
   buffer.length = 0;
@@ -171,21 +177,9 @@ test("a pattern that blows the matching budget is dropped, and the pane says so"
   applyRegex(pane, EVIL);
   assert.ok(pane.regex, "the pattern is inside MAX_MATCH_LEN, so it does arm");
 
-  // Counted, not timed: how long one evil match takes is the runner's business (26 s on the
-  // Windows CI leg against ~1 s here, which failed a `spent < 20 s` bound that was measuring
-  // the machine). What the guard promises is that the buffer is not matched through - one
-  // row's hiccup, then the pattern is gone.
-  let evilMatches = 0;
-  const realTest = RegExp.prototype.test;
-  RegExp.prototype.test = function (s) {
-    if (this.source === EVIL) evilMatches++;
-    return realTest.call(this, s);
-  };
-  try {
-    rebuild(pane);
-  } finally {
-    RegExp.prototype.test = realTest;
-  }
+  // What the guard promises is that the buffer is not matched through: one row's hiccup, then
+  // the pattern is gone.
+  const evilMatches = withSlowRegex(EVIL, EVIL_MS, () => rebuild(pane));
 
   assert.equal(evilMatches, 1, `the whole buffer was still matched (${evilMatches} rows)`);
   assert.equal(pane.regex, null, "the pattern must be dropped, not left to freeze the tab");
@@ -199,8 +193,10 @@ test("a pattern that blows the matching budget is dropped, and the pane says so"
 test("a dropped pattern is never armed again", () => {
   const pane = makePane();
   applyRegex(pane, EVIL);
-  refillRegexBudget(pane);
-  matches(pane, makeRow(1, { raw: EVIL_LINE }));   // one live row: one episode, one hiccup
+  withSlowRegex(EVIL, EVIL_MS, () => {
+    refillRegexBudget(pane);
+    matches(pane, makeRow(1, { raw: EVIL_LINE }));   // one live row: one episode, one hiccup
+  });
   assert.equal(pane.regex, null);
 
   applyRegex(pane, EVIL);

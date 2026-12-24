@@ -1074,8 +1074,7 @@ def test_parse_command_keeps_tabs_inside_one_token() -> None:
     cmd = p.parse_command(">1 gpio\tset\tled\t1")
     assert cmd.tokens == ("gpio\tset\tled\t1",), "a tab must not act as a separator"
     assert p.parse_command(">1 ping\x0bx").tokens == ("ping\x0bx",)
-    # The firmware's own asymmetry: tokenize() skips leading spaces (so this parses)
-    # while recover_seq() does not. Kept, so the two engines agree byte for byte.
+    # tokenize() skips leading spaces, and so does recover_seq() (see test_sim.py).
     assert p.parse_command(">  7 ping") == p.Command(seq=7, tokens=("ping",))
 
 

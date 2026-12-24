@@ -598,6 +598,24 @@ def test_a_follow_the_keepalive_gives_up_on_is_exit_1(monkeypatch, capsys) -> No
     assert "stopped answering" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("reason,code,text", [
+    ("capture /x.db was deleted", 1, "capture /x.db was deleted"),
+    ("", 3, "stream closed by daemon"),     # a fault in the daemon, which names nothing
+])
+def test_a_follow_ended_by_a_capture_failure_says_why(
+    monkeypatch, capsys, reason, code, text
+) -> None:
+    from websockets.frames import Close
+
+    ended = websockets.exceptions.ConnectionClosedError(
+        Close(1011, reason), Close(1011, reason), True)
+    monkeypatch.setattr(websockets, "connect", lambda url, **kw: ScriptedWS([ended]))
+    with pytest.raises(typer.Exit) as ei:
+        cli._follow_ws(Settings(url="http://127.0.0.1:1", json_out=False, port=None), [], None)
+    assert ei.value.exit_code == code
+    assert text in capsys.readouterr().err
+
+
 def test_a_refused_upgrade_gives_the_reason_rest_gives(monkeypatch, capsys) -> None:
     from websockets.datastructures import Headers
     from websockets.http11 import Response

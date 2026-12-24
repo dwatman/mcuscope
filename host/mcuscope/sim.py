@@ -295,8 +295,8 @@ class Simulator:
         # else is badarg - the earlier `len(rest) >= 2` silently accepted and ignored any
         # third token.
         if len(rest) in (2, 3) and (len(rest) == 2 or rest[2] == "x"):
-            st.filter_id = p.parse_hex_int(rest[0])
-            st.filter_mask = p.parse_hex_int(rest[1])
+            fid, mask = p.parse_hex_int(rest[0]), p.parse_hex_int(rest[1])
+            st.filter_id, st.filter_mask = fid, mask   # both parsed: a refusal changes nothing
             st.filter_mode = "one"
             st.filter_ext = len(rest) == 3
             return p.format_response_ok(seq)
@@ -442,8 +442,8 @@ class Simulator:
             code = p.ERROR_CODES.get(args[0])
             if code is None:
                 code = _parse_dec(args[0], 1, max(p.ERROR_CODES.values()))
-            self.state.fail_code = code
-            self.state.fail_left = _parse_dec(args[1], 1, SIM_FAIL_MAX) if len(args) == 2 else 1
+            left = _parse_dec(args[1], 1, SIM_FAIL_MAX) if len(args) == 2 else 1
+            self.state.fail_code, self.state.fail_left = code, left
             return p.format_response_ok(seq)
         bus = p.parse_can_family(verb) if verb.startswith("can") else None
         if bus is None or bus > SIM_CAN_BUSES or len(args) != 2 or args[0] not in ("state", "err"):
@@ -720,10 +720,12 @@ def _recover_seq(line: str) -> int | None:
     """The seq of a line being rejected whole, so the error can still be addressed.
 
     monitor.c's recover_seq(): the first token survives the truncation, so an over-length
-    command is still answerable. `line` carries its own sigil ('>' or '<').
+    command is still answerable, spaces before it or not. `line` carries its own sigil ('>'
+    or '<').
     """
+    tokens = p.split_tokens(p.normalize_line(line)[1:])
     try:
-        return p.parse_seq_token(p.normalize_line(line)[1:].split(" ")[0])
+        return p.parse_seq_token(tokens[0]) if tokens else None
     except p.ProtocolError:
         return None
 
@@ -801,6 +803,9 @@ def open_tcp_listener(port: int) -> socket.socket:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(1)
+    # For serve_listener's accept, set here: SimHandle.stop() can close the socket before the
+    # serving thread has run a line.
+    srv.settimeout(0.5)
     return srv
 
 
@@ -827,9 +832,9 @@ def serve_listener(
 
     A serial port is point-to-point, so only one connection is served at once. When
     the daemon drops and reconnects, the next accept picks it up, which is what the
-    phase 2 reconnect test exercises.
+    phase 2 reconnect test exercises. `srv` comes from open_tcp_listener: its accept timeout
+    is what lets `stop` end the loop.
     """
-    srv.settimeout(0.5)
     while stop is None or not stop.is_set():
         try:
             conn, _ = srv.accept()

@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 import { installDom, webuiUrl, makePane, makeRow, tick } from "./dom_stub.mjs";
 
 const env = installDom();
-let release;
-const held = new Promise((r) => { release = r; });
-const page = [
+let held = null;   // what the charts' history waits for
+let page = [];
+const firstPage = () => [
   makeRow(1), makeRow(2, { chan: "event", raw: "!p 2 a=2" }),
   makeRow(3, { chan: "event", raw: "!can 3 - 100 AA" }), makeRow(4),
 ];
@@ -30,6 +30,9 @@ const { canRows } = await import(webuiUrl("can.js"));
 const { connectWs } = await import(webuiUrl("api.js"));
 
 test("a socket replaced while the history is out leaves the first page to the next backfill", async () => {
+  page = firstPage();
+  let release;
+  held = new Promise((r) => { release = r; });
   panes.push(makePane());
   connectWs();
   env.sockets.at(-1).onopen();
@@ -49,6 +52,7 @@ test("a socket replaced while the history is out leaves the first page to the ne
 test("a capture replaced while the first load is cut is noticed by the next backfill", async () => {
   // The first socket named its capture in a frame that was staged and dropped with it.
   const { state } = await import(webuiUrl("state.js"));
+  page = firstPage(); held = null;
   state.maxId = 0; buffer.length = 0; charts.clear(); canRows.clear();
   let capture = "A";
   const real = globalThis.fetch;
@@ -64,7 +68,7 @@ test("a capture replaced while the first load is cut is noticed by the next back
     env.sockets.at(-1).onopen();
     env.sockets.at(-1).onmessage({ data: JSON.stringify([{ capture: "A" }]) });
     for (let i = 0; i < 10; i++) await tick(0);
-    assert.equal(state.maxId, 5, "setup");
+    assert.equal(state.maxId, 4, "setup");
     capture = "B";
     page.length = 0;
     page.push(makeRow(1, { raw: "new 1" }), makeRow(2, { chan: "event", raw: "!p 2 a=20" }));

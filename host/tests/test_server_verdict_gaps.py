@@ -4,7 +4,10 @@ lines dropped before storage, live or stored, and a session whose oldest lines a
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import time
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +44,12 @@ def _assert(c: TestClient, **body) -> dict:
     r = c.post("/assert", json=body)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _manifest(c: TestClient, session: str) -> dict:
+    r = c.get(f"/sessions/{session}/bundle")
+    assert r.status_code == 200, r.text
+    return json.loads(zipfile.ZipFile(io.BytesIO(r.content)).read("manifest.json"))
 
 
 def _live(c: TestClient, monkeypatch, data: bytes, alias: str = "b", **body) -> dict:
@@ -103,10 +112,13 @@ def test_a_session_inside_an_open_loss_episode_is_incomplete(c) -> None:
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
     assert body["gaps"] == ["port b lost received lines not yet in a sys row"]
+    lost = _manifest(c, "mid")["lost"]             # the bundle reads it the same way
+    assert lost == {"b": {"notices": 0, "first": body["gaps"][0]}}
     on_loop(c, _bytes(c, b"clean\n"))              # ends the episode, after the session
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
     assert body["gaps"][0].startswith("port b: dropped 2 more received lines between ")
+    assert _manifest(c, "mid")["lost"]["b"]["notices"] == 1
     # Positive control: the session after it is whole.
     c.post("/sessions", json={"name": "after"})
     on_loop(c, _bytes(c, b"hello\n"))
@@ -703,3 +715,60 @@ def test_an_evicted_alias_keeps_the_losses_of_its_attached_port(c, monkeypatch) 
     on_loop(c, ports.attach("b", "sim://x", identify=False))
     on_loop(c, _bytes(c, b"hello\n"))
     assert _assert(c, port="b", forbid=["PANIC"])["status"] == "incomplete"
+
+
+# -- /wait counts what the capture lost in `dropped` ---------------------------------------
+
+
+def _wait(c: TestClient, monkeypatch, data: bytes, alias: str = "b", **body) -> dict:
+    fed = on_subscribe(monkeypatch, lambda: _bytes(c, data, alias))
+    r = c.post("/wait", json={"match": "NEVER", "timeout_ms": 300, **body})
+    fed.result(5)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_wait_that_lost_received_lines_is_no_clean_timeout(c, monkeypatch) -> None:
+    out = _wait(c, monkeypatch, b"hello\n" + LONG, port="b")
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out
+    # Another port's loss is not in it, nor one on a channel only the host writes.
+    assert _wait(c, monkeypatch, LONG, alias="other", port="b")["dropped"] == 0
+    assert _wait(c, monkeypatch, LONG, alias="other")["dropped"] == 1
+    assert _wait(c, monkeypatch, LONG, port="b", chan="cmd")["dropped"] == 0
+    # The next window lost nothing.
+    assert _wait(c, monkeypatch, b"hello\n", port="b")["dropped"] == 0
+
+
+def test_a_wait_from_a_stored_line_counts_what_was_lost_since_it(c, monkeypatch) -> None:
+    on_loop(c, _bytes(c, b"one\n"))
+    since = c.get("/lines", params={"limit": 1}).json()["lines"][0]["id"]
+    on_loop(c, _bytes(c, LONG + b"two\n"))
+    later = c.get("/lines", params={"limit": 1}).json()["lines"][0]["id"]
+    out = _wait(c, monkeypatch, b"hello\n", port="b", since_id=since)
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out
+    assert _wait(c, monkeypatch, b"hello\n", port="b", since_id=later)["dropped"] == 0
+
+
+def test_a_line_cut_off_by_a_disconnect_is_no_reason_to_doubt_a_wait(c, monkeypatch) -> None:
+    port = c.app.state.ports.get("b")
+
+    def cut(before: bytes = b""):
+        async def feed() -> None:
+            port._on_bytes(time.time(), before + b"half a li")
+            port._on_disconnect()
+            port._on_connect("sim://x")
+            await _stored(port)
+        return feed
+
+    def wait(feed, **body) -> dict:
+        fed = on_subscribe(monkeypatch, feed)
+        out = c.post("/wait", json={"match": "NEVER", "timeout_ms": 300, "port": "b", **body})
+        fed.result(5)
+        return out.json()
+
+    since = c.post("/marker", json={"text": "x"}).json()["line_id"]
+    assert wait(cut())["dropped"] == 0
+    # A line lost whole beside it still counts, live and from the stored lines.
+    assert wait(cut(LONG))["dropped"] == 1
+    out = wait(cut(), since_id=since)
+    assert (out["status"], out["dropped"]) == ("timeout", 1), out

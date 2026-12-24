@@ -6,20 +6,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { installDom, webuiUrl, makeRow, FakeEl, tick } from "./dom_stub.mjs";
+import { installDom, installPaneTpl, webuiUrl, makeRow, tick } from "./dom_stub.mjs";
 import { ALL_CHANS, newPaneModel, paneCfgFromStorage } from "../../mcuscope/webui/pane.js";
 
 const env = installDom();
-const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
-  .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
-const tplRoot = new FakeEl("div");
-for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
-  const el = new FakeEl(m[1]);
-  el.className = m[2];
-  tplRoot.appendChild(el);
-}
-env.byId("paneTpl").content.appendChild(tplRoot);
+installPaneTpl(env);
 globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null },
                                   json: async () => ({ lines: [], truncated: false }) });
 
@@ -82,6 +73,7 @@ test("a pane with every chip off is kept so; unknown names alone are no choice",
 });
 
 test("a gap divider is not counted as a line, drawn or new", () => {
+  T.applyRegex(fine, "");
   buffer.length = 0;
   buffer.push(makeRow(1), { id: 5, ts: 1, port: "", chan: "gap", raw: "gap: 4 lines not loaded" }, makeRow(6));
   state.maxId = 6;

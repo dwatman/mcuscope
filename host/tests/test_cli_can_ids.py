@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import json
-import time
 
 from mcuscope import cli
 from mcuscope.render import fmt_ts
-from tests.support import UNREACHABLE, recorder
+from tests.support import STATUS, UNREACHABLE, recorder
+
+# The daemon's clock, years from this machine's: an age is measured by it (SPEC 3.4 `now`).
+NOW = 1_700_000_000.0
 
 
 def _row(can_id: int, **over) -> dict:
     return {"port": "a", "bus": 1, "can_id": can_id, "ext": False, "count": 5, "period_ms": 100.0,
-            "last_id": 9, "last_ts": time.time() - 90, "rtr": False, "dlc": 2, "data_hex": "BEEF",
+            "last_id": 9, "last_ts": NOW - 90, "rtr": False, "dlc": 2, "data_hex": "BEEF",
             **over}
 
 
 def _run(monkeypatch, capsys, body: dict, *argv: str):
-    seen = recorder(monkeypatch, can_ids=body, ports={"ports": [], "stored": ["a"]})
+    seen = recorder(monkeypatch, status={**STATUS, "now": NOW}, can_ids=body,
+                    ports={"ports": [], "stored": ["a"]})
     rc = cli.main(["can", "ids", *argv, *UNREACHABLE])
     out = capsys.readouterr()
     assert rc == 0, out.err
@@ -37,7 +40,7 @@ def test_each_id_prints_its_count_period_age_and_data(monkeypatch, capsys) -> No
 
 
 def test_gap_ms_prints_the_longest_gap_and_the_count(monkeypatch, capsys) -> None:
-    at = time.time() - 60
+    at = NOW - 60
     rows = [_row(0x100, max_gap_ms=1234567, max_gap_ts=at, gaps_over=9),
             _row(0x200, max_gap_ms=None, max_gap_ts=None, gaps_over=0)]
     seen, out = _run(monkeypatch, capsys, {"ids": rows, "truncated": False}, "--gap-ms", "150")

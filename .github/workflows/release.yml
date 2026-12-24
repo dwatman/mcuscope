@@ -6,7 +6,7 @@ name: Release
 #
 # Two ways in:
 #   - push a tag "v<version>"  -> builds and publishes to the real PyPI
-#   - run it manually          -> defaults to TestPyPI, which is the rehearsal
+#   - run it manually          -> a dry run that uploads nothing, which is the rehearsal
 on:
   push:
     tags: ["v*"]

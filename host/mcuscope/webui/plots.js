@@ -483,6 +483,10 @@ function seedGroup(key, group, fresh) {
   if (maxId) seedMaxId.set(key, maxId);
 }
 
+// The keys of the charts a clear removed while paused: clearing is not a resume (SPEC 9.1), so
+// each comes back paused with its stream, unless everything was resumed meanwhile.
+const clearedPaused = new Set();
+
 // -- chart data model + DOM --
 function ensureChart(key, port, sid) {
   let chart = charts.get(key);
@@ -497,7 +501,8 @@ function ensureChart(key, port, sid) {
   charts.set(key, chart);
   // A chart appearing while the UI is frozen joins the freeze, so the first stream after a
   // clear-all does not start the plots moving under a "resume all" button.
-  if (bornPaused()) setChartPaused(chart, true);
+  // So does one that was paused by its own button when it was cleared.
+  if (clearedPaused.delete(key) || bornPaused()) setChartPaused(chart, true);
   else freezeChanged();   // a chart born live makes a "resume all" label wrong
   syncPlotsChrome();
   return chart;
@@ -1612,7 +1617,10 @@ function setChartPaused(chart, paused) {
 
 registerSurface("charts", {
   isLive: () => [...charts.values()].some((c) => !c.paused),
-  setPaused: (paused) => charts.forEach((c) => setChartPaused(c, paused)),
+  setPaused: (paused) => {
+    if (!paused) clearedPaused.clear();
+    charts.forEach((c) => setChartPaused(c, paused));
+  },
 });
 
 
@@ -1760,6 +1768,7 @@ function bumpSeedGen() { seedGen += 1; clearHistory(); }
 export function clearAllCharts() {
     bumpSeedGen();
     for (const chart of charts.values()) {
+      if (chart.paused) clearedPaused.add(chart.key);
       if (chart.uplot) chart.uplot.destroy();
       if (chart.winEl) dropWindowButtons(chart.winEl);
       if (inView) inView.unobserve(chart.el);

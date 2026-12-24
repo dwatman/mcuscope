@@ -36,6 +36,7 @@ from .cli_client import (
     bypasses_proxy,
     check_daemon_version,
     die_bad_url,
+    error_text,
     resolve_url,
     start_hint,
 )
@@ -59,8 +60,10 @@ from .cli_daemonctl import (
     _stderr_tail,
     _stop_running_daemon,
     _write_pid_record,
+    daemon_elsewhere,
     port_restore_line,
     require_bindable,
+    running_elsewhere,
 )
 from .cli_group import McuGroup
 from .cli_output import (
@@ -111,6 +114,13 @@ from .cli_output import (
     reset_output_state,
     set_json_mode,
     silence_text,
+)
+from .protocol import (
+    MATCH_BUDGET_S,
+    MAX_MATCH_LEN,
+    MAX_MS,
+    MAX_TIMEOUT_MS,
+    WINDOW_TS_SLACK_S,
 )
 from .render import is_data_row, one_line, same_day, without_sgr
 
@@ -667,6 +677,16 @@ def _device_key(entry: dict[str, Any], devices: list[Any]) -> str | None:
     return f"serial {sn}" if sn else dev
 
 
+def _on_this_machine(client: Client) -> bool:
+    """Whether the daemon runs here, so its device paths can be looked up: a loopback url alone
+    can be a tunnel to another machine."""
+    from .pidfile import pid_running
+
+    status = client.probe("GET", "/status")
+    pid = _status_pid(status, "pid") if isinstance(status, dict) else None
+    return pid is not None and pid_running(pid) and bypasses_proxy(client.s.url)
+
+
 def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
     """Write an attached port into the saved list, in its place when the alias is there.
 
@@ -678,6 +698,15 @@ def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
     devices = listed.get("devices") if isinstance(listed, dict) else None
     devices = devices if isinstance(devices, list) else []
     key = _device_key(entry, devices)
+    from .config import device_names  # imports tomlkit: not for every command
+
+    # /devices lists one link of a device; the others (by-path, a udev name) only the disk has.
+    names = device_names(key) if _on_this_machine(client) else set()
+
+    def same_device(pt: dict[str, Any]) -> bool:
+        other = _device_key(pt, devices)
+        return other == key or not names.isdisjoint(device_names(other))
+
     twins: list[str] = []
     status, answer = 0, None
     for _attempt in range(3):
@@ -691,7 +720,7 @@ def _save_port(client: Client, body: dict[str, Any]) -> list[str]:
         # Two connections to one URL are allowed.
         twins = [] if "://" in (key or "") else [
             pt["alias"] for pt in ports if pt is not entry and pt["autoconnect"]
-            and _device_key(pt, devices) == key]
+            and same_device(pt)]
         ports = [{**pt, "autoconnect": False} if pt["alias"] in twins else pt for pt in ports]
         status, answer, _ = client.probe_status(
             "PUT", "/config/ports", timeout=10.0,
@@ -767,10 +796,6 @@ def detach(
 
 # -- cmd / send / mark ----------------------------------------------------------------
 
-# Widest millisecond timeout a command may ask for, mirroring server.MAX_TIMEOUT_MS. The
-# value is duplicated rather than imported so the CLI does not pull the daemon's stack in.
-MAX_TIMEOUT_MS = 300_000
-
 
 def timeout_ms_option(value: int | None, lo: int = 1) -> int | None:
     """Click callback bounding a millisecond timeout, refusing it as bad usage.
@@ -836,10 +861,18 @@ def send(
     s = settings_of(ctx)
     client = Client(s)
     res = client.post("/send", {"port": s.port, "line": text, "eol": eol})
+    _warn_unrecorded(res)
     if s.json_out:
         out_json(res)
     else:
         print("ok")
+
+
+def _warn_unrecorded(res: dict[str, Any]) -> None:
+    """Say that a line went out though the capture has no row of it (SPEC 3.4 `not_recorded`).
+    Always to stderr, so --json stdout stays one document."""
+    if isinstance(res.get("not_recorded"), str):
+        err(f"warning: sent to the board, but not recorded: {one_line(res['not_recorded'])}")
 
 
 # A break is bounded by the daemon at 1..2000 ms; bounded here too, so an out-of-range
@@ -883,7 +916,7 @@ def sysrq(
     s = settings_of(ctx)
     client = Client(s)
     client.post("/break", {"port": s.port, "ms": ms})
-    client.post("/send", {"port": s.port, "line": char, "eol": "none"})
+    _warn_unrecorded(client.post("/send", {"port": s.port, "line": char, "eol": "none"}))
     if s.json_out:
         out_json({"ok": True, "char": char, "ms": ms})
     else:
@@ -939,10 +972,8 @@ def _lines_params(
     return params
 
 
-# The daemon's per-query regex budget (store.MATCH_BUDGET_S), duplicated like MAX_TIMEOUT_MS.
-# A request carrying `match` waits past it, so the daemon's own answer (the rows, or its
-# budget refusal) arrives instead of a client timeout that reads as something else.
-MATCH_BUDGET_S = 30.0
+# A request carrying `match` waits MATCH_BUDGET_S past this, so the daemon's own answer (the
+# rows, or its budget refusal) arrives instead of a client timeout that reads as something else.
 READ_TIMEOUT_S = 30.0
 
 
@@ -1093,6 +1124,15 @@ def _iter_pages_asc(s: Settings, params: dict[str, Any]) -> Iterator[list[dict[s
         params["since_id"] = last
 
 
+def _daemon_now(client: Client) -> float:
+    """Now on the daemon's clock, which stamps the rows (SPEC 3.4): this machine's can differ."""
+    status = client.get("/status")
+    now = status.get("now") if isinstance(status, dict) else None
+    if not isinstance(now, (int, float)) or isinstance(now, bool):
+        die_daemon("unexpected response from daemon: /status 'now' is not a number")
+    return now
+
+
 def _absolute_window(
     s: Settings, since_ts: float | None, until_ts: float | None, last_ms: int | None,
     session: str | None,
@@ -1124,10 +1164,7 @@ def _absolute_window(
             if newest and isinstance(newest[0], dict):
                 anchor = newest[0].get("ts")
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
-        status = Client(s).get("/status")
-        anchor = status.get("now") if isinstance(status, dict) else None
-        if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
-            die_daemon("unexpected response from daemon: /status 'now' is not a number")
+        anchor = _daemon_now(Client(s))
     cut = anchor - last_ms / 1000
     # One float below: `since_ts` is strict and the daemon's `last_ms` floor inclusive, so
     # `--last-ms 0` keeps the anchor row as the daemon does.
@@ -1139,13 +1176,11 @@ def _absolute_window(
     # an inverted window: `since_ts` is strict, so hi == lo selects nothing.
     return lo, max(hi, lo)
 
-# The daemon's `last_ms` ceiling slack (store.WINDOW_TS_SLACK_S), duplicated like MAX_TIMEOUT_MS.
-WINDOW_TS_SLACK_S = 10.0
-# Widest `--last-ms`, mirroring server.MAX_MS; duplicated like MAX_TIMEOUT_MS. Bounded here
-# because `--last-ms` becomes a `since_ts` before the daemon's own bound can see it.
-MAX_WINDOW_MS = 10**15
+
+# Bounded here because `--last-ms` becomes a `since_ts` before the daemon's own bound can
+# see it.
 LAST_MS_OPTION = typer.Option(
-    None, "--last-ms", min=0, max=MAX_WINDOW_MS, help="Only the last N ms of the capture."
+    None, "--last-ms", min=0, max=MAX_MS, help="Only the last N ms of the capture."
 )
 
 
@@ -1603,12 +1638,6 @@ def _tail_snapshot(
     return watermark
 
 
-# Ceiling on one client-side `--match` search, mirroring store.MATCH_TIMEOUT_S. The value is
-# duplicated rather than imported so the CLI does not pull the daemon's SQLite stack in.
-FOLLOW_MATCH_TIMEOUT_S = 0.25
-MAX_MATCH_LEN = 200   # server.MAX_MATCH_LEN
-
-
 def _follow_match(pat, raw: str) -> bool:
     """Apply a user `--match` pattern to one row under a timeout.
 
@@ -1618,14 +1647,16 @@ def _follow_match(pat, raw: str) -> bool:
     hangs the follow with no error and no exit code, and Ctrl-C does not land while the match
     is running.
     """
+    from .store import MATCH_TIMEOUT_S  # loaded already: `pat` was compiled there
+
     try:
-        if pat.search(raw, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None:
+        if pat.search(raw, timeout=MATCH_TIMEOUT_S) is not None:
             return True
         plain = without_sgr(raw)   # raw or colour-stripped, the daemon's rule (SPEC 3.4)
         return plain is not None and pat.search(
-            plain, timeout=FOLLOW_MATCH_TIMEOUT_S) is not None
+            plain, timeout=MATCH_TIMEOUT_S) is not None
     except TimeoutError:
-        die(f"--match pattern too slow (over {FOLLOW_MATCH_TIMEOUT_S}s on one line)", 1,
+        die(f"--match pattern too slow (over {MATCH_TIMEOUT_S}s on one line)", 1,
             "bad_regex")
         return False        # unreachable; die() raises
 
@@ -1756,7 +1787,6 @@ def _follow_ws(
     port; None prints no column (`-p`, `--json`). `data` as for _decoded_row."""
     import asyncio
 
-    import regex
     import websockets
 
     if output_failed():
@@ -1784,16 +1814,20 @@ def _follow_ws(
     # refuses exactly what `lines --match` does.
     if match and len(match) > MAX_MATCH_LEN:
         die(f"bad --match pattern: too long (max {MAX_MATCH_LEN} chars)", 1, "bad_regex")
-    from .store import PatternTooLarge, compile_user_regex
+    pat = None
+    if match:
+        import regex
 
-    try:
-        pat = compile_user_regex(match) if match else None
-    except PatternTooLarge as exc:
-        die(f"bad --match pattern: too large: {exc}", 1, "bad_regex")
-    except regex.error as exc:
-        die(f"bad --match pattern: {exc}", 1, "bad_regex")
-    except RecursionError:
-        die("bad --match pattern: nested too deeply", 1, "bad_regex")
+        from .store import PatternTooLarge, compile_user_regex  # heavy: only for a pattern
+
+        try:
+            pat = compile_user_regex(match)
+        except PatternTooLarge as exc:
+            die(f"bad --match pattern: too large: {exc}", 1, "bad_regex")
+        except regex.error as exc:
+            die(f"bad --match pattern: {exc}", 1, "bad_regex")
+        except RecursionError:
+            die("bad --match pattern: nested too deeply", 1, "bad_regex")
 
     headers = s.headers()
 
@@ -1920,6 +1954,9 @@ def _follow_ws(
                 # and /assert. The close carries no reason, so the CLI names the cap.
                 die_daemon("error: too many subscribers (the daemon's subscriber cap is reached); "
                            "try again later")
+            if exc.rcvd is not None and exc.rcvd.code == 1011 and exc.rcvd.reason:
+                # The capture stopped; the daemon still answers.
+                die_daemon(f"error: {exc.rcvd.reason}")
             if exc.rcvd is None and exc.sent is not None and exc.sent.code == 1011:
                 # The library's own keepalive gave up: the peer is there and silent.
                 die_daemon(f"the daemon at {s.url} stopped answering during the follow")
@@ -2007,7 +2044,7 @@ def wait(
     # A wait whose feed shed rows has not seen the whole window, so a "timeout" from it is
     # not a clean negative. Always to stderr, so --json stdout stays one document (SPEC 4).
     if res.get("dropped"):
-        err(f"warning: {res['dropped']} lines were shed or not stored in time; "
+        err(f"warning: {res['dropped']} lines were shed, lost or not stored in time; "
             "the result may be a false negative, so retry rather than trust it")
     if res.get("trimmed"):
         err(f"warning: the lines after line {since_id} were lost to retention or a purge; "
@@ -2024,7 +2061,9 @@ def wait(
         # with a longer timeout.
         if not s.json_out:
             why = cmd_err_text(sent) if sent.get("status") == "err" \
-                else f"no response{silence_text(sent)}"
+                else ("it was sent, and the port disconnected before an answer"
+                      if sent.get("status") == "disconnected"
+                      else f"no response{silence_text(sent)}")
             err(f"--send {send_cmd!r} failed: {why}; nothing was waited for")
         raise typer.Exit(1)
     if res["status"] == "match":
@@ -2095,7 +2134,7 @@ def assert_(
     session: str | None = session_option("Judge a stored session."),  # noqa: B008
     # min 1, not 0: the daemon refuses a zero retrospective window, which would pass every --forbid.
     last_ms: int | None = typer.Option(
-        None, "--last-ms", min=1, max=MAX_WINDOW_MS, help="Judge the last N ms."
+        None, "--last-ms", min=1, max=MAX_MS, help="Judge the last N ms."
     ),
     since_id: int | None = SINCE_ID_OPTION,
     send_cmd: str | None = typer.Option(None, "--send", help="Send this first (live mode)."),
@@ -2404,6 +2443,11 @@ def _report_written(s: Settings, count: str, summary: dict[str, Any]) -> None:
         print(f"wrote {count} to {path}")
 
 
+# A bulk delete the daemon carries through even with the client gone. It also waits for
+# another delete, a retention sweep or a bundle in progress.
+DELETE_TIMEOUT_S = 600.0
+
+
 def _resolve_session(client: Client, name: str) -> dict[str, Any]:
     """The session row `name` (a name or an id) refers to, or exit 1."""
     # name= resolves server-side through the sessions name index, so a session past the
@@ -2429,7 +2473,8 @@ def session_delete(
         confirm_or_exit(
             f"delete session {one_line(match['name'])} and its {match['lines']} captured lines?"
         )
-    res = Client(s).delete(f"/sessions/{match['id']}", params={"data": str(bool(data)).lower()})
+    res = Client(s).delete(f"/sessions/{match['id']}", params={"data": str(bool(data)).lower()},
+                           timeout=DELETE_TIMEOUT_S if data else READ_TIMEOUT_S)
     if s.json_out:
         out_json(res)
     else:
@@ -2499,18 +2544,18 @@ def purge(
         die("--before-days must be greater than 0 (use --all to delete everything)", 1)
     if id_from is not None and id_to is not None and id_from > id_to:
         die(f"--id-from {id_from} is after --id-to {id_to}", 1)
+    client = Client(s)
     body: dict[str, Any] = {"dry_run": True}
     if session is not None:
         body["session"] = session
     elif before_days is not None:
-        body["before_ts"] = time.time() - before_days * 86400
+        body["before_ts"] = _daemon_now(client) - before_days * 86400
     elif all_:
         body["all"] = True
     else:
         body["id_from"] = id_from
         body["id_to"] = id_to
 
-    client = Client(s)
     preview = client.post("/purge", body, timeout=120.0)
     if dry_run:
         if s.json_out:
@@ -2530,7 +2575,7 @@ def purge(
             f"permanently delete {preview['deleted']} lines{_ids_clause(preview)}?"
         )
     body["dry_run"] = False
-    res = client.post("/purge", body, timeout=600.0)
+    res = client.post("/purge", body, timeout=DELETE_TIMEOUT_S)
     if s.json_out:
         out_json(res)
     else:
@@ -2798,6 +2843,7 @@ def _run_cmd(
         )
         busy = res.get("status") == "err" and res.get("err_name") == "busy"
         if not busy or time.monotonic() >= deadline:
+            _warn_unrecorded(res)
             emit_cmd_result(s, res, text, timeout)
             return   # emit_cmd_result exits; never spin if that ever changes
         time.sleep(0.02)
@@ -2962,7 +3008,7 @@ def can_ids(
     to: str | None = TO_OPTION,
     session: str | None = SESSION_OPTION,
     gap_ms: int | None = typer.Option(
-        None, "--gap-ms", min=0, max=MAX_WINDOW_MS,
+        None, "--gap-ms", min=0, max=MAX_MS,
         help="Also show each id's longest gap, when it ended, and how many were over N ms.",
     ),
 ) -> None:
@@ -2977,7 +3023,8 @@ def can_ids(
                         ("gap_ms", gap_ms)):
         if value is not None:
             params[name] = value
-    body = Client(s).get("/can/ids", params=params)
+    client = Client(s)
+    body = client.get("/can/ids", params=params)
     rows = _list_field(body, "ids")
     if s.json_out:
         out_json(body)
@@ -2985,7 +3032,7 @@ def can_ids(
     rows.sort(key=lambda r: (r["port"], number_field(r, "bus"), number_field(r, "can_id"),
                              r["ext"]))
     show_port = bool(rows) and _port_column(s, rows)
-    now = time.time()
+    now = _daemon_now(client) if rows else 0.0
     for row in rows:
         print(fmt_can_id(row, now, show_port))
     if not rows:
@@ -3172,7 +3219,10 @@ def _poll_frames(client: Client, params: dict[str, Any]) -> Any:
         die_bad_url(s.url, exc)
     if 400 <= resp.status_code < 500:
         client.fail(resp)
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        # Not raise_for_status, whose text is the status line and a link in place of the reason.
+        raise httpx.HTTPStatusError(
+            f"{error_text(resp)} (HTTP {resp.status_code})", request=resp.request, response=resp)
     return resp.json()
 
 
@@ -3280,9 +3330,10 @@ def plot_channels(
     """List discovered plot channels (name, stream, unit, last value, age, point count)."""
     s = settings_of(ctx)
     # -p narrows to one board: two boards declaring one name otherwise merge into one row.
-    body = Client(s).get("/plot/channels", params={"port": s.port} if s.port else None)
+    client = Client(s)
+    body = client.get("/plot/channels", params={"port": s.port} if s.port else None)
     channels = _list_field(body, "channels")
-    now = time.time()
+    now = _daemon_now(client) if channels and (active is not None or not s.json_out) else 0.0
     if active is not None:
         # Channels from firmware flashed weeks ago sit next to live ones with the same
         # last_value; the age is what tells them apart.
@@ -3767,13 +3818,15 @@ def daemon_restart(
         die("--open cannot be combined with --json", 1)   # before anything is stopped
     from .config import default_config_path
 
-    body = _status_body(s, timeout=5.0, refuse_hung=True)
+    config = _named_config(config)   # refused before anything is probed or stopped
+    elsewhere = daemon_elsewhere(s, restarting=True, config=config)
+    running = elsewhere or s
+    body = _status_body(running, timeout=5.0, refuse_hung=True)
     # Same daemon again: its config file and sim port are carried unless overridden, or a
     # restart after `start -c x --sim` came back on the default capture with no sim port.
     # Not the default path, which a daemon started without one reports: forwarding it would
     # refuse a restart that should come back on defaults.
     carried = body.get("config_path") if body is not None else None
-    config = _named_config(config)   # refused before anything is stopped
     if config is None and carried and carried != str(default_config_path()):
         # The daemon reports the path absolute (resolved at its startup), so the check
         # here is on the file it runs on, from any directory. Only a 0.4.0 daemon reports
@@ -3783,11 +3836,13 @@ def daemon_restart(
         err(f"no daemon running at {s.url}; starting one")
         _start_daemon(ctx, config, sim, wait_s, open_ui)
         return
-    sim = sim or _has_sim(s)
-    restore = PortRestore(s)
+    if elsewhere is not None:
+        _refuse_taken_address(elsewhere, config)
+    sim = sim or _has_sim(running)
+    restore = PortRestore(running)
     try:
         # The stop too: interrupted after the daemon accepted it, the ports are gone as well.
-        _stop_daemon(s, restarting=True)
+        _stop_daemon(running, restarting=True)
         _start_daemon(ctx, config, sim, wait_s, open_ui, restore=restore)
     finally:
         restore.report_unfinished()
@@ -3795,10 +3850,26 @@ def daemon_restart(
         raise typer.Exit(1)
 
 
+def _refuse_taken_address(running: Settings, config: str | None) -> None:
+    """Exit 1 when the daemon at `running` could not bind the address `config` has now: checked
+    before it is stopped, since the capture would be left with no daemon."""
+    from .daemon import _port_conflict
+
+    url, _, host = resolve_url(None, config, strict=True)
+    port = _host_port(dataclasses.replace(running, url=url))[1]
+    if port == _host_port(running)[1]:
+        return   # its own listener can be the conflict: a wildcard bind over one address
+    conflict = _port_conflict(host or "127.0.0.1", port)
+    if conflict is not None:
+        die_daemon(f"nothing was stopped, since the daemon could not start at the config's "
+                   f"address: {conflict}")
+
+
 @daemon_app.command("stop")
 def daemon_stop(ctx: typer.Context) -> None:
     """Stop the local mcuscoped daemon, however it was started."""
-    _stop_daemon(settings_of(ctx))
+    s = settings_of(ctx)
+    _stop_daemon(daemon_elsewhere(s) or s)
 
 
 def _stop_daemon(s: Settings, restarting: bool = False) -> None:
@@ -3852,7 +3923,10 @@ def daemon_status(ctx: typer.Context) -> None:
     if body is None:
         code = decided(3)
         if s.json_out:
-            out_json({"running": False})
+            absent: dict[str, Any] = {"running": False}
+            if s.url_from in ("config", "default"):     # as start_hint
+                absent["elsewhere"] = [r.as_json() for r in running_elsewhere(s).found]
+            out_json(absent)
         else:
             print("not running" + start_hint(s))
         raise typer.Exit(code)

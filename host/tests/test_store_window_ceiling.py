@@ -37,9 +37,8 @@ async def test_a_now_anchored_window_excludes_rows_stamped_ahead(tmp_path) -> No
         assert _raws(rows) == {"within slack", "post-step 0", "post-step 1", "post-step 2"}
         assert store.count_lines(last_ms=3000, dir="rx") == 4
         # As /assert resolves it: the floor once, then id_to frozen at the newest line.
-        floor = store._window_floor(3000, None)
-        frozen = {"floor_ts": floor, "ceil_ts": store._window_anchor(None),
-                  "id_to": store.max_id()}
+        anchor = store._window_anchor(None)
+        frozen = {"floor_ts": anchor - 3.0, "ceil_ts": anchor, "id_to": store.max_id()}
         rows, _ = store.query_lines(limit=100, **frozen)
         assert not any(r.startswith("pre-step") for r in _raws(rows))
         assert store.count_lines(**frozen) == len(rows)

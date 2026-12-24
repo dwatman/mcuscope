@@ -14,6 +14,7 @@ import asyncio
 import concurrent.futures
 import inspect
 import os
+import random
 import shutil
 import socket
 import sqlite3
@@ -92,6 +93,19 @@ def free_port() -> int:
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+def dead_port() -> int:
+    """A free port that stays dead: below the range (from 32768 on Linux, 49152 on Windows)
+    that binding port 0 draws from, where the next listener a test opens can get free_port's."""
+    while True:
+        port = random.randrange(20000, 30000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
 
 
 class SpyLink(SourceLink):
@@ -570,7 +584,7 @@ def captured_plan(store: Store, run, keyword: str = "SELECT") -> list[str]:
     build that says "SCAN TABLE lines AS l" instead, which is how it read before 3.36.
 
     The LAST matching statement, not the first: a read carrying `last_ms` resolves its
-    window bounds with anchor SELECTs first (`_window_floor`, `_window_id_floor`), and
+    window bounds with anchor SELECTs first (`_window_anchor`, `_window_id_floor`), and
     explaining one of those pins nothing about the query under test. `keyword` chooses the
     statement kind, so the retention sweep's DELETE can be pinned the same way.
     """

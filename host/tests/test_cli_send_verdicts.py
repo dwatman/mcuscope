@@ -54,6 +54,35 @@ def test_wait_send_refusal_in_json_mode_is_one_object_and_exit_1(monkeypatch, ca
     assert json.loads(out)["status"] == "send_failed"
 
 
+def test_wait_whose_board_dropped_says_the_command_went_out(monkeypatch, capsys) -> None:
+    res = {"status": "send_failed", "line": None, "waited_ms": 2.0,
+           "cmd_result": {"status": "disconnected"}, "sends": 1}
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, _answer(res),
+                                  "wait", "--send", "reset", "--match", "X")
+    assert rc == 1 and out == ""
+    assert "it was sent, and the port disconnected before an answer" in err, err
+    assert "no response" not in err
+
+
+@pytest.mark.parametrize("argv,res,rc", [
+    (("send", "k"), {"ok": True, "line_id": None}, 0),
+    (("sysrq", "b"), {"ok": True, "line_id": None}, 0),
+    (("cmd", "ping"), {"status": "ok", "seq": 1, "data": "there", "latency_ms": 1.0,
+                       "line_id": None}, 0),
+    (("cmd", "ping"), {"status": "timeout", "seq": 1, "latency_ms": 1.0, "line_id": None}, 2),
+])
+def test_a_send_with_no_row_warns_that_it_went_out(monkeypatch, capsys, argv, res, rc) -> None:
+    for json_mode in ((), ("--json",)):
+        for why in ("database or disk is full", None):
+            body = res if why is None else {**res, "not_recorded": why}
+            code, out, err = run_mcu_canned(monkeypatch, capsys, _answer(body),
+                                            *json_mode, *argv)
+            assert code == rc, (argv, err)
+            said = "warning: sent to the board, but not recorded: database or disk is full" in err
+            assert said is (why is not None), err
+            assert not json_mode or json.loads(out)
+
+
 def test_wait_whose_send_went_unanswered_is_exit_1(monkeypatch, capsys) -> None:
     res = {"status": "send_failed", "line": None, "waited_ms": 1000.0,
            "cmd_result": {"status": "timeout"}, "sends": 1}

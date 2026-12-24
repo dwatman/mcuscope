@@ -66,7 +66,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Each worker of those two pools keeps one read connection per store (`_ReadConn`, in a `threading.local`); the regex budget is still re-armed per query.
     - A connection is never closed while its worker runs a statement on it: that is a use after free inside `sqlite3`, not an exception. The loop closes idle ones only; a busy one is marked `retired` and its worker closes it.
     - A read is stopped by its connection's `cut` flag (looked at by a progress handler and by the REGEXP callback) together with `interrupt()`, which alone is lost between two statements. It then raises `ReadStopped`, a 503.
-    - `stop_subscribers()` and `_fail_capture` cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
+    - `stop_subscribers()` and `_fail_capture` end every feed (a `None` in its queue), cut every running read and refuse later ones; `stop()` waits at most `_READ_STOP_WAIT_S` for them.
     - Cancelling the awaiting task cuts its read (`_on_worker`). `_for_client` in `server.py` cancels it when the client disconnects, for reads made for one request; not for the plot summary rebuild, which every `/plot/channels` client shares.
   - **User patterns compile with the third-party `regex` module, never stdlib `re`.**
     - `re` holds the GIL for a whole backtrack: a 7-character pattern froze the process and the pool was decoration.
@@ -168,7 +168,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     In non-standalone mode the `Exit` code comes back as the call's **return value**, not an exception, so `main()` must return it.
     And typer vendors its own click, so `typer.Abort` is not `click.exceptions.Abort`.
     Catch both (`ABORT_EXCEPTIONS` and friends), or control-flow exceptions escape to typer's rich handler and print a traceback at the user.
-  - User patterns compile with `regex` here too, since a pattern the daemon accepts must not crash the client; the `tail -f` compile carries the daemon's ASCII flags and 200-character cap, duplicated rather than imported.
+  - User patterns compile with `regex` here too, since a pattern the daemon accepts must not crash the client; `tail -f --match` uses the store's compile and per-line timeout, imported only when there is a pattern since `store.py` is heavy, and a copy of the server's 200-character cap.
   - Numbers on the command line are ASCII decimal: the root group (`cli_output.AsciiNumbersGroup`) gives every int or float parameter in the built tree `protocol.int_arg`'s grammar, checked on the raw text in `process_value` before typer converts it.
     A `typer.Option(min=, max=)` keeps its range, and an option added later cannot miss the grammar.
     Typer up to 0.28 converts through click ParamTypes and 0.29 through pydantic, so `cli_output.number_kind` reads both shapes and raises on a parameter showing neither; on 0.29 the range refusal is rewritten in click's words, so it reads the same on every supported typer.
@@ -185,7 +185,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     And bytes stranded in the buffer would make the interpreter's shutdown flush raise, ending the process with 120 over whatever the command returned.
 - **`cli_client.py`** - `Settings`, the `Client` request wrapper, and the SPEC 4 map from transport failures to exit codes.
   The map (`_daemon_errors`) is stated once and `request`, `download` and `stream_text` route through it.
-  `probe` does not: for the `mcu daemon` commands any transport failure means "not running".
+  `probe` does not: for the `mcu daemon` commands a transport failure means "not running", except a peer that accepts and never answers (`HUNG`), which is reported as a daemon that stopped answering, exit 1.
   - `open()` installs a response hook refusing a daemon older than the CLI (`X-Mcuscope-Version`), so a dropped parameter can never pass silently; the follow checks its handshake the same way.
     `probe` clears the hook: `mcu daemon stop` must reach the older daemon an upgrade replaces.
     Tests that replace `open` wholesale skip the check; `tests/support.py`'s stubs keep the real `open` and send the header.
@@ -198,6 +198,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   A start that loses the race for its URL stops its own child at once (`_reap_losing_start`): that child is still inside the capture lock's 2 s retry, and left alone it took the port as soon as the winner stopped.
   - Ours or lost is decided on the random id `start` hands its child (`MCUSCOPED_START_ID`), which the daemon echoes as `X-Mcuscope-Start-Id` on every response, guard refusals included. Pids cannot decide it: a launcher chain (venv shim, uv trampoline) puts unknown processes between the child and the daemon.
   - `daemon stop` still matches pids (`pid`, and on Windows `ppid`), because it must know which local process to signal.
+  - `daemon stop` and `restart` follow a daemon whose `[server]` address was changed in the config after it started (`daemon_elsewhere`), through the live pid records of the data dir.
+    Several daemons on different configs can share that dir, so one is acted on only when `/status` at the record's address names both the recorded pid and this config file, the file was changed after that daemon started, and no other daemon could be meant. Only addresses of this machine are asked, past any proxy: the token goes with the question. The capture alone does not decide: another config can name the same one.
+    An address the user gave (`--url`, `MCUSCOPE_URL`) is never replaced.
   - A start answered with its id rewrites the pid record to name its own child (`_record_own_daemon`): a racing loser's record can land last, and its reap would leave the winner unrecorded.
   - `_stop_child` is the one terminate, grace (`DAEMON_STOP_GRACE_S`), kill sequence, shared with `_abandon_daemon`. On Windows terminating the launcher ends the interpreter through the launcher's kill-on-close job.
   - `PortRestore` carries the attached ports over a restart. The new daemon's own `/ports` says which ones the config attached, so the CLI never reads the config to decide.

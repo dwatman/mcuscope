@@ -35,6 +35,7 @@ baud = 115200
 - Use `serial_number = "066BFF3..."` in place of `device` to find the board by its USB serial number. That stays valid when the device name changes.
 - Set `identify = false` for firmware without the monitor module. It skips the `ping` the daemon sends on connect.
 - Set `eol = "crlf"` (or `"none"`) if the firmware's console wants a line ending other than LF on what you send.
+- Up to 64 ports can be saved, and up to 32 attached at once.
 
 ### Keep captures longer, or cap the disk they use
 

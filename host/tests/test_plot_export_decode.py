@@ -429,31 +429,41 @@ def test_one_mistyped_name_is_refused_even_beside_a_good_one(
 def test_a_name_another_stream_declared_does_not_relabel_this_row(
     make_stack: Callable[..., Stack],
 ) -> None:
-    """Survivor V10: `_render`'s sid-mismatch guard was asserted by nothing.
-
-    `channel_meta` keys by name across streams (SPEC 2.5, last declaration wins), so
-    without the guard stream 3's `mode` would be rendered through stream 4's labels - a
-    cell that reads authoritative and names the wrong state.
-    """
+    """Two streams of a board can share a name (SPEC 2.5): each row takes its own stream's
+    labels (SPEC 9.2), before and after a rebroadcast of either."""
     stack = make_stack()
     other = "!pd 4 mode:u1:=0=OTHER_ZERO,1=OTHER_ONE"
-    feed(stack, DEF, other, sample(1, 1, 100, 0), "!ps 4 2 00")
+    feed(stack, DEF, other, sample(1, 1, 100, 0), "!ps 4 2 00",
+         DEF, sample(3, 2, 100, 0), "!ps 4 4 01", other, sample(5, 0, 100, 0))
     with stack_client(stack) as c:
         rows = csv_rows(export(c, names="mode", decode=1).text)
-    labels = [r[5] for r in rows[1:]]
-    # The row whose sid owns the map entry is labelled; the other keeps its raw value
-    # rather than being relabelled through a definition that is not its own. Without the
-    # guard the second row reads `IDLE`, a state stream 4 never declared.
-    assert labels == ["ARMED", "0.0"], rows
-    assert "IDLE" not in labels and "OTHER_ZERO" not in labels, rows
+    assert [r[5] for r in rows[1:]] == ["ARMED", "OTHER_ZERO", "RUN", "OTHER_ONE", "IDLE"], rows
+
+
+def test_a_wide_header_is_its_own_streams(make_stack: Callable[..., Stack]) -> None:
+    """`run` of stream 2 was headed `motor.run`, stream 1's lane."""
+    stack = make_stack()
+    feed(stack, "!pd 1 motor:u1:/run,err", "!pd 2 old:u1:/run,leak", "!pd 2 pump:u1:/run,leak",
+         "!pd 1 motor:u1:/run,err", "!ps 2 1 01")
+    with stack_client(stack) as c:
+        wide = csv_rows(export(c, names="run,leak", decode=1, format="wide").text)
+        every = csv_rows(export(c, decode=1, format="wide").text)
+        # A stream first declared inside the window, behind the other's definition.
+        since = c.post("/marker", json={"text": "here"}).json()["line_id"]
+        feed(stack, "!p 5 x=1", "!pd 1 motor:u1:/run,err", "!pd 5 fan:u1:/run", "!ps 5 2 01")
+        inside = csv_rows(export(c, names="run", decode=1, format="wide", since_id=since).text)
+    # The newest definition of the stream before the window is the one in force.
+    assert wide[0][3:-1] == ["pump.run", "pump.leak"]
+    assert every[0][3:-1] == ["pump.leak", "pump.run"]
+    assert inside[0][3:-1] == ["fan.run"]
 
 
 def test_deadband_is_accepted_where_another_stream_declares_the_name_numeric(
     make_stack: Callable[..., Stack],
 ) -> None:
-    """Fix-diff F4 (class 55). `_render` labels only the rows of the stream that declared
-    last, so a name another stream declares as a number still has rows the band applies
-    to; refusing on the last declaration's kind alone was a false 400."""
+    """Fix-diff F4 (class 55). A row is labelled by its own stream, so a name another stream
+    declares as a number still has rows the band applies to; refusing on the last
+    declaration's kind alone was a false 400."""
     stack = make_stack()
     feed(stack, DEF, "!pd 4 mode:u1", sample(1, 1, 100, 0), "!ps 4 2 00", "!ps 4 3 05")
     with stack_client(stack) as c:

@@ -106,7 +106,7 @@ Everything can be driven from the browser at `http://127.0.0.1:8558/ui/`.
   - **go to** takes every pane to a time (`14:05:30`) or a line id (`#1234`), and **show around** on a line of a filtered pane shows its neighbours; **back** in the footer returns.
   - Panes can be paused, cleared, exported, and placed side by side (**+ pane**).
   - A command box sends monitor commands or raw lines, and a marker box drops an annotation.
-- **CAN**: a table with one row per id showing the latest frame, its period and its age, grouped by port and bus. It exports to CSV.
+- **CAN**: a table with one row per id showing the latest frame, its period and its age, grouped by port and bus. It exports to CSV or a candump log.
 - **Plots**: realtime charts for plot channels, and a digital/enum panel for bit traces and state bands.
   - Click a chart or a lane to take every paused pane to that time; drag to zoom.
   - Each chart shows the last 5 s, 30 s, 5 min or hour, or the whole session. The older part is read back from the capture, so it is there after a reload too.
@@ -180,7 +180,7 @@ mcu --json log export --last-ms 60000         # JSONL, one object per line
 `log export` takes the filters of `lines` (`--match`, `--chan`, `--names`, `--session`, `--from`, `--to` and so on) and writes every matching row, oldest first.
 It has no `--since-id`, `-C` or `--order`.
 
-Every CSV starts with a `time` column in local time (`2026-12-23 14:05:09.123`), and `ts`, the same moment as exact seconds since 1970.
+Every CSV, except the web UI's snapshot of its CAN table, starts with a `time` column in local time (`2026-12-23 14:05:09.123`), and `ts`, the same moment as exact seconds since 1970.
 LibreOffice keeps `time` as text unless you tick "Detect special numbers" when it opens the file.
 JSONL is the one to use when each line must be exactly as the board sent it: the CSV puts an apostrophe before text that a spreadsheet would run as a formula.
 
@@ -318,7 +318,7 @@ mcu session export boot-test --bundle -o run.zip      # everything about the run
 ```
 
 The bundle is the one to hand to someone else. It holds the database, the lines as text, a CSV for each plot stream, the CAN frames as CSV and as a log for CAN tools, and `manifest.json`.
-The manifest gives the unit of each plot column, and says under `lost` whether any received lines are missing from the run.
+The manifest gives the unit of each plot column, and says under `lost` whether any received lines are missing from the run, and under `trimmed` whether its oldest lines were already deleted from the capture.
 
 The `.db` file has the same schema as the live capture.
 

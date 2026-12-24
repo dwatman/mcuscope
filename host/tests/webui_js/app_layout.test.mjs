@@ -41,10 +41,17 @@ test("reopen, expand, restore and the divider double-click are each remembered",
 });
 
 test("a pointerup with no drag in progress saves nothing", () => {
-  const before = env.store.get("mcuscope.layout");
-  env.byId("resizer").emit("pointerup", { pointerId: 1 });
-  env.byId("canPlotDivider").emit("pointerup", { pointerId: 1 });
-  assert.equal(env.store.get("mcuscope.layout"), before);
+  // Counted, not compared: a save of the layout as it stands writes the text already there.
+  const real = env.localStorage.setItem;
+  let saves = 0;
+  env.localStorage.setItem = (...a) => { saves += 1; return real.apply(env.localStorage, a); };
+  try {
+    env.byId("resizer").emit("pointerup", { pointerId: 1 });
+    env.byId("canPlotDivider").emit("pointerup", { pointerId: 1 });
+    assert.equal(saves, 0);
+    env.byId("resizer").emit("dblclick");
+    assert.equal(saves, 1, "setup: a save is counted");
+  } finally { env.localStorage.setItem = real; }
 });
 
 test("a dragged width is saved on release and ends the expanded state", () => {

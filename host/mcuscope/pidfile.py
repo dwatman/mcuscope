@@ -10,11 +10,10 @@ a second daemon on another port overwrote the first one's record, so `daemon sto
 then matched a pid from one daemon against a /status from another - and the first
 daemon became unstoppable.
 
-claim() never overwrites a *live* record, only a stale one. Two reasons, and the
-first alone is enough: on Windows `mcu daemon start`'s Popen pid is the venv
-launcher shim - this process's parent - whose pid is the process group id that
-CTRL_BREAK_EVENT is delivered to, and replacing it with the worker's own pid would
-downgrade a graceful stop into TerminateProcess. The second is a race: two daemons
+claim() never overwrites a *live* record, only a stale one. Two reasons. On Windows the
+record can name the venv launcher shim, this process's parent: `mcu daemon start` wrote
+its Popen pid, and recognises the record as this daemon's by the `ppid` in /status, so
+`mcu daemon restart` can wait for the launcher to exit. The other is a race: two daemons
 with different db_path (so the capture lock does not stop the second) on one
 host:port both pass daemon.py's port probe, because the probe closes long before
 either binds. Overwriting let the loser of the bind race take the winner's record

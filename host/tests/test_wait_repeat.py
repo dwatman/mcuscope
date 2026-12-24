@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import threading
 import time
 
 import httpx
 
-from mcuscope.store import StoreError
+from mcuscope import server as server_mod
 from tests.support import Stack, stack_client
 
 NEEDLE = "ZZNEEDLE"
@@ -36,8 +37,6 @@ class FailedWrites:
     """
 
     def __init__(self, monkeypatch) -> None:
-        from mcuscope import server as server_mod
-
         self._cond = threading.Condition()
         self._n = 0
         counter = self
@@ -333,21 +332,19 @@ def test_cli_reports_the_count_on_a_timeout_too(stack: Stack) -> None:
 # -- a write that fails for a reason the port did not raise ---------------------------
 
 
-def test_a_store_failure_is_counted_and_leaves_no_subscriber_behind(
+def test_an_unexpected_failure_is_counted_and_leaves_no_subscriber_behind(
     stack: Stack, monkeypatch
 ) -> None:
-    """`send_raw` reaches `store.add_line`, whose StoreError is not a PortError.
-
-    Caught as a whole-loop failure it stopped the spray, re-raised over the response, and
-    left the capture watch registered for the daemon's life.
+    """Caught as a whole-loop failure, one that is not a PortError stopped the spray,
+    re-raised over the response, and left the capture watch registered for the daemon's life.
     """
     store = stack.app.state.store
     port = stack.app.state.ports.get(stack.alias)
 
-    async def dead_writer(*args: object, **kwargs: object) -> None:
-        raise StoreError("store writer is not running")
+    async def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("write pool is gone")
 
-    monkeypatch.setattr(port, "send_raw", dead_writer)
+    monkeypatch.setattr(port, "send_repeat", broken)
     before = len(store._subscribers)
     with stack_client(stack) as c:
         r = c.post("/wait", json={
@@ -361,20 +358,78 @@ def test_a_store_failure_is_counted_and_leaves_no_subscriber_behind(
     assert len(store._subscribers) == before
 
 
+def _repeating(stack: Stack) -> tuple[dict, int]:
+    """One repeating /wait; its answer, and the writes the board received."""
+    before = len(stack.sim.written)
+    with stack_client(stack) as c:
+        r = c.post("/wait", json={"match": NEVER, "timeout_ms": 600, "send": SPRAY,
+                                  "send_mode": "raw", "repeat_ms": 20})
+    assert r.status_code == 200, r.text
+    sent = [w for w in stack.sim.written[before:] if SPRAY.encode() in w]
+    return r.json(), len(sent)
+
+
+def test_a_row_the_capture_refuses_is_no_failed_write(stack: Stack, monkeypatch) -> None:
+    store = stack.app.state.store
+    real = store._insert_batch
+    full = [True]
+
+    def insert(batch) -> None:
+        if full[0]:
+            raise sqlite3.OperationalError("database or disk is full")
+        real(batch)
+
+    def one(line_id, row, can, plot):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store, "_insert_batch", insert)
+    with monkeypatch.context() as m:
+        m.setattr(store, "_insert", one)
+        body, received = _repeating(stack)
+    assert received >= 5
+    assert (body["sends"], body["send_failures"]) == (received, 0), body
+    full[0] = False
+    with stack_client(stack) as c:
+        assert _tx_rows(c, SPRAY) == []
+        # Positive control: with room again one of the writes is stored, and one only.
+        _repeating(stack)
+        assert len(_tx_rows(c, SPRAY)) == 1
+
+
+def test_a_locked_capture_does_not_end_the_repeats(stack: Stack, monkeypatch) -> None:
+    monkeypatch.setattr(server_mod, "WINDOW_SETTLE_S", 0.05)
+    lock = sqlite3.connect(stack.app.state.store._db_path, timeout=5, isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        body, received = _repeating(stack)
+        assert received >= 5
+        assert (body["sends"], body["send_failures"]) == (received, 0), body
+    finally:
+        lock.close()
+    with stack_client(stack) as c:      # stored once the lock is gone, and once
+        deadline = time.monotonic() + 10
+        while not _tx_rows(c, SPRAY):
+            assert time.monotonic() < deadline, "the row was never stored"
+            time.sleep(0.02)
+        assert len(_tx_rows(c, SPRAY)) == 1
+
+
 def test_an_unsendable_body_is_refused_before_the_first_write(
     stack: Stack, monkeypatch
 ) -> None:
     # The same 400 the non-repeat path gives, with no write attempted: a body the encoder
     # can never accept must not read as "nothing matched" after the whole window.
     port = stack.app.state.ports.get(stack.alias)
-    real_send_raw = port.send_raw
     writes: list[str] = []
 
-    async def spy(text: str, *args: object, **kwargs: object) -> object:
-        writes.append(text)
-        return await real_send_raw(text, *args, **kwargs)
+    def spied(real):
+        async def spy(text: str, *args: object, **kwargs: object) -> object:
+            writes.append(text)
+            return await real(text, *args, **kwargs)
+        return spy
 
-    monkeypatch.setattr(port, "send_raw", spy)
+    for name in ("send_raw", "send_repeat"):
+        monkeypatch.setattr(port, name, spied(getattr(port, name)))
     with stack_client(stack) as c:
         for body in ("a\nb", "h\u00e9llo", "x" * 300):
             sent = {"match": NEVER, "timeout_ms": 1000, "send": body, "send_mode": "raw"}
@@ -407,7 +462,7 @@ def test_a_blocked_write_is_not_followed_by_a_backfill_burst(
         if len(starts) == 1:
             await asyncio.sleep(0.2)   # ten periods
 
-    monkeypatch.setattr(port, "send_raw", slow_once)
+    monkeypatch.setattr(port, "send_repeat", slow_once)
     with stack_client(stack) as c:
         r = c.post("/wait", json={
             "match": NEVER, "timeout_ms": 600, "send": SPRAY,

@@ -42,6 +42,7 @@ import regex
 from . import dirs, diskfull
 from . import protocol as p
 from .disconnects import Disconnect
+from .protocol import MATCH_BUDGET_S, WINDOW_TS_SLACK_S
 from .render import DATA_TOKENS, fmt_age, one_line, without_sgr
 
 
@@ -94,12 +95,13 @@ CREATE INDEX IF NOT EXISTS idx_lines_chan_id ON lines(chan, id);
 DROP INDEX IF EXISTS idx_lines_chan_ts;
 -- `port` alone had no index, so `/lines?port=` with no `chan` planned as a full scan of
 -- the table btree - and it runs inline on the event loop, because query_lines_safe only
--- offloads a query carrying `match`. The cost is invisible on a busy port, where the
--- LIMIT fills from the newest rows, and paid in full on a *quiet* one, which is the
--- normal case: a board that is silent when idle still gets polled. Measured at 1M rows,
--- no ANALYZE: busy 0.3 ms, quiet 80 ms, absent 81 ms, linear in table size. With this
--- index all three are under 0.3 ms, and 200k inserts stayed within noise (1.31 s against
--- 1.43 s), because one more integer-keyed index on an append-only table is nearly free.
+-- offloads a query carrying `match` or a time bound. The cost is invisible on a busy
+-- port, where the LIMIT fills from the newest rows, and paid in full on a *quiet* one,
+-- which is the normal case: a board that is silent when idle still gets polled.
+-- Measured at 1M rows, no ANALYZE: busy 0.3 ms, quiet 80 ms, absent 81 ms, linear in
+-- table size. With this index all three are under 0.3 ms, and 200k inserts stayed
+-- within noise (1.31 s against 1.43 s), because one more integer-keyed index on an
+-- append-only table is nearly free.
 CREATE INDEX IF NOT EXISTS idx_lines_port_id ON lines(port, id);
 -- `port` with `chan`: neither index above serves both a quiet port with a busy channel
 -- and a busy port with a rare one (either choice walked millions of rows on the loop at
@@ -339,16 +341,6 @@ LINK_DETACHED = "port {port} detached"
 RESET_ROW = "port {port}: tick went back "
 RESET_MORE = "; {n} more since the last such row"
 _RESET_MORE_RE = re.compile(r"; ([0-9]{1,19}) more since the last such row$")
-
-# How far below a window's time floor its id floor is sought (see _window_id_floor). `ts` is
-# stamped before the line queues (the port's rx queue, RX_QUEUE_MAX, then the write queue,
-# _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
-# lines/s both queues full drain in about 1.4 s per port. The window is exact while that
-# inversion, or a backwards clock step, stays under this; past it the writer announces the
-# episode in a sys row (_check_stamp_order). The cost is reading up to this
-# many seconds of rows below the floor when the window holds fewer than `limit` rows
-# (0.2 ms per 1000 rows at 6M lines, so at most about 30 ms at the writer's rate).
-WINDOW_TS_SLACK_S = 10.0
 
 # One page of query_plot_history: how long it may scan, and how many samples it may return.
 PLOT_HISTORY_BUDGET_S = 0.4
@@ -595,7 +587,7 @@ class _Drain:
     been inserted and have their ids.
 
     Not a write, so it never reaches the database and is never counted as a lost line.
-    `start_session` is what needs it (see `drain_writes`). The future's result is the newest
+    Opening a session is what needs it (see `drain_writes`). The future's result is the newest
     id then: no row queued ahead of the barrier is past it, every row behind it is.
     """
 
@@ -723,10 +715,6 @@ READ_WORKERS = 4           # size of the pool for the other offloaded reads (see
 # Ceiling on one `search()` call. This is what actually kills a catastrophic pattern, so it
 # is small: no honest single-line match on a <=255-byte protocol line comes near it.
 MATCH_TIMEOUT_S = 0.25
-# Ceiling on all matching for one query. Deliberately generous: a legitimate scan across a
-# multi-million-line capture is seconds of work at microseconds per row, and this must not
-# be what stops it.
-MATCH_BUDGET_S = 30.0
 # Every user pattern compiles with these flags: `\d \w \s \b` read as ASCII, as the web
 # UI's JavaScript reads them, so a pane and the daemon match the same lines (SPEC 3.4).
 USER_REGEX_FLAGS = regex.ASCII
@@ -1148,12 +1136,15 @@ class Store:
         # can still be running when the 60 s tick fires, so the overlap is routine.
         # `delete_range` takes it too: a purge frees space the sweep already counted.
         self._sweep_lock = asyncio.Lock()
-        # Serialises the session-mutating methods (start_session, stop_session) against each
-        # other. `stop_session` suspends at the end marker's `add_line` before `end_id` is
-        # written, so two overlapping starts both saw the same active session, both closed
-        # it and both opened one: sessions cannot overlap or nest (see the SCHEMA comment),
-        # and the extra open row was then never closed. `delete_session` needs no lock - it
-        # is synchronous and contains no await, so it cannot interleave with either.
+        # Serialises the session-mutating methods (replace_session, open_auto_session,
+        # remove_session, stop_session) against each other. `stop_session` suspends at the
+        # end marker's `add_line` before `end_id` is written, so two overlapping starts both
+        # saw the same active session, both closed it and both opened one: sessions cannot
+        # overlap or nest (see the SCHEMA comment), and the extra open row was then never
+        # closed. A delete takes it too, through `remove_session`: `delete_session` is
+        # synchronous, but can still run while `stop_session` is suspended, and take the
+        # session it is closing. The bare `delete_session` is for code that holds this lock,
+        # or start-up.
         self._session_lock = asyncio.Lock()
         # Per-(port, name) plot channel summary, served by query_plot_channels_safe instead
         # of a GROUP BY over plot_points on every poll. Only the loop thread mutates it: the
@@ -1244,6 +1235,7 @@ class Store:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._fail_queued(reason)
+        self._end_feeds()    # nothing more will come; a feed that stayed would look quiet
         self._cut_reads(reason)
         if self._conn is not None:
             # SQLite skips its checkpoint on close once the main file has moved, so the
@@ -1641,6 +1633,10 @@ class Store:
         self._cut_reads(READ_STOPPED_MSG)
         self._subscribers_closed = True
         self._subscribers_stopped.set()
+        self._end_feeds()
+
+    def _end_feeds(self) -> None:
+        """The `None` sentinel for every subscriber there is."""
         for q in self._subscribers:
             if q.full():
                 # Counted like the fan-out's shed, so /ws still announces the gap.
@@ -1986,6 +1982,22 @@ class Store:
         self._conn.rollback()
         self._queue.put_nowait(self._lock_cleared_notice())
 
+    def still_locked(self) -> str | None:
+        """What to say while another process holds the write lock, None when none does.
+
+        Asked for a send, which would be recorded by nothing: a board with nothing to write
+        can leave an episode open after the lock has gone, so it is looked at again here.
+        """
+        if self.db_locked_since is not None and self.writer_alive:
+            self._close_lock_episode()
+        return self.lock_text()
+
+    def lock_text(self) -> str | None:
+        if self.db_locked_since is None:
+            return None
+        return ("the capture is locked by another process since "
+                f"{time.strftime('%H:%M:%S', time.localtime(self.db_locked_since))}")
+
     def _lock_cleared_notice(self) -> _WriteReq:
         """The sys row closing a write-lock episode; resets `db_locked_since`."""
         since, self.db_locked_since = self.db_locked_since, None
@@ -2312,7 +2324,7 @@ class Store:
         `submit_line` returns before the writer has seen the line, so up to
         `_WRITE_QUEUE_MAX` lines can be waiting for an id at any moment. Anything reading
         `_next_id` as "the id the next captured line will take" needs those assigned first;
-        `start_session` is the caller.
+        `replace_session` and `_open_auto_locked` are the callers.
 
         A no-op with no writer running: nothing can be pending then, and the barrier would
         never be resolved.
@@ -2729,7 +2741,7 @@ class Store:
 
     def export_session_db(
         self, dest_path: str, *, id_from: int, id_to: int | None, session: dict[str, Any],
-        on_open: Callable[[sqlite3.Connection], None] | None = None,
+        on_open: Callable[[sqlite3.Connection], None] | None = None, def_lookback: int = 0,
     ) -> int:
         """Copy one session's span into a standalone capture database. Returns line count.
 
@@ -2741,10 +2753,15 @@ class Store:
         `id_to` is None for a session that is still running; the span then ends at the
         last line captured when the copy starts.
 
-        The result is a normal MCUscope capture file, not a bespoke archive format: point
-        `mcuscoped --config` at it (or open it with any SQLite tool) and every query works
-        unchanged. The session row is carried across with its ids intact, so `--session`
-        still scopes correctly inside the copy.
+        The result is a normal MCUscope capture file, not a bespoke archive format: name it
+        as `storage.db_path` in a config file for `mcuscoped --config` (or open it with any
+        SQLite tool) and every query works unchanged. The session row is carried across with
+        its ids intact, so `--session` still scopes correctly inside the copy.
+
+        The `!pd` rows in force as the span starts, at most `def_lookback` ids before it, come
+        too: a definition is declared before the session as often as in it, and without it the
+        copy decodes nothing until the next rebroadcast. They lie outside the session, so no
+        read of it shows or counts them, and they are not in the count returned.
 
         `on_open` receives the copy's connection before any SQL, so a caller that abandons
         the export can stop it from another thread (the copy then raises). A progress
@@ -2779,6 +2796,7 @@ class Store:
                     (id_from, hi),
                 )
                 copied = cur.rowcount
+                self._copy_plot_defs(conn, id_from, def_lookback)
                 conn.execute(
                     "INSERT INTO can_frames(line_id, tick_ms, bus, can_id, ext, rtr, dlc, data) "
                     "SELECT line_id, tick_ms, bus, can_id, ext, rtr, dlc, data "
@@ -2811,6 +2829,22 @@ class Store:
             return max(0, copied)
         finally:
             conn.close()
+
+    @staticmethod
+    def _copy_plot_defs(conn: sqlite3.Connection, id_from: int, lookback: int) -> None:
+        """export_session_db's definitions: the newest valid `!pd` per (port, sid) before the
+        span, of the ports with a line in it (another would read as a board of the run)."""
+        decs: dict[str, p.PlotDecoder] = {}
+        rows = conn.execute(
+            "SELECT l.id, l.port, l.raw FROM src.lines l WHERE l.id >= ? AND l.id < ? "
+            "AND l.chan = 'event' AND l.raw GLOB '!pd *' "
+            "AND EXISTS (SELECT 1 FROM main.lines m WHERE m.port = l.port AND m.id >= ?) "
+            "ORDER BY l.id DESC", (id_from - lookback, id_from, id_from)).fetchall()
+        in_force = [line_id for line_id, port, raw in rows
+                    if decs.setdefault(port, p.PlotDecoder()).learn(raw, keep_existing=True)]
+        conn.executemany(
+            "INSERT INTO lines SELECT id, ts, port, dir, chan, seq, raw FROM src.lines "
+            "WHERE id = ?", [(line_id,) for line_id in in_force])
 
     # -- reads ------------------------------------------------------------------------
 
@@ -2939,10 +2973,9 @@ class Store:
         end_id = session["end_id"]
         return session["start_id"], self.max_id(conn) if end_id is None else end_id
 
-    def _window_floor(
-        self, last_ms: float, id_to: int | None, conn: sqlite3.Connection | None = None
-    ) -> float:
-        """The ts a `last_ms` window is measured back from.
+    def _window_anchor(self, id_to: int | None, conn: sqlite3.Connection | None = None) -> float:
+        """The `ts` a time-floored window ends at, and a `last_ms` one is measured back from:
+        that of the newest line at or below `id_to`, else now.
 
         Normally now. But when an upper id bound is in force - a paused surface exporting
         what it shows, or a session that has ended - "the last 30 seconds" means the 30
@@ -2953,14 +2986,10 @@ class Store:
         One primary-key seek (`SEARCH lines USING INTEGER PRIMARY KEY (rowid<?)`), so it
         costs nothing on the hot path. A bound below every stored id leaves the window
         empty either way, since no row satisfies the id filter.
-        """
-        return self._window_anchor(id_to, conn) - last_ms / 1000.0
 
-    def _window_anchor(self, id_to: int | None, conn: sqlite3.Connection | None = None) -> float:
-        """The `ts` a time-floored window ends at: that of the newest line at or below
-        `id_to`, else now. `_window_terms` caps the window at this plus
-        WINDOW_TS_SLACK_S, so rows stamped ahead of it (a clock stepped back since) are not
-        "the last N ms"."""
+        `_window_terms` caps the window at this plus WINDOW_TS_SLACK_S, so rows stamped
+        ahead of it (a clock stepped back since) are not "the last N ms".
+        """
         anchor = None if id_to is None else self.newest_ts_at_or_below(id_to, conn)
         return time.time() if anchor is None else anchor
 
@@ -2998,7 +3027,7 @@ class Store:
 
         Parameterised by column because the same window is expressed against `lines`
         (`id`, `port`, `ts`) and against a join (`cf.line_id`, `l.port`, `l.ts`). Five
-        reads share it, and share with it that `last_ms` is anchored through `_window_floor`
+        reads share it, and share with it that `last_ms` is anchored through `_window_anchor`
         rather than at `now`: forgetting that is silent, since the query still runs and just
         returns almost nothing whenever an upper id bound is in force.
 
@@ -3417,7 +3446,8 @@ class Store:
                 # The oldest row kept, saying it went down, is of a port that was open.
                 if state == "up" or (state is None and kind == "down"):
                     now = Disconnect(name, None if kind == "start" else ts,
-                                     daemon=kind in ("start", "stop"), row_id=line_id)
+                                     daemon=kind in ("start", "stop"), row_id=line_id,
+                                     detached=kind == "gone")
                     was_up = True
                     state = "down"
             if state == "down" and now is None:
@@ -3808,9 +3838,9 @@ class Store:
             params.append(since_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         # CROSS JOIN, which in SQLite means "do not reorder", not a cartesian product.
-        # `lines` has no index on `port`, so a filter that lands on `l` looks selective to
-        # the planner and it drives the loop from `lines` instead - which also throws away
-        # the `ORDER BY cf.line_id DESC` index order, forcing every matching frame through a
+        # A filter that lands on `l` has an index (`port`, `ts`), so it looks selective to the
+        # planner and it drives the loop from `lines` instead - which also throws away the
+        # `ORDER BY cf.line_id DESC` index order, forcing every matching frame through a
         # temp b-tree before LIMIT can apply. Measured at 1M lines, `?port=`: 131 ms that
         # way against 0.4 ms driving from `can_frames`. Pinning the order costs nothing on
         # the other filters (identical plans) because `cf.line_id` is the primary key, so
@@ -3957,10 +3987,10 @@ class Store:
         and the newest sample with the port it came from; `port=` narrows to one board,
         since a name is unique only within a port (SPEC 2.5, 9.2).
 
-        A GROUP BY over plot_points would scan the whole table, and the web UI polls this
-        every second. The summary is exact between deletes; after one it is rebuilt from
-        SQL off the loop, once, on the next read. The plain GROUP BY form lives on as the
-        tests' oracle (tests/test_store_plot_summary.py).
+        A GROUP BY over plot_points would scan the whole table on every request. A delete is
+        subtracted from the summary; one that cannot be (see _forget_plot_points) has it
+        rebuilt from SQL off the loop, once, on the next read. The plain GROUP BY form lives
+        on as the tests' oracle (tests/test_store_plot_summary.py).
         """
         await self._settled_plot_summary()
         return self._plot_channels_from_summary(port)
@@ -4764,8 +4794,11 @@ class Store:
         """Live-apply the session retention floor (SPEC 3.3.1); 0 disables it."""
         self._min_sessions = max(0, int(count))
 
-    def retention_floor_id(self) -> int | None:
-        """Lowest line id protected from age expiry, or None when nothing is protected.
+    def retention_span(self) -> tuple[int, int] | None:
+        """Inclusive (lowest, highest) line ids protected from expiry, or None.
+
+        From the oldest of the newest `min_sessions` ended sessions to the end of the newest
+        ended one: the running session and anything after the last ended one age out.
 
         Age alone is a poor measure of what is worth keeping: a board captured over a quiet
         fortnight would otherwise lose its only recorded run to the calendar. The newest
@@ -4773,20 +4806,11 @@ class Store:
         while there is little of it and only expires once newer runs have accumulated.
 
         With fewer than `min_sessions` sessions recorded, every session is protected. Lines
-        captured while no session was running are not protected by this floor - only the
-        span from the oldest protected session onwards is.
+        captured while no session was running are not protected, unless they lie inside the
+        span.
 
         Only ended sessions count: a daemon left running is one automatic session, and
-        protecting it would bound the capture by nothing. `retention_span` adds the top end.
-        """
-        span = self.retention_span()
-        return None if span is None else span[0]
-
-    def retention_span(self) -> tuple[int, int] | None:
-        """Inclusive (lowest, highest) line ids protected from expiry, or None.
-
-        From the oldest of the newest `min_sessions` ended sessions to the end of the newest
-        ended one: the running session and anything after the last ended one age out.
+        protecting it would bound the capture by nothing.
         """
         assert self._conn is not None
         if self._min_sessions <= 0:

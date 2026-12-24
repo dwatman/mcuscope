@@ -408,6 +408,46 @@ export function makePane(over = {}) {
   return { ...newPaneModel({ data: true }, els), ...over };   // every row shows, unless a test hides some
 }
 
+// index.html's pane template for createPane, which builds a real pane from it. Flattened, since
+// createPane looks its elements up by class, and with each chip's channel (`data-ch`).
+export function installPaneTpl(env) {
+  const tpl = readFileSync(new URL("index.html", WEBUI), "utf8")
+    .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
+  const root = new FakeEl("div");
+  for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"[^>]*>/g)) {
+    const el = new FakeEl(m[1]);
+    el.className = m[2];
+    const ch = /\bdata-ch="(\w+)"/.exec(m[0]);
+    if (ch) el.dataset.ch = ch[1];
+    root.appendChild(el);
+  }
+  if (!root.children.some((el) => el.dataset.ch)) throw new Error("no channel chip in the pane template");
+  env.byId("paneTpl").content.appendChild(root);
+}
+
+// Runs `fn` with every match of the pattern `source` costing `ms` on a faked performance.now and
+// finding nothing, and returns how many there were. A pattern that really backtracks for `ms`
+// costs the runner's own time, by an amount that differs 25-fold between machines.
+export function withSlowRegex(source, ms, fn) {
+  const { test, exec } = RegExp.prototype;
+  const now = performance.now;
+  let clock = now.call(performance), matches = 0;
+  const slow = (real, none) => function (s) {
+    if (this.source !== source) return real.call(this, s);
+    matches += 1;
+    clock += ms;
+    return none;
+  };
+  performance.now = () => clock;
+  RegExp.prototype.test = slow(test, false);
+  RegExp.prototype.exec = slow(exec, null);
+  try { fn(); } finally {
+    Object.assign(RegExp.prototype, { test, exec });
+    performance.now = now;
+  }
+  return matches;
+}
+
 // What elementFromPoint hits over a rendered terminal line: a cell inside the line's `.ln` div,
 // which carries its row as terminal.js's render leaves it.
 export function lineCell(row) {

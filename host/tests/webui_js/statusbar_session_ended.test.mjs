@@ -80,6 +80,14 @@ test("dismissing, starting another run and a capture reset each take the offer a
 
   await endRun();
   state.captureGen += 1;
+  asked = [];
+  env.byId("sessionDoneGet").emit("click", {});   // ahead of the poll that takes it away
+  await settle();
+  assert.deepEqual(asked, [], "the bundle of a session of the replaced capture");
+  assert.equal(strip.hidden, true);
+
+  await endRun();
+  state.captureGen += 1;
   await refreshStatus();
   assert.equal(strip.hidden, true, "session 3 of a new capture is another run");
 });

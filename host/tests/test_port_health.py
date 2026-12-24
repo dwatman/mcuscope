@@ -155,7 +155,7 @@ def test_retry_ms_retries_busy_until_the_deadline(monkeypatch, capsys) -> None:
 
 def test_plot_channels_shows_age_and_active_filters(monkeypatch, capsys) -> None:
     now = time.time()
-    body = {"channels": [
+    body = {"now": now, "channels": [
         {"name": "vbat", "sid": "0", "type": "u2", "unit": "V", "last_value": 25.5,
          "last_tick": 1, "last_ts": now - 5, "count": 100},
         {"name": "present", "sid": "1", "type": "u1", "unit": None, "last_value": 0.0,
@@ -302,13 +302,14 @@ async def test_identify_can_be_switched_off_per_port() -> None:
             await task
 
     class _NoStore:
-        no_hold = staticmethod(contextlib.nullcontext)
-
         async def add_line(self, **kw):
             return {"id": 1}
 
+    async def unanswered(*a) -> None:
+        await asyncio.Event().wait()
+
     loud = SerialPort(_NoStore(), loop, "board")
-    loud._write_bytes = lambda data: time.time()
+    loud.send_command = unanswered
     loud._on_connect("/dev/x")
     assert len(identifying(loud)) == 1, "the default pings"
     for task in list(loud._bg_tasks):

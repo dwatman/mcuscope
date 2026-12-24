@@ -14,8 +14,7 @@ These are browser steps on your accounts; they cannot be done from the repo.
 - [ ] A [PyPI](https://pypi.org/) account with 2FA.
 - [ ] Create the GitHub environment `pypi` under **Settings > Environments**.
   Consider adding yourself as a **required reviewer**, so a tag push pauses for approval instead of publishing straight away.
-- [ ] Register a **pending publisher** on PyPI (Account > Publishing).
-  It has to be "pending" rather than a normal trusted publisher because the `mcuscope` project does not exist on the index yet, so there is nothing to attach a publisher to:
+- [ ] Register a **trusted publisher** for the `mcuscope` project on PyPI (Your projects > mcuscope > Publishing):
     - PyPI project name: `mcuscope`
     - Owner: `dwatman`
     - Repository: `mcuscope`
@@ -24,11 +23,8 @@ These are browser steps on your accounts; they cannot be done from the repo.
 
 The environment name must match exactly, in both the PyPI publisher config and GitHub, or the upload is rejected with a confusing OIDC error.
 
-The name `mcuscope` was unclaimed on PyPI as of 2026-07-28.
-Registering the pending publisher does not reserve it; the first successful upload does.
-
 TestPyPI is deliberately not used.
-In `0.x` a bad release costs nothing but the next patch number, which is cheaper than maintaining a second account and a second pending publisher for a rehearsal.
+In `0.x` a bad release costs nothing but the next patch number, which is cheaper than maintaining a second account and a second publisher for a rehearsal.
 
 ## Start of each cycle
 
@@ -42,7 +38,7 @@ That is why `host/README.md` links and images point at `/main/` and never need p
 
 ## Per-release checklist
 
-- [ ] Confirm the version, which was set at the start of the cycle (below).
+- [ ] Confirm the version, which was set at the start of the cycle (above).
   Stay on `0.x` while `docs/SPEC.md` can still change: the REST API, wire protocol and CLI exit codes are a published contract, and `1.0.0` is a promise to freeze them.
   An interface change (a new refusal, a changed exit code, a renamed file) needs a minor bump.
 All of this is done on `develop`.

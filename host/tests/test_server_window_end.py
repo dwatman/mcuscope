@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 import time
 
 import pytest
@@ -411,3 +412,94 @@ def test_a_live_window_does_not_wait_out_the_commit_hold(c, monkeypatch, since) 
         fed.result(5)
     assert out["status"] == "match" and out["waited_ms"] < 15_000, out
     assert c.app.state.store.watching == 0
+
+
+# -- a stored window up to the newest line, with lines received and not stored yet --------
+
+
+def _until(what, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not what():
+        assert time.monotonic() < deadline, "never happened"
+        time.sleep(0.01)
+
+
+def _arrive(c, data: bytes) -> None:
+    """_feed from the test's own thread."""
+    async def arrive() -> None:
+        _feed(c, data)
+    on_loop(c, arrive())
+
+
+def _stored(c, line: bytes) -> None:
+    port = c.app.state.ports.get("b")
+    _arrive(c, line)
+    _until(lambda: port._rx_in and port._rx_out == port._rx_in)
+
+
+def _behind_the_lock(c, lock, data: bytes) -> None:
+    lock.execute("BEGIN IMMEDIATE")
+    _arrive(c, data)
+    _until(lambda: c.app.state.store.db_locked_since is not None)
+
+
+def test_a_stored_window_whose_newest_lines_a_lock_holds_up_is_incomplete(c, lock) -> None:
+    _stored(c, b"fine\n")
+    _behind_the_lock(c, lock, b"one\nPANIC\n")
+    out = _post(c, "/assert", timeout_ms=0, forbid=["PANIC"])
+    assert (out["status"], out["checked_lines"]) == ("incomplete", 1), out
+    assert out["gaps"] == ["port b: 2 lines received in the window not stored in time to be "
+                           "judged (another process holds the capture's write lock)"]
+    # Not of another board's window, nor of one that began after they came.
+    out = _post(c, "/assert", timeout_ms=0, port="other", forbid=["PANIC"], allow_empty=True)
+    assert out["status"] == "pass", out
+    time.sleep(0.05)
+    out = _post(c, "/assert", timeout_ms=0, last_ms=10, forbid=["PANIC"], allow_empty=True)
+    assert out["gaps"] == [], out
+    # Stored after all, they are judged.
+    lock.rollback()
+    _until(lambda: c.app.state.store.db_locked_since is None)
+    assert _post(c, "/assert", timeout_ms=0, forbid=["PANIC"])["status"] == "fail"
+
+
+def test_a_closed_session_lacks_nothing_received_after_it(c, lock) -> None:
+    assert c.post("/sessions", json={"name": "s"}).status_code == 200
+    _stored(c, b"fine\n")
+    assert c.post("/sessions/stop").status_code == 200
+    _behind_the_lock(c, lock, b"PANIC\n")
+    out = _post(c, "/assert", timeout_ms=0, session="s", forbid=["PANIC"])
+    assert (out["status"], out["gaps"]) == ("pass", []), out
+
+
+def test_a_stored_window_on_the_hosts_rows_misses_those_behind_a_lock(c, lock) -> None:
+    _behind_the_lock(c, lock, b"PANIC\n")
+    out = _post(c, "/assert", timeout_ms=0, chan="cmd", forbid=["boot"], allow_empty=True)
+    assert out["gaps"] == ["rows the host wrote in the window not stored in time to be judged "
+                           "(another process holds the capture's write lock)"], out
+
+
+def test_lines_held_longer_than_a_commit_make_a_stored_window_incomplete(
+    c, monkeypatch
+) -> None:
+    store, port = c.app.state.store, c.app.state.ports.get("b")
+    real, go = store._insert_when_unlocked, threading.Event()
+
+    async def held(batch) -> None:
+        while not go.is_set():
+            await asyncio.sleep(0.01)
+        await real(batch)
+
+    _stored(c, b"fine\n")
+    monkeypatch.setattr(store, "_insert_when_unlocked", held)
+    try:
+        _arrive(c, b"PANIC\n")
+        _until(lambda: port._rx_out < port._rx_in)
+        # A commit's length is what every busy port has, and is no gap.
+        assert _post(c, "/assert", timeout_ms=0, forbid=["PANIC"])["status"] == "pass"
+        monkeypatch.setattr(server_mod, "WINDOW_SETTLE_S", 0.05)
+        time.sleep(0.1)
+        out = _post(c, "/assert", timeout_ms=0, forbid=["PANIC"])
+    finally:
+        go.set()
+    assert out["gaps"] == ["port b: 1 line received in the window not stored in time to be "
+                           "judged (waited 50 ms for them)"], out

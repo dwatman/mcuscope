@@ -72,7 +72,8 @@ OPTIONS OF EVERY COMMAND (any position; before `--`)
     the reconnect), no_such_session (see mcu session list), bad_regex (fix --match or the
     pattern), usage (fix the command line; also an interrupt, "interrupted" or
     "aborted"), unreachable (exit 3: start the daemon),
-    daemon_error (the daemon failed or refused; read "error")
+    daemon_error (the daemon failed or refused; read "error"), also for a port that is busy
+    or failed a write: the command line is right
   Every command has --help with all its options.
 """
 
@@ -259,12 +260,17 @@ SEND, THEN WAIT FOR THE EFFECT
   --raw                           with wait/assert --send: write the line verbatim instead
                                   of as a monitor command (no seq, no response matching);
                                   refused without --send, as --eol is
-  - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed or
-    not stored in time") may have missed its match: retry rather than trust the timeout.
+  - A wait timeout (exit 2) whose "dropped" is non-zero (stderr warns "lines were shed, lost
+    or not stored in time") may have missed its match: retry rather than trust the timeout.
   - A --send the monitor refuses (ERR) or never answers ends `wait` at once: status
     "send_failed", exit 1, cmd_result says which (ERR on stderr). On `assert` it is a
     FAILED verdict, and its --forbid lines print "not judged": nothing was.
+  - A port that drops before the answer, as at a reboot, is cmd_result "disconnected": the
+    command went out. `wait` ends with "send_failed"; `assert` goes on and judges the window.
   - --chan cmd, marker or sys makes wait and assert look at those rows instead.
+  - While another program holds a write lock on the capture, sends are refused ("nothing was
+    sent", exit 1): retry when it is released. "not_recorded" in an answer (a stderr warning)
+    is the opposite: the board got the line, only its row is missing. Do not send it again.
 
 BUSES (each wraps `cmd`)
   mcu i2c scan                    7-bit addresses in hex, as in all of these
@@ -536,7 +542,7 @@ VERDICTS (--json "status"): pass (exit 0); fail, empty, incomplete (exit 1); "re
   - "incomplete": lines are missing from the window, unless a --forbid matched or there is no
     --forbid and every --expect matched (a missing line may have been the forbidden or the
     expected one). "dropped" > 0: the live feed shed them, so retry. "gaps" (list of texts):
-    the capture itself lacks them (dropped before storage, a port disconnected or the daemon
+    the capture itself lacks them (not stored yet, dropped before storage, a port disconnected or the daemon
     stopped part way, or a --session trimmed by retention; session list marks it
     "(trimmed)"), so a stored window stays incomplete and only --allow-dropped judges it
     anyway. Without -p every port counts, except one that was down throughout.
@@ -612,7 +618,8 @@ ARCHIVE
   mcu session export boot-test --bundle -o run.zip   everything about the run: the .db, the
                                   lines as text, a CSV per plot stream, the CAN frames as CSV
                                   and as a candump log per port, and manifest.json (each plot
-                                  column's unit; "lost": notices of lost lines, {} when none)
+                                  column's unit; "lost": notices of lost lines, {} when none;
+                                  "trimmed": true when the run's oldest lines were deleted)
 
 DELETE CAPTURE (not recoverable)
   mcu session delete boot-test --data -y         drop the label, and its lines with --data
@@ -721,7 +728,10 @@ ATTACH
 
 DAEMON = """\
 DAEMON: start and stop it, where it listens, the REST API
-  mcu daemon status                  exit 0 running, 3 when nothing answers
+  mcu daemon status                  exit 0 running, 3 when nothing answers; a daemon of this
+                                     machine at another address is named ("elsewhere" in --json).
+                                     After an edit of [server], `mcu daemon restart` moves the
+                                     running daemon to the new address
   mcu daemon start [--sim] [-c/--config PATH] [-t/--timeout S] [--open]
                                      serves the address of --url or MCUSCOPE_URL when
                                      given, else the config's [server] (the --config file,

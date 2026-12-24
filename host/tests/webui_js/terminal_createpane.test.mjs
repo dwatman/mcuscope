@@ -7,22 +7,12 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { installDom, webuiUrl, makePane, makeRow, FakeEl, tick } from "./dom_stub.mjs";
+import { installDom, installPaneTpl, webuiUrl, makePane, makeRow, tick } from "./dom_stub.mjs";
 import { ALL_CHANS, gapRow } from "../../mcuscope/webui/pane.js";
 
 const env = installDom();
 
-// The template's elements, flattened: createPane only ever looks them up by class.
-const tpl = readFileSync(new URL("../../mcuscope/webui/index.html", import.meta.url), "utf8")
-  .match(/<template id="paneTpl">([\s\S]*?)<\/template>/)[1];
-const tplRoot = new FakeEl("div");
-for (const m of tpl.matchAll(/<(\w+)[^>]*\bclass="([^"]+)"/g)) {
-  const el = new FakeEl(m[1]);
-  el.className = m[2];
-  tplRoot.appendChild(el);
-}
-env.byId("paneTpl").content.appendChild(tplRoot);
+installPaneTpl(env);
 
 // A /lines double whose answers wait for release(), so a writer can run mid-flight.
 let gated = false;

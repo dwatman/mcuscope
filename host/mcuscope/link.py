@@ -410,7 +410,7 @@ class SourceLink(Link):
         # A source has no line to hold low, so a break is otherwise unobservable and a
         # break that never reached the transport would pass every test.
         self._on_break = on_break
-        # read() is on the reader thread and write() on the event loop, and both reach the
+        # read() is on the reader thread and write() on a write-pool thread; both reach the
         # source, which a socket transport never had to survive. Unlocked, poll_events swaps
         # the simulator's async_lines out from under handle_line, and a reply lands in
         # _inbox between the read and the clear.

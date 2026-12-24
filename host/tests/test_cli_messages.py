@@ -171,13 +171,13 @@ def test_a_plot_export_row_that_does_not_fit_its_header_is_a_daemon_error(monkey
 
 def test_a_truncated_channel_list_is_noted(monkeypatch, capsys) -> None:
     ch = {"name": "a", "sid": None, "unit": None, "type": None, "last_value": 1,
-          "last_ts": time.time(), "count": 1}
+          "last_ts": 1.0, "count": 1}
     rc, _, err = run_mcu_canned(monkeypatch, capsys,
-                                _json({"channels": [ch], "truncated": True}),
+                                _json({"channels": [ch], "truncated": True, "now": 2.0}),
                                 "plot", "channels")
     assert rc == 0 and "note: 1 channels listed, the most recently sampled; more exist" in err
     rc, _, err = run_mcu_canned(monkeypatch, capsys,
-                                _json({"channels": [ch], "truncated": False}),
+                                _json({"channels": [ch], "truncated": False, "now": 2.0}),
                                 "plot", "channels")
     assert "note" not in err
 
