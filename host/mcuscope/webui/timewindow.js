@@ -401,22 +401,27 @@ export function continueTick(clocks, port, prev, tick, host) {
 // than HOST_STEP_S behind the newest drawn x opens an epoch, and the rows from its id on are
 // drawn by its offset, continuing just past the pre-step edge, as a tick restart continues.
 // Charts, lanes and a hovered terminal line read the one list. A smaller step is a reordered
-// burst, left to each member's nudge: across ports a later id can carry an earlier ts by the
-// depth of the daemon's queues (about 1.4 s per port at saturation). Mirrors
-// store.WINDOW_TS_SLACK_S, past which the daemon's writer announces a stamp-order episode.
+// burst, left to each member's nudge.
+// A board's row is held against that board's own newest one, whose lines are stored in the order
+// they came. Against another port's it proves nothing: after a stall (the computer suspended, the
+// capture locked by another program) the ports' queues drain interleaved, and one port's oldest
+// line can follow another's newest by the whole stall. Mirrors store.WINDOW_TS_SLACK_S.
 export const HOST_STEP_S = 10;
 const HOST_EPOCH_CAP = 1000;   // a clock stepping back again and again must not grow it forever
 
-// epochs {id, offset, x (the drawn x it starts at)}, ascending by id; top: the newest row seen.
-// `past` as the tick clocks have it.
-export function newHostClock() { return { epochs: [], top: null, past: [] }; }
-export function clearHostClock(clock) { clock.epochs.length = 0; clock.top = null; clock.past = []; }
+// epochs {id, offset, x (the drawn x it starts at)}, ascending by id; top: the newest id
+// seen and the latest x, tops: the newest row of each port. `past` as the tick clocks have it.
+export function newHostClock() { return { epochs: [], top: null, tops: new Map(), past: [] }; }
+export function clearHostClock(clock) {
+  clock.epochs.length = 0; clock.top = null; clock.tops.clear(); clock.past = [];
+}
 
 // Both clocks as they stand, for a surface that freezes: an epoch opened later must not move
 // what it shows. `past` is shared, not copied: it only grows backwards, and a frozen surface loads
 // its history too.
 export function snapshotClocks({ hostClock, tickClocks }) {
-  return { hostClock: { epochs: hostClock.epochs.slice(), top: hostClock.top, past: hostClock.past },
+  return { hostClock: { epochs: hostClock.epochs.slice(), top: hostClock.top,
+                        tops: new Map(hostClock.tops), past: hostClock.past },
            tickClocks: Object.assign(new Map([...tickClocks].map(([port, list]) => [port, list.slice()])),
                                      { past: tickClocks.past }) };
 }
@@ -438,17 +443,24 @@ export function hostX(clock, id, ts) {
   return ts + (e ? e.offset : 0);
 }
 
-// hostX for a sample being ingested, opening an epoch when it steps back from the newest row.
-export function continueHost(clock, id, ts) {
+// Whose order `row` is stored in, for continueHost: its port for a line the board sent, null for
+// the host's own.
+export function stampedBy(row) { return !row.dir || row.dir === "rx" ? row.port || "-" : null; }
+
+// hostX for a row being ingested, opening an epoch when it steps back from the newest row of its
+// `port`. Without one it is the host's own row, stamped as it is queued for storage and so never
+// behind an earlier id but by a step: that is held against the newest row of all.
+export function continueHost(clock, id, ts, port = null) {
   if (!Number.isFinite(ts)) return ts;   // the members' class-6 gate drops it; never the newest row
   let x = hostX(clock, id, ts);   // a row with no line id compares false below: never the edge
-  const top = clock.top;
-  if (top && id > top.id && x < top.x - HOST_STEP_S) {
+  const top = clock.top, own = port === null ? top : clock.tops.get(port);
+  if (own && id > top.id && x < own.x - HOST_STEP_S) {
     clock.epochs.push({ id, offset: top.x - ts, x: top.x });
     if (clock.epochs.length > HOST_EPOCH_CAP) clock.epochs.splice(0, clock.epochs.length - HOST_EPOCH_CAP);
     x = top.x;
   }
-  if (!top || id > top.id) clock.top = { id, x };
+  if (!top || id > top.id) clock.top = { id, x: top ? Math.max(x, top.x) : x };
+  if (port !== null && (!own || id > own.id)) clock.tops.set(port, { id, x });
   return x;
 }
 

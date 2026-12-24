@@ -251,7 +251,7 @@ def test_db_size_counts_the_wal(tmp_path) -> None:
     asyncio.run(run())
 
 
-def test_size_trim_actually_returns_pages_to_the_filesystem(tmp_path) -> None:
+def test_size_trim_actually_returns_pages_to_the_filesystem(tmp_path, monkeypatch) -> None:
     # Class 17. `conn.execute("PRAGMA incremental_vacuum")` reclaims exactly one page: the
     # pragma yields a row per freed page and sqlite3 steps it only as rows are consumed, so
     # an unconsumed execute() advances it once. The cap trimmed rows correctly and handed
@@ -260,6 +260,10 @@ def test_size_trim_actually_returns_pages_to_the_filesystem(tmp_path) -> None:
     #
     # Asserted on the freelist, which is what "gave the space back" means, rather than on
     # the pragma being issued: the broken version issued it too.
+    #
+    # Without the call's time budget, which a slow disk spends on the first step.
+    monkeypatch.setattr("mcuscope.store._RECLAIM_BUDGET_S", 30.0)
+
     async def run() -> None:
         db = tmp_path / "vac.db"
         store = Store(str(db))

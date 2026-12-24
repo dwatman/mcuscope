@@ -812,3 +812,62 @@ async def test_no_line_is_put_back_behind_ones_the_queue_shed(tmp_path, monkeypa
             await port._consumer_task
         await store.stop()
 
+
+
+async def test_a_long_episode_records_its_losses_while_it_goes_on(tmp_path, monkeypatch) -> None:
+    """The count of what a flood lost was held in memory until the flood ended, so a daemon
+    killed in it left a capture that read as whole but for the opening row's few lines."""
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 2)
+    store, port = await _port(tmp_path)
+    flood = b"".join(b"line %d\n" % i for i in range(5))   # 3 over the queue's bound
+    try:
+        await _ingest(port, flood)
+        await _ingest(port, flood)
+        dropped = [r for r in _rows(store, "sys") if "dropp" in r]
+        assert len(dropped) == 1 and "dropping the oldest 3 lines" in dropped[0], dropped
+        port._loss_row_at -= serial_link.LOSS_ROW_EVERY_S
+        await _ingest(port, flood)                 # its own loss is placed after this row
+        assert port._queue_overflow.triggered      # the episode is still open
+        dropped = [r for r in _rows(store, "sys") if "dropp" in r]
+        assert len(dropped) == 2 and "dropped 3 more received lines" in dropped[1], dropped
+        await _ingest(port, flood)                 # the next one is due 5 s after that row
+        assert len([r for r in _rows(store, "sys") if "dropp" in r]) == 2
+        assert sum(x.n for x in port.unrecorded_loss()) == 6 and port.rx_dropped == 12
+    finally:
+        await store.stop()
+
+
+async def test_a_board_silent_in_mid_episode_has_its_losses_recorded(tmp_path, monkeypatch) -> None:
+    """Only a later line brought the port back to its count, so a board that sent garbage and
+    then nothing left it in memory for as long as it stayed silent."""
+    monkeypatch.setattr(serial_link, "LOSS_ROW_EVERY_S", 0.2)
+    store, port = await _port(tmp_path)
+    too_long = b"x" * (serial_link.RX_SAFETY_CAP + 1) + b"\n"
+    try:
+        for _ in range(4):
+            await _ingest(port, too_long)
+        await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
+        # The row can be read a moment before the port hears that it is stored.
+        await until(lambda: not port.unrecorded_loss())
+        assert port._oversized.triggered
+    finally:
+        await store.stop()
+
+
+async def test_a_refused_loss_row_is_tried_again_while_the_board_is_silent(
+        tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "LOSS_ROW_EVERY_S", 0.2)
+    store, port = await _port(tmp_path)
+    conn = store._conn = _FailingCommits(store._conn)
+    too_long = b"x" * (serial_link.RX_SAFETY_CAP + 1) + b"\n"
+    try:
+        for _ in range(4):
+            await _ingest(port, too_long)
+        conn.failing = True
+        await until(lambda: store.write_errors > 0)
+        conn.failing = False
+        await until(lambda: any("dropped 3 more" in r for r in _rows(store, "sys")))
+        # The row can be read a moment before the port hears that it is stored.
+        await until(lambda: not port.unrecorded_loss())
+    finally:
+        await store.stop()

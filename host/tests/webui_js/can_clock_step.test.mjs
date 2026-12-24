@@ -94,3 +94,59 @@ test("a step caught by /status is not applied again by the next frame", () => {
   assert.ok(age > 2.5 && age < 4, `silent id age ${age} s: the step was taken twice`);
   assert.ok(Math.abs(rowFor(0x100).period - 100) < 100, `period ${rowFor(0x100).period} ms`);
 });
+
+test("another port's late line after a stall is not a step back", () => {
+  // As the charts have it (plots_host_step.test.mjs): two ports' queues drain interleaved.
+  C.clearAllCan();
+  const on = (port, ts, over) => C.canIngest({ id: ++id, ts, port, chan: "debug", raw: "x", ...over });
+  frame(0x100, T);
+  on("p2", T);
+  frame(0x100, T + 60);
+  on("p2", T + 0.1);
+  on("", T + 0.2, { chan: "sys", dir: "-" });   // a sys row waits for its place among the lines
+  assert.equal(rowFor(0x100).lastTs, T + 60, "a late line moved the table's rows");
+  on("p2", T + 60);
+  on("p2", T + 30);                             // positive control: behind its own port's newest
+  assert.ok(Math.abs(rowFor(0x100).lastTs - (T + 30)) < 0.5, `moved to ${rowFor(0x100).lastTs}`);
+});
+
+test("a command that waited for a foreign lock is not a step back", () => {
+  C.clearAllCan();
+  const on = (ts, over) => C.canIngest({ id: ++id, ts, port: "p1", raw: "x", dir: "-", ...over });
+  frame(0x100, T);
+  // The row reporting the lock is stored first, then the command sent as the lock began.
+  on(T + 12, { chan: "sys", port: "" });
+  on(T + 0.2, { chan: "cmd", dir: "tx" });
+  assert.equal(rowFor(0x100).lastTs, T, "the table's rows moved by the lock's length");
+  const age = C.canNow() - rowFor(0x100).lastTs;
+  assert.ok(age >= 12 && age < 13, `age ${age} s`);
+  on(T - 30, { chan: "marker" });               // positive control: behind every other line
+  assert.ok(rowFor(0x100).lastTs < T - 40, `not moved: ${rowFor(0x100).lastTs - T}`);
+});
+
+test("a port that cannot prove a step keeps its stamps when /status proves it", () => {
+  C.clearAllCan();
+  const can = (port, ts, tk) => C.canIngest({ id: ++id, ts, port, chan: "event", raw: `!can ${tk} - 300 0${id % 10}` });
+  const entry = (port) => [...C.canRows.values()].find((e) => e.port === port);
+  const now = T - 3600;
+  can("a", T, 1);                                                       // then silent
+  for (let i = 0; i < 20; i++) can("b", now + i * 0.1, 1000 + i * 100);  // new since the step
+  C.noteDaemonNow(now + 2);
+  assert.ok(Math.abs(C.canNow() - entry("b").lastTs - 0.1) < 0.5, `b's age ${C.canNow() - entry("b").lastTs}`);
+  assert.ok(C.canNow() - entry("a").lastTs < 1, `a's age ${C.canNow() - entry("a").lastTs}`);
+  can("b", now + 2, 3000);
+  assert.ok(Math.abs(entry("b").period - 100) < 5, `period ${entry("b").period} ms`);
+});
+
+test("a port's rows a little ahead of the row that proves the step are on the new clock too", () => {
+  for (const proof of ["row", "status"]) {
+    C.clearAllCan();
+    const can = (port, ts) => C.canIngest({ id: ++id, ts, port, chan: "event", raw: `!can 0 - 300 0${id % 10}` });
+    const entry = (port) => [...C.canRows.values()].find((e) => e.port === port);
+    can("a", T);
+    can("b", T - 3600 + 1.5);
+    if (proof === "row") can("a", T - 3600); else C.noteDaemonNow(T - 3600);
+    const age = C.canNow() - entry("b").lastTs;
+    assert.ok(age >= 0 && age < 0.5, `${proof}: b's age ${age}`);
+  }
+});
