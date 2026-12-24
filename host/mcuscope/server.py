@@ -1913,7 +1913,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # running" keeps `session start` / `session stop` a matched pair.
         store = _store(request)
         active = store.active_session()
+        wanted = body.id if body is not None else None
         if active is not None and not active["auto"]:
+            # The run this stop is for, or it could end one started during the wait below.
+            wanted = active["id"] if wanted is None else wanted
             # Ahead of the lock below too: a stop the write lock caught midway holds it.
             await _refuse_unrecorded(store, "the session was not stopped")
         async with request.app.state.session_stop_lock:
@@ -1926,7 +1929,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Reopened under the same lock hold, so the automatic session abuts the named
             # run and the retention floor keeps protecting everything after it.
             reopen = auto_session_name() if request.app.state.config.storage.auto_session else None
-            wanted = body.id if body is not None else None
             session = await store.stop_session(reopen_auto=reopen, only_id=wanted)
             if session is None:
                 active = store.active_session()
@@ -1959,6 +1961,11 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if session is None:
             return _bad_request(f"no such session: {session_id}")
         await _refuse_unrecorded(store, "nothing was deleted")
+        # Read again: another client can have ended or deleted it during that wait, and lines
+        # past its end are another session's.
+        session = store.get_session(session_id)
+        if session is None:
+            return _bad_request(f"no such session: {session_id}")
         deleted = 0
         if data:
             end_id = session["end_id"] if session["end_id"] is not None else store.max_id()

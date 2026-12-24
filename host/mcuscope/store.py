@@ -1996,20 +1996,22 @@ class Store:
         """still_locked, for a write to the capture that must not start waiting: on a board with
         nothing to write no row has met the lock yet, so it is tried here (5 ms at most).
 
-        It opens no episode: nothing is held up, and no commit would come to close it.
+        It opens no episode: nothing is held up, and no commit would come to close it. So the
+        time such a lock began is not known, and the text gives none.
         """
-        why = self.still_locked()
-        if why is not None or not self.writer_alive or self._conn is None:
-            return why
+        if not self.writer_alive or self._conn is None:
+            return self.still_locked()
         # No transaction of ours is open across an await, so one here was left by a statement
         # that a lock refused.
         self._conn.rollback()
+        if why := self.still_locked():
+            return why
         try:
             self._conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
             if not _is_busy(exc):
                 raise
-            return f"the capture is locked by another process since {time.strftime('%H:%M:%S')}"
+            return "the capture is locked by another process"
         self._conn.rollback()
         return None
 

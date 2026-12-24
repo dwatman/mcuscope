@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from mcuscope import server
 from tests.support import Stack, on_loop, stack_client
 from tests.test_server_send_unrecorded import _notice_the_lock, _until, lock  # noqa: F401
 
@@ -39,7 +40,9 @@ def test_a_write_to_a_locked_capture_is_refused_and_not_done_later(
         assert time.monotonic() - started < 5
         assert r.status_code == 503, r.text
         error = r.json()["error"]
-        assert error.startswith("the capture is locked by another process since "), error
+        # Only a lock that a row has met has a known start.
+        assert error.startswith("the capture is locked by another process"), error
+        assert (" since " in error) is noticed, error
         assert error.endswith("; " + outcome), error
         lock.rollback()
         # A later row is stored, and the refused one is not among those before it.
@@ -109,12 +112,25 @@ def test_looking_for_a_lock_leaves_no_transaction_and_no_episode(stack: Stack) -
     assert on_loop(stack, look()) == (None, False, None)
 
 
-def test_a_short_lock_refuses_nothing_and_leaves_no_trace(stack: Stack, lock) -> None:  # noqa: F811
+def _count_looks(store, monkeypatch) -> list:
+    """The locks find_lock found, as it finds them; the wait for one is made long enough that a
+    slow machine does not end it."""
+    monkeypatch.setattr(server, "LOCK_PATIENCE_S", 10)
+    found, real = [], store.find_lock
+    monkeypatch.setattr(store, "find_lock",
+                        lambda: (why := real()) and (found.append(why) or why))
+    return found
+
+
+def test_a_short_lock_refuses_nothing_and_leaves_no_trace(
+    stack: Stack, lock, monkeypatch,  # noqa: F811
+) -> None:
     store = stack.app.state.store
+    looked = _count_looks(store, monkeypatch)
     lock.execute("BEGIN IMMEDIATE")
     with stack_client(stack) as c, ThreadPoolExecutor(1) as pool:
         asked = pool.submit(c.post, "/marker", json={"text": "brief"})
-        time.sleep(0.15)
+        _until(lambda: looked)
         lock.rollback()
         assert asked.result(timeout=20).status_code == 200
         assert len(_markers(c, "brief")) == 1
@@ -147,3 +163,55 @@ def test_a_transaction_a_lock_left_open_does_not_hide_the_next_one(
         assert on_loop(stack, caught()), "setup: the refused statement left none open"
         r = c.delete(f"/sessions/{run}")
         assert r.status_code == 503 and r.json()["error"].endswith("; nothing was deleted"), r.text
+
+
+def _while_waiting(
+    stack: Stack, lock, monkeypatch, method: str, path: str, change,  # noqa: F811
+):
+    """The answer to a request that waited for a lock while `change` was made."""
+    store = stack.app.state.store
+    looked = _count_looks(store, monkeypatch)
+    with stack_client(stack) as c, ThreadPoolExecutor(1) as pool:
+        lock.execute("BEGIN IMMEDIATE")
+        asked = pool.submit(c.request, method, path)
+        _until(lambda: looked)
+
+        with monkeypatch.context() as m:   # the request goes on waiting until the change is made
+            m.setattr(store, "find_lock", lambda: "held")
+            lock.rollback()
+            made = on_loop(stack, change(store))
+        return asked.result(timeout=20), made
+
+
+def test_a_delete_that_waited_takes_no_line_of_a_session_started_meanwhile(
+    stack: Stack, lock, monkeypatch,  # noqa: F811
+) -> None:
+    with stack_client(stack) as c:
+        run = c.post("/sessions", json={"name": "a"}).json()["session"]["id"]
+        r, (new, _closed) = _while_waiting(
+            stack, lock, monkeypatch, "DELETE", f"/sessions/{run}?data=true",
+            lambda store: store.replace_session("b"))
+        assert r.status_code == 200, r.text
+        assert any(x["id"] == new["start_id"] for x in _markers(c, "session start: b"))
+
+
+def test_a_stop_that_waited_does_not_end_a_session_started_meanwhile(
+    stack: Stack, lock, monkeypatch,  # noqa: F811
+) -> None:
+    with stack_client(stack) as c:
+        c.post("/sessions", json={"name": "a"})
+        r, (new, _closed) = _while_waiting(
+            stack, lock, monkeypatch, "POST", "/sessions/stop",
+            lambda store: store.replace_session("b"))
+        assert r.status_code == 400 and "was left running" in r.json()["error"], r.text
+        assert c.get("/sessions").json()["active"]["id"] == new["id"]
+
+
+def test_a_delete_that_waited_finds_the_session_already_deleted(
+    stack: Stack, lock, monkeypatch,  # noqa: F811
+) -> None:
+    with stack_client(stack) as c:
+        run = c.post("/sessions", json={"name": "a"}).json()["session"]["id"]
+        r, _ = _while_waiting(stack, lock, monkeypatch, "DELETE", f"/sessions/{run}",
+                              lambda store: store.remove_session(run))
+        assert (r.status_code, r.json()["error"]) == (400, f"no such session: {run}")
