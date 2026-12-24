@@ -2085,6 +2085,7 @@ Panels:
   - It governs surfaces created *after* it too: a pane added, or a chart built for a stream that first appears, while the UI is frozen comes up frozen.
   - Its label follows the surfaces, so it cannot read "resume all" while anything is live; resuming one surface on its own is enough to change it back.
   - Clear-all empties the views without resuming them. Pause is intent, and clearing is not a request to start moving again.
+    A chart paused by its own button comes back paused when its stream next speaks, unless everything was resumed meanwhile.
     A pane added after clear-all starts at its point too, holding none of the lines it cleared (a pane's own clear stays its own).
     It also re-zeros the shared relative-time and tick anchor at that instant.
     The only other thing that moves that zero is a change of capture identity (3.4): the ids and history the old zero was read against are gone, so the UI re-anchors as part of the same reset.
