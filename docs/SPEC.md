@@ -150,6 +150,12 @@ The monitor announces it with `!e txdrop <n>`, `<n>` being the lines dropped sin
 - `monitor_init` forgets drops not yet announced.
 - Only lines the monitor sends are counted; text the application writes to the UART itself is not.
 
+A command reply `uart_write` refuses is held and retried at each `monitor_poll`, since a lost one reads as a timeout of a command that did run:
+- No further command is read while a reply is held.
+- After 50 ms (on a port with no clock, 100 `monitor_poll` calls) the monitor's other lines, except `!e txdrop`, are refused until the reply is sent, and counted.
+  On a link overloaded for good, short lines would otherwise take every gap before a long reply fits.
+- After 250 ms (500 calls) the reply is dropped and counted.
+
 Handlers are allowed to block briefly (a few ms bus timeout) inside the superloop; this is accepted for v1 and must be documented in the firmware integration notes.
 
 ### 2.4 v1 command set
@@ -1514,15 +1520,15 @@ Footprint, measured for 0.6.0 with arm-none-eabi-gcc 13.2, `-ffunction-sections 
 
 | Calls used | M0+ -Os | M4F -Os | M0+ -O2 |
 |---|---|---|---|
-| `monitor_init`, `monitor_poll` | 4.6 KB | 4.6 KB | 6.3 KB |
-| plus `monitor_plot` | 6.5 KB | 6.6 KB | 9.2 KB |
-| plus `monitor_mark` | 7.4 KB | 7.4 KB | 10.9 KB |
+| `monitor_init`, `monitor_poll` | 4.8 KB | 4.8 KB | 6.6 KB |
+| plus `monitor_plot` | 6.7 KB | 6.7 KB | 9.6 KB |
+| plus `monitor_mark` | 7.6 KB | 7.6 KB | 11.2 KB |
 
 - The core uses its own short loops in place of `strcmp`, `strlen`, `strncmp`, `memcmp` and `memcpy`: newlib's Cortex-M4 versions of the first two alone take about 0.9 KB.
 - The monitor calls no printf itself, so these hold whether or not the application links one.
   `monitor_eventf` is the exception: it uses `vsnprintf`, about 3.9 KB more (0.2 KB if the application already links printf).
 - Link with newlib-nano (`--specs=nano.specs`): against standard newlib, `vsnprintf` pulls in float printf, soft-double and malloc, so a build that calls `monitor_eventf` takes 22 to 29 KB more flash and 1.7 KB more RAM than on newlib-nano (24 to 31 KB and 2.1 KB more than a build that does not call it).
-- RAM is 984 bytes on Cortex-M, 1116 once `monitor_plot` is called, 1136 with `monitor_mark` too (the plot registry and the over-long-event notice link only into a build that uses them), 12 more per extra CAN bus, plus about 0.4 KB of newlib stdio state once `monitor_eventf` is linked into a build with no other printf. On x86-64 (gcc `-O2`, objects before `--gc-sections`) it is 1364 bytes of `.bss`.
+- RAM is 996 bytes on Cortex-M, 1128 once `monitor_plot` is called, 1152 with `monitor_mark` too (the plot registry and the over-long-event notice link only into a build that uses them), 12 more per extra CAN bus, plus about 0.4 KB of newlib stdio state once `monitor_eventf` is linked into a build with no other printf. On x86-64 (gcc `-O2`, objects before `--gc-sections`) it is 1364 bytes of `.bss`.
   The objects: three ~256-byte buffers (RX line, response payload, outgoing line), a 64-byte RX staging buffer, the 4-stream plot registry and the 8-slot app-command registry.
   The port layer's CAN RX queue is on top of that.
 - Stack: about 0.35 KB below `monitor_poll` (M0+ -Os, static `-fstack-usage`), plus the bus shims and any registered handler; `monitor_eventf` needs about 0.45 KB below its caller. Exception frames are extra.

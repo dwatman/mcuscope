@@ -51,6 +51,19 @@ static uint32_t g_txdrop_mark;     // mon_now of the last notice
 static bool     g_txdrop_hold;     // a notice went out less than the hold time ago
 static uint8_t  g_txdrop_shift;    // doublings in force
 
+// A command reply the port refused (SPEC 2.3). The payload stays in g_resp, and no command is
+// read meanwhile, so holding it needs no buffer of its own.
+// On a link that is overloaded for good, short lines take every gap before a long reply fits,
+// so after the first period the monitor's other lines are refused (and counted) to let the
+// ring drain. A burst is over before that and costs no line.
+#define MON_REPLY_YIELD_MS    50u    // held this long: refuse the other lines
+#define MON_REPLY_HOLD_MS     250u   // held this long: drop it (the host waits 1 s)
+static bool     g_reply_held;
+static bool     g_reply_yield;  // other lines are being refused for it
+static uint32_t g_reply_seq;
+static int      g_reply_code;
+static uint32_t g_reply_mark;   // mon_now when it was first refused
+
 // Over-long event episode (SPEC 2.3): cut events of one type in a row are announced once,
 // at the first cut, and counted; the count goes out when the episode ends.
 #define MON_OVF_QUIET_MS 1000u     // no cut for this long ends the episode
@@ -309,6 +322,9 @@ static bool send_line(char *buf, size_t len) {
 			}
 		}
 	}
+	if (g_reply_yield) {
+		return false;
+	}
 	if (g_port && g_port->uart_write) {
 		return g_port->uart_write((const uint8_t *)buf, len);
 	}
@@ -359,7 +375,7 @@ static void txdrop_poll(void) {
 
 // --- response formatting ------------------------------------------------------------
 
-static void emit_err(uint32_t seq, int code) {
+static bool emit_err(uint32_t seq, int code) {
 	// Map anything outside the 1..9 table onto "internal": a handler wrapping a
 	// driver that answers -EIO or -1 must not put an off-grammar code on the wire.
 	if (code < MONITOR_ERR_BADCMD || code > MONITOR_ERR_INTERNAL) {
@@ -374,10 +390,10 @@ static void emit_err(uint32_t seq, int code) {
 	mon_put_ch(&b, ' ');
 	mon_put_str(&b, err_name(code));
 	mon_put_ch(&b, '\n');
-	write_line(g_out, (size_t)(b.p - g_out));
+	return send_line(g_out, (size_t)(b.p - g_out));
 }
 
-static void emit_ok(uint32_t seq, const char *resp) {
+static bool emit_ok(uint32_t seq, const char *resp) {
 	// The scan is bounded: a handler may leave resp unterminated despite the contract in
 	// monitor.h.
 	size_t n = 0;
@@ -387,8 +403,7 @@ static void emit_ok(uint32_t seq, const char *resp) {
 	if (n > MON_OK_PAYLOAD_MAX) {
 		// Never send a truncated payload (it could cut a hex pair in half). Judged by the
 		// longest seq, so the same payload gets the same answer at every seq.
-		emit_err(seq, MONITOR_ERR_OVERFLOW);
-		return;
+		return emit_err(seq, MONITOR_ERR_OVERFLOW);
 	}
 	mon_buf_t b;
 	mon_buf_init(&b, g_out, sizeof g_out);
@@ -400,7 +415,40 @@ static void emit_ok(uint32_t seq, const char *resp) {
 		mon_put_strn(&b, resp, n);
 	}
 	mon_put_ch(&b, '\n');
-	write_line(g_out, (size_t)(b.p - g_out));
+	return send_line(g_out, (size_t)(b.p - g_out));
+}
+
+// Answer command `seq` with g_resp (code 0) or an error; false if the port refused the line.
+static bool emit_reply(uint32_t seq, int code) {
+	return code == 0 ? emit_ok(seq, g_resp) : emit_err(seq, code);
+}
+
+// The command has run by now, so a lost reply reads as a timeout and invites a repeat of
+// something already done. One the port refuses is held and retried by reply_poll.
+static void reply(uint32_t seq, int code) {
+	if (!emit_reply(seq, code)) {
+		g_reply_held = true;
+		g_reply_seq = seq;
+		g_reply_code = code;
+		g_reply_mark = mon_now();
+	}
+}
+
+// Retry the held reply. Past the hold time it is dropped and counted, or a reply longer than
+// the TX ring would block every later command.
+static void reply_poll(void) {
+	g_reply_yield = false;
+	if (emit_reply(g_reply_seq, g_reply_code)) {
+		g_reply_held = false;
+		return;
+	}
+	uint32_t now = mon_now();
+	if (elapsed(now, g_reply_mark, MON_REPLY_HOLD_MS)) {
+		g_reply_held = false;
+		g_tx_dropped++;
+	} else {
+		g_reply_yield = elapsed(now, g_reply_mark, MON_REPLY_YIELD_MS);
+	}
 }
 
 static bool is_dec_digit(char c) {
@@ -1298,7 +1346,7 @@ static void process_line(void) {
 			g_line[g_line_len] = '\0';
 			uint32_t seq;
 			if (recover_seq(&seq)) {
-				emit_err(seq, MONITOR_ERR_OVERFLOW);
+				reply(seq, MONITOR_ERR_OVERFLOW);
 			}
 		}
 		return;
@@ -1315,7 +1363,7 @@ static void process_line(void) {
 		if (g_line[i] == '\0' || g_line[i] > 0x7F) {
 			uint32_t bseq;
 			if (recover_seq(&bseq)) {
-				emit_err(bseq, MONITOR_ERR_BADARG);
+				reply(bseq, MONITOR_ERR_BADARG);
 			}
 			return;
 		}
@@ -1331,22 +1379,18 @@ static void process_line(void) {
 		return;   // no valid seq to echo: stay silent
 	}
 	if (ntok > 12) {
-		emit_err(seq, MONITOR_ERR_BADARG);   // more than 12 tokens: reject, do not truncate
+		reply(seq, MONITOR_ERR_BADARG);   // more than 12 tokens: reject, do not truncate
 		return;
 	}
 	if (ntok == 1) {
-		emit_err(seq, MONITOR_ERR_BADCMD);   // seq but no command
+		reply(seq, MONITOR_ERR_BADCMD);   // seq but no command
 		return;
 	}
 	g_resp[0] = '\0';
 	g_in_dispatch = true;
 	int code = monitor_dispatch(ntok - 1, &tok[1], g_resp, sizeof g_resp);
 	g_in_dispatch = false;
-	if (code == 0) {
-		emit_ok(seq, g_resp);
-	} else {
-		emit_err(seq, code);
-	}
+	reply(seq, code);
 }
 
 // Feed staged bytes into the line buffer until one full line completes. Returns true
@@ -1384,6 +1428,8 @@ void monitor_init(const monitor_port_t *port) {
 	g_txdrop_told = 0;   // drops not yet announced are forgotten with the count
 	g_txdrop_hold = false;
 	g_txdrop_shift = 0;
+	g_reply_held = false;
+	g_reply_yield = false;
 	if (g_plot_reset_hook) {
 		g_plot_reset_hook();
 	}
@@ -1400,11 +1446,14 @@ void monitor_poll(void) {
 	}
 	g_polls++;
 	txdrop_poll();
+	if (g_reply_held) {
+		reply_poll();
+	}
 
 	// One uart_read per poll; if the previous poll left staged bytes, consume those
 	// first. At most one command is dispatched per poll, and none from a poll nested in
-	// a handler (see g_in_dispatch).
-	if (!g_in_dispatch) {
+	// a handler (see g_in_dispatch) or while a reply is held.
+	if (!g_in_dispatch && !g_reply_held) {
 		if (g_stage_pos >= g_stage_len) {
 			g_stage_len = g_port->uart_read ? g_port->uart_read(g_stage, sizeof g_stage) : 0;
 			// Check what the port shim claims to have written: a bad return would walk
