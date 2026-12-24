@@ -274,11 +274,12 @@ async function toggleSession() {
 // The run just ended, offered as a download on its own line until dismissed, saved, followed by
 // another run or left behind by a capture reset. Export is pointed at it too: the session the
 // daemon opens next is automatic, and exporting that saves the lines after the run.
-let ended = null;   // {id, gen: the captureGen it belongs to}
+// `by` is the run whose start ended it, which is not "another run" here: Export stays on that one.
+let ended = null;   // {id, by, gen: the captureGen it belongs to}
 
-function offerEnded(session) {
-  preferSession(session.id);
-  ended = { id: session.id, gen: state.captureGen };
+function offerEnded(session, by = null) {
+  if (by === null) preferSession(session.id);
+  ended = { id: session.id, by: by === null ? session.id : by, gen: state.captureGen };
   const text = $("sessionDoneText"), name = userText(session.name);
   text.textContent = `${name} ended`;
   text.title = name;
@@ -318,7 +319,7 @@ function parkFocus() { $("brand").focus(); }
 // the open run unless the user has exported another choice since. Ids only climb within a
 // capture, so a poll answered late, naming an older run, is not one.
 function endedOvertaken(run) {
-  if (ended && run.id > ended.id) setEndedHidden(true);
+  if (ended && run.id > ended.by) setEndedHidden(true);
   const pointed = preferredSession();
   if (pointed !== null && run.id > Number(pointed)) preferSession(null);
 }
@@ -326,6 +327,7 @@ function endedOvertaken(run) {
 async function downloadEnded() {
   const btn = $("sessionDoneGet"), run = ended;
   if (!run || btn.disabled) return;
+  if (run.gen !== state.captureGen) { setEndedHidden(true); return; }   // before the poll that drops it
   const focused = document.activeElement === btn;
   btn.disabled = true;   // which drops its focus
   const g = failGen;
@@ -351,8 +353,19 @@ function openSessionDialog() {
   $("sesName").value = `run-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}`;
   $("sesNote").value = "";
   $("sesErr").textContent = "";
+  warnRunning();
   showDlg(sesDlg);
   $("sesName").select();   // autofocused; typing replaces the default
+}
+
+// A named run seen while the start dialog is open was started elsewhere (the button opens it only
+// with none running), and Start would end it. Not while a start is out: the run is then its own.
+function warnRunning() {
+  if ($("sesStart").disabled) return;
+  const el = $("sesWarn");
+  const text = activeSession ? `${userText(activeSession.name)}, started elsewhere, is recording: Start ends it` : "";
+  if (el.textContent !== text) el.textContent = text;   // a status role announces every write
+  el.hidden = !text;
 }
 
 // A refusal stays in the dialog beside the name that caused it, as in the attach dialog.
@@ -367,8 +380,9 @@ async function startSession() {
     const body = await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
     if (body && body.session) renderSession(body.session);   // as in toggleSession
-    setEndedHidden(true);
     preferSession(null);   // Export preselects the open run: this one
+    if (body && body.closed && body.session) offerEnded(body.closed, body.session.id);
+    else setEndedHidden(true);
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
     refreshStatus(true);   // after an action: not a poll that predates it
   } catch (e) {
@@ -507,10 +521,10 @@ const DISCONNECT_SHORT = Object.assign(Object.create(null), {
 
 // `known` is false while the daemon is unreachable: no chips, and no "no ports attached"
 // either, since an unknown port list is not an empty one.
-function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
+function renderPorts(ports, writeErrors = 0, writerDead = false, known = true, writeErrorWhy = null) {
   // Rebuilding the chips drops focus from the reconnect/detach buttons, and this runs on
   // every 5 s poll; compare what the chips actually display first (mirrors setKnownPorts).
-  const sig = JSON.stringify([known, writeErrors, writerDead,
+  const sig = JSON.stringify([known, writeErrors, writerDead, writeErrorWhy,
     ports.map((p) => [p.alias, p.device, p.resolved_device, p.description, p.baud,
                       !!p.connected, !!p.held, p.disconnect_reason || "", p.disconnect_detail || "",
                       p.rx_dropped || 0, p.write_failures || 0,
@@ -658,7 +672,8 @@ function renderPorts(ports, writeErrors = 0, writerDead = false, known = true) {
       const werr = document.createElement("span");
       werr.className = "meta drop";
       werr.textContent = `${writeErrors} write error` + (writeErrors === 1 ? "" : "s");
-      werr.title = "Lines that could not be stored (disk full or an I/O error); check the daemon log";
+      werr.title = writeErrorWhy ? `Lines that could not be stored; the last: ${userText(writeErrorWhy)}`
+        : "Lines that could not be stored (disk full or an I/O error); check the daemon log";
       chip.appendChild(werr);
     }
 
@@ -738,8 +753,9 @@ async function pollStatus() {
     renderDaemon(s);
     if (ended && ended.gen !== state.captureGen) setEndedHidden(true);   // its id names another run now
     if (activeSession) endedOvertaken(activeSession);
+    warnRunning();
     polled = s.ports || [];
-    renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false);
+    renderPorts(s.ports || [], s.write_errors || 0, s.writer_alive === false, true, s.write_error_detail);
     renderPortRates(s.ports || []);
     // Null-prototyped, not plain: an alias is wire data, and `constructor` / `toString` are
     // legal aliases (config.ALIAS_RE) that a plain object answers from Object.prototype.

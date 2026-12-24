@@ -2111,7 +2111,7 @@ Panels:
   - A size cap is therefore set against a real number rather than a guess.
   - Once the cap has trimmed lines the size shows in the bar itself as a warning.
   - `rx_dropped` surfaces as a warning on the port chip, since a capture with holes otherwise looks clean.
-  - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two.
+  - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two; its hover gives `write_error_detail`.
 - **Capture fault**: a badge in the critical colour, `capture stopped: <capture_error>`, `capture unreadable: <db_read_error>` or `capture blocked: locked by another program` (`db_locked_since`), while `/status` reports one.
   - Last of them, in the warning colour, `disk filling up: full in about <time>` (`disk_full_in_s`), with the free space in its hover.
   - The first of those that holds is the text; the hover lists each with what it means.
@@ -2221,6 +2221,8 @@ Panels:
   The daemon's automatic session does not read as "running" here: it was not started by anyone, it covers the whole daemon run, and treating it as running would leave the button permanently offering "stop" with no way to name a run.
   - The running session's name on the button is clipped to one row.
   - Ending a named run from the button shows `<name> ended, N lines` on a line of its own, with a `download bundle` button for the run's zip.
+  - While the start dialog is open, a status poll that shows a named run puts a warning in it that Start ends that run.
+    A start that ended one (`closed`, 3.4) shows the same line for it; Export stays on the run just started.
     It stays until dismissed or downloaded, another run starts, or the capture is reset.
   - Session names and notes, and device strings and descriptions, are shown with every default-ignorable code point and bidi control written out as `<U+XXXX>` (an emoji presentation selector right after a non-ASCII emoji excepted), and bidi-isolated.
   - Marker texts and sys rows are shown in a pane and on the charts with those written out too, without the isolation.

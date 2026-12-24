@@ -9,6 +9,7 @@ const env = installDom();
 
 let status = { version: "0.4.0", uptime_s: 0, db_size_bytes: 0, ports: [], write_errors: 0, session: null };
 let posts = [];
+let closed = null;       // the session a start ended, as POST /sessions names it
 let refuseWith = null;   // an error body for POST /sessions
 let unreachable = false;
 let hold = null;
@@ -19,7 +20,7 @@ globalThis.fetch = async (path, opt = {}) => {
     if (unreachable) throw new TypeError("Failed to fetch");
     if (hold) await hold;
     if (refuseWith) return { ok: false, status: 422, json: async () => ({ error: refuseWith }) };
-    return { ok: true, status: 200, json: async () => ({ session: { id: 3, name: "x" } }) };
+    return { ok: true, status: 200, json: async () => ({ session: { id: 9, name: "x", auto: false }, closed }) };
   }
   // The devices the alias test picks: a browser <select> reads a device it does not list as "".
   if (p.endsWith("/devices")) {
@@ -32,7 +33,9 @@ let prompts = 0;
 globalThis.prompt = () => { prompts += 1; return "from-prompt"; };
 
 const { initStatusbar, refreshStatus, flashDaemonError, deriveAlias } = await import(webuiUrl("statusbar.js"));
+const { loadRange } = await import(webuiUrl("exportrange.js"));
 initStatusbar();
+env.byId("sesWarn").hidden = true;   // as index.html has it
 const dlg = env.byId("sessionDlg");
 const isOpen = () => dlg.hasAttribute("open");
 const sessionPosts = () => posts.filter(([p]) => p === "/sessions");
@@ -148,6 +151,49 @@ test("reopening clears the last refusal; Escape and Cancel close without startin
   env.byId("sesCancel").emit("click", {});
   assert.equal(isOpen(), false);
   assert.deepEqual(sessionPosts(), []);
+});
+
+test("a run another client starts while the dialog is open is named in it, until it ends", async () => {
+  await openFreshDialog();
+  const warn = env.byId("sesWarn");
+  assert.equal(warn.hidden, true);
+  env.byId("sesName").value = "";
+  env.byId("sesStart").emit("click", {});
+  await settle();
+  status = { ...status, session: { id: 8, name: "agent-run", auto: false } };
+  await refreshStatus();
+  assert.equal(warn.hidden, false);
+  assert.match(warn.textContent, /agent-run.* is recording.*Start ends it/);
+  assert.equal(env.byId("sesErr").textContent, "Name is required", "a refusal keeps its own line");
+  status = { ...status, session: { id: 9, name: "auto-x", auto: true } };
+  await refreshStatus();
+  assert.equal(warn.hidden, true, "the automatic session is not a run anyone started");
+  status = { ...status, session: { id: 10, name: "agent-run", auto: false } };
+  await refreshStatus();
+  env.byId("sesCancel").emit("click", {});
+  await openFreshDialog();
+  assert.equal(warn.hidden, true, "a new opening starts without it");
+  env.byId("sesCancel").emit("click", {});
+});
+
+test("a start that ended another run names it and offers its bundle, past the polls that follow", async () => {
+  await openFreshDialog();
+  env.byId("sessionDone").hidden = true;
+  closed = { id: 8, name: "agent-run" };
+  status = { ...status, session: { id: 9, name: "x", auto: false } };
+  env.byId("sesName").value = "x";
+  env.byId("sesStart").emit("click", {});
+  await settle();
+  closed = null;
+  const strip = env.byId("sessionDone");
+  assert.equal(strip.hidden, false);
+  assert.match(env.byId("sessionDoneText").textContent, /agent-run.* ended/);
+  assert.equal(loadRange().session, null, "Export stays on the open run");
+  await refreshStatus();
+  assert.equal(strip.hidden, false, "the poll that names the new run does not take it away");
+  status = { ...status, session: { id: 11, name: "third", auto: false } };
+  await refreshStatus();
+  assert.equal(strip.hidden, true, "a later run does");
 });
 
 test("with a named session running the button stops it and opens no dialog", async () => {
