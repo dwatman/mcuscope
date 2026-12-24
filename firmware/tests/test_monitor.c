@@ -259,6 +259,7 @@ static void test_tokenizer(void) {
 	expect_cmd("extra spaces", ">1   ping\n", "<1 OK monitor 1 testmon\n");
 	expect_cmd("trailing spaces", ">2 ping  \n", "<2 OK monitor 1 testmon\n");
 	expect_cmd("ignore non-cmd", "hello world\n", "");
+	expect_cmd("ignore non-cmd with a seq", "x1 ping\n", "");
 	expect_cmd("crlf tolerated", ">3 ping\r\n", "<3 OK monitor 1 testmon\n");
 }
 
@@ -1093,6 +1094,9 @@ static void test_registry_limits(void) {
 	// "sensor" was already registered once in main(); registering it again must fail.
 	check_int("duplicate name rejected", monitor_register("sensor", h_sensor), 0);
 
+	check_int("NULL name rejected", monitor_register(NULL, h_sensor), 0);
+	check_int("NULL handler rejected", monitor_register("nofn", NULL), 0);
+
 	// MON_REG_SLOTS is 8; main() already registered seven. Fill the rest.
 	static const char *names[] = {"e1"};
 	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -1480,6 +1484,121 @@ static void test_plot_registration_guards(void) {
 	check_int("plot pd max len ok", monitor_plot(&dmax, 0, &b1, 1), 0);
 }
 
+// --- argument limits: each accepted at the last good value and refused one past it -----
+
+static void test_argument_limits(void) {
+	// One argument too few: the handler must not read the missing one.
+	expect_cmd("spi xfer no data", ">1 spi xfer imu\n", "<1 ERR 2 badarg\n");
+	expect_cmd("i2c wr no data", ">1 i2c wr 50\n", "<1 ERR 2 badarg\n");
+	expect_cmd("i2c wrrd no count", ">1 i2c wrrd 50 00\n", "<1 ERR 2 badarg\n");
+	expect_cmd("gpio set no level", ">1 gpio set led\n", "<1 ERR 2 badarg\n");
+	expect_cmd("gpio get no name", ">1 gpio get\n", "<1 ERR 2 badarg\n");
+	expect_cmd("adc read no name", ">1 adc read\n", "<1 ERR 2 badarg\n");
+
+	// 7-bit addresses. D0 and C8 are the present 50 and 48 with bit 7 set, so a masked
+	// address would answer OK.
+	expect_cmd("i2c wr addr past 7F", ">1 i2c wr D0 00\n", "<1 ERR 2 badarg\n");
+	expect_cmd("i2c wrrd addr past 7F", ">1 i2c wrrd D0 00 1\n", "<1 ERR 2 badarg\n");
+	expect_cmd("i2c rd addr past 7F", ">1 i2c rd C8 1\n", "<1 ERR 2 badarg\n");
+	expect_cmd("i2c rd addr 7F reaches the bus", ">1 i2c rd 7F 1\n", "<1 ERR 5 nack\n");
+	expect_cmd("i2c wrrd nack", ">1 i2c wrrd 60 00 2\n", "<1 ERR 5 nack\n");
+
+	char want[200];
+	int n = snprintf(want, sizeof want, "<1 OK ");
+	for (int i = 0; i < 64; i++) {
+		n += snprintf(want + n, sizeof want - (size_t)n, "%s", i % 2 ? "42" : "06");
+	}
+	snprintf(want + n, sizeof want - (size_t)n, "\n");
+	expect_cmd("i2c rd 64 bytes", ">1 i2c rd 48 64\n", want);
+	expect_cmd("i2c rd 65 bytes", ">1 i2c rd 48 65\n", "<1 ERR 2 badarg\n");
+
+	// The last address of the sweep.
+	reset_all();
+	fake_i2c_set_probe_error(0x77, MONITOR_ERR_BUSERR);
+	fake_feed(">1 i2c scan\n");
+	run();
+	check("i2c scan reaches 77", fake_tx(), "<1 ERR 4 buserr\n");
+}
+
+static void test_can_argument_limits(void) {
+	expect_cmd("can tx 8 bytes", ">1 can tx 100 0011223344556677\n", "<1 OK\n");
+	expect_cmd("can tx 9 bytes", ">1 can tx 100 001122334455667788\n", "<1 ERR 2 badarg\n");
+	expect_cmd("can tx odd digits", ">1 can tx 100 012\n", "<1 ERR 2 badarg\n");
+	expect_cmd("can tx bad low digit", ">1 can tx 100 0G\n", "<1 ERR 2 badarg\n");
+	expect_cmd("can tx rtr 8", ">1 can tx 100 8 r\n", "<1 OK\n");
+	expect_cmd("can tx rtr 9", ">1 can tx 100 9 r\n", "<1 ERR 2 badarg\n");
+	expect_cmd("can tx id without digits", ">1 can tx 0x -\n", "<1 ERR 2 badarg\n");
+
+	// Far past the 8-byte frame, in a line that still fits: ASan sees a decode that goes on.
+	char line[240];
+	int n = snprintf(line, sizeof line, ">1 can tx 100 ");
+	memset(line + n, 'A', 200);
+	snprintf(line + n + 200, sizeof line - (size_t)n - 200, "\n");
+	expect_cmd("can tx 100 bytes", line, "<1 ERR 2 badarg\n");
+
+	// The id is masked on both sides: 123 & 700 matches 155.
+	expect_cmd("can filter id outside the mask", ">1 can filter 123 700\n", "<1 OK\n");
+	fake_tx_reset();
+	const uint8_t d1[1] = {0x07};
+	push_frame(0x155, 1, d1, false, false, 3);
+	push_frame(0x223, 1, d1, false, false, 4);
+	monitor_poll();
+	check("can filter masks its id", fake_tx(), "!can 3 - 155 07\n");
+
+	expect_cmd("can filter 32-bit mask", ">1 can filter 0 FFFFFFFF\n", "<1 OK\n");
+	expect_cmd("can filter r refused", ">1 can filter 100 7FF r\n", "<1 ERR 2 badarg\n");
+	expect_cmd("can filter back to all", ">1 can filter all\n", "<1 OK\n");
+}
+
+// --- lines that get no answer, and state that monitor_init clears ----------------------
+
+static void test_silent_lines_and_init(void) {
+	// seq 0 is out of range; a line with a bad byte takes a separate path to the same rule.
+	expect_cmd("seq 0 silent", ">0 ping\n", "");
+	expect_cmd("seq 0 bad byte silent", ">0 pi\x80\n", "");
+
+	// A half-received line does not join the first one after a re-init.
+	reset_all();
+	fake_feed(">1 pi");
+	run();
+	monitor_init(&g_port);
+	fake_feed(">2 ping\n");
+	run();
+	check("init drops a partial line", fake_tx(), "<2 OK monitor 1 testmon\n");
+
+	reset_all();
+	monitor_init(NULL);
+	fake_feed(">1 ping\n");
+	run();
+	check("poll without a port", fake_tx(), "");
+	monitor_init(&g_port);
+}
+
+static void test_plot_rebroadcast_period(void) {
+	reset_all();
+	fake_set_tick(0xFFFFF000u);
+	mon_plot_def_t d = {.sid = '9', .body = "a:u1"};   // '9' is the last valid sid
+	const uint8_t one = 1;
+	check_int("plot sid 9", monitor_plot(&d, 0, &one, 1), 0);
+	fake_tx_reset();
+	fake_set_tick(0xFFFFF000u + 10u);     // now is large, the due time is not
+	run();
+	check("rebroadcast not early before a wrap", fake_tx(), "");
+	fake_set_tick(0xFFFFF000u + 4999u);   // the tick has wrapped
+	run();
+	check("rebroadcast not early across a wrap", fake_tx(), "");
+	fake_set_tick(0xFFFFF000u + 5000u);
+	run();
+	check("rebroadcast once across a wrap", fake_tx(), "!pd 9 a:u1\n");
+	fake_tx_reset();
+	fake_set_tick(0xFFFFF000u + 9999u);
+	run();
+	check("second rebroadcast not early", fake_tx(), "");
+	fake_set_tick(0xFFFFF000u + 10000u);
+	run();
+	check("second rebroadcast", fake_tx(), "!pd 9 a:u1\n");
+}
+
 // --- plot body grammar: the firmware must not register what the host will refuse ------
 
 static void check_body(const char *body, int want) {
@@ -1521,7 +1640,14 @@ static void test_plot_body_grammar(void) {
 	check_body("gp:u1:/,,", MONITOR_ERR_BADARG);
 	check_body("gp:u1:/a,b,c,d,e,f,g,h,i", MONITOR_ERR_BADARG);   // 9 lanes in 8 bits
 
+	check_body("g:u1:/1bad", MONITOR_ERR_BADARG);       // a lane name may not start with a digit
+	check_body("ax:s1*1e", MONITOR_ERR_BADARG);         // exponent without digits
+	check_body("st:u1:=000000000000000000001=A", MONITOR_ERR_BADARG);   // 21 digits
+
 	// The forms the host accepts still register.
+	check_body("st:u1:=00000000000000000001=A", 0);     // 20 digits
+	check_body("ax:s1*1e5", 0);
+	check_body("ax:s1*1e+5", 0);
 	check_body("ax:s1", 0);
 	check_body("ax:s1*9.8e-4:g", 0);
 	check_body("ax:s1*-0.5", 0);
@@ -2325,6 +2451,10 @@ int main(void) {
 	test_payload_wire_clamp();
 	test_ok_overflow();
 	test_plot_registration_guards();
+	test_argument_limits();
+	test_can_argument_limits();
+	test_silent_lines_and_init();
+	test_plot_rebroadcast_period();
 	test_plot_body_grammar();
 	test_plot_sid_conflict();
 	test_plot_registry_full();

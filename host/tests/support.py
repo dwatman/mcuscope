@@ -245,7 +245,12 @@ class Stack:
         # --- daemon (uvicorn in a thread) ---
         self._tmpdir = tempfile.mkdtemp(prefix="mcuscope-test-")
         db_path = os.path.join(self._tmpdir, "capture.db")
-        self.http_port = free_port()
+        # Bound here and handed to uvicorn: a port number picked first and bound later can
+        # be taken in between. IPPROTO_TCP is spelled out because asyncio sets TCP_NODELAY only
+        # on a socket that names it; without that every request waits out a 40 ms delayed ACK.
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        self._sock.bind(("127.0.0.1", 0))
+        self.http_port = self._sock.getsockname()[1]
         config = Config(
             server=ServerConfig(host="127.0.0.1", port=self.http_port),
             storage=StorageConfig(db_path=db_path, retention_days=7),
@@ -268,12 +273,19 @@ class Stack:
             app, host="127.0.0.1", port=self.http_port, log_level="warning"
         )
         self._server = daemon_mod.Server(uconfig)
-        self._server_thread = threading.Thread(target=self._server.run, daemon=True)
+        self._server_thread = threading.Thread(
+            target=self._server.run, kwargs={"sockets": [self._sock]}, daemon=True
+        )
         self._server_thread.start()
         self.base_url = f"http://127.0.0.1:{self.http_port}"
-        self._wait_ready()
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.close()   # the caller never gets a Stack to close
+            raise
 
-    def _wait_ready(self, timeout: float = 10.0) -> None:
+    def _wait_ready(self, timeout: float = 30.0) -> None:
+        # A hang guard: creating the capture file alone passed 10 s on a slow Windows runner.
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if getattr(self._server, "started", False):
@@ -311,6 +323,7 @@ class Stack:
     def close(self) -> None:
         self._server.should_exit = True
         self._server_thread.join(timeout=8.0)
+        self._sock.close()
         self.sim.stop()
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
