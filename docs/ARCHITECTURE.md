@@ -183,7 +183,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
     And bytes stranded in the buffer would make the interpreter's shutdown flush raise, ending the process with 120 over whatever the command returned.
 - **`cli_client.py`** - `Settings`, the `Client` request wrapper, and the SPEC 4 map from transport failures to exit codes.
   The map (`_daemon_errors`) is stated once and `request`, `download` and `stream_text` route through it.
-  `probe` does not: for the `mcu daemon` commands any transport failure means "not running".
+  `probe` does not: for the `mcu daemon` commands a transport failure means "not running", except a peer that accepts and never answers (`HUNG`), which is reported as a daemon that stopped answering, exit 1.
   - `open()` installs a response hook refusing a daemon older than the CLI (`X-Mcuscope-Version`), so a dropped parameter can never pass silently; the follow checks its handshake the same way.
     `probe` clears the hook: `mcu daemon stop` must reach the older daemon an upgrade replaces.
     Tests that replace `open` wholesale skip the check; `tests/support.py`'s stubs keep the real `open` and send the header.

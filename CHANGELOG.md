@@ -64,7 +64,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Exports say more about each row. CAN and plot CSVs have the `port`; the long plot CSV has the `unit`; the CAN CSV has a `frame` column (`123#1E05`) that a spreadsheet does not turn into a number.
 - `mcu can dump --candump` writes the log that can-utils, python-can and SavvyCAN read (`format=candump` on `/can/frames`), and so does a choice in the web UI's CAN export.
 - `mcu plot export` without `--names` exports every channel.
-- A session bundle has a candump log per port, the unit of each plot column, and `lost`, which names received lines missing from the run (`manifest.json`).
+- A session bundle has a candump log per port, the unit of each plot column, and two entries in `manifest.json`: `lost` names received lines missing from the run, and `trimmed` says when its oldest lines were already deleted.
 
 ### Fixed
 
@@ -106,7 +106,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu session list` says when `--limit` cut the list (`truncated` under `--json`).
 - A line break in a session name or note, or in a device's description, could add a false row to `mcu session list`, `status`, `ports`, `devices` and `attach`. It is shown as an escape now, and so are the characters that reverse text direction on a terminal.
 - A daemon answer with text where a number belongs is an `unexpected response from daemon` in `mcu session list`, `status`, `ports`, `can dump`, `can ids` and `plot channels`, not a crash log.
-- **Upgrade:** `--raw` without `--send` is refused on `mcu wait` and `assert`, as `--eol` is; an unknown `-p` is refused by `mcu release` and `reconnect` too.
+- **Upgrade:** `--raw` without `--send` is refused on `mcu wait` and `assert`, as `--eol` is.
 - **Upgrade:** received lines are committed at most 10 times a second at any rate, not only above 200 lines/s, which cuts disk writes for a slow board (at 50 lines/s, to about a quarter). A line reaches `mcu tail -f` and the web UI up to about 200 ms after it arrives; commands, markers, `mcu wait` and a live `mcu assert` do not wait for that.
 - **Upgrade:** a command sent while another is in flight on the same port waits at most 4 s and is then refused with `port X is busy with another command; nothing was sent`. It waited without limit, and could go out after its client had given up.
 - **Upgrade:** `storage.max_db_bytes` trims strictly from the oldest line, protected sessions (`min_sessions`) included. It deleted the running session's newest lines while older protected runs stayed.
@@ -116,7 +116,6 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Two busy ports could go on losing lines for good after one short stall, with the daemon at a third of a core.
 - `mcu cmd` on a board logging more than about 200 lines/s took 150 to 200 ms, reported that as the board's latency, and timed out at `--timeout` 100 or less although the board had answered. `latency_ms` now ends when the response arrives.
 - `mcu wait --send` and `mcu assert --send` queued behind another client's command spent their window waiting, so an assert could pass over a fault. The window now starts when the command is sent.
-- `mcu wait --since-id` could leave a subscription behind; after 256 of them every wait, live assert and web UI connection was refused until a restart.
 - A client that leaves ends its call: Ctrl-C on `mcu wait --repeat-ms` stops the writes to the board, a command still waiting behind another is not sent, and an abandoned search of stored lines stops. Four of those held up every other history read for up to 30 s.
 - `mcu assert` over stored lines judges every pattern and the count over the same lines; lines arriving during the call could give a wrong verdict.
 - Two `--match` searches of stored lines at the same time took over ten times as long as one, and three ran out their 30 s budget.
@@ -129,7 +128,6 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - After a daemon restart, or on a detached port, a plot channel name declared by two streams took the oldest definition's unit, scale and kind.
 - Wide `!ps` samples (about 90 points a line) no longer stall the daemon for seconds, nor does trimming or purging a capture that holds many of them, and an old plot name that comes back no longer makes every `/plot/channels` poll scan the capture.
 - `last_ms` and `since_ts` reads held up the daemon after the clock was set back.
-- An event line with a NUL byte after `!p` or `!can` was hidden by `--no-data`.
 - Starting a named session while the running one is deleted, or while `auto_session` is switched on, could end the new session at once.
 - `/status` answers when the capture cannot be read, with the reason in `db_read_error`, and `mcu status` and the web UI show it; it was a 500. So were a session reference above 2^63-1 and a lone UTF-16 surrogate in a request body.
 - The web UI's status bar says when the capture is stopped, cannot be read, or is blocked by another program's write lock, and why. A capture that could not be read looked empty, with no session running. The session button ends only the run it names.
@@ -147,7 +145,6 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Docs: corrected examples in the integration guide: two CAN interrupts sharing a ring, counting lost CAN frames, `i2c scan` on a stuck bus, a safe `uart_write`, and FDCAN on G0 and H7.
 - The daemon did not stop while another program held a write lock on the capture database. It now waits up to 5 s for its last rows, says how many it could not save, and exits; `mcu daemon stop` allows it 15 s instead of 10.
 - `mcu assert` and `mcu daemon status` could exit 0 on a failure when their output was cut short (`mcu assert ... | head -1`) and Python ran unbuffered, as it does in many containers.
-- `mcu assert --since-id` with `--timeout` could count one board reset twice.
 - Web UI: selecting lines by a drag that scrolls the pane, or scrolling before copying, lost most of the selection. The whole of it is copied now.
 - `mcu status` says why lines were not saved, instead of always suggesting a full disk (`write_error_detail` on `/status`).
 - Web UI: a pane's regex, and `mcu tail -f --match`, match a coloured line without its colour codes too, as the daemon does.
@@ -195,7 +192,6 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: clicking a CAN id gave an empty pane when the pane showed another port or had events off; the click now sets both, and `unfilter` puts them back.
 - `mcu plot export --decode` and the session bundle: where two streams of a board use one channel name, each keeps its own labels and column name. One of them got the other's column name, or numbers instead of its labels.
 - `mcu session export`: the exported database decodes its samples from the first one; until the board repeated its definitions, it showed raw lines and numbers without labels or units.
-- `mcu session export --bundle`: `manifest.json` says when the run's oldest lines were already deleted (`trimmed`), and its `lost` also names a loss that has no `sys` row yet. Such a run looked whole.
 - Simulator: a refused `can filter` or `sim fail` no longer changes the filter, or the failure, already in force.
 - Web UI: an open Settings dialog kept the session list of a capture that had been replaced, so `delete` there could remove a run of the new one. It is refused now, as `export` and `bundle` are, and the list is read again.
 - Web UI: the session dialog ended a run that another client had started meanwhile, and said nothing. It names the run while it is open, and the one it ended afterwards, with its bundle to download.

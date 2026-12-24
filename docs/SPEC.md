@@ -1,6 +1,6 @@
 # MCUscope System Specification
 
-Version 1.1, tracking the shipped 0.2.x behaviour (first drafted 2026-07-03 as the pre-implementation design).
+Version 1.1, describing the source tree it is in (first drafted 2026-07-03 as the pre-implementation design).
 
 This document is the authoritative contract.
 Where the implementation plan and this document disagree, this document wins.
@@ -404,7 +404,7 @@ This keeps IRQ context out of the monitor entirely.
   - The package version is single-sourced from `mcuscope/__init__.py` (hatchling dynamic version).
   - Provides three console scripts: `mcuscoped` (daemon), `mcu` (CLI) and `mcu-sim` (simulator).
 - Dependencies (keep to exactly these plus their transitive deps): `pyserial`, `fastapi`, `uvicorn`, `typer`, `httpx`, `platformdirs`, `websockets`, `tomlkit`, `regex`, `pydantic`.
-  - `pydantic` is fastapi's own, named to pin it to v2 (`>=2.0.2,<3`): the server uses v2 names.
+  - `pydantic` is fastapi's own, named to pin it to v2 (`>=2.1,<3`): the server uses v2 names.
   - `websockets` is the CLI's WS client, and what uvicorn selects for the server side.
   - `regex` is mandatory, for the pattern-matching rules below.
   - `sqlite3` from stdlib.
@@ -601,7 +601,7 @@ Config lives at `platformdirs.user_config_dir("mcuscope")/config.toml` (`~/.conf
 `MCUSCOPE_CONFIG_DIR`, `MCUSCOPE_DATA_DIR` and `MCUSCOPE_CACHE_DIR` each name that directory outright when set to a non-empty value, ahead of platformdirs and on every platform.
 `mcuscoped --config PATH` (or env `MCUSCOPED_CONFIG`) selects a different file, which is how multiple setups are kept; the flag wins over the variable.
 `--host ADDR` and `--port N` override `server.host` and `server.port` for one run without touching the file, which is what a systemd unit or a second bench daemon uses.
-`--open` opens the web UI in the default browser once the server is up, `--sim` runs the bundled simulator in-process (section 8), and `--version` prints the version and the interpreter.
+`--open` opens the web UI in the default browser once the server is up, `--sim` runs the bundled simulator in-process (section 7), and `--version` prints the version and the interpreter.
 On the client side, `mcu daemon start` waits up to 20 s for the daemon to answer; `MCUSCOPE_START_TIMEOUT` (seconds, floored at 0.5) overrides that for a cold or network filesystem.
 
 A named file (`--config` or `MCUSCOPED_CONFIG`) that does not exist is refused, so a mistyped name cannot run silently on the defaults and the user's real capture: `mcuscoped` prints `mcuscoped: no such config file: <path>` on stderr and exits 1, and `mcu daemon start` refuses the same way before spawning anything.
@@ -703,7 +703,7 @@ The daemon can edit its own config file so the whole setup is drivable from the 
     - `host` 1..255 characters, `db_path` at most 1024, `plotjuggler.dest` 1..255.
     - `baud` 1..100000000.
     - `eol` one of `none`, `lf`, `crlf`; anything else is a 422, where the loader warns and defaults.
-    - At most 64 ports; a port's `device` at most 512 characters and `serial_number` at most 128 (422), the bounds `POST /ports` applies too.
+    - At most 64 saved ports, of which the daemon attaches at most 32 at once (3.4 `POST /ports`); a port's `device` at most 512 characters and `serial_number` at most 128 (422), the bounds `POST /ports` applies too.
     - A character below 0x20 in `db_path`, a port's `device` or its `serial_number` is a 400: tomlkit would write it as an escape no TOML 1.0 reader accepts.
   - Every other integer parameter of the API, query or body, carries an upper bound too, and an out-of-range value is a 422: id-like fields at 2^63-1 (the SQLite INTEGER range), millisecond windows at 10^15, `decimate` at 10^9.
     `since_id`, a cursor that may sit below every row, is bounded below at -2^63 as well.
@@ -853,7 +853,7 @@ A port whose RX keeps flowing while every write times out (an ST-LINK VCP after 
 `target` is the `<name>` from the `OK monitor 1 <name>` answer to the one `ping` the daemon sends on every connect, null until it answers or when the firmware is not a monitor.
 A port configured with `identify = false` is never pinged (the raw escape hatch of 3.4 for firmware that speaks something else); the ping holds the port's command lock for at most 1 s, so a command issued at the moment of a reconnect waits that long.
 The probe names the board behind a debugger that moves between boards; the exchange is captured as ordinary `cmd`/`resp` rows and a `sys` row `port <alias> target: monitor 1 <name>`.
-`write_errors` counts that last case from the store's side across every port, so one failure moves both counters and they must not be summed.
+`write_errors` counts the lines the store refused (one of the cases in `rx_dropped`) from the store's side across every port, so one failure moves both counters and they must not be summed.
 `write_error_detail` is why the last of them failed (`commit failed: database or disk is full`), null while there is none.
 Either non-zero means the capture has holes.
 `writer_alive` is false when the store's single writer task has exited: nothing is being captured at all and every write now fails immediately, which no counter shows.
@@ -880,6 +880,7 @@ One of `device` or `serial_number` is required (400 otherwise); `serial_number` 
 `alias` must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$`, and `baud` is 1..100000000, `device` at most 512 characters and `serial_number` at most 128 - the bounds `PUT /config/ports` enforces (3.3.1), so an entry the config loader would reject cannot be attached live either.
 Any bound violated is a 422; a character below 0x20 in `device` or `serial_number` is a 400, as on `PUT /config/ports`.
 Attaching with an existing alias replaces that attachment (this is how a baud change is done).
+At most 32 ports are attached at once, released ones included; a new alias past that is a 400 `too many ports attached (max 32)`, and at startup a `sys` row and a log line for each configured port past it.
 A device already attached under another alias, a released one included, is a 400 naming that alias, and changes nothing.
 By-id links, serial numbers and the case of a COM name are resolved first; URLs are not compared.
 An attach or reconnect that keeps the alias's own device is never refused for this: two aliases can come to mean one device after a replug, and then the second to open reports `open_failed` and retries.
@@ -1348,7 +1349,7 @@ Port `''` rows are context for every board: a `port=` read returns them beside t
 
 A malformed `!can` line must still be stored as a `lines` row (chan `event`) even if decoding into `can_frames` fails; log a `sys` row noting the decode failure and its reason (`port X: !can decode failure: id "800" does not fit 11 bits`) once per episode, not per line: a new row after 10 s without such a line or after a reconnect, as for an undecodable plot line (2.5). Every one is counted in `can_undecodable` on `/status`.
 
-A fourth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
+A fifth table, `plot_points`, belongs to the same schema and is created with it; it is defined with the plot ingest it serves, in 9.2.
 
 **Connection PRAGMAs**, set in this order on open: `auto_vacuum=INCREMENTAL`, `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`.
 The order is load-bearing: `journal_mode=WAL` materialises the database header, after which `auto_vacuum` can no longer be changed.
@@ -1432,7 +1433,7 @@ State is one daemon-wide pair `(enabled, dest)`, default disabled with dest `127
 ## 4. CLI: `mcu`
 
 Thin HTTP client of the daemon.
-Global options: `--json` (machine output), `--port/-p ALIAS`, `--url` / env `MCUSCOPE_URL`, `--token` / env `MCUSCOPE_TOKEN` (3.3), and `--version` (prints the client version and the interpreter; honours `--json`).
+Global options: `--json` (machine output), `--port/-p ALIAS`, `--url` / env `MCUSCOPE_URL`, `--token` / env `MCUSCOPE_TOKEN` (3.1), and `--version` (prints the client version and the interpreter; honours `--json`).
 Every command, `mcu daemon start` included, finds the daemon at `--url`, else `MCUSCOPE_URL`, else the config's `[server]` host and port (3.3: the default config, or `MCUSCOPED_CONFIG`; for `daemon start`/`restart`, their `--config`), else `127.0.0.1:8558`; a `0.0.0.0` (`::`) host is reached on `127.0.0.1` (`::1`).
 `mcu daemon start` passes `--host`/`--port` to the daemon only for an address from `--url` or `MCUSCOPE_URL`; otherwise the config's `[server]` stands, a wildcard bind included, and the pid record is keyed by that bind host.
 A config file the CLI cannot read is a stderr warning, and the default address applies; `daemon start`/`restart` resolving their address from it refuse it instead (exit `1`, the config's error), before probing any address.
@@ -1897,7 +1898,7 @@ The `host/tests/` suite, roughly 3 minutes with `-n 4`, no hardware and no daemo
   - It then exercises the REST API and WS end to end.
   Covered: cmd ok/err/timeout paths, wait with and without send, lines queries, can dump, marker, WS tail, sim fault flags.
   No subprocess, so it runs identically on Linux and Windows.
-- `host/tests/test_cli.py` is the CLI tier and the only one that spawns a subprocess: it runs the **installed `mcu` console script**.
+- `host/tests/test_cli.py` is the CLI tier: it spawns the **installed `mcu` console script**.
   - `python -m mcuscope.cli` is not the artifact a user runs (different program name in every message, CWD on `sys.path`).
   A declared but missing console script fails `test_scaffold.py` rather than skipping.
 - `host/tests/test_reconnect.py` covers the port going away and returning.
@@ -1929,9 +1930,9 @@ It is purely another client of the REST/WS API and must not add any code paths t
 Technology constraints: static files in `host/mcuscope/webui/` mounted by FastAPI at `/ui` (redirect `/` to `/ui`).
 `index.html` is served with the daemon's version in `<meta name="mcuscope-version">` (its `__MCUSCOPE_VERSION__` placeholder) and an ETag of the stamped page, so a page restored from cache knows which build it is.
 **No build step, no npm, no CDN or network fetches** (must work offline): one `index.html`, one `style.css`, and vanilla-JS ES modules split by panel.
-The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `plothistory.js` for the stored samples behind the ones the page holds, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
+The modules: `app.js` plus `api.js`, `state.js`, `terminal.js`, `plots.js`, `digital.js`, `can.js`, `cmdbar.js`, `settings.js`, `statusbar.js`, `theme.js`, `chrome.js` for the shared colour store, colour picker and window selector, `freeze.js` for the pause-all surface registry, `plothistory.js` for the stored samples behind the ones the page holds, `pane.js` for the pane model, `timewindow.js` for the time-to-pixel projection and the shared time axis, `markers.js` for the marker lines on the charts and lanes, `layout.js` for the sidebar layout and the chart titles, windows and hidden channels remembered per browser, and `exportdlg.js` with `exportrange.js` for the shared export dialog and the range it remembers.
 No framework.
-Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `plothistory.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
+Logic reachable only through a laid-out canvas or a dialog lives in the DOM-free modules (`pane.js`, `timewindow.js`, `markers.js`, `plothistory.js`, `freeze.js`, `layout.js`, `exportrange.js`), because the test DOM stub cannot lay one out and untestable drawing code is where the bugs hid.
 The original "roughly 1200 lines total" guidance has been overtaken by the digital/enum panel and the plot work; treat the no-build-step, no-network rule as the hard constraint and the size as advisory.
 Dark theme default (it is a terminal, after all).
 In both themes hint text (`--text-faint`) meets WCAG AA (4.5:1) on every surface it sits on and stays quieter than label text (`--text-dim`).
