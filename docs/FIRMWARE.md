@@ -83,7 +83,7 @@ What it costs:
 - Three portable C99 files (`monitor.h`, `monitor.c`, `monitor_cmds.c`), with no dynamic allocation and no HAL dependency.
 - A port file you write, with three callbacks: UART read, UART write and a millisecond tick.
 - No RTOS is needed. Under one, the calls need a mutex: see [Under an RTOS](../firmware/monitor/INTEGRATION.md#8-under-an-rtos).
-- About 4.4 KB of flash and 1 KB of RAM on a Cortex-M0+ at `-Os`. The [footprint table](../firmware/monitor/INTEGRATION.md#7-footprint) has the details.
+- About 4.6 KB of flash and 1 KB of RAM on a Cortex-M0+ at `-Os`. The [footprint table](../firmware/monitor/INTEGRATION.md#7-footprint) has the details.
 
 Your existing `printf` output keeps working alongside it on the same UART.
 

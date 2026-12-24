@@ -279,10 +279,12 @@ def test_a_stop_interrupts_a_copy_in_flight(tmp_path, slow) -> None:
             transport=httpx.ASGITransport(app=c.app, client=("127.0.0.1", 1)),
             base_url="http://127.0.0.1",
         )
-        asyncio.run_coroutine_threadsafe(
+        fut = asyncio.run_coroutine_threadsafe(
             ac.get(f"/sessions/{_session_id(c)}/bundle"), c.app.state.ports._loop
         )
-        assert slow.started.wait(10), "the copy never ran"
+        if not slow.started.wait(30):   # a hang guard: say what the request did instead
+            answer = (fut.exception() or fut.result()) if fut.done() else "still pending"
+            pytest.fail(f"the copy never ran: {answer!r}")
     assert poll(lambda: bool(slow.outcome), 10), "the stop left the copy running"
     assert "interrupted" in slow.outcome[0], slow.outcome   # stopped, not finished
     assert _temp_copies(tmp_path) == []

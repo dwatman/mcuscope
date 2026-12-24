@@ -29,6 +29,9 @@ static uint8_t g_stage[64];
 static size_t  g_stage_len;
 static size_t  g_stage_pos;
 
+// monitor_poll calls: the time base of a clockless port, see mon_now.
+static uint32_t g_polls;
+
 // Shared outgoing line buffer and response payload buffer (static: predictable RAM,
 // small stack). The monitor runs in a single context so sharing g_out is safe.
 static char g_out[MONITOR_LINE_MAX + 2];
@@ -41,25 +44,19 @@ static uint32_t g_tx_dropped;
 // link that stays overloaded spends little of its room on notices. The hold time doubles
 // while lines keep being dropped, because on a ring with no room to spare the notice itself
 // makes the next line miss: the doubling slows that loop, and only spare room ends it.
-#define MON_TXDROP_HOLD_MS    1000u   // least time between two notices, before doubling
-#define MON_TXDROP_HOLD_POLLS 2000u   // the same on a clockless port, in monitor_poll calls
-#define MON_TXDROP_SHIFT_MAX  4u      // doublings: 16 times the above at most
+#define MON_TXDROP_HOLD_MS   1000u   // least time between two notices, before doubling
+#define MON_TXDROP_SHIFT_MAX 4u      // doublings: 16 times the above at most
 static uint32_t g_txdrop_told;     // the part of g_tx_dropped already announced
-static uint32_t g_txdrop_mark;     // tick of the last notice, or polls since it (clockless)
+static uint32_t g_txdrop_mark;     // mon_now of the last notice
 static bool     g_txdrop_hold;     // a notice went out less than the hold time ago
 static uint8_t  g_txdrop_shift;    // doublings in force
 
-// Poll counter driving the clockless !pd rebroadcast (see MON_PLOT_PD_POLLS).
-static uint32_t g_pd_polls;
-
 // Over-long event episode (SPEC 2.3): cut events of one type in a row are announced once,
 // at the first cut, and counted; the count goes out when the episode ends.
-#define MON_OVF_QUIET_MS    1000u   // no cut for this long ends the episode
-#define MON_OVF_QUIET_POLLS 2000u   // the same on a clockless port, in monitor_poll calls
+#define MON_OVF_QUIET_MS 1000u     // no cut for this long ends the episode
 static char     g_ovf_type[17];    // the episode's event type
 static uint32_t g_ovf_count;       // cut events in the open episode; 0 = none open
-static uint32_t g_ovf_last;        // tick of its last cut
-static uint32_t g_ovf_polls;       // polls since its last cut (clockless port)
+static uint32_t g_ovf_last;        // mon_now of its last cut
 
 // Set while a handler runs. argv points into g_line, so a handler that calls
 // monitor_poll() to keep the superloop alive must not assemble the next command over it.
@@ -72,9 +69,6 @@ static const char HEX[] = "0123456789ABCDEF";
 #define MON_PLOT_MAX_STREAMS 4
 #define MON_PLOT_MAX_FIELDS  16
 #define MON_PLOT_PD_PERIOD_MS 5000u
-// Clockless-port fallback: with no tick_ms the 5 s timer can never fire, so
-// rebroadcast every this many monitor_poll() calls instead.
-#define MON_PLOT_PD_POLLS 10000u
 
 typedef struct {
 	bool        used;
@@ -101,6 +95,29 @@ static uint16_t g_plot_refused;    // the same: the port refused that notice, co
 typedef char mon_plot_line_fits[(MON_PLOT_WORST_LINE <= MONITOR_LINE_MAX) ? 1 : -1];
 
 // --- small helpers ------------------------------------------------------------------
+
+static bool has_tick(void) {
+	return g_port && g_port->tick_ms;
+}
+
+// The time every interval here is measured in: milliseconds, or on a port with no clock the
+// number of monitor_poll calls.
+static uint32_t mon_now(void) {
+	return has_tick() ? g_port->tick_ms() : g_polls;
+}
+
+// True once `ms` have passed since `mark`; two polls stand for 1 ms on a clockless port.
+static bool elapsed(uint32_t now, uint32_t mark, uint32_t ms) {
+	return (uint32_t)(now - mark) >= (has_tick() ? ms : ms * 2);
+}
+
+bool mon_str_eq(const char *a, const char *b) {
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
 
 static int hexval(char c) {
 	if (c >= '0' && c <= '9') return c - '0';
@@ -159,19 +176,16 @@ size_t mon_hex_encode(const uint8_t *data, size_t len, char *out) {
 }
 
 int mon_hex_decode(const char *s, uint8_t *out, size_t max, size_t *out_len) {
-	size_t n = strlen(s);
-	if (n % 2 != 0 || n / 2 > max) {
-		return -1;
-	}
-	for (size_t i = 0; i < n; i += 2) {
-		int hi = hexval(s[i]);
-		int lo = hexval(s[i + 1]);
-		if (hi < 0 || lo < 0) {
+	size_t n = 0;
+	for (; *s; s += 2) {
+		int hi = hexval(s[0]);
+		int lo = hexval(s[1]);   // an odd digit count reads the NUL here
+		if (hi < 0 || lo < 0 || n == max) {
 			return -1;
 		}
-		out[i / 2] = (uint8_t)((hi << 4) | lo);
+		out[n++] = (uint8_t)((hi << 4) | lo);
 	}
-	*out_len = n / 2;
+	*out_len = n;
 	return 0;
 }
 
@@ -316,9 +330,7 @@ static bool write_line(char *buf, size_t len) {
 // dropped line.
 static void txdrop_poll(void) {
 	if (g_txdrop_hold) {
-		if (g_port->tick_ms ? (uint32_t)(g_port->tick_ms() - g_txdrop_mark)
-								  < (MON_TXDROP_HOLD_MS << g_txdrop_shift)
-							: ++g_txdrop_mark < (MON_TXDROP_HOLD_POLLS << g_txdrop_shift)) {
+		if (!elapsed(mon_now(), g_txdrop_mark, (uint32_t)MON_TXDROP_HOLD_MS << g_txdrop_shift)) {
 			return;
 		}
 		g_txdrop_hold = false;
@@ -340,7 +352,7 @@ static void txdrop_poll(void) {
 	mon_put_ch(&b, '\n');
 	if (g_port->uart_write((const uint8_t *)line, (size_t)(b.p - line))) {
 		g_txdrop_told = dropped;
-		g_txdrop_mark = g_port->tick_ms ? g_port->tick_ms() : 0;
+		g_txdrop_mark = mon_now();
 		g_txdrop_hold = true;
 	}
 }
@@ -448,16 +460,14 @@ static void ovf_on_send(size_t len) {
 	if (g_ovf_count != 0) {
 		char type[17];
 		event_type(type, len - 1);
-		if (strcmp(type, g_ovf_type) == 0) {
+		if (mon_str_eq(type, g_ovf_type)) {
 			overflow_end();
 		}
 	}
 }
 
 static void ovf_on_poll(uint32_t now) {
-	if (g_ovf_count != 0 &&
-		(g_port->tick_ms ? (uint32_t)(now - g_ovf_last) >= MON_OVF_QUIET_MS
-						 : ++g_ovf_polls >= MON_OVF_QUIET_POLLS)) {
+	if (g_ovf_count != 0 && elapsed(now, g_ovf_last, MON_OVF_QUIET_MS)) {
 		overflow_end();   // a quiet spell ends the over-long event episode
 	}
 }
@@ -528,7 +538,7 @@ static void event_end(size_t len) {
 			}
 		}
 	}
-	bool same = g_ovf_count != 0 && strcmp(type, g_ovf_type) == 0;
+	bool same = g_ovf_count != 0 && mon_str_eq(type, g_ovf_type);
 	if (!same) {
 		overflow_end();   // a cut of another type ends the open episode first
 		if (g_ovf_count != 0) {
@@ -547,11 +557,12 @@ static void event_end(size_t len) {
 		if (!overflow_notice(type, 0)) {
 			g_tx_dropped++;
 		}
-		memcpy(g_ovf_type, type, sizeof g_ovf_type);
+		mon_buf_t b;
+		mon_buf_init(&b, g_ovf_type, sizeof g_ovf_type);
+		mon_put_str(&b, type);
 		g_ovf_count = 1;
 	}
-	g_ovf_last = (g_port && g_port->tick_ms) ? g_port->tick_ms() : 0;
-	g_ovf_polls = 0;
+	g_ovf_last = mon_now();
 }
 
 // --- plot streams -------------------------------------------------------------------
@@ -817,7 +828,12 @@ static bool plot_names_unique(const char *body) {
 			if (!name_iter_next(&inner, &bs, &be)) {
 				break;
 			}
-			if (ae - as == be - bs && memcmp(as, bs, (size_t)(ae - as)) == 0) {
+			const char *a = as;
+			while (a < ae && bs < be && *a == *bs) {
+				a++;
+				bs++;
+			}
+			if (a == ae && bs == be) {
 				return false;
 			}
 		}
@@ -833,8 +849,11 @@ static int parse_plot_body(const char *body, uint8_t *widths, uint8_t *nfields,
 						   uint16_t *total) {
 	// The "!pd <sid> <body>" line ("!pd X " is 6 chars) must fit the line limit,
 	// or emit_pd could never send the definition and the stream would be undecodable.
-	if (strlen(body) > MONITOR_LINE_MAX - 6) {
-		return -1;
+	size_t body_len = 0;
+	while (body[body_len]) {
+		if (++body_len > MONITOR_LINE_MAX - 6) {
+			return -1;
+		}
 	}
 	const char *p = body;
 	uint8_t nf = 0;
@@ -913,13 +932,13 @@ static bool emit_pd(const plot_stream_t *s) {
 	return event_try((size_t)(b.p - g_out));
 }
 
-// Send the definition when `force` is set or PD_PERIOD has elapsed. One the port refuses is
+// Send the definition when `force` is set or PD_PERIOD has passed. One the port refuses is
 // retried at every poll and sample until it fits: no sample decodes without it, and several
 // streams fall due in the same poll, so a TX ring too small for all of them would refuse the
 // same ones each time. One still unsent when the next falls due is counted as dropped.
 // Cheap when not due.
 static void plot_rebroadcast(plot_stream_t *s, uint32_t now, bool force) {
-	if (force || (uint32_t)(now - s->last_pd_ms) >= MON_PLOT_PD_PERIOD_MS) {
+	if (force || elapsed(now, s->last_pd_ms, MON_PLOT_PD_PERIOD_MS)) {
 		if (s->pd_pending) {
 			g_tx_dropped++;
 		}
@@ -995,14 +1014,9 @@ static bool plot_table_full(void) {
 }
 
 static void plot_poll(uint32_t now) {
-	bool force_pd = false;
-	if (g_port->tick_ms == NULL && ++g_pd_polls >= MON_PLOT_PD_POLLS) {
-		g_pd_polls = 0;
-		force_pd = true;   // clockless port: count polls, since `now` is stuck at 0
-	}
 	for (int i = 0; i < MON_PLOT_MAX_STREAMS; i++) {
 		if (g_plots[i].used) {
-			plot_rebroadcast(&g_plots[i], now, force_pd);
+			plot_rebroadcast(&g_plots[i], now, false);
 		}
 	}
 }
@@ -1010,7 +1024,6 @@ static void plot_poll(uint32_t now) {
 static void plot_reset(void) {
 	g_plot_rejected = 0;
 	g_plot_refused = 0;
-	g_pd_polls = 0;
 	for (int i = 0; i < MON_PLOT_MAX_STREAMS; i++) {
 		g_plots[i].used = false;
 	}
@@ -1023,7 +1036,7 @@ int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
 	if (!def || !def->sid || !def->body || def->sid < '0' || def->sid > '9') {
 		return plot_reject('?', "sid");
 	}
-	uint32_t now = (g_port && g_port->tick_ms) ? g_port->tick_ms() : 0;
+	uint32_t now = mon_now();
 	plot_stream_t *s = plot_find(def->sid);
 	bool is_new = false;
 	if (s == NULL) {
@@ -1035,7 +1048,7 @@ int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
 			return plot_reject(def->sid, "def");   // the body failed to parse
 		}
 		is_new = true;
-	} else if (s->body != def->body && strcmp(s->body, def->body) != 0) {
+	} else if (s->body != def->body && !mon_str_eq(s->body, def->body)) {
 		return plot_reject(def->sid, "body");   // sid already registered with a different body
 	}
 	if (len != s->total) {
@@ -1113,15 +1126,14 @@ int monitor_mark(const char *text) {
 	if (*t == '\0') {
 		return MONITOR_ERR_BADARG;
 	}
-	const monitor_port_t *port = monitor_active_port();
 	// The '@' sigil makes the tick unambiguous against marker text that happens to
 	// start with a number; with no clock, omit it.
 	mon_buf_t b;
 	event_begin(&b);
 	mon_put_str(&b, "m ");
-	if (port && port->tick_ms) {
+	if (has_tick()) {
 		mon_put_ch(&b, '@');
-		mon_put_u32(&b, port->tick_ms());
+		mon_put_u32(&b, mon_now());
 		mon_put_ch(&b, ' ');
 		mon_put_str(&b, text);
 		event_end((size_t)(b.p - g_out));
@@ -1386,6 +1398,7 @@ void monitor_poll(void) {
 	if (g_port == NULL) {
 		return;
 	}
+	g_polls++;
 	txdrop_poll();
 
 	// One uart_read per poll; if the previous poll left staged bytes, consume those
@@ -1418,7 +1431,7 @@ void monitor_poll(void) {
 #endif
 
 	// Rebroadcast plot definitions on their own even if no new samples arrived.
-	uint32_t now = g_port->tick_ms ? g_port->tick_ms() : 0;
+	uint32_t now = mon_now();
 	if (g_ovf_poll_hook) {
 		g_ovf_poll_hook(now);
 	}

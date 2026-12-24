@@ -219,6 +219,9 @@ bool monitor_can_filter_pass(uint8_t bus, uint32_t id, bool ext);
 // The active port, for handlers that need tick_ms/name (monitor.c).
 const monitor_port_t *monitor_active_port(void);
 
+// strcmp(a, b) == 0. Its own loop: newlib's strcmp takes 0.7 KB on a Cortex-M4.
+bool mon_str_eq(const char *a, const char *b);
+
 // Hex/number helpers (monitor.c), shared so monitor_cmds.c needs no snprintf.
 // mon_hex_encode writes 2*len chars, no NUL, and may encode in place (out == data).
 // mon_hex_decode may decode in place (out == s): byte i lands at or before digit 2i.
