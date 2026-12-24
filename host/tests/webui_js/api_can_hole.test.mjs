@@ -178,6 +178,33 @@ test("a hole that could not be read is asked for with the next one", async () =>
   assert.deepEqual(asked.map((q) => [q.since_id, q.id_to]), [["1", "20"]]);
 });
 
+test("only a refusal to count so many frames narrows the span", async () => {
+  await open();
+  send(can(1, 1000, "7F0", "AA"));
+  send({ gap: 9 }, can(11, 1001, "100", "01"));
+  answer = () => ({ status: 503, body: { error: "busy" } });
+  const real = console.error;
+  console.error = () => {};
+  try { await fire(); } finally { console.error = real; }
+  assert.deepEqual(asked.map((q) => q.last_ms), [undefined], "the older part of the hole would be lost");
+});
+
+test("a hole that could not be read is asked for after a reconnect that missed nothing", async () => {
+  await open();
+  send(can(1, 1000, "7F0", "AA"));
+  send({ gap: 9 }, can(11, 1001, "100", "01"));
+  answer = () => ({ status: 503, body: { error: "busy" } });
+  const real = console.error;
+  console.error = () => {};
+  try { await fire(); } finally { console.error = real; }
+  answer = null; asked = [];
+  ids = [listed(0x7f0, 5, 1000.5, "AB")];
+  await connect();
+  await fire();
+  assert.deepEqual(asked.map((q) => [q.since_id, q.id_to]), [["1", "10"]]);
+  assert.equal(row(0x7f0).hex, "AB");
+});
+
 test("a reconnect too long to load asks for the ids it left out", async () => {
   await open();
   send(can(1, 1000, "7F0", "AA"));
@@ -210,4 +237,17 @@ test("a full table takes no id older than the ones it holds", async () => {
   assert.equal(C.canRows.size, n);
   assert.equal(row(0x700), undefined);
   assert.equal(row(0x701).hex, "01");
+});
+
+test("a full table keeps a held id's history when the same answer brings a new id", async () => {
+  await open();
+  const n = C.MAX_CAN_IDS;
+  send(can(1, 999, "100", "01"), can(2, 1000, "100", "01"));
+  send(...Array.from({ length: n - 1 }, (_, i) => can(i + 3, 1001 + i / 100, (0x101 + i).toString(16), "01")));
+  send({ gap: 9 }, can(n + 20, 1010, "101", "02"));
+  ids = [listed(0x700, n + 5, 1008, "01"), listed(0x100, n + 6, 1009, "03")];
+  await fire();
+  assert.deepEqual([row(0x100).hex, row(0x100).count, row(0x100).gaps], ["03", 2, 1]);
+  assert.equal(row(0x700).hex, "01");
+  assert.equal(C.canRows.size, n);
 });

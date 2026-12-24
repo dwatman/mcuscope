@@ -1992,6 +1992,24 @@ class Store:
             self._close_lock_episode()
         return self.lock_text()
 
+    def find_lock(self) -> str | None:
+        """still_locked, for a write to the capture that must not start waiting: on a board with
+        nothing to write no row has met the lock yet, so it is tried here (5 ms at most)."""
+        why = self.still_locked()
+        # Mid-transaction the lock is this daemon's own.
+        if why is not None or not self.writer_alive or self._conn is None \
+                or self._conn.in_transaction:
+            return why
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy(exc):
+                raise
+            self._lock_held()
+            return self.lock_text()
+        self._conn.rollback()
+        return None
+
     def lock_text(self) -> str | None:
         if self.db_locked_since is None:
             return None

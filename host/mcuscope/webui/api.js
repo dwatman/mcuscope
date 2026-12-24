@@ -542,10 +542,11 @@ async function fillHole() {
       if (!stale()) canFillHole((body && body.ids) || []);
     } catch (e) {
       console.error("CAN ids of the missed lines could not be read:", e);
+      if (e.status !== 400) break;   // 400: the count took too long
     }
   }
   holeTimer = hole ? setTimeout(fillHole, CAN_HOLE_MS) : null;
-  // Not answered: the next hole asks for this one too.
+  // Not answered: the next hole or reconnect asks for this one too.
   if (!answered && !stale()) hole = { ...h, to: hole ? hole.to : h.to };
 }
 
@@ -789,6 +790,7 @@ async function runBackfill(gen) {
       const was = clears.panes.get(p) ?? clears.all;
       if (p.clearGen !== was) p.clearId = Math.max(p.clearId, state.maxId);
     }
+    if (hole) holeTimer ??= setTimeout(fillHole, CAN_HOLE_MS);   // one left unanswered
     if (bad) console.error("backfill: some rows were dropped, last error:", bad);
   } catch (e) {
     // The socket is already open by the time this runs, so a failure here leaves a

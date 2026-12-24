@@ -246,9 +246,13 @@ export function canBreak() {
 // `count` stays the frames this page received, but for an id it holds from here alone.
 export function canFillHole(ids) {
   const now = liveNow();
-  for (const r of [...ids].sort((a, b) => a.last_id - b.last_id)) {
+  const keyOf = (r) => canKey(r.port || "-", r.bus, r.can_id, r.ext);
+  // The ids held first, or at the cap a new one evicts a row this answer is about to renew.
+  const known = ids.filter((r) => canRows.has(keyOf(r)));
+  const fresh = ids.filter((r) => !canRows.has(keyOf(r))).sort((a, b) => a.last_id - b.last_id);
+  for (const r of [...known, ...fresh]) {
     const port = r.port || "-";
-    const held = canRows.get(canKey(port, r.bus, r.can_id, r.ext));
+    const held = canRows.get(keyOf(r));
     if (held ? held.lastId >= r.last_id
              : canRows.size >= MAX_CAN_IDS && r.last_ts <= leastRecent().ts) continue;
     const e = held || canEntry(port, r.bus, r.can_id, r.ext);

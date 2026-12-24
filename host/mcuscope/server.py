@@ -1912,12 +1912,14 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # stop: it belongs to the daemon run and closes with it. Reporting "no session is
         # running" keeps `session start` / `session stop` a matched pair.
         store = _store(request)
+        active = store.active_session()
+        if active is not None and not active["auto"]:
+            # Ahead of the lock below too: a stop the write lock caught midway holds it.
+            _refuse_unrecorded(store, "the session was not stopped")
         async with request.app.state.session_stop_lock:
             active = store.active_session()
             if active is not None and active["auto"]:
                 return _bad_request("no session is running")
-            if active is not None:
-                _refuse_unrecorded(store, "the session was not stopped")
             # The verdict is stop_session's own result, not the read above it: two
             # concurrent stops both pass a pre-check, and the loser must not get a
             # success envelope carrying a null session.
@@ -3160,7 +3162,7 @@ def _refuse_if_locked(store: Store) -> None:
 def _refuse_unrecorded(store: Store, outcome: str) -> None:
     """Refuse a write to the capture itself while another process holds the write lock: it
     would wait for the lock, and be carried out after the client had given up on it."""
-    if why := store.still_locked():
+    if why := store.find_lock():
         raise StarletteHTTPException(503, f"{why}; {outcome}")
 
 

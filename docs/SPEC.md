@@ -2155,6 +2155,7 @@ Panels:
   - On a page load, and after a capture reset, the table is filled from `GET /can/ids` over the 5 minutes before the page's first lines, so an id sent every 40 s is listed at once.
     Such a row shows the daemon's period and counts its frames in those minutes; its age takes a colour only once the page has measured 3 gaps itself.
   - Lines the page never got (a shed notice, a reconnect with more lines missing than it loads) are made up for the same way: within about a second the table asks `GET /can/ids` for the ids among them, and takes the frame of each id it holds no newer one of.
+    Where the daemon refuses to count so many frames, the last 5 minutes of them are asked for instead; an answer that fails is asked for again with the next such hole or reconnect.
     The time across such a hole is not counted into a period. The message count in the hover stays the frames the page received.
   - The table repaints once a second.
     A byte is highlighted when it changed in any frame of that id since the last repaint, so a byte that changed and changed back still lights.
