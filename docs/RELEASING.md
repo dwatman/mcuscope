@@ -50,6 +50,7 @@ All of this is done on `develop`.
 - [ ] Roll `CHANGELOG.md`:
     - [ ] turn `## [Unreleased]` into `## [<version>] - <YYYY-MM-DD>` and open a fresh empty `[Unreleased]` above it.
     - [ ] add the two link references at the bottom: `[Unreleased]` comparing against the new tag, `[<version>]` pointing at its release.
+- [ ] If the serial layer, the daemon's start and stop or `firmware/monitor/` changed since the last hardware round, run one: [HARDWARE_CHECK.md](HARDWARE_CHECK.md).
 - [ ] Check whether anything in `README.md` or `host/README.md` has gone stale.
   Remember `host/README.md` is the PyPI long description, so anything wrong there is served on the PyPI page itself, and its images need absolute URLs.
 - [ ] Commit the above and push `develop`; confirm CI is green on that commit.

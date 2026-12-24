@@ -8,6 +8,8 @@ Host-side development tools.
     - It prints its device string (e.g. `socket://127.0.0.1:9900`) for the daemon's `device` config.
   - `--pty` is a **POSIX-only** opt-in that instead opens a pty pair and prints the slave path, for attaching like a real `/dev/tty*` device. Not available on Windows.
   - Useful flags: `--tcp-port PORT` (0 for ephemeral), `--plot` (stream plot data), `--garbage` (inject junk lines), `--drop-response N` (simulate dropped responses).
+- `hw_check.py` - guided test with a real board: plug it in and follow the prompts. [docs/HARDWARE_CHECK.md](../docs/HARDWARE_CHECK.md) has the checks.
+  - `--rehearse adapter` runs the same steps against the simulated board in `hw_check_sim.py`.
 - `webui_smoke.py` - manual smoke harness for the web UI (SPEC 9.1).
   - Brings up the simulator and daemon in-process and auto-verifies the API-observable acceptance criteria.
   - Then serves `http://127.0.0.1:8558/ui/` and stays running so you can eyeball each panel in a browser.
