@@ -195,3 +195,54 @@ test("an epoch's own start x maps back to the ts of the row that opened it", () 
   assert.equal(TW.hostTsAt(clock, x), 400, "the step's first row exported by its pre-step time");
   assert.equal(TW.hostTsAt(clock, 999), 999, "before the step, x is the row's own time");
 });
+
+test("ports stored out of order after a stall open no epoch, however long the stall", () => {
+  // The computer was suspended for 60 s with a line of B's read but not stored: on waking, A's new
+  // line is stored first. Every chart then ran 60 s ahead of the clock until a reload.
+  const clock = TW.newHostClock();
+  TW.continueHost(clock, 1, 100, "A");
+  TW.continueHost(clock, 2, 100, "B");
+  TW.continueHost(clock, 3, 160, "A");
+  TW.continueHost(clock, 4, 100.1, "B");
+  TW.continueHost(clock, 5, 160.1, "B");
+  assert.equal(clock.epochs.length, 0, "B's late line read as the host clock stepping back");
+  assert.equal(TW.hostX(clock, 5, 160.1), 160.1);
+  TW.continueHost(clock, 6, 101, "C");   // a port with nothing before it proves no step either
+  assert.equal(clock.epochs.length, 0);
+  TW.continueHost(clock, 7, 130, "A");   // positive control: behind A's own newest
+  assert.deepEqual(clock.epochs.map((e) => [e.id, Math.round(e.offset)]), [[7, 30]]);
+});
+
+test("a clock step is drawn on from the newest edge of any port, and opens once", () => {
+  const clock = TW.newHostClock();
+  TW.continueHost(clock, 1, 100, "A");
+  TW.continueHost(clock, 2, 104, "B");
+  assert.equal(TW.continueHost(clock, 3, 44, "A"), 104);   // 60 s back
+  assert.equal(TW.continueHost(clock, 4, 45, "B"), 105);
+  assert.equal(clock.epochs.length, 1);
+});
+
+test("a marker the host wrote is held against every port, a board's against its own", () => {
+  const M = (id, ts, over) => P.plotIngest(makeRow(id, { ts, chan: "marker", raw: "m", ...over }));
+  P.clearAllCharts();
+  D.clearAllDigital();
+  row("!pd 0 v:u2 e:u1:=0=OFF,1=ON,2=FAULT", 99);
+  sample(0, 100, 1, 0);
+  M(++id, 50, { port: "p2", dir: "rx", raw: "!m late" });
+  assert.equal(D.hostClock.epochs.length, 0, "another board's late marker");
+  M(++id, 50, { port: "", dir: "-" });
+  assert.equal(D.hostClock.epochs.length, 1, "the host's own marker is never late: a step");
+});
+
+test("a page loaded after a stall seeds its charts without a step", () => {
+  P.clearAllCharts();
+  D.clearAllDigital();
+  const ch = (port) => ({ name: "a", port, sid: null, kind: "analog" });
+  const pt = (line_id, ts) => ({ line_id, ts, tick_ms: Math.round(ts * 1000), value: line_id });
+  P.plotSeed([
+    { channel: ch("p1"), points: [pt(1, 100), pt(3, 160), pt(5, 161)] },
+    { channel: ch("p2"), points: [pt(2, 100), pt(4, 100.1), pt(6, 161)] },
+  ]);
+  assert.equal(D.hostClock.epochs.length, 0);
+  assert.equal(P.charts.get("p2|adhoc").xsHost.at(-1), 161);
+});

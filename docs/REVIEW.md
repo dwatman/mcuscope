@@ -971,6 +971,8 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-09-23 (CAPTURE-1), `ts` is stamped in each port's reader thread and `id` at the single writer, so two ports, or one port plus markers and commands, commit out of `ts` order.
   - The `since_ts`/`last_ms` id floor dropped up to 1000 rows per cutoff under flood, and `purge before_ts` deleted rows newer than its cutoff; both docstrings stated the premise as fact.
   - An earlier face: `_estimated_rows` took `MAX(id) - MIN(id) + 1` on "only the oldest are deleted", which `delete_range` broke.
+  - The web UI's face, 2026-12-24: a row more than 10 s behind the newest one read as the host clock stepping back, whichever port sent it. One suspend of 15 s with three ports left every chart 15 s ahead of the clock until a reload.
+    The row that reports a foreign lock is stored ahead of the rows that waited for it, so the first command after it read as a step in the CAN table.
 - Sweep: `grep -nE "monotonic in|rises with|in id order|contiguous|MAX\(id\)|MIN\(id\)|ORDER BY ts|ORDER BY id DESC LIMIT 1" host/mcuscope/*.py host/mcuscope/webui/*.js`.
   - For each premise, name every writer of the keys it relates and whether each keeps it; a premise one writer breaks is the finding unless its consequence is stated and bounded.
 
@@ -1179,6 +1181,11 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Invariant: a request that acts on the board, holds a slot or occupies a worker ends when its client disconnects; uvicorn does not cancel it.
 - Bit: 2026-12-23, Ctrl-C on `mcu wait --repeat-ms` left the daemon writing to the board for up to 5 minutes, and a queued command went out after its client had been told it failed.
 - Sweep: every `async def` endpoint that awaits longer than a read: through `_while_client`, `_for_client` or `_client_left`, or ruled short or shared.
+
+### 118. An account of a loss held in memory until its episode ends
+- Invariant: a count the capture owes its reader reaches the disk while the episode runs, so killing the daemon loses seconds of it, never the whole.
+- Bit: 2026-12-24, a flood was announced by its first few dropped lines and counted only at its end. `kill -9` 9 s into one left 371,611 dropped lines in no row, and a later `/assert` over those lines found no loss.
+- Sweep: every `_EpisodeNotice`, `_LossLedger` and `_unstorable` in `serial_link.py` and every episode in `store.py`: what is still only in memory after an hour of it, and which row stands for it if the process dies then.
 
 ## Fix batches
 

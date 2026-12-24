@@ -2,7 +2,7 @@ import { $, sidebar, state, hooks, portColor, isDecimalToken, splitTokens, saveB
 import { openExportDialog } from "./exportdlg.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
 import { makeSpanButton } from "./digital.js";
-import { HOST_STEP_S } from "./timewindow.js";
+import { HOST_STEP_S, stampedBy } from "./timewindow.js";
 
 // ---- CAN table (sidebar): latest-per-id view built from !can events -----------------
 //
@@ -116,6 +116,8 @@ let tsAnchor = null;   // {ts: newest daemon timestamp seen, at: performance.now
 // The newest stamp a row carried. The step test reads this, not tsAnchor: a /status reading moves
 // the anchor too, and a reconnect backfill's rows are older than that reading but no step.
 let newestRowTs = null;
+let newestRowId = null;           // the line id of that row
+const newestPortTs = new Map();   // port -> {ts, id}: the newest stamp of its received rows
 
 function liveNow() {
   if (!tsAnchor) return Date.now() / 1000;   // nothing seen yet; nothing to age either
@@ -141,25 +143,46 @@ function noteDaemonNow(ts) {
 // is moved back by the step, so its age, the next inter-arrival and the least-recently-seen
 // order all continue as if the clock had not moved; left alone, every age read the step, a live
 // periodic id showed dead, and eviction at the cap took the live ids first.
+//
+// A port that is new, or was quiet before the step, cannot prove it, so its rows can be here on
+// the new clock already: stored after the newest row, and no later than `ts`. They stay. The
+// slack is for ports stored out of order under load and for the age of a /status reading; more
+// would take in rows of the old clock, since a step can be as small as HOST_STEP_S.
+const STEPPED_SLACK_S = 3;
 function hostStepBack(ts) {
-  const step = liveNow() - ts;
-  for (const e of canRows.values()) if (e.lastTs !== null) e.lastTs -= step;
+  const step = liveNow() - ts, edge = newestRowId;
+  const moved = (was, id) => (id > edge && was <= ts + STEPPED_SLACK_S ? was : was - step);
+  for (const e of canRows.values()) if (e.lastTs !== null) e.lastTs = moved(e.lastTs, e.lastId);
+  for (const was of newestPortTs.values()) was.ts = moved(was.ts, was.id);
   if (newestRowTs !== null) newestRowTs -= step;
-  tsAnchor = { ts, at: performance.now() };
+  for (const { ts: at, id } of newestPortTs.values()) {
+    if (at >= newestRowTs) { newestRowTs = at; newestRowId = id; }
+  }
+  tsAnchor = { ts: Math.max(ts, newestRowTs ?? ts), at: performance.now() };
   canDirty = true;
 }
 
-// A stamp from the capture, in id order: it moves the age clock.
-function noteRowTs(ts) {
-  if (typeof ts !== "number") return;
-  // Behind the newest row by more than the daemon's stamp-order slack: a step back, not a
-  // burst reordered across ports (the slack continueHost uses). Rows reach here in id order,
-  // so this row is the newer one.
-  if (newestRowTs !== null && ts < newestRowTs - HOST_STEP_S) {
-    hostStepBack(ts);
-    newestRowTs = ts;
-  } else if (newestRowTs === null || ts > newestRowTs) newestRowTs = ts;
+// The age clock moves up to a stamp, never back.
+function anchorAt(ts) {
   if (!tsAnchor || ts > tsAnchor.ts) tsAnchor = { ts, at: performance.now() };
+}
+
+// A stamp from the capture, in id order: it moves the age clock. `port` is stampedBy(row).
+function noteRowTs(id, ts, port) {
+  if (typeof ts !== "number") return;
+  // Behind the newest row of its own port, or the host's behind the newest of all, by more than
+  // the slack: a step back, not ports stored out of order after a stall (timewindow.js
+  // continueHost has the reasons). Rows reach here in id order, so this row is the newer one.
+  const newest = port === null ? newestRowTs : newestPortTs.get(port)?.ts ?? null;
+  if (newest !== null && ts < newest - HOST_STEP_S) {
+    hostStepBack(ts);
+    if (ts >= newestRowTs) { newestRowTs = ts; newestRowId = id; }
+    if (port !== null) newestPortTs.set(port, { ts, id });
+  } else {
+    if (newestRowTs === null || ts > newestRowTs) { newestRowTs = ts; newestRowId = id; }
+    if (port !== null && (newest === null || ts > newest)) newestPortTs.set(port, { ts, id });
+  }
+  anchorAt(ts);
 }
 
 // The table's entry for one (port, bus, id, standard/extended), made on first sight.
@@ -193,7 +216,7 @@ function canEntry(port, bus, id, ext) {
 // age is coloured until this page has measured a few of its own.
 export function canSeed(ids) {
   for (const r of [...ids].sort((a, b) => a.last_id - b.last_id)) {
-    noteRowTs(r.last_ts);
+    noteRowTs(r.last_id, r.last_ts, r.port || "-");
     const e = canEntry(r.port || "-", r.bus, r.can_id, r.ext);
     e.ext = r.ext; e.rtr = r.rtr; e.dlc = r.dlc; e.hex = r.data_hex;
     if (!r.rtr) e.base = r.data_hex;
@@ -219,7 +242,11 @@ function frameGap(e, tick, ts) {
 }
 
 function canIngest(row) {
-  noteRowTs(row.ts);
+  // The daemon stores a sys row among the lines it is about, or ahead of rows that waited longer
+  // (the one that reports a foreign lock), so it neither is a step nor makes the next row one.
+  if (row.chan === "sys") anchorAt(row.ts);
+  else noteRowTs(row.id, row.ts, stampedBy(row));
+
   if (row.chan !== "event" || !row.raw.startsWith("!can")) return;
   const f = canOnce(row.raw);
   if (!f) return;
@@ -787,7 +814,8 @@ function clearAllCan() {
   // never advanced the anchor, so canNow() stayed in the old capture's future and every
   // frame aged by that whole gap, permanently.
   tsAnchor = null;
-  newestRowTs = null;
+  newestRowTs = newestRowId = null;
+  newestPortTs.clear();
   renderCan();
   freezeChanged();   // an empty table is no longer a live surface
 }

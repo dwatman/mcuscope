@@ -1,5 +1,5 @@
 import { api, lineTick, writtenOut } from "./state.js";
-import { continueHost, firstAtOrAfter, hostX, tickOffsetNear, TICK_JUMP_SLACK_MS } from "./timewindow.js";
+import { continueHost, firstAtOrAfter, hostX, stampedBy, tickOffsetNear, TICK_JUMP_SLACK_MS } from "./timewindow.js";
 
 // ---- markers on the charts and the digital lanes (SPEC 9.2) --------------------------
 //
@@ -31,7 +31,7 @@ function holdMarker(row) {
 // opens the step's epoch as a sample would (timewindow.continueHost).
 function markerIngest(row, hostClock) {
   if (!holdMarker(row)) return false;
-  continueHost(hostClock, row.id, row.ts);
+  continueHost(hostClock, row.id, row.ts, stampedBy(row));
   return true;
 }
 
