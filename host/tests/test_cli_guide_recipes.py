@@ -1,4 +1,4 @@
-"""The recipes `mcu ai-guide` opens with, run as written against the simulator.
+"""The recipes of `mcu ai-guide`, run as written against the simulator.
 
 The commands are taken from the guide's own text, so a recipe cannot change without its test
 running the new form. What the guide calls examples (the ready line, the plot names, a line
@@ -16,7 +16,7 @@ import time
 import httpx
 import pytest
 
-from mcuscope import cli
+from mcuscope.ai_guide import TOPICS
 from tests.support import Stack, on_loop
 from tests.test_cli import run_mcu
 
@@ -26,10 +26,9 @@ RESET = "target reset?"
 EXAMPLES = {"id": "N", "start": "14:02:10", "end": "14:02:20"}
 
 
-def _recipe(number: int) -> list[str]:
-    """The commands of one recipe, in order: the guide's lines that are only a command."""
-    recipes = cli.AI_GUIDE.split("RECIPES")[1].split("WHAT IT IS")[0]
-    body = re.split(r"^  \d\. ", recipes, flags=re.M)[number]
+def _recipe(topic: str) -> list[str]:
+    """The commands of one page, in order: the guide's lines that are only a command."""
+    body = TOPICS[topic]
     return re.findall(r"^ {7}mcu (.+)$", body, flags=re.M)
 
 
@@ -76,13 +75,9 @@ def _marker(out: str) -> str:
     return re.fullmatch(r"marker (\d+)\n", out).group(1)
 
 
-def test_the_guide_opens_with_three_recipes() -> None:
-    assert cli.AI_GUIDE.split("\n\n")[1].startswith("RECIPES")
-    assert [len(_recipe(n)) for n in (1, 2, 3)] == [8, 7, 4]
-
-
 def test_after_flashing(demo: Stack) -> None:
-    release, reconnect, mark, booted, no_fault, one_boot, ping, read = _recipe(1)
+    release, reconnect, mark, booted, no_fault, one_boot, ping, read, boots, earlier = \
+        _recipe("flash")
     _run(demo, release)
     _run(demo, reconnect)
     n = _marker(_run(demo, mark))
@@ -102,6 +97,9 @@ def test_after_flashing(demo: Stack) -> None:
     out = _run(demo, read, id=n)
     assert "app: ready" in out and "!ps" not in out and "!can" not in out
 
+    # Both boot searches find the lines, one from the mark and one over the whole capture.
+    assert "app: ready" in _run(demo, boots, id=n) and "app: ready" in _run(demo, earlier)
+
     # The failing side: a second boot, each fault the recipe names, and a board that is gone.
     _say(demo, "app: ready")
     assert "FAILED" in _run(demo, one_boot, expect_rc=1, L=first)
@@ -115,7 +113,7 @@ def test_after_flashing(demo: Stack) -> None:
 
 
 def test_it_sometimes_crashes(demo: Stack) -> None:
-    start, stop, context, before, no_fault, no_reset, ping = _recipe(2)
+    start, stop, context, ids, frames, before, no_fault, no_reset, ping = _recipe("crash")
     _run(demo, start)
     _wait(demo, "--match", READY)
     _say(demo, "PANIC at 0x08001234")
@@ -130,6 +128,9 @@ def test_it_sometimes_crashes(demo: Stack) -> None:
     assert RESET in hits[2], out
     assert READY in out.split(hits[0])[0] and READY in out.split(hits[2])[1], out
     assert "!ps" not in out and "!can" not in out
+
+    assert re.search(r"^id=100 ", _run(demo, ids), flags=re.M)
+    assert "id=100 " in _run(demo, frames, **{"301": "100"})
 
     at = datetime.datetime.fromtimestamp(_reset_ts(demo))
     window = {"start": (at - datetime.timedelta(seconds=10)).isoformat(timespec="seconds"),
@@ -177,7 +178,7 @@ def _assert_only_moves(out: str) -> None:
 
 
 def test_a_noisy_board(demo: Stack) -> None:
-    text, channels, ids, quiet = _recipe(3)
+    text, channels, ids, quiet = _recipe("read")
     _wait(demo, "--match", READY)
     out = _run(demo, text)
     assert READY in out and "!ps" not in out and "!can" not in out

@@ -84,9 +84,11 @@ def test_a_live_disconnect_is_incomplete_and_names_the_option(c, monkeypatch) ->
     out = _live(c, monkeypatch, lambda: _reset(c, before=b"hello\n", after=b"ready\n"))
     assert out["status"] == "incomplete" and out["checked_lines"] == 3, out
     (gap,) = out["gaps"]
-    assert gap.startswith("port b was disconnected for 0.0 s from ") and HINT in gap
     assert out["reason"] == gap
     (d,) = out["disconnects"]
+    # The length is the one measured, not a fixed 0.0 s: a busy machine can stall the reset.
+    assert gap.startswith(f"port b was disconnected for {disconnects._secs(d['seconds'])} from ")
+    assert HINT in gap
     # Above 0 and no more: asyncio's clock on Windows ticks every 15.6 ms before Python 3.13,
     # so a 20 ms sleep can end after less than 1 ms.
     assert d["port"] == "b" and d["expected"] is False and 0 < d["seconds"] < 5

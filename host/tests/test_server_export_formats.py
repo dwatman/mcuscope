@@ -108,6 +108,14 @@ def test_long_rows_carry_the_unit_in_force(client, decode) -> None:
     assert [(r["name"], r["unit"]) for r in rows] == [("v", "V"), ("v", "mV"), ("adhoc", "")]
 
 
+def test_a_refused_wide_export_lists_every_channel(client) -> None:
+    names = [f"motor_current_{i}" for i in range(9)]
+    for i, name in enumerate(names):
+        add_plot(client, 1.0 + i, name=name, sid=str(i % 2))
+    error = client.get("/plot/export", params={"format": "wide"}).json()["error"]
+    assert all(name in error for name in names), error
+
+
 def test_omitted_names_mean_every_channel(client, monkeypatch) -> None:
     add_plot(client, 1.0, name="x")
     add_plot(client, 2.0, name="y")
@@ -119,6 +127,7 @@ def test_omitted_names_mean_every_channel(client, monkeypatch) -> None:
     assert wide.splitlines()[0].split(",")[3:5] == ["x", "y"] and "z" not in wide.splitlines()[0]
     r = client.get("/plot/export", params={"format": "wide"})
     assert r.status_code == 400 and "share one stream" in r.json()["error"]
+    assert r.json()["error"].endswith("stream 0: x, y; stream 1: z"), "it says what to split by"
     # Given and empty is still a mistake, not a request for all of them.
     assert client.get("/plot/export", params={"names": ""}).status_code == 400
     # A name the summary has dropped is still exported.

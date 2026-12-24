@@ -11,7 +11,7 @@ A local serial-to-hardware bridge is available via the `mcu` CLI (daemon `mcusco
 Use it to talk to the attached MCU.
 
 - Check it first: `mcu status` (exit 3 means the daemon is not running).
-- Learn the full interface on demand: `mcu ai-guide`. It opens with recipes for after flashing, for a board that sometimes crashes and for a noisy board; read its PITFALLS block before writing your own commands.
+- Before the first use run `mcu ai-guide`: one page with the rules and the list of topics. Then read the topic for the job, such as `mcu ai-guide flash` (did new firmware boot and stay up), `crash`, `console` (a shell or bootloader), `can`, `plot` or `assert`.
 - Typical loop:
   - `mcu cmd "<command>"` to send and get the response;
   - `mcu wait --match <regex>` to block until an async line arrives (`--send "<command>"` sends first);

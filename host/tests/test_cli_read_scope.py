@@ -127,7 +127,7 @@ def test_since_id_note_says_newer_rows_follow_and_where(monkeypatch, capsys) -> 
                                   "lines", "--since-id", "7", "--limit", "2")
     assert rc == 0
     assert out.index("row 8") < out.index("row 9")   # text: oldest first
-    assert "newer matches exist (raise --limit or call again with --since-id 9)" in err
+    assert "newer rows exist (raise --limit or call again with --since-id 9)" in err
 
 
 def test_without_since_id_the_note_no_longer_offers_it(monkeypatch, capsys) -> None:
@@ -136,7 +136,7 @@ def test_without_since_id_the_note_no_longer_offers_it(monkeypatch, capsys) -> N
 
     rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, "lines", "--limit", "2")
     assert rc == 0
-    assert "older matches exist (raise --limit or use 'mcu log export' for every row)" in err
+    assert "older rows exist (raise --limit or use 'mcu log export' for every row)" in err
     assert "--since-id" not in err
 
 

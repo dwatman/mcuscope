@@ -159,7 +159,7 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Off via `[update] check = false`; `MCUSCOPE_UPDATE_CHECK=0|1` overrides the config file either way.
     **conftest sets that env var**, so no test ever hits the network (a stubbed `httpx.MockTransport` covers the real path).
 - **`cli.py`** - the `mcu` typer app: the commands, the `-f` follow loops, and `main()`/`_dispatch()`/`console_entry()`.
-  Five single-reason modules sit beside it (next five bullets).
+  Six single-reason modules sit beside it (next six bullets).
   - **Exit-code contract (SPEC 4): 0 success/match, 1 error or bad usage, 2 a timeout the daemon reported, 3 daemon unreachable.**
     A daemon that accepted a request and stopped answering is `1`, not `2`: `2` on `cmd` means the board did not answer.
     `mcu assert` is the documented exception: `1` means the assertion failed (or checked no lines), and it never exits `2`.
@@ -172,6 +172,8 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   - Numbers on the command line are ASCII decimal: the root group (`cli_output.AsciiNumbersGroup`) gives every int or float parameter in the built tree `protocol.int_arg`'s grammar, checked on the raw text in `process_value` before typer converts it.
     A `typer.Option(min=, max=)` keeps its range, and an option added later cannot miss the grammar.
     Typer up to 0.28 converts through click ParamTypes and 0.29 through pydantic, so `cli_output.number_kind` reads both shapes and raises on a parameter showing neither; on 0.29 the range refusal is rewritten in click's words, so it reads the same on every supported typer.
+- **`ai_guide.py`** - the text of `mcu ai-guide`: a start page and one page per topic, plus the names an agent guesses for a topic.
+  - `test_ai_guide.py` holds each page to `PAGE_MAX`, and `test_cli_guide_recipes.py` runs the commands of the `flash`, `crash` and `read` pages, taken from the text.
 - **`cli_group.py`** - what holds for every command at once, as the root group class `McuGroup` over `AsciiNumbersGroup`: the `--help` panels and their order, hints for names people guess (`mcu grep`), and the refusal of a repeated single-value option.
   - The refusal reads the parser's order list, the one place that still knows an option came twice: click keeps the last value and drops the rest.
   - A new command must be named in `PANELS`; a test fails on one that is not.
