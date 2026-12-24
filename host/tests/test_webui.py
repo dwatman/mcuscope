@@ -20,7 +20,7 @@ from starlette.applications import Starlette
 from starlette.routing import Mount
 
 import mcuscope
-from mcuscope import __version__
+from mcuscope import __version__, protocol
 from mcuscope import config as config_mod
 from mcuscope import server as server_mod
 from mcuscope.config import Config, ServerConfig, StorageConfig
@@ -357,6 +357,49 @@ def test_the_js_lines_clamp_is_the_daemons(tmp_path) -> None:
         served = client.get("/lines", params={"limit": clamp * 5}).json()["lines"]
     assert len(served) == clamp, "the daemon's /lines clamp moved"
     assert values["api_backfill_paging"] == clamp
+
+
+def _js_number(module: str, name: str) -> float:
+    text = (WEBUI / module).read_text(encoding="utf-8")
+    m = re.search(rf"^(?:export )?const {name} = ([\d_.]+);", text, re.M)
+    assert m, f"{module} no longer declares {name}"
+    return float(m.group(1).replace("_", ""))
+
+
+@pytest.mark.parametrize("module, name, daemons", [
+    ("state.js", "MAX_BAUD", config_mod.MAX_BAUD),
+    ("state.js", "MAX_TIMEOUT_MS", protocol.MAX_TIMEOUT_MS),
+    ("state.js", "MAX_DECIMAL_DIGITS", protocol.MAX_DECIMAL_DIGITS),
+    ("terminal.js", "MAX_MATCH_LEN", protocol.MAX_MATCH_LEN),
+    ("timewindow.js", "HOST_STEP_S", protocol.WINDOW_TS_SLACK_S),
+])
+def test_the_js_copy_of_a_daemon_limit_is_the_daemons(module, name, daemons) -> None:
+    assert _js_number(module, name) == daemons
+
+
+@pytest.mark.parametrize("module, name, selectors", [
+    ("terminal.js", "LINE_H", [".ln"]),
+    ("digital.js", "DLANE_H", [".dlane", ".dlane canvas"]),
+    ("digital.js", "RULER_H", [".dlane.druler", ".dlane.druler canvas"]),
+])
+def test_the_js_copy_of_a_row_height_is_the_stylesheets(module, name, selectors) -> None:
+    css = (WEBUI / "style.css").read_text(encoding="utf-8")
+    for sel in selectors:
+        m = re.search(rf"^{re.escape(sel)} \{{[^}}]*?[ ;]height: (\d+)px", css, re.M)
+        assert m, f"style.css gives {sel} no height"
+        assert _js_number(module, name) == int(m.group(1)), sel
+
+
+@pytest.mark.parametrize("module, name, element, attr", [
+    ("statusbar.js", "DAEMON_TITLE", "daemon", "title"),
+    ("cmdbar.js", "CMD_PLACEHOLDER", "cmdInput", "placeholder"),
+])
+def test_the_js_copy_of_a_text_is_the_pages(module, name, element, attr) -> None:
+    """The module puts the text back after showing another; the page starts with its own."""
+    text = (WEBUI / module).read_text(encoding="utf-8")
+    literals = re.search(rf"^const {name} = (.*?);(?=\s*(?://.*)?$)", text, re.M | re.S).group(1)
+    tag = re.search(rf'<\w+ [^>]*\bid="{element}"[^>]*>', _index_html()).group(0)
+    assert "".join(_strings(literals)) == re.search(rf'\b{attr}="([^"]*)"', tag).group(1)
 
 
 def test_the_export_double_declares_the_routes_parameters(tmp_path) -> None:
