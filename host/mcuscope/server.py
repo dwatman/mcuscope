@@ -92,6 +92,7 @@ from .protocol import MAX_MATCH_LEN, MAX_MS, MAX_TIMEOUT_MS
 from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
+    TX_ROW_WAIT_S,
     CaptureHeld,
     PortDropped,
     PortError,
@@ -1899,6 +1900,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     async def start_session(request: Request, body: SessionBody):
         # `closed` comes from the start itself: a client reading the running session first
         # would miss one that another client started in between.
+        _refuse_unrecorded(_store(request), "no session was started")
         session, closed = await _store(request).replace_session(body.name.strip(), body.note)
         named = closed is not None and not closed["auto"]
         return {"session": session,
@@ -1914,6 +1916,8 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             active = store.active_session()
             if active is not None and active["auto"]:
                 return _bad_request("no session is running")
+            if active is not None:
+                _refuse_unrecorded(store, "the session was not stopped")
             # The verdict is stop_session's own result, not the read above it: two
             # concurrent stops both pass a pre-check, and the loser must not get a
             # success envelope carrying a null session.
@@ -1952,6 +1956,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         session = store.get_session(session_id)
         if session is None:
             return _bad_request(f"no such session: {session_id}")
+        _refuse_unrecorded(store, "nothing was deleted")
         deleted = 0
         if data:
             end_id = session["end_id"] if session["end_id"] is not None else store.max_id()
@@ -2729,15 +2734,24 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return _bad_request(f"invalid port: {body.port[:64]!r}")
         if bad := _unknown_port(request, body.port or None):
             return bad
-        row = await _store(request).add_line(
+        store = _store(request)
+        _refuse_unrecorded(store, "no marker was stored")
+        row = asyncio.ensure_future(store.add_line(
             ts=time.time(),
             port=body.port or "",
             dir="-",
             chan="marker",
             seq=None,
             raw=body.text,
-        )
-        return {"line_id": row["id"]}
+        ))
+        row.add_done_callback(lambda f: f.cancelled() or f.exception())   # nobody may read it
+        # A lock that began with this row holds it for as long as it lasts, past any client's
+        # patience. The row is queued by then, so the answer says that it will be stored.
+        while not (await asyncio.wait({row}, timeout=TX_ROW_WAIT_S))[0]:
+            if why := store.lock_text():
+                raise StarletteHTTPException(
+                    503, f"{why}; the marker is queued and is stored once it is released")
+        return {"line_id": row.result()["id"]}
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket, port: str | None = None):
@@ -3141,6 +3155,13 @@ def _refuse_if_locked(store: Store) -> None:
     holds the write lock."""
     if why := store.still_locked():
         raise CaptureHeld(f"{why}; nothing was sent")
+
+
+def _refuse_unrecorded(store: Store, outcome: str) -> None:
+    """Refuse a write to the capture itself while another process holds the write lock: it
+    would wait for the lock, and be carried out after the client had given up on it."""
+    if why := store.still_locked():
+        raise StarletteHTTPException(503, f"{why}; {outcome}")
 
 
 def _send_refused(exc: PortError) -> JSONResponse:

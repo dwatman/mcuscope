@@ -910,6 +910,8 @@ Feeds the UI attach dialog and future CLI completion.
 Returns `{"ok": true, "line_id": n}`, the id of that stored row: the `since_id` anchor for reading what the board answered.
 A line that went out but whose row was refused, or is not stored within 1 s, answers `line_id` null and `not_recorded`, the reason: the board has it, so it is not to be sent again. The row is still stored if the capture recovers.
 While another process holds the capture's write lock (`db_locked_since`), `/send`, `/break`, `/cmd` and the `send` of `/wait` and `/assert` answer `503 {"error": "the capture is locked by another process since HH:MM:SS; nothing was sent"}`; `repeat_ms` alone goes on writing.
+`POST /marker`, `POST /sessions`, `POST /sessions/stop` and `DELETE /sessions/{id}` are refused the same way, the text after the `;` saying what was not done (`no marker was stored`).
+A marker the lock catches on its way in is not lost: after 1 s it answers a 503 that ends `the marker is queued and is stored once it is released`.
 This is the escape hatch for non-monitor firmware.
 
 `port` may be omitted on a write (`/send`, `/break`, `/cmd`, and the `send` of `/wait` and `/assert`) only when exactly one port is attached, connected or not.
@@ -2152,6 +2154,8 @@ Panels:
     The columns fit the default 360 px sidebar. Data wraps only before the fifth or seventh byte: an 8-byte payload reads as one line when the column has room, else 6 + 2, else 4 + 4.
   - On a page load, and after a capture reset, the table is filled from `GET /can/ids` over the 5 minutes before the page's first lines, so an id sent every 40 s is listed at once.
     Such a row shows the daemon's period and counts its frames in those minutes; its age takes a colour only once the page has measured 3 gaps itself.
+  - Lines the page never got (a shed notice, a reconnect with more lines missing than it loads) are made up for the same way: within about a second the table asks `GET /can/ids` for the ids among them, and takes the frame of each id it holds no newer one of.
+    The time across such a hole is not counted into a period. The message count in the hover stays the frames the page received.
   - The table repaints once a second.
     A byte is highlighted when it changed in any frame of that id since the last repaint, so a byte that changed and changed back still lights.
     A payload length change or a remote frame lights nothing; a data frame after a remote frame is diffed against the last data frame.

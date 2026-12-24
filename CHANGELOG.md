@@ -77,10 +77,13 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - A running `mcu wait`, live `mcu assert` or `mcu tail -f` went on in silence after the capture had stopped for good. It ends at once with the reason, exit 1.
 - **Upgrade:** `mcu cmd`, `send`, `break` and `--send` hung while another program held a write lock on the capture, and the command had gone out. They are now refused at once, naming the lock, with nothing sent (a 503).
 - `mcu cmd` and `send` reported a failure, on a full disk, a stopped capture or a lock that had only just begun, for a line the board had received and answered. The answer is now shown, with a warning that it is not recorded (`not_recorded` on `/cmd` and `/send`).
+- `mcu mark` and `mcu session start`, `stop` and `delete` hung for 30 s and then failed while another program held a write lock on the capture, and were carried out later all the same, so a retry did it twice. They are now refused at once. A marker already on its way when the lock begins is answered after 1 s, saying that it will be stored.
 - `mcu wait --repeat-ms` stopped sending, or counted its sends as failed, while the capture was locked or its disk was full.
 - `mcu wait --send` says that the port disconnected before an answer, instead of a bare error.
 - A command whose client had given up while the daemon was suspended was still sent to the board.
 - Web UI: after the computer was suspended, or another program held the capture locked for more than 10 s, with two or more boards attached, the time axis of every chart could run ahead by the length of the pause until the page was reloaded. The ages in the CAN table jumped for a moment too.
+- Web UI: when a flood made the live stream skip lines, or a page came back after missing too many to load, a CAN id whose newest frame was among them kept its old age and data until its next frame. The table now asks the capture for them.
+- Web UI: the same skipped lines threw off the period of every CAN id, so a live id's age could stay uncoloured, or a silent one's turn amber late.
 - Web UI: after another program held the capture locked for more than 10 s, the CAN table could show every id's age too old by the length of the lock.
 - A daemon killed while a port was sending faster than it could store lost the count of the lines dropped so far, up to the whole flood; the count is now stored every 5 s, not only when the flood ends, also when the board goes silent in the middle of one.
 - `-o /dev/stdout` failed with `No such file or directory` when stdout was a pipe, and with stdout redirected to a file (`>> log.txt`) it replaced that file.

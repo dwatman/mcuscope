@@ -269,8 +269,9 @@ SEND, THEN WAIT FOR THE EFFECT
     command went out. `wait` ends with "send_failed"; `assert` goes on and judges the window.
   - --chan cmd, marker or sys makes wait and assert look at those rows instead.
   - While another program holds a write lock on the capture, sends are refused ("nothing was
-    sent", exit 1): retry when it is released. "not_recorded" in an answer (a stderr warning)
-    is the opposite: the board got the line, only its row is missing. Do not send it again.
+    sent", exit 1), and so are `mark` and `session`: retry when it is released.
+    "not_recorded" in an answer (a stderr warning) is the opposite: the board got the line,
+    only its row is missing. Do not send it again.
 
 BUSES (each wraps `cmd`)
   mcu i2c scan                    7-bit addresses in hex, as in all of these

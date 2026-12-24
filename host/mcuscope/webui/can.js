@@ -10,7 +10,8 @@ import { HOST_STEP_S, stampedBy } from "./timewindow.js";
 // the inter-arrival period and the age since the frame was last seen; the running message
 // count is in the row's hover, since a sixth column does not fit the 360 px sidebar.
 // Fed from the same rows as the terminal (backfill + one /ws) after one /can/ids request
-// at load (canSeed); a small timer re-renders to keep ages ticking.
+// at load (canSeed) and one after each hole in the stream (canFillHole); a small timer re-renders
+// to keep ages ticking.
 // Rows are grouped by (port, bus) under a clickable divider once there is more than one
 // group (SPEC 9.1); a single group is the plain table.
 
@@ -21,7 +22,7 @@ const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the perio
 export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
-// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId}; `moved` is a
+// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken}; `moved` is a
 // bit per byte that changed in any frame since the table last painted this row, and `base` the
 // last data frame's payload it is diffed against (a remote frame shows no payload and has none).
 const canRows = new Map();
@@ -185,26 +186,32 @@ function noteRowTs(id, ts, port) {
   anchorAt(ts);
 }
 
+function leastRecent() {
+  let key = null, ts = Infinity;
+  for (const [k, r] of canRows) {
+    const at = r.lastTs == null ? -Infinity : r.lastTs;
+    if (at < ts) { ts = at; key = k; }
+  }
+  return { key, ts };
+}
+
+function canKey(port, bus, id, ext) { return port + "|" + bus + "|" + (ext ? "x" : "s") + id; }
+
 // The table's entry for one (port, bus, id, standard/extended), made on first sight.
 function canEntry(port, bus, id, ext) {
-  const key = port + "|" + bus + "|" + (ext ? "x" : "s") + id;
+  const key = canKey(port, bus, id, ext);
   let e = canRows.get(key);
   if (e) return e;
   if (canRows.size >= MAX_CAN_IDS) {
     // Evict the least-recently-seen row so live traffic stays visible under the cap.
-    let oldKey = null, oldTs = Infinity;
-    for (const [k, r] of canRows) {
-      const ts = r.lastTs == null ? -Infinity : r.lastTs;
-      if (ts < oldTs) { oldTs = ts; oldKey = k; }
-    }
-    canRows.delete(oldKey);
+    canRows.delete(leastRecent().key);
     canRowsVersion += 1;
     if (!canCapWarned) {
       canCapWarned = true;
       console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
     }
   }
-  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null };
+  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false };
   canRows.set(key, e);
   canRowsVersion += 1;
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
@@ -226,6 +233,51 @@ export function canSeed(ids) {
     e.lastId = r.last_id;
     canDirty = true;
   }
+}
+
+// Lines the page never got (api.js canHole): an id's next frame has no known predecessor, so the
+// time since the last one held is not a period.
+export function canBreak() {
+  for (const e of canRows.values()) e.broken = true;
+}
+
+// The newest frames of such a hole, from /can/ids. Rows after the hole are in the table already, so
+// this only moves an id forward, and it leaves the age clock alone: noteRowTs takes rows in id order.
+// `count` stays the frames this page received, but for an id it holds from here alone.
+export function canFillHole(ids) {
+  const now = liveNow();
+  for (const r of [...ids].sort((a, b) => a.last_id - b.last_id)) {
+    const port = r.port || "-";
+    const held = canRows.get(canKey(port, r.bus, r.can_id, r.ext));
+    if (held ? held.lastId >= r.last_id
+             : canRows.size >= MAX_CAN_IDS && r.last_ts <= leastRecent().ts) continue;
+    const e = held || canEntry(port, r.bus, r.can_id, r.ext);
+    takeFrame(e, { ext: r.ext, rtr: r.rtr, dlc: r.dlc, hex: r.data_hex });
+    if (e.period === null) e.period = r.period_ms;
+    if (!held) e.count = r.count;
+    e.lastTs = Math.min(r.last_ts, now);   // later than now: the host clock stepped back since
+    e.lastTick = null;
+    e.lastId = r.last_id;
+    e.broken = true;   // another hole may have opened since the request
+    canDirty = true;
+  }
+}
+
+// Put a frame's payload in its row.
+function takeFrame(e, f) {
+  // Diffed per frame, not per paint: at 100 Hz a paint-to-paint diff lights every byte, and a
+  // byte that changed and changed back between two paints would not light at all.
+  // A remote frame carries no payload, so it neither diffs nor resets: an id polled by RTR
+  // between its data frames still lights the bytes that moved (SPEC 9.1).
+  if (!f.rtr) {
+    if (e.base && f.hex && e.base.length === f.hex.length) {
+      changedBytes(e.base, f.hex).forEach((c, i) => { if (c) e.moved |= 1 << i; });
+    } else {
+      e.moved = 0;   // first data frame or a dlc change: a new shape, nothing "moved"
+    }
+    e.base = f.hex;
+  }
+  e.ext = f.ext; e.rtr = f.rtr; e.dlc = f.dlc; e.hex = f.hex;
 }
 
 // The ms between an id's last frame and one at (tick, ts). Host stamps are the arrival of a read,
@@ -251,7 +303,7 @@ function canIngest(row) {
   const f = canOnce(row.raw);
   if (!f) return;
   const e = canEntry(row.port || "-", f.bus, f.id, f.ext);
-  if (e.lastTs !== null) {
+  if (e.lastTs !== null && !e.broken) {
     const dt = frameGap(e, f.tick, row.ts);
     if (dt >= 0) {
       if (e.period !== null) e.jitter = CAN_ALPHA * Math.abs(dt - e.period) + (1 - CAN_ALPHA) * e.jitter;
@@ -259,19 +311,8 @@ function canIngest(row) {
       e.gaps += 1;
     }
   }
-  // Diffed per frame, not per paint: at 100 Hz a paint-to-paint diff lights every byte, and a
-  // byte that changed and changed back between two paints would not light at all.
-  // A remote frame carries no payload, so it neither diffs nor resets: an id polled by RTR
-  // between its data frames still lights the bytes that moved (SPEC 9.1).
-  if (!f.rtr) {
-    if (e.base && f.hex && e.base.length === f.hex.length) {
-      changedBytes(e.base, f.hex).forEach((c, i) => { if (c) e.moved |= 1 << i; });
-    } else {
-      e.moved = 0;   // first data frame or a dlc change: a new shape, nothing "moved"
-    }
-    e.base = f.hex;
-  }
-  e.ext = f.ext; e.rtr = f.rtr; e.dlc = f.dlc; e.hex = f.hex;
+  e.broken = false;
+  takeFrame(e, f);
   e.lastTs = row.ts;
   e.lastTick = f.tick;
   e.lastId = row.id;
