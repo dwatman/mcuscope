@@ -2080,6 +2080,10 @@ Panels:
   - Once the cap has trimmed lines the size shows in the bar itself as a warning.
   - `rx_dropped` surfaces as a warning on the port chip, since a capture with holes otherwise looks clean.
   - `write_errors` surfaces as a second badge, for lines received and then lost before storage, which is the worse of the two.
+- **Capture fault**: a badge in the critical colour, `capture stopped: <capture_error>`, `capture unreadable: <db_read_error>` or `capture blocked: locked by another program` (`db_locked_since`), while `/status` reports one.
+  - The first of those that holds is the text; the hover lists each with what it means.
+  - No capture size shows while `capture_error` or `db_read_error` is set: `db_content_bytes` is then 0, which is not a reading.
+  - While `db_read_error` is set the session button keeps the run last seen, since `session` null is not a reading either.
 - **Command box**: single input with a cmd/raw mode toggle.
   - cmd mode posts to `POST /cmd` (timeout field, default 1000 ms) and renders the response inline (ok/err/timeout distinct); raw mode posts to `POST /send`.
     cmd mode trims the typed text; raw mode sends the line exactly as typed, an empty line included.

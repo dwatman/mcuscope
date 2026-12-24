@@ -1,0 +1,89 @@
+// statusbar.js: a capture that is stopped, unreadable or blocked says so in the status bar.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { installDom, webuiUrl } from "./dom_stub.mjs";
+
+const env = installDom();
+let status = null;   // null: nothing answers
+globalThis.fetch = async () => {
+  if (!status) throw new Error("connection refused");
+  return { ok: true, status: 200, json: async () => status };
+};
+const { refreshStatus } = await import(webuiUrl("statusbar.js"));
+
+const plain = (s) => s.replace(/[\u2068\u2069]/g, "");
+const badge = () => env.byId("captureBadge");
+const button = () => env.byId("sessionBtn");
+async function poll(over) {
+  status = over && { version: "1", uptime_s: 1, ports: [], write_errors: 0, session: null,
+                     db_content_bytes: 2048, db_size_bytes: 4096, capture_error: null,
+                     db_read_error: null, db_locked_since: null, ...over };
+  await refreshStatus();
+}
+const UNREAD = { db_read_error: "disk I/O error", db_content_bytes: 0, session: null };
+
+test("each fault shows with its reason, and goes when it ends", async () => {
+  await poll({});
+  assert.equal(badge().hidden, true);
+  for (const [over, text] of [
+    [UNREAD, "capture unreadable: disk I/O error"],
+    [{ capture_error: "the file was replaced" }, "capture stopped: the file was replaced"],
+    [{ db_locked_since: 1760000000 }, "capture blocked: locked by another program"],
+  ]) {
+    await poll(over);
+    assert.deepEqual([badge().hidden, plain(badge().textContent)], [false, text]);
+    await poll({});
+    assert.equal(badge().hidden, true, text);
+  }
+});
+
+test("of several faults the worst is the text and the hover lists them all", async () => {
+  await poll({ ...UNREAD, capture_error: "replaced", db_locked_since: 1760000000 });
+  assert.equal(plain(badge().textContent), "capture stopped: replaced");
+  assert.match(plain(badge().title), /stopped: replaced\n[^]*unreadable: disk I\/O error\n[^]*blocked: locked/);
+});
+
+test("the badge is written only when its text changes", async () => {
+  await poll({});
+  const el = badge();
+  let writes = 0, value = el.textContent;
+  Object.defineProperty(el, "textContent", { configurable: true, get: () => value,
+                                             set: (v) => { writes++; value = v; } });
+  try {
+    await poll(UNREAD);
+    await poll(UNREAD);
+  } finally {
+    delete el.textContent;
+    el.textContent = value;
+  }
+  assert.equal(writes, 1, "a status role announces every write");
+});
+
+test("a daemon that stops answering takes the badge with it", async () => {
+  await poll(UNREAD);
+  await poll(null);
+  assert.equal(badge().hidden, true);
+});
+
+test("an unread size is not shown as an empty capture", async () => {
+  await poll({ lines_trimmed: 5, db_max_bytes: 4096 });
+  assert.equal(env.byId("daemonDb").textContent, "db 2.0 kB / 4.0 kB");
+  await poll({ ...UNREAD, lines_trimmed: 5, db_max_bytes: 4096 });
+  assert.equal(env.byId("daemonDb").textContent, "");
+  assert.doesNotMatch(env.byId("daemon").title, /\b0 B/);
+  await poll({ capture_error: "replaced", db_content_bytes: 0, db_size_bytes: 0 });
+  assert.doesNotMatch(env.byId("daemon").title, /\b0 B/);
+});
+
+test("an unread session keeps the stop button of the run last seen", async () => {
+  await poll({ session: { id: 2, name: "run-a", auto: false, started_ts: 1 } });
+  await poll(UNREAD);
+  assert.equal(plain(button().textContent), "■ run-a");
+  await poll({});
+  assert.equal(button().textContent, "● session");
+  await poll(UNREAD);
+  assert.match(plain(button().title), /could not be read: disk I\/O error/);
+  await poll({});
+  assert.doesNotMatch(button().title, /could not be read/);
+});
