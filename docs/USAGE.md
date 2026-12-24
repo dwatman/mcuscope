@@ -317,7 +317,7 @@ mcu session export boot-test --bundle -o run.zip      # everything about the run
 ```
 
 The bundle is the one to hand to someone else. It holds the database, the lines as text, a CSV for each plot stream, the CAN frames as CSV and as a log for CAN tools, and `manifest.json`.
-The manifest gives the unit of each plot column, and says under `lost` whether any received lines are missing from the run.
+The manifest gives the unit of each plot column, and says under `lost` whether any received lines are missing from the run, and under `trimmed` whether its oldest lines were already deleted from the capture.
 
 The `.db` file has the same schema as the live capture.
 

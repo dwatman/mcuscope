@@ -186,6 +186,21 @@ def test_a_bundle_names_a_loss_recorded_after_the_session(client) -> None:
     assert lost == {"a": {"notices": 1, "first": raw}}
 
 
+def test_a_bundle_says_when_the_sessions_oldest_lines_are_gone(client) -> None:
+    sid = session(client)
+    ids = [add(client, f"line {i}") for i in range(4)]
+    stopped = client.post("/sessions/stop").json()["session"]
+    whole = json.loads(bundle(client, sid).read("manifest.json"))
+    client.post("/purge", json={"id_from": 1, "id_to": ids[1]})
+    zf = bundle(client, sid)
+    cut = json.loads(zf.read("manifest.json"))
+    assert whole["trimmed"] is False and cut["trimmed"] is True
+    assert cut["trimmed"] == client.get("/sessions").json()["sessions"][-1]["trimmed"]
+    assert "line 1" not in zf.read("lines.txt").decode()
+    # The session's own span, not what is left of it.
+    assert (cut["from_id"], cut["to_id"]) == (stopped["start_id"], stopped["end_id"])
+
+
 def test_a_bundle_member_can_pass_the_zip32_size(client, monkeypatch) -> None:
     """zipfile refuses a streamed member past 2 GiB unless told to expect it; lowered here."""
     monkeypatch.setattr(zipfile, "ZIP64_LIMIT", 2000)

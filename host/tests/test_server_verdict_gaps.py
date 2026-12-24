@@ -4,7 +4,10 @@ lines dropped before storage, live or stored, and a session whose oldest lines a
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import time
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +44,12 @@ def _assert(c: TestClient, **body) -> dict:
     r = c.post("/assert", json=body)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _manifest(c: TestClient, session: str) -> dict:
+    r = c.get(f"/sessions/{session}/bundle")
+    assert r.status_code == 200, r.text
+    return json.loads(zipfile.ZipFile(io.BytesIO(r.content)).read("manifest.json"))
 
 
 def _live(c: TestClient, monkeypatch, data: bytes, alias: str = "b", **body) -> dict:
@@ -103,10 +112,13 @@ def test_a_session_inside_an_open_loss_episode_is_incomplete(c) -> None:
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
     assert body["gaps"] == ["port b lost received lines not yet in a sys row"]
+    lost = _manifest(c, "mid")["lost"]             # the bundle reads it the same way
+    assert lost == {"b": {"notices": 0, "first": body["gaps"][0]}}
     on_loop(c, _bytes(c, b"clean\n"))              # ends the episode, after the session
     body = _assert(c, session="mid", port="b", forbid=["PANIC"])
     assert body["status"] == "incomplete", body
     assert body["gaps"][0].startswith("port b: dropped 2 more received lines between ")
+    assert _manifest(c, "mid")["lost"]["b"]["notices"] == 1
     # Positive control: the session after it is whole.
     c.post("/sessions", json={"name": "after"})
     on_loop(c, _bytes(c, b"hello\n"))

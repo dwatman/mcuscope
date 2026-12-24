@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
@@ -2134,8 +2134,14 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                 f"can_{_port_stem(stems, port)}.log",
                 _candump_lines(await store.open_can_export(port=port, id_from=lo, id_to=hi)),
             ))
-        lost, _lo, _hi = await store.rx_loss_safe(
+        # Before the query, as in _stored_gaps: a row committing in between is seen by one.
+        pending = _ports(request).unrecorded_loss()
+        found, first, last = await store.rx_loss_safe(
             port=None, ended=session["end_id"] is not None, id_from=lo, id_to=hi, floor_ts=None)
+        lost = {port: {"notices": n, "first": raw} for port, (raw, n) in found.items()}
+        lost.update((port, {"notices": 0, "first": text})
+                    for port, text in _loss_without_row(pending, found, first, last).items())
+        trimmed = store.session_trimmed(session)
 
         def build(job: _ExportJob) -> str:
             tmp_path = job.mkstemp("bundle", ".zip")
@@ -2167,14 +2173,15 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
                         "to_ts": session["ended_ts"],
                         # The id span every member covers, which for an open session is
                         # narrower than the session itself and is otherwise unrecoverable
-                        # from the zip.
+                        # from the zip. Not the first line still stored: that would make a
+                        # trimmed run read as a whole, shorter one; `trimmed` says so.
                         "from_id": lo,
                         "to_id": hi,
+                        "trimmed": trimmed,
                         "daemon_version": __version__,
                         # Notices of lost lines, by port. One can be stored after the session
                         # ended, and then no other member of the zip shows it.
-                        "lost": {port: {"notices": n, "first": raw}
-                                 for port, (raw, n) in lost.items()},
+                        "lost": lost,
                         # After the members are written, so the decoders have learned every
                         # definition in the span.
                         "plots": [m.manifest() for m in plots],
@@ -4665,11 +4672,10 @@ async def _losses_in(
         port=port, ended=ended, skip_cut=skip_cut, **window)
     texts = [raw + (f" (the first of {n} such notices)" if n > 1 else "")
              for raw, n in found.values()]
-    late = [f"port {alias} lost received lines not yet in a sys row"
-             for alias, losses in pending.items()
-             if alias not in found and any(
-                 not (skip_cut and x.n == x.cut) and x.first_id <= hi and x.last_id >= lo
-                 and (floor_ts is None or x.last_ts >= floor_ts) for x in losses)]
+    late = list(_loss_without_row(
+        {alias: [x for x in losses if not (skip_cut and x.n == x.cut)
+                 and (floor_ts is None or x.last_ts >= floor_ts)]
+         for alias, losses in pending.items()}, found, lo, hi).values())
     return texts + late, sum(n for _, n in found.values()) + len(late)
 
 
@@ -4700,6 +4706,16 @@ def _late_texts(store: Store, late: dict[str, int]) -> list[str]:
              else "rows the host wrote")
             + f" in the window not stored in time to be judged ({why})"
             for alias, n in late.items()]
+
+
+def _loss_without_row(
+    pending: dict[str, list[Any]], found: Container[str], lo: int, hi: float,
+) -> dict[str, str]:
+    """The ports whose only record of a loss inside `lo`..`hi` (Store.rx_loss's window) is
+    not a stored row yet, and the text for each. `found`: the ports with a row."""
+    return {alias: f"port {alias} lost received lines not yet in a sys row"
+            for alias, losses in pending.items()
+            if alias not in found and any(x.first_id <= hi and x.last_id >= lo for x in losses)}
 
 
 def _send_failure(cmd_result: dict[str, Any], timeout_ms: int) -> str:
