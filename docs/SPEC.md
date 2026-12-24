@@ -1477,7 +1477,7 @@ Exit codes (contract for AI use): `0` success/match, `1` error (bus ERR, HTTP er
 
 With `--json`, a fatal error is the object `{"error", "kind", "exit_code"}`: `error` is the message without the human `error: ` prefix, and `kind` is one of a fixed vocabulary, so a caller picks its next step without parsing prose:
 `ambiguous_port`, `no_such_port`, `port_disconnected`, `no_such_session`, `bad_regex`, `usage` (anything the CLI refused or failed at itself, an interrupt (`interrupted`, `aborted`) included, and a request the daemon refused as malformed: 400, 413, 422), `unreachable` (exit `3`), `daemon_error` (anything else the daemon failed or refused).
-A 400 whose request was right has the kind of its cause: `port X disconnected` is `port_disconnected`, and a port that is busy, detached or failed the write or the break, and a failed export, are `daemon_error`.
+A 400 whose request was right has the kind of its cause: `port X disconnected` (also `during the reconnect`) is `port_disconnected`, and a port that is busy, detached, re-attached during the reconnect or failed the write or the break, and a failed export, are `daemon_error`.
 A 422 names the CLI's flags rather than the daemon's fields (`--timeout`, not `timeout_ms`).
 
 `mcu assert` reads `1` as **assertion failed** rather than "could not answer": a window that closes with an expectation unmet is a verdict, not an inability to reach one, so it never exits `2`.

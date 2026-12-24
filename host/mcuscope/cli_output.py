@@ -131,8 +131,8 @@ ERROR_KINDS = (
 
 # A 400 of the daemon's whose request was right: the port or the disk failed it.
 FAILED_NOT_REFUSED = re.compile(
-    r"port \S+ (is busy with |write failed: |break failed: |detached$)|export failed: "
-    r"|response received but storing it failed: ")
+    r"port \S+ (is busy with |write failed: |break failed: |detached$"
+    r"|was re-attached during the reconnect$)|export failed: ")
 
 
 def daemon_error_kind(msg: str) -> str:
@@ -141,7 +141,8 @@ def daemon_error_kind(msg: str) -> str:
         return "ambiguous_port"
     if msg.startswith("no such port"):
         return "no_such_port"
-    if msg.startswith("port ") and msg.endswith((" is not connected", " disconnected")):
+    if msg.startswith("port ") and msg.endswith(
+            (" is not connected", " disconnected", " was disconnected during the reconnect")):
         return "port_disconnected"
     if msg.startswith("no such session"):
         return "no_such_session"
