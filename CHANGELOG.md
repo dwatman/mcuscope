@@ -68,6 +68,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- Web UI: after the computer was suspended, or another program held the capture locked for more than 10 s, with two or more boards attached, the time axis of every chart could run ahead by the length of the pause until the page was reloaded. The ages in the CAN table jumped for a moment too.
 - A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503, unless the client has stopped reading or a finished session file is being sent.
 - Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.

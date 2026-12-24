@@ -1217,7 +1217,7 @@ A non-finite `since_ts` or `until_ts` (`inf`, `nan`) is a 400 naming the field (
 The upper bound is exact over the rows, whatever the wall clock did: an `until_ts` above every stored `ts` selects the whole capture even where a backwards clock step left `ts` out of id order.
 `ts` is stamped on arrival and the id at commit, after the line has queued, so ids and times can disagree.
 The lower bound is exact while no row is stamped more than 10 s after a row with a higher id.
-At the writer's full rate a saturated port queues about 1.4 s of lines, so the 10 s bound breaks only on a loop stall over 10 s while a port keeps sending, a writer draining a port below 1000 lines/s for a sustained period (a slow disk), or a backwards clock step over 10 s.
+At the writer's full rate a saturated port queues about 1.4 s of lines, so the 10 s bound breaks only on a stall over 10 s (a loop stall while a port keeps sending, the computer suspended, the capture locked by another program), a writer draining a port below 1000 lines/s for a sustained period (a slow disk), or a backwards clock step over 10 s.
 Beyond it, a row whose time is inside a `since_ts`/`last_ms` window can fall outside it, and such rows are announced in the capture with `sys` rows:
 
 - `storage: rows are committing up to <s> s behind newer timestamps, past the 10 s window slack; time windows (since_ts, until_ts, last_ms) that reach across them select by a clock that went back, so they can miss rows or include rows from before the step` when the first one commits;
@@ -2386,8 +2386,10 @@ CREATE INDEX idx_plot_line ON plot_points(line_id);   -- the cascade's side of t
   - Ticks from two boards are not comparable: the lanes share one right edge (the largest drawn tick across ports), so under the tick base the waveforms of a board with less uptime fall off screen and each of its lanes shows only its newest level held across the width, as a quiet stream's does. Use the host base to compare boards.
   - A host wall clock stepping back (an NTP step, a manual change) by more than 10 s is a restart of the host axis, keyed by line id: charts and lanes break there and continue from the pre-step edge by each sample's own gap, and a hovered terminal line maps through the same step.
     - After the step the host-base labels read the pre-step clock's continuation, until clear-all, or a reload whose seed (above) no longer holds rows from before the step; a reload whose seed still does continues the same way.
-    - A smaller step is read as a reordered burst: later samples are nudged just past the previous one. 10 s is the daemon's stamp-order slack (3.4): across ports a later id can carry an earlier `ts` by the depth of the daemon's queues.
-    - The CAN table continues the same way: a row more than 10 s behind the newest stamp it holds, or a `/status` `now` more than 10 s behind its clock, moves every row it holds back by the step, so ages, periods and the least-recently-seen eviction carry across it.
+    - A board's line is held against the newest one from its own port, whose lines are stored in the order they came. The host's own markers are held against the newest row of any port.
+      Another port's line proves no step: after a stall (the computer suspended, the capture locked by another program) a later id can carry an earlier `ts` by the whole stall.
+    - A smaller step is read as a reordered burst: later samples are nudged just past the previous one. 10 s is the daemon's stamp-order slack (3.4).
+    - The CAN table continues the same way: a row more than 10 s behind the newest one the same rule holds it against (`sys` rows excepted), or a `/status` `now` more than 10 s behind its clock, moves every row it holds back by the step, so ages, periods and the least-recently-seen eviction carry across it.
   The plot cursor is linked across all charts (shared x) and can also be driven by hovering a line in the terminal, which places every chart's cursor at the sample nearest that line's time.
   A line from before a chart's first sample, or past its last, draws no cursor there.
   A click on a chart or a lane (a press that moves less than 3 px; more is a zoom) works the other way: every **paused** pane scrolls to its line nearest that time, under its own filters, and highlights it.

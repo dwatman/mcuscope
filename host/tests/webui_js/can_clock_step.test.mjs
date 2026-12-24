@@ -94,3 +94,18 @@ test("a step caught by /status is not applied again by the next frame", () => {
   assert.ok(age > 2.5 && age < 4, `silent id age ${age} s: the step was taken twice`);
   assert.ok(Math.abs(rowFor(0x100).period - 100) < 100, `period ${rowFor(0x100).period} ms`);
 });
+
+test("another port's late line after a stall is not a step back", () => {
+  // As the charts have it (plots_host_step.test.mjs): two ports' queues drain interleaved.
+  C.clearAllCan();
+  const on = (port, ts, over) => C.canIngest({ id: ++id, ts, port, chan: "debug", raw: "x", ...over });
+  frame(0x100, T);
+  on("p2", T);
+  frame(0x100, T + 60);
+  on("p2", T + 0.1);
+  on("", T + 0.2, { chan: "sys", dir: "-" });   // a sys row waits for its place among the lines
+  assert.equal(rowFor(0x100).lastTs, T + 60, "a late line moved the table's rows");
+  on("p2", T + 60);
+  on("p2", T + 30);                             // positive control: behind its own port's newest
+  assert.ok(Math.abs(rowFor(0x100).lastTs - (T + 30)) < 0.5, `moved to ${rowFor(0x100).lastTs}`);
+});

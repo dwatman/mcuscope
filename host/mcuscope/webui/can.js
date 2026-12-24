@@ -2,7 +2,7 @@ import { $, sidebar, state, hooks, portColor, isDecimalToken, splitTokens, saveB
 import { openExportDialog } from "./exportdlg.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
 import { makeSpanButton } from "./digital.js";
-import { HOST_STEP_S } from "./timewindow.js";
+import { HOST_STEP_S, stampedBy } from "./timewindow.js";
 
 // ---- CAN table (sidebar): latest-per-id view built from !can events -----------------
 //
@@ -116,6 +116,7 @@ let tsAnchor = null;   // {ts: newest daemon timestamp seen, at: performance.now
 // The newest stamp a row carried. The step test reads this, not tsAnchor: a /status reading moves
 // the anchor too, and a reconnect backfill's rows are older than that reading but no step.
 let newestRowTs = null;
+const newestPortTs = new Map();   // port -> the newest stamp of its received rows
 
 function liveNow() {
   if (!tsAnchor) return Date.now() / 1000;   // nothing seen yet; nothing to age either
@@ -145,20 +146,26 @@ function hostStepBack(ts) {
   const step = liveNow() - ts;
   for (const e of canRows.values()) if (e.lastTs !== null) e.lastTs -= step;
   if (newestRowTs !== null) newestRowTs -= step;
+  for (const [port, was] of newestPortTs) newestPortTs.set(port, was - step);
   tsAnchor = { ts, at: performance.now() };
   canDirty = true;
 }
 
-// A stamp from the capture, in id order: it moves the age clock.
-function noteRowTs(ts) {
+// A stamp from the capture, in id order: it moves the age clock. `port` is stampedBy(row).
+function noteRowTs(ts, port) {
   if (typeof ts !== "number") return;
-  // Behind the newest row by more than the daemon's stamp-order slack: a step back, not a
-  // burst reordered across ports (the slack continueHost uses). Rows reach here in id order,
-  // so this row is the newer one.
-  if (newestRowTs !== null && ts < newestRowTs - HOST_STEP_S) {
+  // Behind the newest row of its own port, or the host's behind the newest of all, by more than
+  // the slack: a step back, not ports stored out of order after a stall (timewindow.js
+  // continueHost has the reasons). Rows reach here in id order, so this row is the newer one.
+  const newest = port === null ? newestRowTs : newestPortTs.get(port) ?? null;
+  if (newest !== null && ts < newest - HOST_STEP_S) {
     hostStepBack(ts);
     newestRowTs = ts;
-  } else if (newestRowTs === null || ts > newestRowTs) newestRowTs = ts;
+    if (port !== null) newestPortTs.set(port, ts);
+  } else {
+    if (newestRowTs === null || ts > newestRowTs) newestRowTs = ts;
+    if (port !== null && (newest === null || ts > newest)) newestPortTs.set(port, ts);
+  }
   if (!tsAnchor || ts > tsAnchor.ts) tsAnchor = { ts, at: performance.now() };
 }
 
@@ -193,7 +200,7 @@ function canEntry(port, bus, id, ext) {
 // age is coloured until this page has measured a few of its own.
 export function canSeed(ids) {
   for (const r of [...ids].sort((a, b) => a.last_id - b.last_id)) {
-    noteRowTs(r.last_ts);
+    noteRowTs(r.last_ts, r.port || "-");
     const e = canEntry(r.port || "-", r.bus, r.can_id, r.ext);
     e.ext = r.ext; e.rtr = r.rtr; e.dlc = r.dlc; e.hex = r.data_hex;
     if (!r.rtr) e.base = r.data_hex;
@@ -219,7 +226,9 @@ function frameGap(e, tick, ts) {
 }
 
 function canIngest(row) {
-  noteRowTs(row.ts);
+  // A sys row is stored in its place among the lines it is about, so a late one is no step.
+  if (row.chan !== "sys" || row.ts > newestRowTs) noteRowTs(row.ts, stampedBy(row));
+
   if (row.chan !== "event" || !row.raw.startsWith("!can")) return;
   const f = canOnce(row.raw);
   if (!f) return;
@@ -788,6 +797,7 @@ function clearAllCan() {
   // frame aged by that whole gap, permanently.
   tsAnchor = null;
   newestRowTs = null;
+  newestPortTs.clear();
   renderCan();
   freezeChanged();   // an empty table is no longer a live surface
 }

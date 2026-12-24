@@ -971,6 +971,7 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-09-23 (CAPTURE-1), `ts` is stamped in each port's reader thread and `id` at the single writer, so two ports, or one port plus markers and commands, commit out of `ts` order.
   - The `since_ts`/`last_ms` id floor dropped up to 1000 rows per cutoff under flood, and `purge before_ts` deleted rows newer than its cutoff; both docstrings stated the premise as fact.
   - An earlier face: `_estimated_rows` took `MAX(id) - MIN(id) + 1` on "only the oldest are deleted", which `delete_range` broke.
+  - The web UI's face, 2026-12-24: a row more than 10 s behind the newest one read as the host clock stepping back, whichever port sent it. One suspend of 15 s with three ports left every chart 15 s ahead of the clock until a reload.
 - Sweep: `grep -nE "monotonic in|rises with|in id order|contiguous|MAX\(id\)|MIN\(id\)|ORDER BY ts|ORDER BY id DESC LIMIT 1" host/mcuscope/*.py host/mcuscope/webui/*.js`.
   - For each premise, name every writer of the keys it relates and whether each keeps it; a premise one writer breaks is the finding unless its consequence is stated and bounded.
 
