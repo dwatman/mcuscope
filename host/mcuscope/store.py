@@ -313,8 +313,8 @@ RX_DROPPED = "port {port}: dropped "                     # + what, and why
 RX_OVERFLOW = "port {port}: rx queue overflow"
 RX_UNSTORABLE = " could not be stored between "          # "port X: N rx lines" + this
 RX_CUT = "port {port} disconnected (dropped "            # a partial line lost with the link
-# Closes an episode whose later losses the opening row did not count: "dropped N more
-# received lines between A and B".
+# Counts an episode's losses after its opening row: "dropped N more received lines between A
+# and B".
 RX_MORE = " more received line"
 # Every one of these rows says where the loss is, since the row itself can be written much
 # later: the newest stored line at the first and at the last lost one.
@@ -1115,7 +1115,7 @@ class Store:
         # longer tells a restart where the sequence stands: see _mark_ids.
         self._ids_unmarked = False
         # Commit coalescing state (see _commit_hold).
-        self._last_commit = -math.inf   # monotonic, which starts near 0 at boot
+        self._last_commit = -math.inf     # monotonic, which can start near 0 at boot
         self._hold_off_until = 0.0
         self._hurry = asyncio.Event()   # ends a running hold; cleared once its cause is in hand
         self.watching = 0    # live windows open

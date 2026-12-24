@@ -6,7 +6,7 @@ import { buildWindowButtons, colorFor, dropWindowButtons, exitZoom, isHidden, on
          soloShow } from "./chrome.js";
 import { continueTick, decimateColumns, firstAtOrAfter, fitAxisTicks, fmtAxisTick, fmtZoomSpan,
          getZoom, setZoom, spanFor, fmtTime, tickOffsetAt, windowFor, windowSecs, zoomFor,
-         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, chartHeight, CHART_MIN_H,
+         estimateTickX, continueHost, hostBetween, hostEpochAt, hostTsAt, hostX, onPlainClick, snapshotClocks, stampedBy, chartHeight, CHART_MIN_H,
          redrawHold, thinSteps } from "./timewindow.js";
 import { bornPaused, freezeChanged, pauseAll, registerSurface } from "./freeze.js";
 import { belowFold, cleanTitle, parseTitles, TITLES_KEY } from "./layout.js";
@@ -311,7 +311,7 @@ function markersChanged() {
 // two paths cannot disagree about which kinds are digital.
 function routePoints(key, port, sid, points, x, def) {
   // Every member draws the host time past any backward clock step (timewindow.continueHost).
-  x = { ...x, host: continueHost(hostClock, x.id, x.host) };
+  x = { ...x, host: continueHost(hostClock, x.id, x.host, port) };
   const digital = [], analog = [];
   for (const [name, val] of points) {
     const ch = def && def.byName.get(name);
@@ -418,11 +418,14 @@ function seedTargetHasData(key, port, group) {
 function plotSeed(entries, rows = [], markers = []) {
   // The groups below go in one after another, but a host clock step opens in id order only, and
   // a marker can be the first row after one: walk every row once before any is placed.
-  const seen = new Map();   // line id -> ts
-  for (const e of entries) for (const p of (e && e.points) || []) if (p) seen.set(p.line_id, p.ts);
-  for (const m of markers) if (m) seen.set(m.id, m.ts);
+  const seen = new Map();   // line id -> [ts, port]
+  for (const e of entries) {
+    const port = e && e.channel ? seedPort(e.channel) : "-";
+    for (const p of (e && e.points) || []) if (p) seen.set(p.line_id, [p.ts, port]);
+  }
+  for (const m of markers) if (m) seen.set(m.id, [m.ts, stampedBy(m)]);
   for (const id of [...seen.keys()].filter(Number.isInteger).sort((a, b) => a - b)) {
-    continueHost(hostClock, id, seen.get(id));
+    continueHost(hostClock, id, ...seen.get(id));
   }
   const fresh = new Map();   // "port|sid" -> the newest definition among `rows`
   for (const row of rows) {
