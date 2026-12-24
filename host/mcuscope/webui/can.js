@@ -151,6 +151,11 @@ function hostStepBack(ts) {
   canDirty = true;
 }
 
+// The age clock moves up to a stamp, never back.
+function anchorAt(ts) {
+  if (!tsAnchor || ts > tsAnchor.ts) tsAnchor = { ts, at: performance.now() };
+}
+
 // A stamp from the capture, in id order: it moves the age clock. `port` is stampedBy(row).
 function noteRowTs(ts, port) {
   if (typeof ts !== "number") return;
@@ -166,7 +171,7 @@ function noteRowTs(ts, port) {
     if (newestRowTs === null || ts > newestRowTs) newestRowTs = ts;
     if (port !== null && (newest === null || ts > newest)) newestPortTs.set(port, ts);
   }
-  if (!tsAnchor || ts > tsAnchor.ts) tsAnchor = { ts, at: performance.now() };
+  anchorAt(ts);
 }
 
 // The table's entry for one (port, bus, id, standard/extended), made on first sight.
@@ -226,8 +231,10 @@ function frameGap(e, tick, ts) {
 }
 
 function canIngest(row) {
-  // A sys row is stored in its place among the lines it is about, so a late one is no step.
-  if (row.chan !== "sys" || row.ts > newestRowTs) noteRowTs(row.ts, stampedBy(row));
+  // The daemon stores a sys row among the lines it is about, or ahead of rows that waited longer
+  // (the one that reports a foreign lock), so it neither is a step nor makes the next row one.
+  if (row.chan === "sys") anchorAt(row.ts);
+  else noteRowTs(row.ts, stampedBy(row));
 
   if (row.chan !== "event" || !row.raw.startsWith("!can")) return;
   const f = canOnce(row.raw);

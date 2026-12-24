@@ -109,3 +109,17 @@ test("another port's late line after a stall is not a step back", () => {
   on("p2", T + 30);                             // positive control: behind its own port's newest
   assert.ok(Math.abs(rowFor(0x100).lastTs - (T + 30)) < 0.5, `moved to ${rowFor(0x100).lastTs}`);
 });
+
+test("a command that waited for a foreign lock is not a step back", () => {
+  C.clearAllCan();
+  const on = (ts, over) => C.canIngest({ id: ++id, ts, port: "p1", raw: "x", dir: "-", ...over });
+  frame(0x100, T);
+  // The row reporting the lock is stored first, then the command sent as the lock began.
+  on(T + 12, { chan: "sys", port: "" });
+  on(T + 0.2, { chan: "cmd", dir: "tx" });
+  assert.equal(rowFor(0x100).lastTs, T, "the table's rows moved by the lock's length");
+  const age = C.canNow() - rowFor(0x100).lastTs;
+  assert.ok(age >= 12 && age < 13, `age ${age} s`);
+  on(T - 30, { chan: "marker" });               // positive control: behind every other line
+  assert.ok(rowFor(0x100).lastTs < T - 40, `not moved: ${rowFor(0x100).lastTs - T}`);
+});

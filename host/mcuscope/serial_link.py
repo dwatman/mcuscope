@@ -88,6 +88,7 @@ RX_SAFETY_CAP = 4096    # drop a partial line longer than this (SPEC: 4 KB host 
 RX_PENDING_S = 1.0      # an unterminated line this long without a byte is not one in flight
 RX_PENDING_TEXT = 80    # how much of its end /status shows
 _PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, cursor, bell, backspace
+LOSS_ROW_EVERY_S = 5.0  # an open episode's further losses get a row this often
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
@@ -613,6 +614,7 @@ class SerialPort:
         self._rx_out = 0
         self._batch_first: int | None = None
         self._holes: deque[_Hole] = deque()
+        self._loss_row_at = -math.inf   # monotonic time of the last loss row
         self._link_row_sent = False     # one was, since the consumer last let it queue
         self._marks: list[RxMark] = []                       # not reached yet (see mark_rx)
         self._burst: list[asyncio.Future | None] = []        # the burst in hand's rows
@@ -1061,6 +1063,7 @@ class SerialPort:
     def _spawn_loss(self, text: str, loss: _Loss, stopping: bool = False,
                     write: list[asyncio.Future] | None = None, ts: float | None = None) -> None:
         """_spawn_sys for a row recording `loss`, which is kept if the row is not stored."""
+        self._loss_row_at = time.monotonic()
         task = self._spawn_sys(text, stopping, write, ts)
         if task is None:
             self.ledger.add(loss)
@@ -1077,7 +1080,7 @@ class SerialPort:
         """Account for `n` received lines that will not be stored.
 
         `text` is their sys row; inside an episode `notice` has already announced they are
-        only counted, and one closing row gives the count (see _record_losses).
+        only counted, and later rows give the count (see _record_losses).
         """
         self.rx_dropped += n
         self.ledger.cuts += cut
@@ -1092,7 +1095,9 @@ class SerialPort:
     def _record_losses(self, stopping: bool = False, newest: int | None = None,
                        draining: bool = False) -> None:
         """Write the row of each loss and change of the link whose place is now known, in the
-        order they happened, and the closing row of an episode that is over. A stopping port
+        order they happened, and the count of an episode's further losses: when it is over, and
+        every LOSS_ROW_EVERY_S while it goes on, since a killed daemon takes a count held in
+        memory with it and the capture would then read as whole. A stopping port
         keeps them for stop(), whose rows still land, but for the consumer (`draining`):
         stop() waits for it, and it stores later lines.
 
@@ -1115,7 +1120,11 @@ class SerialPort:
                 self.ledger.add(loss)
         over = self._unstorable is None and not self._lost_ahead() and not any(
             n.triggered for n in (self._unterminated, self._oversized, self._queue_overflow))
-        if self.ledger.lost is not None and (stopping or over and not self._stop.is_set()):
+        # Not with a row still waiting for the store: under a foreign lock they would pile up.
+        due = not self.ledger.rows and \
+            time.monotonic() - self._loss_row_at >= LOSS_ROW_EVERY_S
+        if self.ledger.lost is not None and (
+                stopping or (over or due) and not self._stop.is_set()):
             loss, self.ledger.lost = self.ledger.lost, None
             self._spawn_loss(
                 f"{RX_DROPPED.format(port=self.alias)}{loss.n}{RX_MORE}"
