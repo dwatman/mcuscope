@@ -104,6 +104,11 @@ static uint8_t *read_into_resp(char *resp, size_t resp_max, size_t n) {
 }
 #endif
 
+static void put_kv(mon_buf_t *b, const char *key, uint32_t v) {
+	mon_put_str(b, key);
+	mon_put_u32(b, v);
+}
+
 // --- ping / info --------------------------------------------------------------------
 
 static int cmd_ping(int argc, char **argv, char *resp, size_t resp_max) {
@@ -125,15 +130,12 @@ static int cmd_info(int argc, char **argv, char *resp, size_t resp_max) {
 	uint32_t up = (p && p->tick_ms) ? p->tick_ms() : 0;
 	mon_buf_t b;
 	mon_buf_init(&b, resp, resp_max);
-	mon_put_str(&b, "up=");
-	mon_put_u32(&b, up);
-	mon_put_str(&b, " can=");
-	mon_put_u32(&b, MON_CAN_BUSES);
+	put_kv(&b, "up=", up);
+	put_kv(&b, " can=", MON_CAN_BUSES);
 	mon_put_str(&b, " mon=" MONITOR_VERSION);
 	uint32_t dropped = monitor_tx_dropped();
 	if (dropped != 0) {
-		mon_put_str(&b, " txdrop=");
-		mon_put_u32(&b, dropped);
+		put_kv(&b, " txdrop=", dropped);
 	}
 	char extra[64];
 	extra[0] = '\0';
@@ -179,7 +181,7 @@ static int cmd_can_tx(int argc, char **argv, char *resp, size_t resp_max) {
 			return MONITOR_ERR_BADARG;
 		}
 		f.dlc = (uint8_t)dlc;
-	} else if (strcmp(argv[3], "-") == 0) {
+	} else if (mon_str_eq(argv[3], "-")) {
 		f.dlc = 0;
 	} else {
 		size_t len;
@@ -199,11 +201,11 @@ static int cmd_can_filter(int argc, char **argv, char *resp, size_t resp_max) {
 		return MONITOR_ERR_BADARG;
 	}
 	if (argc == 3) {
-		if (strcmp(argv[2], "all") == 0) {
+		if (mon_str_eq(argv[2], "all")) {
 			g_filt[bus - 1].mode = FILT_ALL;
 			return 0;
 		}
-		if (strcmp(argv[2], "none") == 0) {
+		if (mon_str_eq(argv[2], "none")) {
 			g_filt[bus - 1].mode = FILT_NONE;
 			return 0;
 		}
@@ -250,12 +252,9 @@ static int cmd_can_stat(int argc, char **argv, char *resp, size_t resp_max) {
 	}
 	mon_buf_t b;
 	mon_buf_init(&b, resp, wire_max(resp_max));
-	mon_put_str(&b, "rx=");
-	mon_put_u32(&b, rx);
-	mon_put_str(&b, " tx=");
-	mon_put_u32(&b, tx);
-	mon_put_str(&b, " err=");
-	mon_put_u32(&b, err);
+	put_kv(&b, "rx=", rx);
+	put_kv(&b, " tx=", tx);
+	put_kv(&b, " err=", err);
 	mon_put_str(&b, " state=");
 	mon_put_str(&b, state);
 	return b.over ? MONITOR_ERR_OVERFLOW : 0;   // never a cut state as OK (SPEC 2.3)
@@ -293,7 +292,9 @@ static int cmd_i2c_scan(int argc, char **argv, char *resp, size_t resp_max) {
 					pos = pos >= 3 ? pos - 3 : 0;
 				}
 				if (pos + 4 <= resp_max) {
-					memcpy(resp + pos, pos != 0 ? " ..." : "...", pos != 0 ? 5u : 4u);
+					mon_buf_t b;
+					mon_buf_init(&b, resp + pos, resp_max - pos);
+					mon_put_str(&b, pos != 0 ? " ..." : "...");
 				}
 				break;
 			}
@@ -307,72 +308,39 @@ static int cmd_i2c_scan(int argc, char **argv, char *resp, size_t resp_max) {
 	return 0;
 }
 
-static int cmd_i2c_wr(int argc, char **argv, char *resp, size_t resp_max) {
-	(void)resp; (void)resp_max;
-	if (argc != 4) {
+// i2c wr <addr> <data> | i2c rd <addr> <n> | i2c wrrd <addr> <data> <n>
+static int cmd_i2c_xfer(int argc, char **argv, char *resp, size_t resp_max) {
+	bool has_wr = argv[1][0] == 'w';
+	bool has_rd = argv[1][0] == 'r' || argv[1][2] != '\0';
+	if (argc != 3 + has_wr + has_rd) {
 		return MONITOR_ERR_BADARG;
 	}
-	uint32_t addr;
-	uint8_t *wr = (uint8_t *)argv[3];   // decoded in place, into its own token
-	size_t wr_len;
+	uint32_t addr, n = 0;
+	uint8_t *wr = NULL, *rd = NULL;
+	size_t wr_len = 0;
 	if (mon_parse_hex_u32(argv[2], &addr) != 0 || addr > 0x7F) {
 		return MONITOR_ERR_BADARG;
 	}
-	if (mon_hex_decode(argv[3], wr, MON_MAX_DATA, &wr_len) != 0) {
-		return MONITOR_ERR_BADARG;
+	if (has_wr) {
+		wr = (uint8_t *)argv[3];   // decoded in place, into its own token
+		if (mon_hex_decode(argv[3], wr, MON_MAX_DATA, &wr_len) != 0) {
+			return MONITOR_ERR_BADARG;
+		}
 	}
-	return mon_i2c_xfer((uint8_t)addr, wr, wr_len, NULL, 0);
-}
-
-static int cmd_i2c_rd(int argc, char **argv, char *resp, size_t resp_max) {
-	if (argc != 4) {
-		return MONITOR_ERR_BADARG;
-	}
-	uint32_t addr, n;
-	if (mon_parse_hex_u32(argv[2], &addr) != 0 || addr > 0x7F) {
-		return MONITOR_ERR_BADARG;
-	}
-	if (mon_parse_dec_u32(argv[3], &n) != 0 || n < 1 || n > 64) {
-		return MONITOR_ERR_BADARG;
-	}
-	uint8_t *rd = read_into_resp(resp, resp_max, n);
-	if (rd == NULL) {
-		return MONITOR_ERR_OVERFLOW;
-	}
-	int code = mon_i2c_xfer((uint8_t)addr, NULL, 0, rd, n);
-	if (code != 0) {
-		return code;
-	}
-	hex_resp_in_place(resp, n);
-	return 0;
-}
-
-static int cmd_i2c_wrrd(int argc, char **argv, char *resp, size_t resp_max) {
-	if (argc != 5) {
-		return MONITOR_ERR_BADARG;
-	}
-	uint32_t addr, n;
-	uint8_t *wr = (uint8_t *)argv[3];   // decoded in place, see cmd_i2c_wr
-	size_t wr_len;
-	if (mon_parse_hex_u32(argv[2], &addr) != 0 || addr > 0x7F) {
-		return MONITOR_ERR_BADARG;
-	}
-	if (mon_hex_decode(argv[3], wr, MON_MAX_DATA, &wr_len) != 0) {
-		return MONITOR_ERR_BADARG;
-	}
-	if (mon_parse_dec_u32(argv[4], &n) != 0 || n < 1 || n > 64) {
-		return MONITOR_ERR_BADARG;
-	}
-	uint8_t *rd = read_into_resp(resp, resp_max, n);
-	if (rd == NULL) {
-		return MONITOR_ERR_OVERFLOW;
+	if (has_rd) {
+		if (mon_parse_dec_u32(argv[argc - 1], &n) != 0 || n < 1 || n > 64) {
+			return MONITOR_ERR_BADARG;
+		}
+		rd = read_into_resp(resp, resp_max, n);
+		if (rd == NULL) {
+			return MONITOR_ERR_OVERFLOW;
+		}
 	}
 	int code = mon_i2c_xfer((uint8_t)addr, wr, wr_len, rd, n);
-	if (code != 0) {
-		return code;
+	if (code == 0 && has_rd) {
+		hex_resp_in_place(resp, n);
 	}
-	hex_resp_in_place(resp, n);
-	return 0;
+	return code;
 }
 
 #endif // MON_NO_I2C
@@ -414,9 +382,9 @@ static int cmd_gpio_set(int argc, char **argv, char *resp, size_t resp_max) {
 		return MONITOR_ERR_BADARG;
 	}
 	bool level;
-	if (strcmp(argv[3], "0") == 0) {
+	if (mon_str_eq(argv[3], "0")) {
 		level = false;
-	} else if (strcmp(argv[3], "1") == 0) {
+	} else if (mon_str_eq(argv[3], "1")) {
 		level = true;
 	} else {
 		return MONITOR_ERR_BADARG;
@@ -491,9 +459,9 @@ static const cmd_row_t g_cmds[] = {
 	{"i2c",  NULL,     cmd_nosup},
 #else
 	{"i2c",  "scan",   cmd_i2c_scan},
-	{"i2c",  "wr",     cmd_i2c_wr},
-	{"i2c",  "rd",     cmd_i2c_rd},
-	{"i2c",  "wrrd",   cmd_i2c_wrrd},
+	{"i2c",  "wr",     cmd_i2c_xfer},
+	{"i2c",  "rd",     cmd_i2c_xfer},
+	{"i2c",  "wrrd",   cmd_i2c_xfer},
 #endif
 #ifdef MON_NO_SPI
 	{"spi",  NULL,     cmd_nosup},
@@ -529,7 +497,7 @@ bool monitor_register(const char *name, monitor_handler_t fn) {
 		return false;
 	}
 	for (int i = 0; i < g_reg_count; i++) {
-		if (strcmp(g_reg[i].name, name) == 0) {
+		if (mon_str_eq(g_reg[i].name, name)) {
 			return false;   // no duplicates
 		}
 	}
@@ -546,10 +514,10 @@ bool monitor_register(const char *name, monitor_handler_t fn) {
 // appended. The digit's range is the handler's to check, so "can0" reaches
 // cmd_can_* and answers badarg rather than badcmd.
 static bool family_match(const char *tok, const char *family) {
-	if (strcmp(tok, family) == 0) {
+	if (mon_str_eq(tok, family)) {
 		return true;
 	}
-	return strcmp(family, "can") == 0 && strncmp(tok, "can", 3) == 0 &&
+	return family[0] == 'c' && tok[0] == 'c' && tok[1] == 'a' && tok[2] == 'n' &&
 		   tok[3] >= '0' && tok[3] <= '9' && tok[4] == '\0';
 }
 
@@ -558,7 +526,7 @@ int monitor_dispatch(int argc, char **argv, char *resp, size_t resp_max) {
 	if (argc >= 2) {
 		for (size_t i = 0; i < CMD_COUNT; i++) {
 			if (g_cmds[i].c2 && family_match(argv[0], g_cmds[i].c1) &&
-				strcmp(argv[1], g_cmds[i].c2) == 0) {
+				mon_str_eq(argv[1], g_cmds[i].c2)) {
 				return g_cmds[i].fn(argc, argv, resp, resp_max);
 			}
 		}
@@ -572,7 +540,7 @@ int monitor_dispatch(int argc, char **argv, char *resp, size_t resp_max) {
 	}
 	// Application commands: match on the first token only.
 	for (int i = 0; i < g_reg_count; i++) {
-		if (strcmp(argv[0], g_reg[i].name) == 0) {
+		if (mon_str_eq(argv[0], g_reg[i].name)) {
 			return g_reg[i].fn(argc, argv, resp, resp_max);
 		}
 	}
