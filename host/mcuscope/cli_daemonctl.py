@@ -379,6 +379,21 @@ def _reap_losing_start(
     return note + _stderr_tail(err_path, start=err_start)
 
 
+def _start_failure(pid_path: str, err_path: str | None, err_start: int) -> str:
+    """Why a start failed, to end its message with: what the daemon wrote to its stderr file,
+    or that the disk is full, which leaves that file empty."""
+    tail = _stderr_tail(err_path, start=err_start)
+    if tail:
+        return tail
+    from .store import DISK_FULL_ADVICE, _disk_free  # heavy: only here
+
+    with contextlib.suppress(OSError):
+        if _disk_free(err_path or pid_path) < 1 << 20:
+            return (f"; the disk that holds {os.path.dirname(pid_path)} is full: "
+                    f"{DISK_FULL_ADVICE}")
+    return ""
+
+
 def _abandon_daemon(
     proc: subprocess.Popen[Any], pid_path: str, s: Settings, wait_s: float,
     err_path: str | None = None, err_start: int = 0,
@@ -394,12 +409,12 @@ def _abandon_daemon(
     if exited is not None:
         _remove_pid_record(pid_path, proc.pid)
         die_daemon(f"mcuscoped exited with status {exited} without answering at {s.url}"
-                   f"{_stderr_tail(err_path, start=err_start)}")
+                   f"{_start_failure(pid_path, err_path, err_start)}")
     if _stop_child(proc):
         _remove_pid_record(pid_path, proc.pid)
         die_daemon(f"mcuscoped did not come up at {s.url} within {wait_s:g}s; stopped it "
                    f"(raise --timeout if it just needs longer)"
-                   f"{_stderr_tail(err_path, start=err_start)}")
+                   f"{_start_failure(pid_path, err_path, err_start)}")
     # Could not be stopped: keep the pid record so it stays addressable, and say so.
     die_daemon(f"mcuscoped did not come up at {s.url} within {wait_s:g}s and could not be "
                f"stopped; it is still running as pid {proc.pid} (pid file {pid_path})")
