@@ -530,10 +530,10 @@ This keeps IRQ context out of the monitor entirely.
      - A file-size cap would keep reading "too big" after each trim and delete until the capture was empty.
    - Age retention is the primary bound; the size cap is an opt-in disk-space guard.
    - A capture on its way to filling its disk is warned about, and nothing is deleted for it.
-     - Once a minute the daemon estimates the time until the disk is full: the free space (freed pages in the file included) over the rate the live content grew, from any stretch of the last 2 hours, the soonest answer counting.
+     - Once a minute the daemon estimates the time until the disk is full, from the free space (freed pages in the file included), the rate lines came in, and what `retention_days` will delete meanwhile (from the age of the stored lines, at their average size).
+       The rate is taken over every stretch of the last 2 hours and the soonest answer counts.
        A rate is projected at most 60 times the stretch it was measured over, so a flood is warned about within a minute or two and a steady stream within about an hour.
-     - It warns when that is within 3 days, unless the size cap or `retention_days` stops the growth first.
-       Once lines are expiring, growth is measured over whole hours, sweep to sweep, unless the disk would fill within one.
+     - It warns when that is within 3 days, unless the size cap is reached first.
      - The warning is `disk_full_in_s` on `/status` (3.4), and one `sys` row a day while it lasts: `storage: the disk holding the capture will be full in about <time> at the rate the capture is growing (<n> MB free)`.
    - Both sweeps delete in committed chunks and count each chunk as it lands, so a sweep cut short (another process's write lock, a stop) still counts and records what it deleted; its row ends `; the sweep stopped early: <reason>`.
      A row that cannot be queued is folded into the next sweep's.
