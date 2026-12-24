@@ -65,5 +65,6 @@ docs/                 user guides and design documents
 | [REVIEW.md](REVIEW.md), [REVIEW_LOG.md](REVIEW_LOG.md) | the review runbook and the findings of each round |
 | [RELEASING.md](RELEASING.md) | the PyPI release runbook |
 | [SCREENSHOTS.md](SCREENSHOTS.md) | how to refresh `docs/img/webui.png` |
+| [HARDWARE_CHECK.md](HARDWARE_CHECK.md) | the guided test with a real board, `tools/hw_check.py` |
 | [`tools/README.md`](../tools/README.md) | the simulator shim and the web UI smoke harness |
 | [`CHANGELOG.md`](../CHANGELOG.md) | what changed in each release |
