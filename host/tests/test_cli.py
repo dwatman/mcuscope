@@ -2436,6 +2436,8 @@ def test_session_export_removes_a_partial_file(tmp_path, monkeypatch, capsys) ->
     def dies_midway(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sessions":
             return httpx.Response(200, json={"sessions": [{"id": 1, "name": "run"}]})
+        if request.url.path == "/status":      # asked once the stream is cut: gone
+            raise httpx.ConnectError("refused", request=request)
         downloads.append(request.url.path)
 
         def body():

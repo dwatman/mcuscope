@@ -85,6 +85,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu purge --before-days` and `mcu plot channels` took ages by this computer's clock, which is wrong for a daemon on another machine whose clock differs: a purge could delete newer lines than asked.
 - `--json` errors for a port that dropped, was busy or failed a write said `"kind": "usage"`, as if the command were wrong. They are `port_disconnected` and `daemon_error` now.
 - `mcu can dump -f` that gives up on a daemon in trouble says the daemon's reason instead of a bare HTTP status.
+- An export that failed part way in a running daemon, such as on a `--match` pattern too slow for a later line, was reported as "daemon unreachable", exit 3. It is exit 1 now.
 - `mcu log export --limit N` with `--names` or `--changes` counts the lines it read in its note about older matches.
 - `mcu session export` gave up on a session that took the daemon over 5 minutes to build (a bundle of about 4 million lines).
 - A session bundle failed when one of its text files passed 2 GB.

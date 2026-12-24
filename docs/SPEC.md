@@ -463,7 +463,7 @@ This keeps IRQ context out of the monitor entirely.
       Either alone has a hole: a per-call limit is unbounded across millions of rows, and a query budget alone lets one row spend all of it.
     - Exceeding either budget returns **400** with the standard `{"error": ...}` envelope.
       It is deliberately not a timeout result: `mcu wait` exit 2 already means "pattern valid, nothing matched in the window", and `mcu assert` never exits 2 at all, so a killed pattern must reach the caller as an error (exit 1).
-      `/lines/export` runs its first page before sending headers, so a trip there is that 400 too; a trip on a later page can only cut the stream.
+      `/lines/export` runs its first page before sending headers, so a trip there is that 400 too; a trip on a later page can only cut the stream. The CLI exits `1` for a stream cut by a daemon that still answers `/status`, and `3` when it is gone.
     - The pool is separate from the default executor deliberately.
     - That one also joins the serial reader thread on detach and shutdown, and regex work sharing it would let a burst of slow patterns delay a detach.
     - `MAX_MATCH_LEN` bounds pattern length as a first gate only; it is not a defence, since 7 characters suffice to write a hostile pattern.

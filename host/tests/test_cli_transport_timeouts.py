@@ -8,6 +8,7 @@ import threading
 import httpx
 import pytest
 
+from mcuscope import cli_client
 from tests.test_cli import run_mcu_canned
 
 
@@ -121,3 +122,38 @@ def test_a_bulk_delete_is_waited_for_as_long_by_session_as_by_purge(monkeypatch,
         rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, *argv)
         assert rc == 0, err
     assert seen["DELETE/sessions/7"] == seen["POST/purge"] == 600.0
+
+
+@pytest.mark.parametrize(("up_for", "want"), [(9, 1), (1, 3), (0, 3)])
+@pytest.mark.parametrize("argv", [
+    ["log", "export"], ["can", "dump", "--csv"], ["plot", "export"],
+    ["session", "export", "run", "-o", "run.db"],
+])
+def test_a_stream_cut_short_is_exit_3_only_if_the_daemon_went_away(
+    monkeypatch, capsys, tmp_path, argv, up_for, want,
+) -> None:
+    """A daemon that fails past the 200 can only cut the stream (SPEC 3.1). One that is stopping
+    cuts it too, and can still answer once (`up_for` 1) before it stops accepting."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_client.time, "sleep", lambda _s: None)
+    asked: list[str] = []
+
+    def cut():
+        yield b"part\n"
+        raise httpx.RemoteProtocolError("incomplete chunked read")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sessions":
+            return httpx.Response(200, json={"sessions": [{"id": 1, "name": "run"}]})
+        if request.url.path == "/status":
+            asked.append("status")
+            if len(asked) > up_for:
+                raise httpx.ConnectError("refused", request=request)
+            return httpx.Response(200, json={"version": "x"})
+        return httpx.Response(200, content=cut())
+
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, *argv)
+    assert rc == want, err
+    assert ("unreachable" in err) is (want == 3), err
+    assert ("broke off its answer part way" in err) is (want == 1), err
+    assert list(tmp_path.iterdir()) == []

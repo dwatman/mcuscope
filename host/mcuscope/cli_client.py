@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -239,10 +240,12 @@ def check_daemon_version(url: str, headers: Any) -> None:
 
 
 @contextlib.contextmanager
-def _daemon_errors(s: Settings):
+def _daemon_errors(s: Settings, still_up: Callable[[], bool] | None = None):
     """Map the transport failures of one daemon call onto the SPEC 4 exit codes.
 
     This mapping IS the exit-code contract, so it is stated once, for every request policy.
+    `still_up` is for a streamed body, which a running daemon can only cut short to report a
+    failure past the 200: it asks whether the daemon is still there.
     """
     import httpx
 
@@ -260,6 +263,10 @@ def _daemon_errors(s: Settings):
         # every neighbouring bad-url form was handled.
         die_bad_url(url, exc)
     except httpx.HTTPError as exc:
+        if still_up is not None and still_up():
+            die_daemon(f"the daemon at {url} is running but broke off its answer part way "
+                       f"({exc}); see its log or 'mcu status' for the reason. A slow --match "
+                       "pattern can do this")
         die(f"daemon unreachable at {url}: {exc}{start_hint(s)}", 3)
     except ValueError as exc:
         # Not every failure of a request is an HTTPError: httpx raises UnicodeEncodeError
@@ -360,6 +367,16 @@ class Client:
         except (httpx.InvalidURL, httpx.HTTPError, json.JSONDecodeError, ValueError):
             return 0, None, {}
 
+    def _still_up(self) -> bool:
+        """Whether the daemon is there after it cut a stream. Asked twice: one that is stopping
+        ends its exports up to 0.1 s before it stops accepting (server._ClosingStream)."""
+        for pause in (0.0, 0.5):
+            time.sleep(pause)
+            code, _, headers = self.probe_status("GET", "/status")
+            if code != HUNG and VERSION_HEADER not in headers:
+                return False
+        return True
+
     def fail(self, resp: httpx.Response) -> NoReturn:
         """Exit 1 with the daemon's error."""
         # The daemon names its REST routes and parameters; a CLI user has commands and flags.
@@ -414,7 +431,7 @@ class Client:
         """
         out: AtomicOut | None = None
         try:
-            with _daemon_errors(self.s), self.open() as http, http.stream(
+            with _daemon_errors(self.s, self._still_up), self.open() as http, http.stream(
                 "GET", self.s.url + path, timeout=timeout, headers=self.s.headers(), **kw
             ) as resp:
                 if resp.status_code >= 400:
@@ -448,7 +465,7 @@ class Client:
         the write-error message.
         """
         try:
-            with _daemon_errors(self.s), self.open() as http, http.stream(
+            with _daemon_errors(self.s, self._still_up), self.open() as http, http.stream(
                 "GET", self.s.url + path, timeout=timeout, headers=self.s.headers(), **kw
             ) as resp:
                 if resp.status_code >= 400:
