@@ -122,7 +122,7 @@ function captureFaults(s) {
     out.push(["capture unreadable", s.db_read_error,
               "Stored lines, sessions and exports may fail to load, or be missing here."]);
   }
-  if (Number.isFinite(s.db_locked_since)) {
+  if (!s.capture_error && Number.isFinite(s.db_locked_since)) {   // once stopped, nothing waits
     out.push(["capture blocked", "locked by another program",
               `Since ${new Date(s.db_locked_since * 1000).toLocaleString()}. New lines wait to be saved; close that program.`]);
   }
@@ -214,7 +214,7 @@ const SESSION_STARTS_MAX = 20;
 // last seen keeps its stop button, or the next click would offer to start another over it.
 function renderSession(session, unread = null) {
   state.sessionKnown = true;
-  if (unread) {
+  if (unread && !session) {
     if (!activeSession) $("sessionBtn").title = `The running session could not be read: ${userText(unread)}`;
     return;
   }
@@ -255,8 +255,9 @@ async function toggleSession() {
   if (!activeSession) { openSessionDialog(); return; }
   const g = failGen;
   try {
-    const body = await api("POST", "/sessions/stop", {});
+    const body = await api("POST", "/sessions/stop", { id: activeSession.id });   // the run named on the button
     clearFailureSince(g);
+    renderSession(null);   // not left to the poll, which may not be able to read it
     if (body && body.session) offerEnded(body.session);
   } catch (e) {
     flashDaemonError("session: " + e.message);
@@ -357,8 +358,9 @@ async function startSession() {
   btn.disabled = true;
   const g = failGen, gen = sesGen;
   try {
-    await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
+    const body = await api("POST", "/sessions", { name, note: $("sesNote").value.trim() });
     clearFailureSince(g);
+    if (body && body.session) renderSession(body.session);   // as in toggleSession
     setEndedHidden(true);
     preferSession(null);   // Export preselects the open run: this one
     closeDlg(sesDlg);   // a reopened dialog too: the session it would start is now running
@@ -376,7 +378,7 @@ async function startSession() {
 // keeps freed pages and reads larger after a trim, so it is only ever the "on disk" aside.
 function dbFigures(s) {
   // A capture that is stopped or unread is sent as 0, which is not a size.
-  return { content: s.capture_error || s.db_read_error ? "" : fmtBytes(s.db_content_bytes),
+  return { content: s.capture_error || (s.db_read_error && !s.db_content_bytes) ? "" : fmtBytes(s.db_content_bytes),
            cap: s.db_max_bytes ? " / " + fmtBytes(s.db_max_bytes) : "",
            disk: fmtBytes(s.db_size_bytes) };
 }

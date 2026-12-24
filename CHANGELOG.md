@@ -114,7 +114,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - An event line with a NUL byte after `!p` or `!can` was hidden by `--no-data`.
 - Starting a named session while the running one is deleted, or while `auto_session` is switched on, could end the new session at once.
 - `/status` answers when the capture cannot be read, with the reason in `db_read_error`, and `mcu status` and the web UI show it; it was a 500. So were a session reference above 2^63-1 and a lone UTF-16 surrogate in a request body.
-- The web UI's status bar says when the capture is stopped, cannot be read, or is blocked by another program's write lock, and why. It showed an empty capture, and no running session.
+- The web UI's status bar says when the capture is stopped, cannot be read, or is blocked by another program's write lock, and why. A capture that could not be read looked empty, with no session running. The session button ends only the run it names.
 - Saving settings keeps a symlinked `config.toml` a symlink, the `[[ports]]` entries the daemon skipped for a mistake, and the comments above each section. `PUT /config/ports` no longer undoes an `eol` or `identify` saved just before it, and a file without a final newline is no longer damaged.
 - A PlotJuggler destination whose name does not resolve no longer holds up the daemon's start, and Ctrl-C no longer waits for a stalled name lookup.
 - A `server.host` that cannot be a host name is refused when saved or given as `--host`, instead of crashing the next start, and `mcuscoped --config ""` is refused instead of running on the default config.

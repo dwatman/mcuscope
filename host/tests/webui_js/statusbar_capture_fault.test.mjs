@@ -2,15 +2,22 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installDom, webuiUrl } from "./dom_stub.mjs";
+import { installDom, webuiUrl, tick } from "./dom_stub.mjs";
 
 const env = installDom();
 let status = null;   // null: nothing answers
-globalThis.fetch = async () => {
+const posts = [];
+globalThis.fetch = async (path, opt) => {
+  if (opt && opt.method === "POST") {
+    posts.push([path, JSON.parse(opt.body)]);
+    const { name = "run-a" } = JSON.parse(opt.body);
+    return { ok: true, status: 200, json: async () => ({ session: { id: 9, name, auto: false } }) };
+  }
   if (!status) throw new Error("connection refused");
   return { ok: true, status: 200, json: async () => status };
 };
-const { refreshStatus } = await import(webuiUrl("statusbar.js"));
+const { refreshStatus, initStatusbar } = await import(webuiUrl("statusbar.js"));
+initStatusbar();
 
 const plain = (s) => s.replace(/[\u2068\u2069]/g, "");
 const badge = () => env.byId("captureBadge");
@@ -41,7 +48,10 @@ test("each fault shows with its reason, and goes when it ends", async () => {
 test("of several faults the worst is the text and the hover lists them all", async () => {
   await poll({ ...UNREAD, capture_error: "replaced", db_locked_since: 1760000000 });
   assert.equal(plain(badge().textContent), "capture stopped: replaced");
-  assert.match(plain(badge().title), /stopped: replaced\n[^]*unreadable: disk I\/O error\n[^]*blocked: locked/);
+  assert.match(plain(badge().title), /stopped: replaced\n[^]*unreadable: disk I\/O error\n/);
+  assert.doesNotMatch(badge().title, /blocked/, "once stopped, no line waits for a lock");
+  await poll({ ...UNREAD, db_locked_since: 1760000000 });
+  assert.match(plain(badge().title), /unreadable[^]*blocked: locked/);
 });
 
 test("the badge is written only when its text changes", async () => {
@@ -86,4 +96,32 @@ test("an unread session keeps the stop button of the run last seen", async () =>
   assert.match(plain(button().title), /could not be read: disk I\/O error/);
   await poll({});
   assert.doesNotMatch(button().title, /could not be read/);
+});
+
+test("one unread figure does not hide the other", async () => {
+  await poll({ session: { id: 2, name: "run-a", auto: false } });
+  await poll({ ...UNREAD, session: { id: 3, name: "run-b", auto: false } });
+  assert.equal(plain(button().textContent), "■ run-b");
+  await poll({ ...UNREAD, db_content_bytes: 2048 });
+  assert.match(env.byId("daemon").title, /db 2\.0 kB/);
+});
+
+test("a stop names its run, and its answer is on the button although no poll can read it", async () => {
+  await poll({ session: { id: 2, name: "run-a", auto: false } });
+  await poll(UNREAD);
+  posts.length = 0;
+  button().click();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(posts, [["/sessions/stop", { id: 2 }]]);
+  assert.equal(button().textContent, "● session");
+});
+
+test("so is the answer to a start", async () => {
+  await poll({});
+  await poll(UNREAD);
+  button().click();
+  env.byId("sesName").value = "run-c";
+  env.byId("sesStart").click();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(plain(button().textContent), "■ run-c");
 });
