@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from mcuscope.config import Config, ServerConfig, StorageConfig
 from mcuscope.server import create_app
-from mcuscope.store import Store
+from mcuscope.store import DISK_FULL_ADVICE, Store
 
 
 def _purge_failing_on_second_chunk(tmp_path, monkeypatch, exc: Exception):
@@ -62,3 +62,11 @@ def test_a_purge_failing_otherwise_is_still_a_500(tmp_path, monkeypatch, caplog)
     assert "purge stopped after deleting 3 lines: disk I/O error" in r.json()["error"]
     assert status["db_locked_since"] is None
     assert [rec for rec in caplog.records if rec.exc_info]
+
+
+def test_a_purge_on_a_full_disk_says_it_needs_room(tmp_path, monkeypatch) -> None:
+    r, _status = _purge_failing_on_second_chunk(
+        tmp_path, monkeypatch, sqlite3.OperationalError("database or disk is full"))
+    assert r.status_code == 500, r.text
+    assert r.json()["error"].endswith(
+        f"purge stopped after deleting 3 lines: database or disk is full; {DISK_FULL_ADVICE}")

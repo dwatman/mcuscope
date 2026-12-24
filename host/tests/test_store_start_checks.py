@@ -4,14 +4,23 @@ POSIX (SEC-6)."""
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 import sqlite3
 import stat
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from mcuscope.store import DAEMON_START_ROW, DAEMON_STOP_ROW, CaptureUnreadable, Store
+from mcuscope.store import (
+    DAEMON_START_ROW,
+    DAEMON_STOP_ROW,
+    DISK_FULL_ADVICE,
+    CaptureUnreadable,
+    Store,
+)
 
 UNCLEAN = "previous run ended without a clean stop after line "
 
@@ -151,6 +160,29 @@ async def test_a_capture_that_cannot_be_opened_is_not_called_unreadable(tmp_path
         await store.start()
     assert str(info.value) == f"cannot open capture {path}: unable to open database file"
     assert store._conn is None
+
+
+@pytest.mark.parametrize("fault, free, advice", [
+    (sqlite3.OperationalError("database or disk is full"), 1 << 30, ""),
+    (OSError(errno.ENOSPC, "No space left on device"), 1 << 30, ""),
+    # What SQLite says when it is the -shm of an existing capture that has no room.
+    (sqlite3.OperationalError("disk I/O error"), 16384, "the disk is full: "),
+    (sqlite3.OperationalError("disk I/O error"), 1 << 30, None),
+    (sqlite3.OperationalError("database is locked"), 16384, None),
+])
+async def test_a_start_on_a_full_disk_says_a_purge_needs_room(
+    tmp_path, monkeypatch, fault, free, advice
+) -> None:
+    # Told only that the disk is full, one tries a purge, which fails there as well.
+    def full(self, conn) -> None:
+        raise fault
+
+    monkeypatch.setattr(Store, "_setup_writer", full)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    with pytest.raises(CaptureUnreadable) as exc:
+        await Store(str(tmp_path / "c.db")).start()
+    assert str(exc.value) == (f"cannot open capture {tmp_path / 'c.db'}: {fault}"
+                              + ("" if advice is None else f"; {advice}{DISK_FULL_ADVICE}"))
 
 
 async def test_a_capture_locked_at_start_closes_its_connection(tmp_path, monkeypatch) -> None:
