@@ -128,6 +128,51 @@ def test_a_real_run_goes_from_the_list_of_ports_to_a_report(tmp_path, monkeypatc
     assert "on Linux: started" in capsys.readouterr().out or sys.platform == "win32"
 
 
+def test_a_port_chosen_again_is_the_one_that_is_tested(tmp_path):
+    """The daemon opens the port saved before; the run is about the one in its facts."""
+    old, new = hw_check_sim.Board("adapter"), hw_check_sim.Board("adapter")
+    run = hw_check.Run(hw_check.Ui(auto=True), tmp_path / "again",
+                       {"what": "board", "rehearsal": True, "kind": "adapter", "baud": 115200,
+                        "device": old.device, "monitor": True})
+    try:
+        run.ready()
+        assert run.attach_saved().code == 0
+        run.daemon.stop()
+        run.facts["device"] = new.device
+        run.ready()
+        assert run.daemon.board_now()["device"] == new.device
+        run.facts["baud"] = 9600
+        run.ready()
+        assert run.daemon.board_now()["baud"] == 9600
+    finally:
+        run.daemon.stop()
+        old.close()
+        new.close()
+
+
+def test_results_that_cannot_be_written_do_not_end_the_run(tmp_path, monkeypatch, capsys):
+    run = hw_check.Run(hw_check.Ui(auto=True), tmp_path, hw_check.base_facts("pc", False))
+
+    def refuse(self, target):
+        raise PermissionError(13, "open elsewhere")
+
+    monkeypatch.setattr(Path, "replace", refuse)
+    run.save()
+    assert "Could not write" in capsys.readouterr().out
+
+
+def test_a_number_outside_the_list_of_boot_lines_is_asked_again(tmp_path, monkeypatch):
+    answers = iter(["99", "1"])
+    ui = hw_check.Ui(auto=True)
+    monkeypatch.setattr(ui, "ask", lambda prompt, default="": next(answers))
+    run = hw_check.Run(ui, tmp_path, {"kind": "adapter"})
+    row = {"id": 5, "dir": "rx", "raw": "boot 1.0"}
+    monkeypatch.setattr(run.daemon, "lines", lambda *a: [row])
+    monkeypatch.setattr(run.daemon, "mcu", lambda *a, **k: hw_check.Ran(0, "{}", ""))
+    hw_check.show_boot(run, 1, 9)
+    assert (run.bad, run.facts["first_line"]) == ([], "boot 1.0")
+
+
 def test_a_check_for_another_kind_of_run_is_refused(tmp_path, capsys):
     assert hw_check.main(["--pc", "--only", "lock", "--results", str(tmp_path)]) == 1
     assert "Not a check for this: lock" in capsys.readouterr().out

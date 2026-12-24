@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import filecmp
 import http.client
@@ -216,7 +217,12 @@ class Daemon:
         if not self.started:
             return ""
         ran = self.mcu("daemon", "stop")
-        if ran.code in (0, 3):      # 3: none was running
+        if ran.code:        # none was running, or one that was only just started
+            time.sleep(3)
+            if self.status() is None:
+                return ""
+            ran = self.mcu("daemon", "stop")
+        if ran.code == 0:
             return ""
         return (f"The test daemon could not be stopped ({ran.why}). It may still hold the port. "
                 f"Try: mcu --url {self.url} daemon stop")
@@ -288,8 +294,16 @@ class Run:
         for name, text in (("results.json", json.dumps(data, indent=1) + "\n"),
                            ("report.md", report(self.facts, self.results))):
             part = self.folder / (name + ".part")
-            part.write_text(text, encoding="utf-8", newline="\n")
-            part.replace(self.folder / name)
+            for tries in range(20):
+                try:
+                    part.write_text(text, encoding="utf-8", newline="\n")
+                    part.replace(self.folder / name)
+                    break
+                except OSError as exc:      # on Windows, while another program has it open
+                    if tries == 19:
+                        self.ui.say(f"  Could not write {self.folder / name} ({exc}). Close it "
+                                    "elsewhere: the next check writes it again.")
+                    time.sleep(0.1)
 
     # -- waiting
 
@@ -353,13 +367,18 @@ class Run:
     def ready(self) -> None:
         """The daemon runs and the board is connected, whatever the last check left behind."""
         self.daemon.start()
-        if not self.connected():
+        port = self.daemon.board()
+        fresh = not (port.get("connected") and port.get("device") == self.device
+                     and port.get("baud") == self.facts["baud"])
+        if fresh:       # closed, or the daemon opened one saved before the user chose another
             ran = self.attach()
             if ran.code:
                 raise Failed(f"cannot attach {self.device}: {ran.why}")
         if not self.until(self.connected, 15):
             why = self.daemon.board().get("disconnect_detail") or "no reason given"
             raise Failed(f"{self.device} does not open: {why}")
+        if fresh and self.facts.get("monitor"):
+            self.answers(15)    # opening the port can reset the board: let it boot
 
     def answers(self, within: float = 10.0) -> bool:
         """Whether the board answers a ping within `within` seconds, as one that boots does."""
@@ -534,9 +553,8 @@ def check_connect(run: Run) -> None:
                    f"it says mon={info.get('mon', '(none, so older than 0.6.0)')}")
         run.note("mon= cannot tell apart two copies of one version: build from fresh files")
     else:
-        run.need(not run.ui.yes("  No answer to `ping` in 15 s. Does this board run the MCUscope "
-                                "monitor?"),
-                 "the monitor answers a ping", "check the board's RX wire and the baud rate")
+        if run.ui.yes("  No answer to `ping` in 15 s. Does this board run the MCUscope monitor?"):
+            raise Failed("the monitor does not answer: check the board's RX wire and the baud rate")
         run.facts["monitor"] = False
         run.note("a board without the monitor: only the checks that need plain text run in full")
     before = run.daemon.board_now()
@@ -736,24 +754,28 @@ def show_boot(run: Run, since: int, pivot: int) -> None:
     for number, row in enumerate(shown, 1):
         text = "".join(c if c.isprintable() else "?" for c in row["raw"])[:90]
         run.ui.say(f"   {number:3}  {text}")
-    default = hw_check_sim.FIRST_LINE if run.sim else run.facts.get("first_line", "")
+    default = hw_check_sim.FIRST_LINE if run.sim else run.facts.get("first_line", "-")
     run.ui.say("\n  What is the very first line your firmware prints at boot?")
-    answer = run.ui.ask(
-        "  Type its number, or some of its words if it is not in the list "
-        f"(Enter = {repr(default) if default else 'it prints nothing at boot'}):", default)
-    if not answer:
+    while True:
+        answer = run.ui.ask("  Type its number, or some of its words if it is not in the list, or "
+                            f"- if it prints nothing at boot (Enter = {default}):", default)
+        if not answer.isdigit() or 0 < int(answer) <= len(shown):
+            break
+        run.ui.say(f"  The list has the numbers 1 to {len(shown)}.")
+    if answer == "-":
         run.note("the firmware prints nothing at boot, so early lines were not judged")
         return
-    if answer.isdigit() and 0 < int(answer) <= len(shown):
+    if answer.isdigit():
         # The longest plain run of it: an argument cannot hold every byte a board can send.
         answer = max(re.findall(r"[ -~]+", shown[int(answer) - 1]["raw"]), key=len, default="")
         if not answer.strip():
             run.note("that line has no plain text to look for, so early lines were not judged")
             return
-    run.facts["first_line"] = answer
     # The way a flash script finds it: after the fact, from a mark made before.
     ran = run.daemon.mcu("wait", "--since-id", str(since), "--match", re.escape(answer),
                          "--timeout", "2000")
+    if ran.code == 0:
+        run.facts["first_line"] = answer
     if ran.code == 2 and run.facts["kind"] == "native":
         run.note(f"the first boot line was lost: {answer!r}. That is expected on a board's own "
                  "USB unless the firmware waits for the port to be opened (docs/FIRMWARE.md)")
@@ -875,7 +897,7 @@ def check_txdrop(run: Run) -> None:
     reply = len(" ".join(f"{k}={v}" for k, v in before.items())) + 10
     rate = 2 * run.facts["baud"] / 10 / reply
     sent = flood(run.daemon, rate, 1.5)
-    run.expect(run.answers(), "the board still answers after the burst", f"{sent} commands")
+    run.expect(run.answers(), "the board still answers after the burst", f"{sent} commands of {rate * 1.5:.0f} meant")
     after = run.info()
     run.expect(int(after["up"]) >= int(before["up"]), "and did not restart")
     replies = [r for r in run.daemon.lines(since, "--chan", "resp")
@@ -898,28 +920,39 @@ def check_txdrop(run: Run) -> None:
     run.expect(same, "`!e txdrop` announced every lost line", f"{told()} announced, {lost} lost")
 
 
+BURST_LINKS = 8
 BURST_SEQ = 60001       # far above what the daemon has reached; it counts from 1
 
 
 def flood(daemon: Daemon, rate: float, seconds: float) -> int:
-    """Send `info` without waiting for answers, at `rate` a second. Returns how many went out."""
-    link = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=10)
+    """Send `info` without waiting for answers, at `rate` a second. Returns how many went out.
+
+    Over several connections: one waits for its line to be stored before the next, which on
+    Windows holds it to about 300 a second, too few to fill a buffer.
+    """
     body = json.dumps({"port": ALIAS, "line": f">{BURST_SEQ} info"})
-    began, sent = time.monotonic(), 0
-    try:
-        while (now := time.monotonic() - began) < seconds:
-            if sent > now * rate:
-                time.sleep(0.001)
-                continue
-            link.request("POST", "/send", body, {"Content-Type": "application/json"})
-            answer = link.getresponse()
-            text = answer.read()
-            if answer.status != 200:
-                raise Failed(f"/send answered {answer.status}: {text[:200]!r}")
-            sent += 1
-    finally:
-        link.close()
-    return sent
+    each = rate / BURST_LINKS
+    began = time.monotonic()
+
+    def one() -> int:
+        link, sent = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=10), 0
+        try:
+            while (now := time.monotonic() - began) < seconds:
+                if sent > now * each:
+                    time.sleep(0.001)
+                    continue
+                link.request("POST", "/send", body, {"Content-Type": "application/json"})
+                answer = link.getresponse()
+                text = answer.read()
+                if answer.status != 200:
+                    raise Failed(f"/send answered {answer.status}: {text[:200]!r}")
+                sent += 1
+        finally:
+            link.close()
+        return sent
+
+    with concurrent.futures.ThreadPoolExecutor(BURST_LINKS) as pool:
+        return sum(f.result() for f in [pool.submit(one) for _ in range(BURST_LINKS)])
 
 
 # ---- checks of this computer ----------------------------------------------------------------
@@ -1360,10 +1393,17 @@ def guided(ui: Ui, args: argparse.Namespace, only: list[str]) -> int:
         if facts["rehearsal"]:
             sim = run.sim = hw_check_sim.Board(facts["kind"])
             facts["device"] = sim.device
-        elif facts["what"] == "board" and ("device" not in facts or ui.choose(
-                f"The board is on {facts['device']} at {facts['baud']} baud. Still right?",
-                {"y": "yes", "n": "no, choose again"}, "y") == "n"):
+        elif facts["what"] == "board" and "device" not in facts:
             facts |= ask_board(ui, run.daemon)
+        elif facts["what"] == "board":
+            if ui.choose(f"The board is on {facts['device']} at {facts['baud']} baud. "
+                         "Still right?", {"y": "yes", "n": "no, choose again"}, "y") == "y":
+                other_daemon(ui, facts)
+            else:
+                # What connect found out may not hold for this one: it runs again.
+                for learned in ("monitor", "mon", "ticks", "streams", "first_line"):
+                    facts.pop(learned, None)
+                facts |= ask_board(ui, run.daemon)
         run.results = results
         run.save()
         # The others go by what connect finds out about the board.
