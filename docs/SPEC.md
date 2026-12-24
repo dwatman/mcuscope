@@ -761,8 +761,8 @@ Errors carry an appropriate HTTP status plus `{"error": "message"}`, and no othe
 - **401** / **429**: the token guard.
 - **409**: a config save naming a `revision` the file no longer has (3.3.1).
 - **403**: the Host and same-origin guards and the loopback-only endpoints.
-- **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), or the daemon is shutting down.
-  A read of stored lines still running when the last two happen is cut short and answers so too, and so does a session export or bundle still waiting or being built when the daemon stops.
+- **503**: the capture's subscriber cap is reached, too many session exports are in progress, the capture has failed (`capture_error`), another process holds its write lock and the request would send to a board, or the daemon is shutting down.
+  A read of stored lines still running when the capture fails or the daemon shuts down is cut short and answers so too, and so does a session export or bundle still waiting or being built when the daemon stops.
   An export already streaming (`/lines/export`, `/can/frames`, `/plot/export`) has sent its 200: its connection closes without the final chunk, so the client sees a broken download and not a short file.
 - **500**: an unhandled fault.
 
@@ -883,7 +883,7 @@ A device already attached under another alias, a released one included, is a 400
 By-id links, serial numbers and the case of a COM name are resolved first; URLs are not compared.
 An attach or reconnect that keeps the alias's own device is never refused for this: two aliases can come to mean one device after a replug, and then the second to open reports `open_failed` and retries.
 The config's ports at startup are compared as written for the same reason; `mcu daemon restart` attaches the others through this endpoint, so of two such aliases it reports the second as failed.
-The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts.
+The list answers `{"ports": [...], "stored": ["b2", "board"]}`: `stored` names every port with stored rows, attached or not (sorted, the daemon's own port `""` excluded), which a `port=` filter still accepts; it is `[]` while the capture cannot be read, so the attached ports are listed all the same.
 `identify: false` skips the connect-time `ping` (3.2), as in the config.
 `held: true` attaches without opening the device even once, the state `POST /ports/{alias}/disconnect` leaves; `mcu daemon restart` uses it for a released port, which a flasher may be using.
 Attach returns `{"port": {...}}` before the first open attempt has resolved (`disconnect_reason` `connecting`); detach returns `{"ok": true}`, or 400 for an unknown alias.
@@ -905,6 +905,8 @@ Feeds the UI attach dialog and future CLI completion.
 
 `POST /send {port, line, eol=null}` : Write one raw line with no seq management, logged as chan `cmd`, seq null.
 Returns `{"ok": true, "line_id": n}`, the id of that stored row: the `since_id` anchor for reading what the board answered.
+A line that went out but whose row was refused, or is not stored within 1 s, answers `line_id` null and `not_recorded`, the reason: the board has it, so it is not to be sent again. The row is still stored if the capture recovers.
+While another process holds the capture's write lock (`db_locked_since`), `/send`, `/break`, `/cmd` and the `send` of `/wait` and `/assert` answer `503 {"error": "the capture is locked by another process since HH:MM:SS; nothing was sent"}`; `repeat_ms` alone goes on writing.
 This is the escape hatch for non-monitor firmware.
 
 `port` may be omitted on a write (`/send`, `/break`, `/cmd`, and the `send` of `/wait` and `/assert`) only when exactly one port is attached, connected or not.
@@ -933,8 +935,11 @@ Returns:
    "err_code": 5, "err_name": "nack", "err_detail": "...",   // when err
    "latency_ms": 12.3,
    "line_id": 12345,                            // lines.id of the response row, null on timeout
-   "rx_lines": 12, "rx_bytes": 340, "ever_answered": false}   // when timeout
+   "rx_lines": 12, "rx_bytes": 340, "ever_answered": false,   // when timeout
+   "not_recorded": "the capture is locked ..."}  // only when the command or its answer has no row (yet)
   ```
+The answer is returned whether or not the capture could store it; `line_id` is null when the response row is the one missing.
+A lock taken after the command went out can keep the lines received since from being read: at the timeout that is a 503 saying the command was sent and its answer cannot be read.
 One command is in flight per port. A command waits up to 4 s for the one before it and is then refused unsent: `400 {"error": "port <alias> is busy with another command; nothing was sent"}`.
 `latency_ms` runs from the write to the arrival of the response line, and on a timeout to the timeout; the time the row took to commit is not in it.
 On a timeout, `rx_lines` and `rx_bytes` count what the port sent while the command waited, and `ever_answered` says whether a well-formed response has arrived on it since the daemon started or the alias was attached to another device.
@@ -1002,7 +1007,7 @@ Past it the most recently sampled stay, still in name order, and `truncated` is 
 A mistyped alias would otherwise scope the answer to nothing, which reads like a quiet board; a detached board's history stays addressable.
 An empty `port=` on these names the daemon's own port `""` (its sys and marker rows), not every port.
 A `port=` filter on a read also returns the daemon's own rows (port `""`); `/wait` and `/assert` judge only the named port's rows.
-While the capture has failed (status `capture_error` set), a read that reaches the store answers 503 with the cause.
+While the capture has failed (status `capture_error` set), a read that reaches the store answers 503 with the cause (`GET /ports` excepted).
 
 `POST /wait {port, match, timeout_ms=2000, send=null, eol=null, chan=null, since="now", since_id=null, repeat_ms=null}` : The key AI primitive.
 Optionally send `send` first: if `send` looks like a monitor command (client sets `send_mode`: `"cmd"` or `"raw"`, default `"cmd"`), route it through the seq machinery.
@@ -1013,21 +1018,22 @@ The host's own rows (tx rows, and the `-` rows: markers the host wrote and sys n
 The same rule decides what `/assert` judges and counts, live and retrospective.
 Returns `{"status": "match" | "timeout" | "send_failed", "line": {...} | null, "waited_ms": ..., "cmd_result": {...} | null, "dropped": n, "trimmed": bool, "sends": n, "send_failures": m}`.
 A `cmd`-mode `send` that waited behind another client's command (see `/cmd`) starts the window when it gets its turn, so `timeout_ms` counts from there and what was received while it waited is no candidate (same for `timeout_ms` and `min_window_ms` on a live `/assert`); refused as busy, it is the same 400 and nothing was sent.
-A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_failed`, `line` null and the answer in `cmd_result`: the stimulus never happened, so a match would answer a question nobody asked.
+A `cmd`-mode `send` answered `err` or not at all ends the call at once as `send_failed`, `line` null and the answer in `cmd_result` (`{"status": "disconnected"}` when the port disconnected before it): the stimulus never happened, so a match would answer a question nobody asked.
 `sends` and `send_failures` are always present: writes that succeeded, and writes that failed, on this call's send path (0 and 0 when nothing was sent).
 `eol` and `send_mode` apply to `send`; either given without it is a 400 (`eol applies to send; set send too`, `send_mode applies to send; set send too`) rather than a setting silently unused (same on `/assert`).
 A daemon that stops while the call is parked answers `503 {"error": "daemon is shutting down; the wait was cut short"}` (same on `/assert`), which the CLI maps to exit 3; any other 503 (the subscriber cap) exits 1.
 A call arriving after shutdown began answers `503 {"error": "daemon is shutting down; no new watch can start"}`; a match committed before shutdown began is still answered `match`.
 Not a 200 timeout: the window was never run to its end, and "the board stayed silent" is a different verdict from "nobody was listening".
 
-A client that disconnects ends the call, here and on `/assert` and `/cmd`: `repeat_ms` stops writing, a command still waiting for another one's answer is not sent, and a command already sent is seen through to its answer or timeout.
+A client that disconnects ends the call, here and on `/assert`, `/cmd` and `/send`: nothing is sent for one already gone when the daemon gets to its request, `repeat_ms` stops writing, a command still waiting for another one's answer is not sent, and a command already sent is seen through to its answer or timeout.
 Closing only the sending half of the connection counts as disconnecting.
 
   `repeat_ms` resends `send` every N ms until the match arrives or the window expires, for intercepting a bootloader's short autoboot window.
   It requires `send` and `send_mode: "raw"` (400 otherwise: a monitor command carries a seq and is not something to spray), and 10 <= `repeat_ms` <= `timeout_ms` (400 naming the bound).
   The match watch is armed before the first write, as it is without it.
   A failed write is **not** fatal: the call is normally started before the target is powered, so "port is not connected" and write timeouts are counted in `send_failures` and the loop continues to the next tick.
-  Only the first write that succeeds is stored as a tx row (chan `cmd`, seq null); the rest would bury the capture the wait exists to read.
+  Only the first write that succeeds is stored as a tx row (chan `cmd`, seq null), or the next if the capture refuses that row; the rest would bury the capture the wait exists to read.
+  A write counts in `sends` once it is written, whether or not the row could be stored, and the repeats do not wait for the row.
   A `send` the port cannot encode (embedded newline, non-ASCII, over the line limit) is the same 400 it is without `repeat_ms`, checked before the first write rather than counted as a full window of failures.
   Concurrent repeats on one port are not serialized against each other beyond the port's write lock: each writes at its own period, and the interleaving on the wire is the caller's to arrange.
 `since` has exactly one defined value, `"now"`; any other value is a 400 rather than a silently different window.
@@ -1477,7 +1483,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 | `mcu ports` / `mcu attach (DEV \| --serial SN) [--baud N] [--alias A] [--eol none\|lf\|crlf] [--no-identify] [--save]` / `mcu detach A` | Port management; `attach` waits up to 1 s for the first open and prints its result, exit `0` either way, since attaching a board that has no power yet is supported: `attached A -> DEV (connected)`, or `attached A -> DEV, not open: <OS error>; MCUscope keeps retrying` with a hint for a permission error or a busy port (`--json`: `port.connected`, `port.disconnect_reason`, `port.disconnect_detail`, `saved`); `--no-identify` skips the connect-time ping; `--save` also writes the port to the config, replacing a saved entry of that alias, and exits `1` when that fails, the port staying attached; without it a note on stderr says what the next daemon start does; `--eol` sets what the port appends to outgoing lines (default `lf`); `--serial SN` attaches by USB serial number (3.3), re-resolved on every open so a replug under another name still attaches; a device and `--serial` together, or neither, is a usage error; re-pointing an existing alias at another target prints `note: <alias> was attached to <old>; it now names <new>` on stderr, a serial binding written `serial <SN>`; `detach` refuses an alias containing `/`; `mcu ports` shows `dropped=`, `rx_replaced=`, `plot_name_refused=`, `plot_undecodable=` and `resets=` per port when non-zero |
 | `mcu release A` / `mcu reconnect A` | Lend the port to another program, such as a flasher on the same UART, and take it back; a waiting alias of the same device is released with it and named (`POST /ports/{alias}/disconnect` and `/reconnect`); `reconnect` waits for the open and reports it as `attach` does, and on a port that is merely down retries at once |
 | `mcu cmd "i2c rd 48 2" [--timeout MS] [--retry-ms MS] [--eol E]` | Send monitor command, print response data (`ok` when it has none; ERR to stderr); no response is exit `2` with `timeout: no response to '<cmd>' [on port P] within N ms; <what the port did>; raise --timeout, or check the port with 'mcu status'`, where the middle is `the port sent nothing meanwhile`, `it sent N bytes with no line ending (wrong baud rate?)` or `it sent N other lines`, the last followed, when `ever_answered` is false, by `, but has not answered as a monitor since the daemon started; for a plain console use 'mcu send'`; `--retry-ms` retries `ERR 6 busy` until the deadline |
-| `mcu send "raw text" [--eol E]` | Raw line, no seq, no response wait (a monitor ignores it); `--eol none` appends nothing, for a bare control character; a text starting with `-` is sent as it is unless it reads as a global option (`--json`, `-pNAME`: put `--` first), and a lone `-` is refused (it is not stdin); `--json` prints `{"ok", "line_id"}`, the stored tx row to read on from with `--since-id` |
+| `mcu send "raw text" [--eol E]` | Raw line, no seq, no response wait (a monitor ignores it); `--eol none` appends nothing, for a bare control character; a text starting with `-` is sent as it is unless it reads as a global option (`--json`, `-pNAME`: put `--` first), and a lone `-` is refused (it is not stdin); `--json` prints `{"ok", "line_id"}`, the stored tx row to read on from with `--since-id`; a line sent but not recorded (`not_recorded`, 3.4; `mcu cmd` too) is a warning on stderr, exit `0` |
 | `mcu break [--ms N]` | Serial break, 1..2000 ms (default 250) |
 | `mcu sysrq CHAR [--ms N]` | Break, then one printable ASCII character with no terminator: Linux magic SysRq (`b` reboot, `t` tasks, `w` blocked tasks); any other character is a usage error, refused before the break. On a port that also runs the monitor, follow it with `mcu send ""` so the next command is not read as part of the line |
 | `mcu tail [-n N] [-f] [--chan C]... [--match RE] [--no-data] [--decode] [--changes] [--names A,B] [--deadband N=V,...]` | Recent lines / follow via WS; human format `HH:MM:SS.mmm chan| raw` (`HH:MM:SS.mmm [port] chan| raw` across boards); `-n 0 -f` follows only. Text output prints no truncation note, the last N being what was asked for; `--json` keeps it, `-n 0` excepted |

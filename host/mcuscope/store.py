@@ -1986,6 +1986,22 @@ class Store:
         self._conn.rollback()
         self._queue.put_nowait(self._lock_cleared_notice())
 
+    def still_locked(self) -> str | None:
+        """What to say while another process holds the write lock, None when none does.
+
+        Asked for a send, which would be recorded by nothing: a board with nothing to write
+        can leave an episode open after the lock has gone, so it is looked at again here.
+        """
+        if self.db_locked_since is not None and self.writer_alive:
+            self._close_lock_episode()
+        return self.lock_text()
+
+    def lock_text(self) -> str | None:
+        if self.db_locked_since is None:
+            return None
+        return ("the capture is locked by another process since "
+                f"{time.strftime('%H:%M:%S', time.localtime(self.db_locked_since))}")
+
     def _lock_cleared_notice(self) -> _WriteReq:
         """The sys row closing a write-lock episode; resets `db_locked_since`."""
         since, self.db_locked_since = self.db_locked_since, None

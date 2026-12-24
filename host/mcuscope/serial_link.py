@@ -104,6 +104,9 @@ CMD_LOCK_WAIT_S = 4.0
 # still get through, because a changed reason (node back, but permission denied) is news.
 MAX_ERR_NOTICES = 3
 LINK_DOWNS_KEPT = 64    # times down remembered per alias; stored windows read the sys rows
+# How long a send with no deadline of its own waits for its row. A commit takes far less, so
+# past this the capture is held up, and the caller learns that the line went out.
+TX_ROW_WAIT_S = 1.0
 IDENTIFY_TIMEOUT_MS = 1000   # the connect-time `ping` that names the board (SPEC 3.2)
 # How far below the newest id prime_plot_defs is allowed to search for `!pd` rows. It
 # deliberately mirrors PLOT_DEF_LOOKBACK in webui/api.js, which bounds the same scan for
@@ -261,6 +264,10 @@ class PortError(RuntimeError):
     """Raised when an operation needs a connected port and there is none."""
 
 
+class CaptureHeld(PortError):
+    """The capture is what fails a send, not the port or the request: a 503."""
+
+
 class PortDropped(PortError):
     """The link went away while a command that had been sent waited for its response."""
 
@@ -301,7 +308,7 @@ def _response_seq(line: str) -> int | None:
 class _RxPrep:
     """A received line whose write is queued: what `_settle_rx_line` needs to finish it."""
 
-    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "points", "index")
+    __slots__ = ("future", "cls", "seq", "resp", "names", "after", "points", "index", "ts")
 
     def __init__(
         self,
@@ -312,7 +319,9 @@ class _RxPrep:
         names: frozenset[str] = frozenset(),
         after: int | None = None,
         points: int = 0,
+        ts: float = 0.0,
     ) -> None:
+        self.ts = ts
         self.points = points   # plot points it decoded to
         # Which of the port's received lines it is (see `_rx_in`); None when not counted.
         self.index: int | None = None
@@ -325,7 +334,7 @@ class _RxPrep:
 
 
 class _Pending:
-    __slots__ = ("seq", "future", "sent_ts", "behind")
+    __slots__ = ("seq", "future", "sent_ts", "behind", "answer")
 
     def __init__(self, seq: int, future: asyncio.Future, sent_ts: float,
                  behind: int = 0) -> None:
@@ -333,6 +342,7 @@ class _Pending:
         self.future = future
         self.sent_ts = sent_ts
         self.behind = behind   # lines the port had received when the command was registered
+        self.answer: _RxPrep | None = None   # its answer, received and perhaps not stored yet
 
 
 def _hms(ts: float) -> str:
@@ -1496,6 +1506,7 @@ class SerialPort:
             points += prepared[-1].points
             if first is not None:
                 prepared[-1].index = first + i
+            self._note_answer(prepared[-1])
             if points >= RX_BATCH_POINTS and i + 1 < len(batch) and not self._shed_in_pass:
                 # Wide samples: the rest waits for the next pass, so one commit's stall on
                 # the loop is bounded by points as well as lines. `batch` is the caller's
@@ -1643,8 +1654,13 @@ class SerialPort:
             fut = self._store.submit_line_nowait(**kw)   # no await on the common path
         except asyncio.QueueFull:
             fut = await self._store.submit_line(**kw)    # backpressure: wait for room
+        except StoreError as exc:
+            if cls is not p.LineClass.RESPONSE:
+                raise
+            # A stopped capture: settled as any refused line is, after it has answered.
+            fut = self._refused(exc)
         self.plot_names |= fresh   # only once queued, so a refused submit spends no slot
-        return _RxPrep(fut, cls, seq, resp, fresh, after, len(plot or ()))
+        return _RxPrep(fut, cls, seq, resp, fresh, after, len(plot or ()), ts)
 
     async def _settle_rx_line(self, prep: _RxPrep) -> dict[str, Any]:
         """Await a submitted line's stored row and hand it to any command waiting on it."""
@@ -1655,13 +1671,9 @@ class SerialPort:
             row = await (fut if fut.done() else asyncio.shield(fut))
         except Exception as exc:
             self.plot_names -= prep.names   # no row behind them
-            # Storing the response failed: resolve the pending command with an error
-            # now, instead of leaving the caller to time out with a misleading status.
             pend = self._answered(prep)
-            if pend is not None:
-                pend.future.set_exception(
-                    PortError(f"response received but storing it failed: {exc}")
-                )
+            if pend is not None:    # the board did answer, though no row says so
+                pend.future.set_result((prep.resp, self._unstored(prep, exc)))
             raise
         if self._unstorable is not None and not self._stop.is_set():
             self._close_unstorable()   # a line stored cleanly: the drop episode is over
@@ -1689,6 +1701,18 @@ class SerialPort:
             return None
         del self._pending[prep.seq]
         return None if pend.future.done() else pend
+
+    def _note_answer(self, prep: _RxPrep) -> None:
+        """Remember a response with the command it answers until its row is stored, which a
+        write lock can keep past the command's deadline."""
+        pend = self._pending.get(prep.seq) if prep.cls is p.LineClass.RESPONSE \
+            and prep.seq is not None else None
+        if pend is not None and (prep.index is None or prep.index > pend.behind):
+            pend.answer = prep
+
+    def _unstored(self, prep: _RxPrep, exc: BaseException | None = None) -> dict[str, Any]:
+        """In place of the row of a response that has none (yet)."""
+        return {"id": None, "ts": prep.ts, "not_recorded": self._not_recorded(exc)}
 
     async def _store_rx_line(self, ts: float, line: str) -> dict[str, Any]:
         """Store one received line: the single-line form of the batch path above."""
@@ -1924,9 +1948,9 @@ class SerialPort:
 
         `eol` overrides the port's configured line ending for this write only; None takes
         the port default. The stored row keeps the body without the terminator either way.
-        `log=False` writes without storing a row, and returns None. Only /wait's
-        `repeat_ms` uses it: 20 writes a second for 30 s would bury the capture, so it
-        stores the first successful write and none of the rest.
+        Where the capture cannot take the row, the one returned has `id` None and
+        `not_recorded`, the reason: the line did go out, and an error would have it sent again.
+        `log=False` writes without storing a row, and returns None.
         """
         # No stripping, unlike /cmd (format_command strips a command's surrounding
         # whitespace, CR and LF included, since its tokens carry none): /send is verbatim,
@@ -1943,9 +1967,62 @@ class SerialPort:
         self.lines_tx += 1
         if not log:
             return None
-        return await self._store.add_line(
-            ts=sent, port=self.alias, dir="tx", chan="cmd", seq=None, raw=body
-        )
+        row = self._record_tx(sent, None, body)
+        await asyncio.wait({row}, timeout=TX_ROW_WAIT_S)
+        if why := self._tx_unrecorded(row):
+            return {"id": None, "not_recorded": why}
+        return row.result()
+
+    async def send_repeat(
+        self, line: str, eol: str | None, row: asyncio.Future | None
+    ) -> asyncio.Future | None:
+        """One write of /wait's `repeat_ms`, and the future of the row that records them.
+
+        Only one write is stored, the first or, where the capture refused that row, the next:
+        20 writes a second for 30 s would bury the capture. It is never waited for, or a
+        locked capture would end the repeats a bootloader's window needs.
+        """
+        payload = self._encode_wire(line, eol or self.eol)
+        async with self._raw_lock:
+            sent = await self._loop.run_in_executor(_write_pool, self._write_bytes, payload)
+        self.lines_tx += 1
+        if row is None or (row.done() and self._tx_unrecorded(row)):
+            row = self._record_tx(sent, None, line)
+        return row
+
+    def _record_tx(self, ts: float, seq: int | None, raw: str) -> asyncio.Future:
+        """Queue the row of a line just written, ahead of any answer's; its future."""
+        kw = dict(ts=ts, port=self.alias, dir="tx", chan="cmd", seq=seq, raw=raw)
+        fut: asyncio.Future
+        try:
+            fut = self._store.submit_line_nowait(**kw)
+            self._store.hurry()
+        except asyncio.QueueFull:
+            fut = asyncio.ensure_future(self._store.add_line(**kw))
+        except StoreError as exc:
+            fut = self._refused(exc)
+        # Read by nobody when the send was cancelled meanwhile.
+        fut.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return fut
+
+    def _refused(self, exc: StoreError) -> asyncio.Future:
+        fut = self._loop.create_future()
+        fut.set_exception(exc)
+        fut.exception()
+        return fut
+
+    def _not_recorded(self, exc: BaseException | None) -> str:
+        """Why a row is missing: `exc` that refused it, or what holds it up."""
+        if exc is not None:
+            return self._store.capture_error or str(exc) or type(exc).__name__
+        return self._store.lock_text() or "the capture is not storing lines at the moment"
+
+    def _tx_unrecorded(self, row: asyncio.Future) -> str | None:
+        """Why the line sent is not in the capture; None when it is."""
+        if not row.done():
+            return self._not_recorded(None)
+        exc = asyncio.CancelledError() if row.cancelled() else row.exception()
+        return None if exc is None else self._not_recorded(exc)
 
     def _break_locked(self, seconds: float) -> None:
         # The same discipline as _write_bytes, and for the same reason: send_break holds the
@@ -1969,7 +2046,9 @@ class SerialPort:
         """
         async with self._raw_lock:
             await self._loop.run_in_executor(_write_pool, self._break_locked, ms / 1000)
-        await self._store_sys(f"port {self.alias}: break {ms} ms")
+        row = self._spawn_sys(f"port {self.alias}: break {ms} ms")
+        if row is not None:
+            await asyncio.wait({row}, timeout=TX_ROW_WAIT_S)
 
     async def send_command(
         self, cmd_text: str, timeout_ms: int, eol: str | None = None,
@@ -2031,35 +2110,16 @@ class SerialPort:
             _discard_pending_future(fut)
             raise
         self.lines_tx += 1
-        try:
-            await self._store.add_line(
-                ts=pend.sent_ts, port=self.alias, dir="tx", chan="cmd", seq=seq, raw=line
-            )
-        except BaseException:
-            # Logging the tx line failed: drop the pending entry so a later
-            # disconnect or response does not touch a future nobody awaits.
-            # BaseException, so a cancellation delivered at this await (the entry is
-            # registered before it) leaks no differently from one at the wait below.
-            self._pending.pop(seq, None)
-            _discard_pending_future(fut)
-            raise
+        tx_row = self._record_tx(pend.sent_ts, seq, line)
         try:
             resp, row = await asyncio.wait_for(fut, timeout=timeout_ms / 1000.0)
         except asyncio.TimeoutError:  # not builtin TimeoutError on 3.10
             # Mark the seq dead: a late response will be logged but not delivered.
             self._pending.pop(seq, None)
             _discard_pending_future(fut)
-            return {
-                "status": "timeout",
-                "seq": seq,
-                "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
-                "line_id": None,
-                # What the port did instead, which tells dead wiring from a wrong baud
-                # rate from firmware with no monitor in it.
-                "rx_lines": self._rx_in - lines_before,
-                "rx_bytes": self.rx_bytes - bytes_before,
-                "ever_answered": self.answered,
-            }
+            if pend.answer is None:
+                return await self._no_answer(pend, tx_row, lines_before, bytes_before)
+            resp, row = pend.answer.resp, self._unstored(pend.answer)
         except BaseException:
             # Same cleanup for the non-timeout exits. CancelledError (client
             # disconnect, uvicorn cancelling the handler, Ctrl-C) is a BaseException
@@ -2070,33 +2130,52 @@ class SerialPort:
             raise
         # To the response line's arrival, not to its commit: the figure is the board's.
         latency = max(0.0, row["ts"] - pend.sent_ts) * 1000.0
+        result = {"seq": seq, "latency_ms": latency, "line_id": row["id"]}
+        if why := row.get("not_recorded") or self._tx_unrecorded(tx_row):
+            result["not_recorded"] = why
         if resp is None:
             return {
                 "status": "err",
-                "seq": seq,
                 "err_code": p.ERROR_CODES["internal"],
                 "err_name": "internal",
                 "err_detail": "unparseable response",
-                "latency_ms": latency,
-                "line_id": row["id"],
+                **result,
             }
         if resp.ok:
-            return {
-                "status": "ok",
-                "seq": seq,
-                "data": resp.data,
-                "latency_ms": latency,
-                "line_id": row["id"],
-            }
+            return {"status": "ok", "data": resp.data, **result}
         return {
             "status": "err",
-            "seq": seq,
             "err_code": resp.err_code,
             "err_name": resp.err_name,
             "err_detail": resp.err_detail,
-            "latency_ms": latency,
-            "line_id": row["id"],
+            **result,
         }
+
+    async def _no_answer(
+        self, pend: _Pending, tx_row: asyncio.Future, lines_before: int, bytes_before: int
+    ) -> dict[str, Any]:
+        """_round_trip's answer at the deadline."""
+        result = {
+            "status": "timeout",
+            "seq": pend.seq,
+            "latency_ms": (time.time() - pend.sent_ts) * 1000.0,
+            "line_id": None,
+            # What the port did instead, which tells dead wiring from a wrong baud
+            # rate from firmware with no monitor in it.
+            "rx_lines": self._rx_in - lines_before,
+            "rx_bytes": self.rx_bytes - bytes_before,
+            "ever_answered": self.answered,
+        }
+        if self._store.lock_text() is None:     # a short deadline can pass within a commit
+            await asyncio.wait({tx_row}, timeout=TX_ROW_WAIT_S)
+        held = self._store.lock_text()
+        if held and result["rx_lines"] and self._rx_out < self._rx_in:
+            # They wait unread behind the ones the capture holds up: one can be the answer.
+            raise CaptureHeld(f"the command was sent to the board, but {held}, so its answer "
+                              "cannot be read; both are recorded once the lock is released")
+        if why := self._tx_unrecorded(tx_row):
+            result["not_recorded"] = why
+        return result
 
     def _rx_pending(self, idle: float) -> dict[str, Any] | None:
         """What arrived since the last line ending, once it is more than a line in flight: no

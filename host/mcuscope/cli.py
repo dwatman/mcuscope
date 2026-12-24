@@ -833,10 +833,18 @@ def send(
     s = settings_of(ctx)
     client = Client(s)
     res = client.post("/send", {"port": s.port, "line": text, "eol": eol})
+    _warn_unrecorded(res)
     if s.json_out:
         out_json(res)
     else:
         print("ok")
+
+
+def _warn_unrecorded(res: dict[str, Any]) -> None:
+    """Say that a line went out though the capture has no row of it (SPEC 3.4 `not_recorded`).
+    Always to stderr, so --json stdout stays one document."""
+    if isinstance(res.get("not_recorded"), str):
+        err(f"warning: sent to the board, but not recorded: {one_line(res['not_recorded'])}")
 
 
 # A break is bounded by the daemon at 1..2000 ms; bounded here too, so an out-of-range
@@ -880,7 +888,7 @@ def sysrq(
     s = settings_of(ctx)
     client = Client(s)
     client.post("/break", {"port": s.port, "ms": ms})
-    client.post("/send", {"port": s.port, "line": char, "eol": "none"})
+    _warn_unrecorded(client.post("/send", {"port": s.port, "line": char, "eol": "none"}))
     if s.json_out:
         out_json({"ok": True, "char": char, "ms": ms})
     else:
@@ -2021,7 +2029,9 @@ def wait(
         # with a longer timeout.
         if not s.json_out:
             why = cmd_err_text(sent) if sent.get("status") == "err" \
-                else f"no response{silence_text(sent)}"
+                else ("it was sent, and the port disconnected before an answer"
+                      if sent.get("status") == "disconnected"
+                      else f"no response{silence_text(sent)}")
             err(f"--send {send_cmd!r} failed: {why}; nothing was waited for")
         raise typer.Exit(1)
     if res["status"] == "match":
@@ -2778,6 +2788,7 @@ def _run_cmd(
         )
         busy = res.get("status") == "err" and res.get("err_name") == "busy"
         if not busy or time.monotonic() >= deadline:
+            _warn_unrecorded(res)
             emit_cmd_result(s, res, text, timeout)
             return   # emit_cmd_result exits; never spin if that ever changes
         time.sleep(0.02)

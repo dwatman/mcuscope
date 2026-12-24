@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
@@ -90,6 +90,7 @@ from .link import Link
 from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
+    CaptureHeld,
     PortDropped,
     PortError,
     PortManager,
@@ -1544,12 +1545,16 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
 
     @app.get("/ports")
     async def get_ports(request: Request) -> dict[str, Any]:
-        return {
-            "ports": [pt.status() for pt in _ports(request).list()],
+        store = _store(request)
+        try:
             # Every port with stored rows, attached or not: a detached board's history
             # stays addressable with `port=`.
-            "stored": _store(request).stored_ports(),
-        }
+            stored = store.stored_ports()
+        except (StoreError, sqlite3.Error):
+            # /status says why. The ports still answer: `mcu daemon restart`, the way out of
+            # a failed capture, attaches again the ones listed here.
+            stored = []
+        return {"ports": [pt.status() for pt in _ports(request).list()], "stored": stored}
 
     @app.post("/ports")
     async def attach_port(request: Request, body: PortAttach):
@@ -2251,12 +2256,17 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
+        quiet = _quiet()
         try:
-            row = await port.send_raw(body.line, body.eol)
+            row = await _while_client(
+                request, quiet, _send_raw(_store(request), port, body.line, body.eol, quiet))
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
+        if isinstance(row, JSONResponse):
+            return row
         # The tx row's id: a `since_id` anchor for reading what the board answered.
-        return {"ok": True, "line_id": row["id"]}
+        out = {"ok": True, "line_id": row["id"]}
+        return {**out, "not_recorded": row["not_recorded"]} if "not_recorded" in row else out
 
     @app.post("/break")
     async def send_break(request: Request, body: BreakBody):
@@ -2265,9 +2275,10 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         except PortError as exc:
             return _bad_request(str(exc))
         try:
+            _refuse_if_locked(_store(request))
             await port.send_break(body.ms)
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
         return {"ok": True}
 
     @app.post("/cmd")
@@ -2276,15 +2287,17 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             port = _resolve_port(_ports(request), body.port)
         except PortError as exc:
             return _bad_request(str(exc))
-        quiet = _quiet()
+        quiet, store = _quiet(), _store(request)
+
+        async def run() -> dict[str, Any]:
+            return await _until_stopped(
+                store, _send_cmd(store, port, body.cmd, body.timeout_ms, body.eol, quiet),
+                _CMD_SHUTDOWN_MSG)
+
         try:
-            return await _while_client(request, quiet, _until_stopped(
-                _store(request),
-                _send_cmd(port, body.cmd, body.timeout_ms, body.eol, quiet),
-                _CMD_SHUTDOWN_MSG,
-            ))
+            return await _while_client(request, quiet, run())
         except PortError as exc:
-            return _bad_request(str(exc))
+            return _send_refused(exc)
         except CaptureStopped:
             return JSONResponse(status_code=503, content={"error": _CMD_SHUTDOWN_MSG})
 
@@ -3079,15 +3092,28 @@ def _quiet() -> asyncio.Event:
     return quiet
 
 
-async def _while_client(request: Request, quiet: asyncio.Event, aw: Awaitable[Any]) -> Any:
+_LEFT_PASSES = 5
+
+
+async def _while_client(
+    request: Request, quiet: asyncio.Event, aw: Coroutine[Any, Any, Any]
+) -> Any:
     """Await `aw`, cancelling it once the client has left: uvicorn does not, and a request
     nobody waits for would go on writing to the board and holding its subscriber slot.
 
     Not while `quiet` is clear: a write cut off would leave a line on the wire with no tx row,
     and a command cut off would let the next one overlap its answer.
     """
-    work = asyncio.ensure_future(aw)
     gone = asyncio.ensure_future(_client_left(request))
+    # A daemon that was suspended finds the request and its client's leaving together, and the
+    # leaving is read a pass or two later: looked for first, or a command nobody waits for
+    # any more would go out.
+    for _ in range(_LEFT_PASSES):
+        await asyncio.sleep(0)
+    if gone.done():
+        aw.close()
+        return _client_gone()
+    work = asyncio.ensure_future(aw)
     try:
         await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
         if not work.done():
@@ -3098,13 +3124,28 @@ async def _while_client(request: Request, quiet: asyncio.Event, aw: Awaitable[An
     return _client_gone() if work.cancelled() else work.result()
 
 
+def _refuse_if_locked(store: Store) -> None:
+    """Refuse a send the capture could not record, nor its answer, while another process
+    holds the write lock."""
+    if why := store.still_locked():
+        raise CaptureHeld(f"{why}; nothing was sent")
+
+
+def _send_refused(exc: PortError) -> JSONResponse:
+    """A send's failure: a 503 when the capture is what failed it, else the request's 400."""
+    if isinstance(exc, CaptureHeld):
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    return _bad_request(str(exc))
+
+
 async def _send_cmd(
-    port: SerialPort, cmd: str, timeout_ms: int, eol: str | None, quiet: asyncio.Event,
-    window: list[float] | None = None, watch: CaptureWatch | None = None,
+    store: Store, port: SerialPort, cmd: str, timeout_ms: int, eol: str | None,
+    quiet: asyncio.Event, window: list[float] | None = None, watch: CaptureWatch | None = None,
 ) -> dict[str, Any]:
     """send_command, with `quiet` clear from when it goes out until it is over, and that
     moment appended to `window`, where `watch` opens again."""
     def locked() -> None:
+        _refuse_if_locked(store)
         quiet.clear()
         if window is not None:
             window.append(asyncio.get_running_loop().time())
@@ -3118,12 +3159,15 @@ async def _send_cmd(
 
 
 async def _send_raw(
-    port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event, log: bool = True
-) -> dict[str, Any] | None:
+    store: Store, port: SerialPort, line: str, eol: str | None, quiet: asyncio.Event,
+) -> dict[str, Any]:
     """send_raw, with `quiet` clear throughout: it waits for nothing longer than a write."""
+    _refuse_if_locked(store)
     quiet.clear()
     try:
-        return await port.send_raw(line, eol, log=log)
+        row = await port.send_raw(line, eol)
+        assert row is not None
+        return row
     finally:
         quiet.set()
 
@@ -3495,8 +3539,8 @@ async def _repeat_send(
     autoboot window and starts the wait *before* powering the target, so "port is not
     connected" is the expected state for the first few ticks (SPEC 3.4).
 
-    Only the first write that succeeds is stored as a tx row: at 20 Hz for 30 s the rest
-    would bury the capture the wait exists to read.
+    Only the first write that succeeds is stored as a tx row (see SerialPort.send_repeat).
+    It counts when it is written: a capture that cannot store the row is not a failed write.
 
     The port is looked up by alias every tick, not captured once: an attach (which is what
     `POST /ports/{alias}/reconnect` performs) replaces the SerialPort object, and a
@@ -3504,16 +3548,20 @@ async def _repeat_send(
     """
     loop = asyncio.get_running_loop()
     next_at = loop.time()
+    row: asyncio.Future | None = None
     while True:
         port = ports.get(alias)
         try:
             if port is None:   # detached mid-wait
                 raise PortError(f"no such port: {alias}")
-            await _send_raw(port, line, eol, quiet, log=tally.sends == 0)
+            quiet.clear()
+            try:
+                row = await port.send_repeat(line, eol, row)
+            finally:
+                quiet.set()
         except Exception as exc:
-            # Not PortError alone: send_raw reaches store.add_line, whose StoreError is a
-            # plain RuntimeError. A write that fails is this tick's failure, not the loop's
-            # end. Logged once per task, so a dead writer does not fill the log at 100 Hz.
+            # A write that fails is this tick's failure, not the loop's end, whatever it
+            # raises. Logged once per task, so a dead port does not fill the log at 100 Hz.
             if tally.failures == 0:
                 log.warning("repeat send on %s failed: %s", alias, exc)
             tally.failures += 1
@@ -3645,15 +3693,17 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                 try:
                     if body.send_mode == "raw":
                         await watch.until_stopped(
-                            _send_raw(port_obj, body.send, body.eol, watch.quiet))
+                            _send_raw(store, port_obj, body.send, body.eol, watch.quiet))
                     else:
                         # The window counts from the command's turn, not from a wait
                         # behind another client's command.
                         cmd_result = await watch.until_stopped(_send_cmd(
-                            port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                            store, port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
                             window, watch))
+                except PortDropped:     # sent, and the link went before the answer
+                    cmd_result = {"status": "disconnected"}
                 except PortError as exc:
-                    return _bad_request(str(exc))
+                    return _send_refused(exc)
                 tally.sends = 1
                 if cmd_result is not None and cmd_result["status"] != "ok":
                     # The stimulus was refused or unanswered: a match now would answer a
@@ -4374,12 +4424,12 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             try:
                 if body.send_mode == "raw":
                     await watch.until_stopped(
-                        _send_raw(port_obj, body.send, body.eol, watch.quiet))
+                        _send_raw(store, port_obj, body.send, body.eol, watch.quiet))
                 else:
                     # The window counts from the command's turn, not from a wait behind
                     # another client's command.
                     cmd_result = await watch.until_stopped(_send_cmd(
-                        port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
+                        store, port_obj, body.send, body.timeout_ms, body.eol, watch.quiet,
                         window, watch))
             except PortDropped as exc:
                 if not from_board:    # rows of the host's own say nothing of what came of it
@@ -4388,7 +4438,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
                 # what came of it, and the disconnect is in it.
                 cmd_result = {"status": "disconnected"}
             except PortError as exc:
-                return _bad_request(str(exc))
+                return _send_refused(exc)
             if cmd_result is not None and cmd_result["status"] not in ("ok", "disconnected"):
                 seen = counted()
                 return verdict(

@@ -22,17 +22,31 @@ from tests.support import UNOPENABLE, CommitBoom, Stack, add_sys, until
 
 
 class _RowStore:
-    """Records every row's kwargs; `fail` makes the tx-row insert raise."""
+    """Records every row's kwargs; `fail` makes each insert fail."""
+
+    capture_error = None
 
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
         self.rows: list[dict] = []
 
-    async def add_line(self, **kw):
+    def submit_line_nowait(self, **kw) -> asyncio.Future:
+        fut = asyncio.get_running_loop().create_future()
         if self.fail:
-            raise RuntimeError("the row never landed")
-        self.rows.append(kw)
-        return {"id": len(self.rows), **kw}
+            fut.set_exception(StoreError("the row never landed"))
+        else:
+            self.rows.append(kw)
+            fut.set_result({"id": len(self.rows), **kw})
+        return fut
+
+    async def add_line(self, **kw):
+        return await self.submit_line_nowait(**kw)
+
+    def hurry(self) -> None:
+        pass
+
+    def lock_text(self) -> None:
+        return None
 
     no_hold = staticmethod(contextlib.nullcontext)
 
@@ -272,8 +286,8 @@ async def test_a_raw_send_is_stamped_when_its_write_begins() -> None:
 
 async def test_a_failed_tx_row_leaves_no_pending_entry() -> None:
     port, _wire = _port(_RowStore(fail=True))
-    with pytest.raises(RuntimeError, match="the row never landed"):
-        await port.send_command("ping", 5000)
+    result = await port.send_command("ping", 20)
+    assert (result["status"], result["not_recorded"]) == ("timeout", "the row never landed")
     assert not port._pending
 
 

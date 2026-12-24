@@ -68,6 +68,11 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- **Upgrade:** `mcu cmd`, `send`, `break` and `--send` hung while another program held a write lock on the capture, and the command had gone out. They are now refused at once, naming the lock, with nothing sent (a 503).
+- `mcu cmd` and `send` reported a failure, on a full disk or a stopped capture, for a line the board had received and answered. The answer is now shown, with a warning that it is not recorded (`not_recorded` on `/cmd` and `/send`).
+- `mcu wait --repeat-ms` stopped sending, or counted its sends as failed, while the capture was locked or its disk was full.
+- `mcu wait --send` says that the port disconnected before an answer, instead of a bare error.
+- A command whose client had given up while the daemon was suspended was still sent to the board.
 - A large export or bundle in progress delayed `mcu daemon stop` by 5 s. It now ends at once, as a broken download or a 503, unless the client has stopped reading or a finished session file is being sent.
 - Frames and samples of two boards could not be told apart in a CAN or plot CSV made without a port, nor in a bundle's `can.csv`.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
