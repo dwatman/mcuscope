@@ -27,8 +27,10 @@ def c(tmp_path):
 
 
 @pytest.fixture
-def lock(c, tmp_path):
+def lock(c, tmp_path, monkeypatch):
     """Another program's write lock on the capture, taken by `lock.execute("BEGIN IMMEDIATE")`."""
+    # The writer pauses up to 0.5 s between its tries, as long as the product waits for a line.
+    monkeypatch.setattr(server_mod, "WINDOW_SETTLE_S", 5.0)
     conn = sqlite3.connect(tmp_path / "cap.db", timeout=5, isolation_level=None,
                            check_same_thread=False)
     yield conn
