@@ -897,7 +897,8 @@ def check_txdrop(run: Run) -> None:
     reply = len(" ".join(f"{k}={v}" for k, v in before.items())) + 10
     rate = 2 * run.facts["baud"] / 10 / reply
     sent = flood(run.daemon, rate, 1.5)
-    run.expect(run.answers(), "the board still answers after the burst", f"{sent} commands of {rate * 1.5:.0f} meant")
+    run.expect(run.answers(), "the board still answers after the burst",
+               f"{sent} commands, {rate * 1.5:.0f} wanted")
     after = run.info()
     run.expect(int(after["up"]) >= int(before["up"]), "and did not restart")
     replies = [r for r in run.daemon.lines(since, "--chan", "resp")
