@@ -16,6 +16,7 @@ FIRST_LINE = "rehearsal firmware 1.0 boot"
 VERSION = "0.6.0"
 RING = 1024             # transmit buffer, in bytes
 BYTES_PER_S = 11520     # 115200 baud
+STEP_BYTES = 23         # what goes out in 2 ms
 NATIVE_AWAY_S = 1.0     # how long a board's own USB is gone at a reset
 
 
@@ -176,20 +177,43 @@ class Board:
                     self._back_at = None
                     self.plug()
                 if self._listener is not None or self.kind == "adapter":
-                    self._transfer()
-                    self._step()
+                    self._run()
 
-    def _transfer(self) -> None:
+    def _run(self) -> None:
+        """Catch up with the clock in steps of 2 ms. A sleep takes 16 ms on Windows, and in one
+        step of that length the buffer would drain far enough to never be full."""
+        self._receive()
+        now = time.monotonic()
+        room = int((now - self._sent_at) * BYTES_PER_S)
+        if room:
+            self._sent_at = now
+        while True:
+            self._send(min(room, STEP_BYTES))
+            self._step()
+            room -= STEP_BYTES
+            if room <= 0:
+                return
+
+    def _receive(self) -> None:
         if self._link is None and self._listener is not None:
             with contextlib.suppress(BlockingIOError):
                 self._link = self._listener.accept()[0]
                 self._link.setblocking(False)
                 self._link.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._opened = True
-        now = time.monotonic()
-        room = int((now - self._sent_at) * BYTES_PER_S)
-        if room:
-            self._sent_at = now
+        if self._link is None:
+            return
+        try:
+            got = self._link.recv(4096)
+            if not got:
+                raise ConnectionError
+            self._rx += got
+        except BlockingIOError:
+            pass
+        except OSError:
+            self._hang_up()
+
+    def _send(self, room: int) -> None:
         if self._link is None:
             if self.kind == "adapter":
                 del self._ring[:room]       # out of the pin, into nothing
@@ -197,14 +221,12 @@ class Board:
         try:
             if room and self._ring:
                 del self._ring[:self._link.send(self._ring[:room])]
-            with contextlib.suppress(BlockingIOError):
-                got = self._link.recv(4096)
-                if not got:
-                    raise ConnectionError
-                self._rx += got
         except BlockingIOError:
             pass
         except OSError:
-            self._link.close()
-            self._link = None
-            self._silent = "falls-silent" in self.faults
+            self._hang_up()
+
+    def _hang_up(self) -> None:
+        self._link.close()
+        self._link = None
+        self._silent = "falls-silent" in self.faults
