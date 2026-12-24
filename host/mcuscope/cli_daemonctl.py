@@ -9,6 +9,8 @@ side of the pid record lives in pidfile.py.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import ipaddress
 import json
 import os
 import re
@@ -19,7 +21,16 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from .cli_client import HUNG, START_ID_HEADER, Client, Settings, die_bad_url
+from .cli_client import (
+    HUNG,
+    START_ID_HEADER,
+    VERSION_HEADER,
+    Client,
+    Settings,
+    config_file,
+    die_bad_url,
+    server_url,
+)
 from .cli_output import decimal_float, die, die_daemon, err, one_line, out_json
 from .dirs import private_opener
 
@@ -414,6 +425,133 @@ def _serving_pids(body: dict[str, Any]) -> set[int]:
         pids.add(_status_pid(body, "ppid"))
     pids.discard(None)
     return pids  # type: ignore[return-value]
+
+
+@dataclasses.dataclass
+class Running:
+    """A daemon that a live pid record in the data dir names."""
+
+    s: Settings                     # how to reach it
+    pid: int
+    body: dict[str, Any] | None     # its /status; None when it refused to answer or hung
+
+    def _path(self, key: str) -> str | None:
+        """A path it reports. An absolute one only: a 0.4.0 daemon's relative one is relative
+        to a directory this process does not know."""
+        path = (self.body or {}).get(key)
+        return path if isinstance(path, str) and os.path.isabs(path) else None
+
+    def uses(self, key: str, path: str | None) -> bool:
+        """Whether the file `key` of its /status names is `path`."""
+        mine = self._path(key)
+        return mine is not None and path is not None and (
+            os.path.normcase(os.path.realpath(mine)) == os.path.normcase(os.path.realpath(path)))
+
+    def named(self) -> str:
+        config = self._path("config_path")
+        return f"{self.s.url} (pid {self.pid}{f', config {config}' if config else ''})"
+
+
+@dataclasses.dataclass
+class Elsewhere:
+    """The daemons of this data dir that run at another address than the one asked for."""
+
+    found: list[Running]
+    # The one that runs on this config file, when it is certain which one that is.
+    ours: Running | None
+
+    def named(self) -> str:
+        return ", ".join(r.named() for r in self.found)
+
+
+_PID_FILE_NAME = re.compile(r"mcuscoped-(.+)-([0-9]{1,5})\.pid")
+
+
+def _running_daemons(s: Settings) -> list[Running]:
+    """Every daemon but the one at `s.url` that a live pid record in the data dir names.
+
+    A record alone proves nothing, since its pid can be another process's by now: the address
+    in its name must answer as mcuscoped, and name that pid as its own (_serving_pids). One
+    that answers with a refusal or not at all is listed without a body.
+    """
+    from .dirs import user_dir
+    from .pidfile import pid_running, read_pid_record
+
+    data_dir = user_dir("data")
+    try:
+        names = sorted(os.listdir(data_dir))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        m = _PID_FILE_NAME.fullmatch(name)
+        pid = read_pid_record(os.path.join(data_dir, name)) if m else None
+        if m is None or pid is None or not pid_running(pid):
+            continue
+        host = m[1]
+        with contextlib.suppress(ValueError):   # pid_file_path wrote an IPv6 `:` as `-`
+            host = str(ipaddress.IPv6Address(host.replace("-", ":")))
+        there = dataclasses.replace(s, url=server_url(host, int(m[2])), bind_host=host)
+        if there.url == s.url:
+            continue
+        code, body, headers = Client(there).probe_status("GET", "/status")
+        if _is_status_body(body):
+            if pid in _serving_pids(body):
+                out.append(Running(there, pid, body))
+        elif code == HUNG or VERSION_HEADER in headers:
+            out.append(Running(there, pid, None))
+    return out
+
+
+def running_elsewhere(s: Settings) -> Elsewhere:
+    """What runs when nothing answers at `s.url`, an address that came from the config: its
+    [server] may have been changed since the daemon started.
+
+    Several daemons on different configs can share a data dir, so `ours` is one whose /status
+    names this config file, and only while no other could be it as well.
+    """
+    found = _running_daemons(s)
+    mine = [r for r in found if r.uses("config_path", config_file())]
+    unsure = any(r.body is None for r in found)
+    return Elsewhere(found, mine[0] if len(mine) == 1 and not unsure else None)
+
+
+def daemon_elsewhere(s: Settings, restarting: bool = False) -> Settings | None:
+    """The daemon `mcu daemon stop`/`restart` is to act on when it is not at `s.url`; None to
+    go on with `s.url`. Exits 1 naming what runs when it cannot tell which is meant.
+
+    Never for an address from --url or MCUSCOPE_URL, which names one daemon and no other.
+    """
+    if s.url_from not in ("config", "default"):
+        return None
+    code, body, _ = Client(s).probe_status("GET", "/status", timeout=5.0)
+    if code == HUNG or code in (401, 403, 429) or _is_status_body(body):
+        return None
+    elsewhere = running_elsewhere(s)
+    if elsewhere.ours is not None:
+        err(f"note: nothing answers at {s.url}; this config's daemon is running at "
+            f"{elsewhere.ours.named()}")
+        return elsewhere.ours.s
+    if not elsewhere.found or (restarting and not _may_hold_capture(elsewhere.found)):
+        return None
+    or_start = ", or start this config's with 'mcu daemon start'" if restarting else ""
+    die_daemon(f"no daemon is running at {s.url}, and it is not certain that one of these is "
+               f"meant, so nothing was stopped: {elsewhere.named()}. Stop one with "
+               f"'mcu --url URL daemon stop'{or_start}")
+
+
+def _may_hold_capture(found: list[Running]) -> bool:
+    """Whether one of `found` runs on this config file or its capture, or did not say: the
+    daemon a restart would start could then not open that capture."""
+    from .config import ConfigError, load_config, resolve_db_path
+
+    path = config_file()
+    try:
+        capture = resolve_db_path(load_config(path, warnings=[]))
+    except ConfigError:
+        capture = None
+    return any(r.body is None or r.uses("config_path", path) or r.uses("db_path", capture)
+               for r in found)
 
 
 def _stop_running_daemon(

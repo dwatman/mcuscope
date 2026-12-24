@@ -1436,6 +1436,13 @@ Global options: `--json` (machine output), `--port/-p ALIAS`, `--url` / env `MCU
 Every command, `mcu daemon start` included, finds the daemon at `--url`, else `MCUSCOPE_URL`, else the config's `[server]` host and port (3.3: the default config, or `MCUSCOPED_CONFIG`; for `daemon start`/`restart`, their `--config`), else `127.0.0.1:8558`; a `0.0.0.0` (`::`) host is reached on `127.0.0.1` (`::1`).
 `mcu daemon start` passes `--host`/`--port` to the daemon only for an address from `--url` or `MCUSCOPE_URL`; otherwise the config's `[server]` stands, a wildcard bind included, and the pid record is keyed by that bind host.
 A config file the CLI cannot read is a stderr warning, and the default address applies; `daemon start`/`restart` resolving their address from it refuse it instead (exit `1`, the config's error), before probing any address.
+When the address came from the config (or is the default) and nothing answers there, `[server]` may have been changed since the daemon started, so the live pid records of the data dir are asked for the daemon:
+- A daemon counts only when the address in its record's name answers as mcuscoped and its `/status` names the recorded pid. It is this config's when its `config_path` is the config file above.
+- `daemon stop` and `restart` act on this config's daemon, with a stderr note of its address, and `restart` starts it on the address the config has now, after checking that it can be bound.
+- With two on this config, or one that does not answer its `/status`, they stop nothing, name what runs and exit `1`. So does `stop` with only daemons of other configs, and `restart` when one of those has this config's capture open.
+- The "daemon unreachable" message, and `daemon status`, name what runs and where.
+- None of this applies to an address from `--url` or `MCUSCOPE_URL`.
+
 A command that writes to a board (`cmd`, `send`, `break`, `sysrq`, the bus sugar, `wait`/`assert --send`) needs `-p` whenever more than one port is attached, whatever their state: without it the daemon refuses (exit `1`) and the CLI lists the aliases. With one port attached, that port is the default.
 A read without `-p` spans every port; its text rows then carry a `[port]` column after the time whenever more than one board can appear: the attached ports, the ports with stored rows (`GET /ports` `stored`) and the result's own rows counted as one set, the rule the daemon's text export applies, so the shape of a finished result does not depend on which boards it happened to hold.
 The daemon's own rows (port `""`) show `[-]`, which no alias can spell.

@@ -58,6 +58,7 @@ from .cli_daemonctl import (
     _stderr_tail,
     _stop_running_daemon,
     _write_pid_record,
+    daemon_elsewhere,
     port_restore_line,
     require_bindable,
 )
@@ -3778,7 +3779,9 @@ def daemon_restart(
         die("--open cannot be combined with --json", 1)   # before anything is stopped
     from .config import default_config_path
 
-    body = _status_body(s, timeout=5.0, refuse_hung=True)
+    elsewhere = daemon_elsewhere(s, restarting=True)
+    running = elsewhere or s
+    body = _status_body(running, timeout=5.0, refuse_hung=True)
     # Same daemon again: its config file and sim port are carried unless overridden, or a
     # restart after `start -c x --sim` came back on the default capture with no sim port.
     # Not the default path, which a daemon started without one reports: forwarding it would
@@ -3794,11 +3797,13 @@ def daemon_restart(
         err(f"no daemon running at {s.url}; starting one")
         _start_daemon(ctx, config, sim, wait_s, open_ui)
         return
-    sim = sim or _has_sim(s)
-    restore = PortRestore(s)
+    if elsewhere is not None:
+        _refuse_taken_address(elsewhere, config)
+    sim = sim or _has_sim(running)
+    restore = PortRestore(running)
     try:
         # The stop too: interrupted after the daemon accepted it, the ports are gone as well.
-        _stop_daemon(s, restarting=True)
+        _stop_daemon(running, restarting=True)
         _start_daemon(ctx, config, sim, wait_s, open_ui, restore=restore)
     finally:
         restore.report_unfinished()
@@ -3806,10 +3811,26 @@ def daemon_restart(
         raise typer.Exit(1)
 
 
+def _refuse_taken_address(running: Settings, config: str | None) -> None:
+    """Exit 1 when the daemon at `running` could not bind the address `config` has now: checked
+    before it is stopped, since the capture would be left with no daemon."""
+    from .daemon import _port_conflict
+
+    url, _, host = resolve_url(None, config, strict=True)
+    port = _host_port(dataclasses.replace(running, url=url))[1]
+    if port == _host_port(running)[1]:
+        return   # its own listener can be the conflict: a wildcard bind over one address
+    conflict = _port_conflict(host or "127.0.0.1", port)
+    if conflict is not None:
+        die_daemon(f"nothing was stopped, since the daemon could not start at the config's "
+                   f"address: {conflict}")
+
+
 @daemon_app.command("stop")
 def daemon_stop(ctx: typer.Context) -> None:
     """Stop the local mcuscoped daemon, however it was started."""
-    _stop_daemon(settings_of(ctx))
+    s = settings_of(ctx)
+    _stop_daemon(daemon_elsewhere(s) or s)
 
 
 def _stop_daemon(s: Settings, restarting: bool = False) -> None:

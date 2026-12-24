@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -19,17 +20,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 import typer
 
-from mcuscope import cli, cli_daemonctl
+from mcuscope import cli, cli_client, cli_daemonctl
 from mcuscope.cli_client import Settings
 from mcuscope.pidfile import pid_running, read_pid_record
-from tests.support import dead_pid
-from tests.test_cli import _PIDDIR_ENV_SKIP, _run_mcu_data_home, _write_pid_record
+from tests.support import CHILD_TEXT, child_env, dead_pid, free_port
+from tests.test_cli import _PIDDIR_ENV_SKIP, MCU, _run_mcu_data_home, _write_pid_record
 
 
 class _FakeDaemon:
     """/status naming `pid` while `alive()`; /shutdown refused (403) or accepted."""
 
-    def __init__(self, pid: int, alive: Callable[[], bool], accept: bool) -> None:
+    def __init__(self, pid: int, alive: Callable[[], bool], accept: bool, **status) -> None:
         state = {"alive": alive}
         self.state = state
 
@@ -48,7 +49,7 @@ class _FakeDaemon:
             def do_GET(self) -> None:
                 if self.path == "/status" and state["alive"]():
                     self._send(200, {"version": "9.9.9", "uptime_s": 1, "ports": [],
-                                     "pid": pid})
+                                     "pid": pid, **status})
                 else:
                     self._send(404, {"error": "gone"})
 
@@ -1085,3 +1086,182 @@ def test_daemon_stop_reports_removing_a_stale_pid_record(tmp_path) -> None:
     assert r.returncode == 1
     assert "removed stale pid file" in r.stderr and str(dead) in r.stderr
     assert not os.path.exists(path)
+
+
+# -- a [server] address changed after the daemon started ------------------------------------
+
+
+@pytest.fixture
+def moved(data_dir, tmp_path, monkeypatch):
+    """A config that names a dead address, and a way to run daemons recorded at others."""
+    monkeypatch.delenv("MCUSCOPE_URL", raising=False)
+    monkeypatch.delenv("MCUSCOPED_CONFIG", raising=False)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setenv("MCUSCOPE_CONFIG_DIR", str(cfg))
+    config = cfg / "config.toml"
+    config.write_text(f"[server]\nport = {free_port()}\n", encoding="utf-8")
+    fakes, procs = [], []
+
+    def run(config_path=config, *, record: int | None = None, **status) -> types.SimpleNamespace:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        threading.Thread(target=proc.wait, daemon=True).start()
+        procs.append(proc)
+        fake = _FakeDaemon(proc.pid, lambda: pid_running(proc.pid), accept=False,
+                           config_path=str(config_path), **status)
+        fakes.append(fake)
+        port = fake.httpd.server_address[1]
+        path = data_dir / f"mcuscoped-127.0.0.1-{port}.pid"
+        path.write_text(str(record or proc.pid), encoding="utf-8", newline="")
+        return types.SimpleNamespace(proc=proc, url=fake.url, record=path)
+
+    yield types.SimpleNamespace(run=run, config=config, tmp=tmp_path)
+    for fake in fakes:
+        fake.close()
+    for proc in procs:
+        proc.kill()
+        proc.wait(5)
+
+
+def test_stop_finds_this_configs_daemon_at_the_address_it_started_on(moved, capsys) -> None:
+    ours, other = moved.run(), moved.run(moved.tmp / "other.toml")
+    assert cli.main(["daemon", "stop"]) == 0, capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert f"stopped mcuscoped (pid {ours.proc.pid})" in out and f"running at {ours.url}" in err
+    assert ours.proc.wait(5) is not None and not ours.record.exists()
+    assert other.proc.poll() is None and other.record.exists(), "another config's daemon"
+
+
+def _nothing_stopped(capsys, *daemons, argv=("daemon", "stop")) -> str:
+    assert cli.main(list(argv)) == 1
+    err = capsys.readouterr().err
+    for d in daemons:
+        assert d.proc.poll() is None and d.record.exists(), err
+    return err
+
+
+def test_stop_only_names_a_daemon_of_another_config(moved, capsys) -> None:
+    other = moved.run(moved.tmp / "other.toml")
+    err = _nothing_stopped(capsys, other)
+    assert "nothing was stopped" in err and f"{other.url} (pid {other.proc.pid}, config " in err
+
+
+def test_stop_only_names_two_daemons_on_this_config(moved, capsys) -> None:
+    a, b = moved.run(), moved.run()
+    err = _nothing_stopped(capsys, a, b)
+    assert a.url in err and b.url in err
+
+
+def test_a_daemon_that_does_not_say_its_config_is_never_guessed_at(moved, capsys) -> None:
+    """A 0.4.0 daemon reports a relative path, which says nothing here."""
+    d = moved.run("config.toml")
+    assert d.url in _nothing_stopped(capsys, d)
+
+
+def test_a_record_whose_pid_is_not_the_one_serving_is_no_daemon_of_ours(moved, capsys) -> None:
+    """A recycled pid, or another machine's daemon behind a tunnel."""
+    d = moved.run(record=os.getpid())
+    assert "nothing to stop" in _nothing_stopped(capsys, d)
+
+
+def test_an_address_the_user_gave_is_the_only_one_asked(moved, monkeypatch, capsys) -> None:
+    d = moved.run()
+    dead = f"http://127.0.0.1:{free_port()}"
+    assert "nothing to stop" in _nothing_stopped(capsys, d, argv=["--url", dead, "daemon", "stop"])
+    monkeypatch.setenv("MCUSCOPE_URL", dead)
+    assert "nothing to stop" in _nothing_stopped(capsys, d)
+
+
+def test_a_restart_stops_nothing_when_the_new_address_is_taken(moved, capsys) -> None:
+    d = moved.run()
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        moved.config.write_text(f"[server]\nport = {taken.getsockname()[1]}\n", encoding="utf-8")
+        # Accepts and never answers would be a hung daemon: answer as something else.
+        threading.Thread(target=_refuse_all, args=(taken,), daemon=True).start()
+        err = _nothing_stopped(capsys, d, argv=["daemon", "restart"])
+    assert "already in use" in err
+
+
+def _refuse_all(listener: socket.socket) -> None:
+    while True:
+        try:
+            conn = listener.accept()[0]
+        except OSError:
+            return
+        conn.close()
+
+
+@pytest.mark.parametrize(("config", "started"), [("other.toml", True), (None, False)])
+def test_a_restart_starts_beside_a_daemon_that_cannot_hold_its_capture(
+    moved, monkeypatch, capsys, config, started,
+) -> None:
+    """Beside another config's daemon it goes on as before; two on this config are refused."""
+    for _ in range(2):
+        moved.run(*([moved.tmp / config] if config else []), db_path=str(moved.tmp / "x.db"))
+    starts: list[object] = []
+    monkeypatch.setattr(cli, "_start_daemon", lambda *a, **kw: starts.append(a))
+    rc = cli.main(["daemon", "restart"])
+    assert (rc, bool(starts)) == ((0, True) if started else (1, False)), capsys.readouterr().err
+
+
+def test_the_unreachable_message_names_the_running_daemon(moved, capsys) -> None:
+    ours = moved.run()
+    for argv in (["status"], ["tail", "-f"]):
+        assert cli.main(argv) == 3
+        err = capsys.readouterr().err
+        assert f"is running at {ours.url} (pid {ours.proc.pid}" in err, err
+        assert "'mcu daemon restart'" in err and "daemon start" not in err, err
+    assert cli.main(["daemon", "status"]) == 3
+    assert ours.url in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::1", "::", "my-board.local"])
+def test_a_records_name_gives_back_the_address_it_was_made_from(
+    data_dir, monkeypatch, host
+) -> None:
+    from mcuscope.pidfile import pid_file_path
+
+    with open(pid_file_path(host, 8600), "w", encoding="utf-8", newline="") as fh:
+        fh.write(str(os.getpid()))
+    asked: list[Settings] = []
+
+    def probe(self, *a, **kw):
+        asked.append(self.s)
+        return cli_client.HUNG, None, {}
+
+    monkeypatch.setattr(cli_client.Client, "probe_status", probe)
+    s = Settings(url="http://127.0.0.1:1", json_out=False, port=None)
+    (found,) = cli_daemonctl._running_daemons(s)
+    assert found.s.bind_host == host and [a.url for a in asked] == [
+        cli_client.server_url(host, 8600)]
+
+
+def test_a_restart_moves_the_daemon_to_the_configs_new_address(tmp_path) -> None:
+    """End to end, as the settings dialog leaves it: the port saved while the daemon runs."""
+    home = str(tmp_path / "home")
+    old, new = free_port(), free_port()
+    env = child_env(home, MCUSCOPE_CONFIG_DIR=str(tmp_path))
+    env.pop("MCUSCOPE_URL", None)
+    env.pop("MCUSCOPED_CONFIG", None)
+
+    def mcu(*argv: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*MCU, *argv], capture_output=True, **CHILD_TEXT, timeout=90,
+                              env=env)
+
+    config = tmp_path / "config.toml"
+    config.write_text(f"[server]\nport = {old}\n", encoding="utf-8")
+    try:
+        r = mcu("daemon", "start")
+        assert r.returncode == 0, r.stderr
+        config.write_text(f"[server]\nport = {new}\n", encoding="utf-8")
+        r = mcu("daemon", "restart")
+        assert r.returncode == 0, r.stderr
+        assert f"127.0.0.1:{old}" in r.stderr and f"127.0.0.1:{new}/ui/" in r.stdout
+        assert mcu("status").returncode == 0
+        with socket.socket() as probe:
+            assert probe.connect_ex(("127.0.0.1", old)) != 0, "the old one still runs"
+    finally:
+        r = mcu("daemon", "stop")
+    assert r.returncode == 0, r.stderr

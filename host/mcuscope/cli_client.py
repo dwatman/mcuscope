@@ -97,6 +97,23 @@ def bypasses_proxy(url: str) -> bool:
 _CONNECT_HOST = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 
 
+def server_url(host: str, port: int) -> str:
+    """The url that reaches a daemon bound to host:port."""
+    connect = _CONNECT_HOST.get(host, host)
+    if ":" in connect:
+        connect = f"[{connect}]"   # an IPv6 literal
+    return f"http://{connect}:{port}"
+
+
+def config_file(config_path: str | None = None) -> str:
+    """The config file a daemon started here with `config_path` runs on: it, else
+    MCUSCOPED_CONFIG, else the default one."""
+    from .dirs import user_dir
+
+    return os.path.expanduser(config_path or os.environ.get("MCUSCOPED_CONFIG") or os.path.join(
+        user_dir("config"), "config.toml"))
+
+
 def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str] | None:
     """`(url, bind host)` from a config's [server] table, or None with no config file.
 
@@ -104,11 +121,7 @@ def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str]
     read is warned about and skipped, or refused when `strict` (a start that would run on
     it): skipping probed the default address, where another daemon could answer.
     """
-    from .dirs import user_dir
-
-    path = config_path or os.environ.get("MCUSCOPED_CONFIG") or os.path.join(
-        user_dir("config"), "config.toml")
-    path = os.path.expanduser(path)
+    path = config_file(config_path)
     if not os.path.isfile(path):
         return None
     from .config import ConfigError, load_config
@@ -120,11 +133,7 @@ def config_url(config_path: str | None, strict: bool = False) -> tuple[str, str]
             die(f"error: {exc}", 1)
         err(f"warning: {exc}; using {DEFAULT_URL}")
         return None
-    host, port = server.host, server.port
-    connect = _CONNECT_HOST.get(host, host)
-    if ":" in connect:
-        connect = f"[{connect}]"   # an IPv6 literal
-    return f"http://{connect}:{port}", host
+    return server_url(server.host, server.port), server.host
 
 
 def resolve_url(
@@ -163,6 +172,15 @@ def start_hint(s: Settings) -> str:
     """
     if s.url_from not in ("config", "default"):
         return ""
+    from .cli_daemonctl import running_elsewhere
+
+    elsewhere = running_elsewhere(s)
+    if elsewhere.ours is not None:
+        return (f"; the daemon on this config is running at {elsewhere.ours.named()}: "
+                "'mcu daemon restart' brings it to the address the config has now")
+    if elsewhere.found:
+        return (f"; running elsewhere: {elsewhere.named()}. Reach one with --url, or start this "
+                "config's with 'mcu daemon start'")
     return "; start it with 'mcu daemon start' (or run 'mcuscoped')"
 
 

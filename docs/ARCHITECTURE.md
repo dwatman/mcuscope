@@ -196,6 +196,9 @@ Only the daemon touches the port, so there is no "port busy", and capture contin
   A start that loses the race for its URL stops its own child at once (`_reap_losing_start`): that child is still inside the capture lock's 2 s retry, and left alone it took the port as soon as the winner stopped.
   - Ours or lost is decided on the random id `start` hands its child (`MCUSCOPED_START_ID`), which the daemon echoes as `X-Mcuscope-Start-Id` on every response, guard refusals included. Pids cannot decide it: a launcher chain (venv shim, uv trampoline) puts unknown processes between the child and the daemon.
   - `daemon stop` still matches pids (`pid`, and on Windows `ppid`), because it must know which local process to signal.
+  - `daemon stop` and `restart` follow a daemon whose `[server]` address was changed in the config after it started (`daemon_elsewhere`), through the live pid records of the data dir.
+    Several daemons on different configs can share that dir, so one is acted on only when `/status` at the record's address names both the recorded pid and this config file, and no other daemon could be meant. The capture alone does not decide: another config can name the same one.
+    An address the user gave (`--url`, `MCUSCOPE_URL`) is never replaced.
   - A start answered with its id rewrites the pid record to name its own child (`_record_own_daemon`): a racing loser's record can land last, and its reap would leave the winner unrecorded.
   - `_stop_child` is the one terminate, grace (`DAEMON_STOP_GRACE_S`), kill sequence, shared with `_abandon_daemon`. On Windows terminating the launcher ends the interpreter through the launcher's kill-on-close job.
   - `PortRestore` carries the attached ports over a restart. The new daemon's own `/ports` says which ones the config attached, so the CLI never reads the config to decide.
