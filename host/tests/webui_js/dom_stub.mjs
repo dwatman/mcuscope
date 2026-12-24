@@ -425,6 +425,29 @@ export function installPaneTpl(env) {
   env.byId("paneTpl").content.appendChild(root);
 }
 
+// Runs `fn` with every match of the pattern `source` costing `ms` on a faked performance.now and
+// finding nothing, and returns how many there were. A pattern that really backtracks for `ms`
+// costs the runner's own time, by an amount that differs 25-fold between machines.
+export function withSlowRegex(source, ms, fn) {
+  const { test, exec } = RegExp.prototype;
+  const now = performance.now;
+  let clock = now.call(performance), matches = 0;
+  const slow = (real, none) => function (s) {
+    if (this.source !== source) return real.call(this, s);
+    matches += 1;
+    clock += ms;
+    return none;
+  };
+  performance.now = () => clock;
+  RegExp.prototype.test = slow(test, false);
+  RegExp.prototype.exec = slow(exec, null);
+  try { fn(); } finally {
+    Object.assign(RegExp.prototype, { test, exec });
+    performance.now = now;
+  }
+  return matches;
+}
+
 // What elementFromPoint hits over a rendered terminal line: a cell inside the line's `.ln` div,
 // which carries its row as terminal.js's render leaves it.
 export function lineCell(row) {
