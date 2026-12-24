@@ -2213,6 +2213,7 @@ Panels:
       The ids field is disabled while the snapshot is picked, since the snapshot ignores it.
       Paused, the shown-window mode covers the span the rows the frozen table shows under its id filter came from.
     - The sessions list in Settings keeps its own `.db` export, which is a whole capture database rather than a range, and a bundle (zip) of the same run.
+      After a capture reset (3.4) its `export`, `bundle` and `delete` send nothing for a row listed before it: they say so and read the list again, since ids restart.
 - **Marker**: text field plus button posting to `POST /marker`, acknowledged in the command result strip; markers render as distinct divider lines in the terminal view.
   Firmware markers (`!m`, section 2.5) render identically, with their `!m [@<tick>] ` wire prefix stripped for display and their tick feeding the shared time base like any other event's.
 - **Session control**: a `session` button in the status bar starts and stops a named session.

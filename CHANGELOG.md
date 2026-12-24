@@ -197,6 +197,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu session export`: the exported database decodes its samples from the first one; until the board repeated its definitions, it showed raw lines and numbers without labels or units.
 - `mcu session export --bundle`: `manifest.json` says when the run's oldest lines were already deleted (`trimmed`), and its `lost` also names a loss that has no `sys` row yet. Such a run looked whole.
 - Simulator: a refused `can filter` or `sim fail` no longer changes the filter, or the failure, already in force.
+- Web UI: an open Settings dialog kept the session list of a capture that had been replaced, so `delete` there could remove a run of the new one. It is refused now, as `export` and `bundle` are, and the list is read again.
 
 ### Changed
 
