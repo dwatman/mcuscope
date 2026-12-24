@@ -171,6 +171,23 @@ def test_plot_channels_sends_the_port(monkeypatch, capsys) -> None:
     assert asked == [{"port": "sim"}, {}]
 
 
+def test_a_channels_age_is_by_the_daemons_clock(monkeypatch, capsys) -> None:
+    """Rows are stamped by it; this machine's can be years off (a remote --url)."""
+    chans = [{"name": name, "sid": None, "last_value": 1, "last_ts": ts, "count": 1}
+             for name, ts in (("live", 998.0), ("stale", 900.0))]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"now": 1000.0} if request.url.path == "/status"
+                              else {"channels": chans})
+
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, handler, "plot", "channels")
+    assert rc == 0, err
+    assert [line.split("age=")[1].split()[0] for line in out.splitlines()] == ["2s", "1m"]
+    rc, out, _ = run_mcu_canned(monkeypatch, capsys, handler,
+                                "--json", "plot", "channels", "--active", "5")
+    assert [ch["name"] for ch in json.loads(out)["channels"]] == ["live"]
+
+
 # -- a paged export that dies mid-walk leaves no file (HEALTH-15 C06) --------------------
 
 

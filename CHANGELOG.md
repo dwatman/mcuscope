@@ -81,6 +81,10 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu log export --decode` with a filter named samples by an old `!pd` when the new one fell between two pages of 1000 lines.
 - `mcu log export`, `can dump` and `plot export` refuse `-o DIR/` and an empty `-o`, as `session export` did; `-o DIR/` with no such directory wrote a file called `DIR`.
 - `mcu --json plot export --wide` refuses a channel called `ts` or `tick_ms`, which replaced the sample's own time.
+- `mcu session delete --data` gave up after 30 s on a long delete that the daemon went on to finish.
+- `mcu purge --before-days` and `mcu plot channels` took ages by this computer's clock, which is wrong for a daemon on another machine whose clock differs: a purge could delete newer lines than asked.
+- `--json` errors for a port that dropped, was busy or failed a write said `"kind": "usage"`, as if the command were wrong. They are `port_disconnected` and `daemon_error` now.
+- `mcu can dump -f` that gives up on a daemon in trouble says the daemon's reason instead of a bare HTTP status.
 - `mcu log export --limit N` with `--names` or `--changes` counts the lines it read in its note about older matches.
 - `mcu session export` gave up on a session that took the daemon over 5 minutes to build (a bundle of about 4 million lines).
 - A session bundle failed when one of its text files passed 2 GB.

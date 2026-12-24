@@ -106,3 +106,18 @@ def test_a_retrospective_assert_waits_past_each_patterns_budget(monkeypatch, cap
     assert seen[-1] > 3 * cli.MATCH_BUDGET_S
     live = _read_timeouts(monkeypatch, capsys, "assert", "--forbid", "b", "--timeout", "2000")
     assert live[-1] == pytest.approx(2.0 + cli.READ_TIMEOUT_S)
+
+
+def test_a_bulk_delete_is_waited_for_as_long_by_session_as_by_purge(monkeypatch, capsys) -> None:
+    """Both run the daemon's one bulk delete, which waits for a bundle in progress."""
+    seen: dict[str, float] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.method + request.url.path] = request.extensions["timeout"]["read"]
+        return httpx.Response(200, json={
+            "sessions": [{"id": 7, "name": "run", "lines": 3}], "lines_deleted": 3, "deleted": 3})
+
+    for argv in (["session", "delete", "run", "--data", "-y"], ["purge", "--all", "-y"]):
+        rc, _, err = run_mcu_canned(monkeypatch, capsys, handler, *argv)
+        assert rc == 0, err
+    assert seen["DELETE/sessions/7"] == seen["POST/purge"] == 600.0

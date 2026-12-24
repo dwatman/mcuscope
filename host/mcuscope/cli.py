@@ -34,6 +34,7 @@ from .cli_client import (
     bypasses_proxy,
     check_daemon_version,
     die_bad_url,
+    error_text,
     resolve_url,
     start_hint,
 )
@@ -1098,6 +1099,15 @@ def _iter_pages_asc(s: Settings, params: dict[str, Any]) -> Iterator[list[dict[s
         params["since_id"] = last
 
 
+def _daemon_now(client: Client) -> float:
+    """Now on the daemon's clock, which stamps the rows (SPEC 3.4): this machine's can differ."""
+    status = client.get("/status")
+    now = status.get("now") if isinstance(status, dict) else None
+    if not isinstance(now, (int, float)) or isinstance(now, bool):
+        die_daemon("unexpected response from daemon: /status 'now' is not a number")
+    return now
+
+
 def _absolute_window(
     s: Settings, since_ts: float | None, until_ts: float | None, last_ms: int | None,
     session: str | None,
@@ -1129,10 +1139,7 @@ def _absolute_window(
             if newest and isinstance(newest[0], dict):
                 anchor = newest[0].get("ts")
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
-        status = Client(s).get("/status")
-        anchor = status.get("now") if isinstance(status, dict) else None
-        if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
-            die_daemon("unexpected response from daemon: /status 'now' is not a number")
+        anchor = _daemon_now(Client(s))
     cut = anchor - last_ms / 1000
     # One float below: `since_ts` is strict and the daemon's `last_ms` floor inclusive, so
     # `--last-ms 0` keeps the anchor row as the daemon does.
@@ -2394,6 +2401,11 @@ def session_export(
         print(f"wrote {written} bytes to {out_file}")
 
 
+# A bulk delete the daemon carries through even with the client gone. It also waits for
+# another delete, a retention sweep or a bundle in progress.
+DELETE_TIMEOUT_S = 600.0
+
+
 def _resolve_session(client: Client, name: str) -> dict[str, Any]:
     """The session row `name` (a name or an id) refers to, or exit 1."""
     # name= resolves server-side through the sessions name index, so a session past the
@@ -2419,7 +2431,8 @@ def session_delete(
         confirm_or_exit(
             f"delete session {one_line(match['name'])} and its {match['lines']} captured lines?"
         )
-    res = Client(s).delete(f"/sessions/{match['id']}", params={"data": str(bool(data)).lower()})
+    res = Client(s).delete(f"/sessions/{match['id']}", params={"data": str(bool(data)).lower()},
+                           timeout=DELETE_TIMEOUT_S if data else READ_TIMEOUT_S)
     if s.json_out:
         out_json(res)
     else:
@@ -2489,18 +2502,18 @@ def purge(
         die("--before-days must be greater than 0 (use --all to delete everything)", 1)
     if id_from is not None and id_to is not None and id_from > id_to:
         die(f"--id-from {id_from} is after --id-to {id_to}", 1)
+    client = Client(s)
     body: dict[str, Any] = {"dry_run": True}
     if session is not None:
         body["session"] = session
     elif before_days is not None:
-        body["before_ts"] = time.time() - before_days * 86400
+        body["before_ts"] = _daemon_now(client) - before_days * 86400
     elif all_:
         body["all"] = True
     else:
         body["id_from"] = id_from
         body["id_to"] = id_to
 
-    client = Client(s)
     preview = client.post("/purge", body, timeout=120.0)
     if dry_run:
         if s.json_out:
@@ -2520,7 +2533,7 @@ def purge(
             f"permanently delete {preview['deleted']} lines{_ids_clause(preview)}?"
         )
     body["dry_run"] = False
-    res = client.post("/purge", body, timeout=600.0)
+    res = client.post("/purge", body, timeout=DELETE_TIMEOUT_S)
     if s.json_out:
         out_json(res)
     else:
@@ -2967,7 +2980,8 @@ def can_ids(
     for name, value in (("last_ms", last_ms), ("since_ts", since_ts), ("until_ts", until_ts)):
         if value is not None:
             params[name] = value
-    body = Client(s).get("/can/ids", params=params)
+    client = Client(s)
+    body = client.get("/can/ids", params=params)
     rows = _list_field(body, "ids")
     if s.json_out:
         out_json(body)
@@ -2975,7 +2989,7 @@ def can_ids(
     rows.sort(key=lambda r: (r["port"], number_field(r, "bus"), number_field(r, "can_id"),
                              r["ext"]))
     show_port = bool(rows) and _port_column(s, rows)
-    now = time.time()
+    now = _daemon_now(client) if rows else 0.0
     for row in rows:
         print(fmt_can_id(row, now, show_port))
     if not rows:
@@ -3162,7 +3176,10 @@ def _poll_frames(client: Client, params: dict[str, Any]) -> Any:
         die_bad_url(s.url, exc)
     if 400 <= resp.status_code < 500:
         client.fail(resp)
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        # Not raise_for_status, whose text is the status line and a link in place of the reason.
+        raise httpx.HTTPStatusError(
+            f"{error_text(resp)} (HTTP {resp.status_code})", request=resp.request, response=resp)
     return resp.json()
 
 
@@ -3270,9 +3287,10 @@ def plot_channels(
     """List discovered plot channels (name, stream, unit, last value, age, point count)."""
     s = settings_of(ctx)
     # -p narrows to one board: two boards declaring one name otherwise merge into one row.
-    body = Client(s).get("/plot/channels", params={"port": s.port} if s.port else None)
+    client = Client(s)
+    body = client.get("/plot/channels", params={"port": s.port} if s.port else None)
     channels = _list_field(body, "channels")
-    now = time.time()
+    now = _daemon_now(client) if channels and (active is not None or not s.json_out) else 0.0
     if active is not None:
         # Channels from firmware flashed weeks ago sit next to live ones with the same
         # last_value; the age is what tells them apart.

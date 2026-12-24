@@ -1464,6 +1464,7 @@ Exit codes (contract for AI use): `0` success/match, `1` error (bus ERR, HTTP er
 
 With `--json`, a fatal error is the object `{"error", "kind", "exit_code"}`: `error` is the message without the human `error: ` prefix, and `kind` is one of a fixed vocabulary, so a caller picks its next step without parsing prose:
 `ambiguous_port`, `no_such_port`, `port_disconnected`, `no_such_session`, `bad_regex`, `usage` (anything the CLI refused or failed at itself, an interrupt (`interrupted`, `aborted`) included, and a request the daemon refused as malformed: 400, 413, 422), `unreachable` (exit `3`), `daemon_error` (anything else the daemon failed or refused).
+A 400 whose request was right has the kind of its cause: `port X disconnected` is `port_disconnected`, and a port that is busy, detached or failed the write or the break, and a failed export, are `daemon_error`.
 A 422 names the CLI's flags rather than the daemon's fields (`--timeout`, not `timeout_ms`).
 
 `mcu assert` reads `1` as **assertion failed** rather than "could not answer": a window that closes with an expectation unmet is a verdict, not an inability to reach one, so it never exits `2`.
@@ -1522,7 +1523,7 @@ Interrupting a `-f` follow with Ctrl-C is exit `0`, since the stream was unbound
 
 `--from`/`--to` take `[YYYY-MM-DDT]HH:MM[:SS[.fff]]`, local time, today unless a date is given (an overnight window needs the date form); `--from` after `--to` is a usage error.
 Rows print their time cut to the millisecond, so a `--to` with three fraction digits includes the whole of that millisecond, and with it the row it was copied from.
-`--from` maps to `since_ts` and `--to` to `until_ts`, both applied by the daemon (3.4); `--last-ms` is converted to one absolute `since_ts` before paging, counted back from the daemon's clock (`/status` `now`) or an ended `--session`'s newest line, so a walk that takes time does not slide its old edge; that anchor plus the 10 s window slack becomes its `until_ts` (the smaller of it and `--to`), the ceiling the daemon gives a `last_ms` window (3.4).
+`--from` maps to `since_ts` and `--to` to `until_ts`, both applied by the daemon (3.4); `--last-ms` is converted to one absolute `since_ts` before paging, counted back from the daemon's clock (`/status` `now`) or an ended `--session`'s newest line, so a walk that takes time does not slide its old edge (`purge --before-days`, `plot channels --active` and every printed age use that clock too); that anchor plus the 10 s window slack becomes its `until_ts` (the smaller of it and `--to`), the ceiling the daemon gives a `last_ms` window (3.4).
 `--last-ms` takes 0 to 10^15 (1 to 10^15 on `mcu assert`, whose daemon refuses an empty retrospective window); outside that range it is a usage error.
 The bounds are not alternatives: every one given is applied, so `--session`, `--last-ms`, `--from` and `--to` intersect rather than replace one another (9.2), on `mcu lines`, `mcu log export`, `mcu can dump`, `mcu can ids` and `mcu plot export` alike.
 `--decode` renders `!ps` rows as `s<sid> name=value ...` from the stream's `!pd`: enum labels, bit lanes joined by `|` (`-` when none set), unit appended (`vbat=25.54V`); an ad-hoc `!p` row renders as `p:<names> name=value ...`.

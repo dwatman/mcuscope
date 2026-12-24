@@ -175,7 +175,8 @@ def test_a_can_follow_on_a_daemon_answering_500_gives_up_as_1_not_unreachable(
     rc = cli.main(["can", "dump", "-n", "0", "-f"])
     err = capsys.readouterr().err
     assert rc == 1, err
-    assert "kept failing for 0.2s" in err and "unreachable" not in err, err
+    assert "kept failing for 0.2s: boom (HTTP 500)" in err and "unreachable" not in err, err
+    assert "Server error" not in err and "mozilla" not in err, "httpx's text, not the reason"
 
 
 def test_a_can_follow_whose_polls_cannot_connect_still_gives_up_as_3(monkeypatch, capsys) -> None:
@@ -303,6 +304,15 @@ def test_can_dump_candump_refuses_what_it_cannot_do(capsys) -> None:
                          (["--json"], "--candump and --json")):
         assert cli.main(["can", "dump", "--candump", *extra, *UNREACHABLE]) == 1
         assert words in capsys.readouterr().err
+
+
+def test_the_daemons_several_ports_refusal_names_the_clis_flags(monkeypatch, capsys) -> None:
+    canned(monkeypatch, lambda request: httpx.Response(400, json={
+        "error": "format=candump has no port column, and this capture has several "
+                 "ports: choose one with port="}))
+    assert cli.main(["can", "dump", "--candump", *UNREACHABLE]) == 1
+    assert capsys.readouterr().err == ("error: --candump has no port column, and this capture has "
+                                       "several ports: choose one with -p\n")
 
 
 def canned_text(monkeypatch, body: str) -> list[httpx.Request]:

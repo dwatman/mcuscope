@@ -130,13 +130,19 @@ ERROR_KINDS = (
 )
 
 
+# A 400 of the daemon's whose request was right: the port or the disk failed it.
+FAILED_NOT_REFUSED = re.compile(
+    r"port \S+ (is busy with |write failed: |break failed: |detached$)|export failed: "
+    r"|response received but storing it failed: ")
+
+
 def daemon_error_kind(msg: str) -> str:
     """The `kind` of a refusal the daemon worded (its 4xx `error`, a WebSocket close reason)."""
     if msg.startswith("port is ambiguous"):
         return "ambiguous_port"
     if msg.startswith("no such port"):
         return "no_such_port"
-    if msg.startswith("port ") and msg.endswith(" is not connected"):
+    if msg.startswith("port ") and msg.endswith((" is not connected", " disconnected")):
         return "port_disconnected"
     if msg.startswith("no such session"):
         return "no_such_session"

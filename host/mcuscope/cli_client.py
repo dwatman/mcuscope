@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from . import __version__
-from .cli_output import AtomicOut, daemon_error_kind, die, die_daemon, err
+from .cli_output import (
+    FAILED_NOT_REFUSED,
+    AtomicOut,
+    daemon_error_kind,
+    die,
+    die_daemon,
+    err,
+)
 
 if TYPE_CHECKING:
     import httpx
@@ -178,6 +185,12 @@ _CLI_FLAGS = {
     "serial_number": "--serial", "names": "--names", "bus": "--bus", "id": "--id",
     "deadband": "--deadband", "note": "--note", "before_ts": "--before-days",
     "id_from": "--id-from", "id_to": "--id-to", "dest": "DEST",
+}
+# Words of the daemon's other refusals that name its REST API, as the CLI has them.
+_CLI_WORDS = {
+    "see /plot/channels": "see 'mcu plot channels'",
+    "format=candump has": "--candump has",
+    "choose one with port=": "choose one with -p",
 }
 # `field: ...` or `field.3: ...` at the start of each `; `-joined part of a 422's text.
 _FIELD_RE = re.compile(r"(^|; )([a-z_]+)((?:\.[0-9]+)?): ")
@@ -349,8 +362,10 @@ class Client:
 
     def fail(self, resp: httpx.Response) -> NoReturn:
         """Exit 1 with the daemon's error."""
-        # The daemon names its REST route; a CLI user's way to the same list is the command.
-        msg = error_text(resp).replace("see /plot/channels", "see 'mcu plot channels'")
+        # The daemon names its REST routes and parameters; a CLI user has commands and flags.
+        msg = error_text(resp)
+        for rest, flag in _CLI_WORDS.items():
+            msg = msg.replace(rest, flag)
         if resp.status_code == 503 and msg.startswith(SHUTDOWN_PREFIX):
             # A daemon shutting down under a long poll (/wait, /assert) answers 503 rather
             # than letting uvicorn cancel the handler into a generic 500. From the caller's
@@ -361,7 +376,8 @@ class Client:
             # A body or query the daemon's validation refused: named by the CLI's flags.
             die(f"error: {cli_field_names(msg)}", 1, "usage")
         kind = daemon_error_kind(msg)
-        if kind == "daemon_error" and resp.status_code in (400, 413):
+        if (kind == "daemon_error" and resp.status_code in (400, 413)
+                and not FAILED_NOT_REFUSED.match(msg)):
             kind = "usage"                 # a request the daemon refused as malformed
         if kind == "ambiguous_port":
             msg += " (with -p)"            # the daemon lists the aliases itself
