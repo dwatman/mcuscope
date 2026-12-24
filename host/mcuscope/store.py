@@ -94,12 +94,13 @@ CREATE INDEX IF NOT EXISTS idx_lines_chan_id ON lines(chan, id);
 DROP INDEX IF EXISTS idx_lines_chan_ts;
 -- `port` alone had no index, so `/lines?port=` with no `chan` planned as a full scan of
 -- the table btree - and it runs inline on the event loop, because query_lines_safe only
--- offloads a query carrying `match`. The cost is invisible on a busy port, where the
--- LIMIT fills from the newest rows, and paid in full on a *quiet* one, which is the
--- normal case: a board that is silent when idle still gets polled. Measured at 1M rows,
--- no ANALYZE: busy 0.3 ms, quiet 80 ms, absent 81 ms, linear in table size. With this
--- index all three are under 0.3 ms, and 200k inserts stayed within noise (1.31 s against
--- 1.43 s), because one more integer-keyed index on an append-only table is nearly free.
+-- offloads a query carrying `match` or a time bound. The cost is invisible on a busy
+-- port, where the LIMIT fills from the newest rows, and paid in full on a *quiet* one,
+-- which is the normal case: a board that is silent when idle still gets polled.
+-- Measured at 1M rows, no ANALYZE: busy 0.3 ms, quiet 80 ms, absent 81 ms, linear in
+-- table size. With this index all three are under 0.3 ms, and 200k inserts stayed
+-- within noise (1.31 s against 1.43 s), because one more integer-keyed index on an
+-- append-only table is nearly free.
 CREATE INDEX IF NOT EXISTS idx_lines_port_id ON lines(port, id);
 -- `port` with `chan`: neither index above serves both a quiet port with a busy channel
 -- and a busy port with a rare one (either choice walked millions of rows on the loop at
@@ -595,7 +596,7 @@ class _Drain:
     been inserted and have their ids.
 
     Not a write, so it never reaches the database and is never counted as a lost line.
-    `start_session` is what needs it (see `drain_writes`). The future's result is the newest
+    Opening a session is what needs it (see `drain_writes`). The future's result is the newest
     id then: no row queued ahead of the barrier is past it, every row behind it is.
     """
 
@@ -1148,12 +1149,15 @@ class Store:
         # can still be running when the 60 s tick fires, so the overlap is routine.
         # `delete_range` takes it too: a purge frees space the sweep already counted.
         self._sweep_lock = asyncio.Lock()
-        # Serialises the session-mutating methods (start_session, stop_session) against each
-        # other. `stop_session` suspends at the end marker's `add_line` before `end_id` is
-        # written, so two overlapping starts both saw the same active session, both closed
-        # it and both opened one: sessions cannot overlap or nest (see the SCHEMA comment),
-        # and the extra open row was then never closed. `delete_session` needs no lock - it
-        # is synchronous and contains no await, so it cannot interleave with either.
+        # Serialises the session-mutating methods (replace_session, open_auto_session,
+        # remove_session, stop_session) against each other. `stop_session` suspends at the
+        # end marker's `add_line` before `end_id` is written, so two overlapping starts both
+        # saw the same active session, both closed it and both opened one: sessions cannot
+        # overlap or nest (see the SCHEMA comment), and the extra open row was then never
+        # closed. A delete takes it too, through `remove_session`: `delete_session` is
+        # synchronous, but can still run while `stop_session` is suspended, and take the
+        # session it is closing. The bare `delete_session` is for code that holds this lock,
+        # or start-up.
         self._session_lock = asyncio.Lock()
         # Per-(port, name) plot channel summary, served by query_plot_channels_safe instead
         # of a GROUP BY over plot_points on every poll. Only the loop thread mutates it: the
@@ -2333,7 +2337,7 @@ class Store:
         `submit_line` returns before the writer has seen the line, so up to
         `_WRITE_QUEUE_MAX` lines can be waiting for an id at any moment. Anything reading
         `_next_id` as "the id the next captured line will take" needs those assigned first;
-        `start_session` is the caller.
+        `replace_session` and `_open_auto_locked` are the callers.
 
         A no-op with no writer running: nothing can be pending then, and the barrier would
         never be resolved.
@@ -2762,10 +2766,10 @@ class Store:
         `id_to` is None for a session that is still running; the span then ends at the
         last line captured when the copy starts.
 
-        The result is a normal MCUscope capture file, not a bespoke archive format: point
-        `mcuscoped --config` at it (or open it with any SQLite tool) and every query works
-        unchanged. The session row is carried across with its ids intact, so `--session`
-        still scopes correctly inside the copy.
+        The result is a normal MCUscope capture file, not a bespoke archive format: name it
+        as `storage.db_path` in a config file for `mcuscoped --config` (or open it with any
+        SQLite tool) and every query works unchanged. The session row is carried across with
+        its ids intact, so `--session` still scopes correctly inside the copy.
 
         The `!pd` rows in force as the span starts, at most `def_lookback` ids before it, come
         too: a definition is declared before the session as often as in it, and without it the
@@ -3852,9 +3856,9 @@ class Store:
             params.append(since_id)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         # CROSS JOIN, which in SQLite means "do not reorder", not a cartesian product.
-        # `lines` has no index on `port`, so a filter that lands on `l` looks selective to
-        # the planner and it drives the loop from `lines` instead - which also throws away
-        # the `ORDER BY cf.line_id DESC` index order, forcing every matching frame through a
+        # A filter that lands on `l` has an index (`port`, `ts`), so it looks selective to the
+        # planner and it drives the loop from `lines` instead - which also throws away the
+        # `ORDER BY cf.line_id DESC` index order, forcing every matching frame through a
         # temp b-tree before LIMIT can apply. Measured at 1M lines, `?port=`: 131 ms that
         # way against 0.4 ms driving from `can_frames`. Pinning the order costs nothing on
         # the other filters (identical plans) because `cf.line_id` is the primary key, so
@@ -3982,10 +3986,10 @@ class Store:
         and the newest sample with the port it came from; `port=` narrows to one board,
         since a name is unique only within a port (SPEC 2.5, 9.2).
 
-        A GROUP BY over plot_points would scan the whole table, and the web UI polls this
-        every second. The summary is exact between deletes; after one it is rebuilt from
-        SQL off the loop, once, on the next read. The plain GROUP BY form lives on as the
-        tests' oracle (tests/test_store_plot_summary.py).
+        A GROUP BY over plot_points would scan the whole table on every request. A delete is
+        subtracted from the summary; one that cannot be (see _forget_plot_points) has it
+        rebuilt from SQL off the loop, once, on the next read. The plain GROUP BY form lives
+        on as the tests' oracle (tests/test_store_plot_summary.py).
         """
         await self._settled_plot_summary()
         return self._plot_channels_from_summary(port)

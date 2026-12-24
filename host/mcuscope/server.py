@@ -3918,10 +3918,11 @@ def _sweep_export_orphans(db_path: str, key: str) -> None:
 class _ExportJob:
     """The temp files of one session export or bundle build, until a response owns them.
 
-    A build cannot be stopped mid-copy, so a handler cancelled under it (client gone, the
-    graceful-shutdown cap) abandons the job and whichever of the two finishes second removes
-    the files. Every file is listed in `live` (app.state.export_files) until removed, which is
-    what the lifespan's finaliser clears on a stop.
+    A build stops soon after an abandon, not at once, so a handler cancelled under it
+    (client gone, the graceful-shutdown cap) abandons the job and whichever of the two
+    finishes second removes the files. Every file is listed in `live`
+    (app.state.export_files) until removed, which is what the lifespan's finaliser clears on
+    a stop.
     """
 
     def __init__(self, live: set[str], db_path: str, key: str) -> None:
@@ -4391,8 +4392,8 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         return verdict(checked, (time.monotonic() - started) * 1000.0, gaps=gaps, resets=resets,
                        down=down)
 
-    # Live: same subscribe-before-watermark ordering as /wait, so a line committed between
-    # the two calls is judged rather than missed.
+    # Live: same watermark-before-subscribe ordering as /wait (see CaptureWatch.open), so a line
+    # committed between the two calls is judged rather than missed.
     ports = _ports(request)
     loop = asyncio.get_running_loop()
     port_obj = None

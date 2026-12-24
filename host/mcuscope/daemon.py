@@ -389,7 +389,7 @@ def _release_pid_on_terminating_signal(pid_path: str | None) -> None:
         signal.raise_signal(signal.SIGTERM)
 
     handlers = [(signal.SIGTERM, _handler)]
-    if hasattr(signal, "SIGBREAK"):  # Windows: what `mcu daemon stop` sends
+    if hasattr(signal, "SIGBREAK"):  # Windows: Ctrl-Break in the daemon's own console
         handlers.append((signal.SIGBREAK, _handler))
     if hasattr(signal, "SIGHUP"):    # POSIX only
         handlers.append((signal.SIGHUP, _hangup))

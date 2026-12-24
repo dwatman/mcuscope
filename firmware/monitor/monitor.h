@@ -160,7 +160,8 @@ int monitor_plot(const mon_plot_def_t *def, uint32_t tick,
 
 // --- bus shims ------------------------------------------------------------------------
 // The project implements these in its monitor_port.c against its own drivers. Every
-// shim has a weak default (monitor_cmds.c) returning MONITOR_ERR_NOSUP.
+// shim has a weak default: mon_can_rx_pop's (monitor.c) returns false, the others'
+// (monitor_cmds.c) return MONITOR_ERR_NOSUP.
 //
 // i2c address-probe convention: `i2c scan` calls mon_i2c_xfer with wr_len 0 AND
 // rd_len 0. The shim must return 0 if the address ACKs, MONITOR_ERR_NACK if it does not,

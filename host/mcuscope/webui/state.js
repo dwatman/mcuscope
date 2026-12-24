@@ -53,9 +53,9 @@ function resetTokenPrompt() {
 // HTTP 401 (authFetch, below), so concurrent refusals never double the prompt budget.
 //
 // `failedToken` is the token the caller's failed request actually carried (possibly null).
-// The HTTP 401 fetch and the WS handshake can both fail at once for the very same missing
-// token; without this check each would prompt in turn. If the stored token has already
-// moved on from `failedToken` - because the other path just supplied one - that newer token
+// Two HTTP requests can both be refused at once for the very same missing token (a refused WS
+// handshake never prompts); without this check each would prompt in turn. If the stored token has already
+// moved on from `failedToken` - because the other request just supplied one - that newer token
 // is returned immediately, no prompt and no budget spent; the caller simply retries with it.
 function promptForToken(failedToken) {
   if (authToken !== failedToken) return authToken;

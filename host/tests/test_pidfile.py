@@ -49,8 +49,8 @@ def test_claim_writes_own_pid_and_release_removes_it(data_dir):
 
 def test_claim_does_not_clobber_a_live_record(data_dir):
     """`mcu daemon start` records the launcher pid it spawned; the daemon must not
-    replace a live record with its own (on Windows that pid is the CTRL_BREAK
-    process-group id, and replacing it downgrades a graceful stop to a kill)."""
+    replace a live record with its own (on Windows that pid is the venv launcher's, which
+    `mcu daemon stop` and `restart` match against the daemon's `ppid`)."""
     path = pidfile.pid_file_path("127.0.0.1", 8771)
     live = os.getppid()  # a real, running process that is not us
     with open(path, "w", encoding="utf-8", newline="") as fh:

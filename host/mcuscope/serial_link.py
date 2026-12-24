@@ -1890,8 +1890,8 @@ class SerialPort:
         # let the kernel complete into freed memory.
         #
         # Known residual, deliberately not fixed: the *read* side has the same hazard.
-        # stop() can close the handle from the loop thread (when the reader outlives its
-        # join deadline) while the reader is blocked in ser.read(), which does not hold
+        # stop() can close the handle from a _join_pool thread (when the reader outlives
+        # its join deadline) while the reader is blocked in ser.read(), which does not hold
         # this lock. Holding it across a read is not an option - it would block every
         # write for a whole READ_TIMEOUT - and the alternative to closing is leaking an
         # exclusive COM handle, which breaks the next attach for good. Reviewed and

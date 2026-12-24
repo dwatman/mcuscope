@@ -28,8 +28,9 @@ function setStreamOnline(online) {
   if (w) { w.hidden = online; if (online) w.textContent = STREAM_WARN_DEFAULT; }
 }
 
-// The token prompt was cancelled or exhausted its retries (see state.js promptForToken):
-// stop reconnecting and say so in the existing stream-health chip, rather than looping.
+// The token prompt was cancelled or exhausted its retries (see state.js promptForToken): say so
+// in the existing stream-health chip. The stream's reconnect backoff goes on, which is what
+// brings it back once a click on the token badge has supplied a token.
 function setAuthFailed() {
   streamOnline = false;
   document.body.classList.add("stream-down");
