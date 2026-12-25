@@ -22,7 +22,7 @@ const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the perio
 export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
-// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken}; `moved` is a
+// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken, held}; `moved` is a
 // bit per byte that changed in any frame since the table last painted this row, and `base` the
 // last data frame's payload it is diffed against (a remote frame shows no payload and has none).
 const canRows = new Map();
@@ -211,7 +211,7 @@ function canEntry(port, bus, id, ext) {
       console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
     }
   }
-  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false };
+  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null };
   canRows.set(key, e);
   canRowsVersion += 1;
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
@@ -287,17 +287,36 @@ function takeFrame(e, f) {
 // The ms between an id's last frame and one at (tick, ts). Host stamps are the arrival of a read,
 // so frames delivered in batches (a USB adapter's 16 ms timer) read 0, 0, 16: the board's own ticks
 // give the gap, across a wrap too. The wire protocol has ticks in ms.
-// Where the two disagree by more than batching can explain, either the frames were held up on the
-// way (computer suspended, capture locked: one long host gap, then none) or the ticks were (a reset,
-// a clock that stops in the board's sleep). The gap nearer the period so far is the one to believe.
+// Where the two disagree by more than batching can explain, the board was reset or its clock stops
+// while it sleeps, and the host's gap is the one to believe. Or its frames were held up on the way
+// (computer suspended, capture locked): the first one is late by the host, and only then do the next
+// ones follow sooner than their ticks, by no more than that. The late gap is then taken back.
 const CAN_TICK_SLACK_MS = 500;
 function frameGap(e, tick, ts) {
-  const host = (ts - e.lastTs) * 1000;
+  const host = (ts - e.lastTs) * 1000, held = e.held;
+  e.held = null;
   if (e.lastTick === null) return host;
   const gap = (tick - e.lastTick) >>> 0;
   if (gap === 0) return host;   // a board with no clock behind its ticks
-  if (Math.abs(gap - host) <= CAN_TICK_SLACK_MS + 0.1 * Math.abs(host)) return gap;
-  return e.period !== null && Math.abs(gap - e.period) < Math.abs(host - e.period) ? gap : host;
+  const late = host - gap, slack = CAN_TICK_SLACK_MS + 0.1 * Math.abs(host);
+  if (Math.abs(late) <= slack) return gap;
+  if (late > 0) {
+    e.held = { late, gap, was: { period: e.period, jitter: e.jitter, gaps: e.gaps } };
+    return host;
+  }
+  if (!held || -late > held.late + slack) return host;
+  if (held.was) {
+    Object.assign(e, held.was);
+    notePeriod(e, held.gap);
+  }
+  e.held = { late: held.late + late, was: null };
+  return gap;
+}
+
+function notePeriod(e, dt) {
+  if (e.period !== null) e.jitter = CAN_ALPHA * Math.abs(dt - e.period) + (1 - CAN_ALPHA) * e.jitter;
+  e.period = e.period === null ? dt : CAN_ALPHA * dt + (1 - CAN_ALPHA) * e.period;
+  e.gaps += 1;
 }
 
 function canIngest(row) {
@@ -312,11 +331,9 @@ function canIngest(row) {
   const e = canEntry(row.port || "-", f.bus, f.id, f.ext);
   if (e.lastTs !== null && !e.broken) {
     const dt = frameGap(e, f.tick, row.ts);
-    if (dt >= 0) {
-      if (e.period !== null) e.jitter = CAN_ALPHA * Math.abs(dt - e.period) + (1 - CAN_ALPHA) * e.jitter;
-      e.period = e.period === null ? dt : CAN_ALPHA * dt + (1 - CAN_ALPHA) * e.period;
-      e.gaps += 1;
-    }
+    if (dt >= 0) notePeriod(e, dt);
+  } else {
+    e.held = null;
   }
   e.broken = false;
   takeFrame(e, f);
