@@ -173,7 +173,8 @@ def test_lines_txt_covers_every_line_of_the_session(make_stack: Callable[..., St
     # Undecoded: the definition and the samples are there as captured, not as values.
     assert any(DEF in ln for ln in lines)
     assert any(sample(1, 0, 100, 1) in ln for ln in lines)
-    assert not any("mode=" in ln or "IDLE " in ln for ln in lines)
+    # The simulator narrates its own state every 6 s ("state: IDLE -> ARMED").
+    assert not any("mode=" in ln or "IDLE " in ln for ln in lines if " state: " not in ln)
 
 
 def test_a_wide_decoded_csv_per_stream_and_a_long_one_for_adhoc(
