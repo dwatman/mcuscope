@@ -322,10 +322,13 @@ def test_export_bound_by_id_to_reanchors_its_last_ms_window(tmp_path) -> None:
         await store.start()
         try:
             now = time.time()
-            # ids 1..10, one second apart, oldest first. id 5 is the "transient".
+            # ids 1..10, one minute apart, oldest first. id 5 is the "transient". id 2 is 2 s
+            # outside the frozen window below: inside the id floor's 10 s of slack, so only the
+            # exact bound on ts leaves it out.
             for i in range(1, 11):
                 fut = await store.submit_line(
-                    ts=now - (10 - i), port="p", dir="rx", chan="event", seq=None,
+                    ts=now - (452 if i == 2 else (10 - i) * 60), port="p", dir="rx",
+                    chan="event", seq=None,
                     raw=f"!p {i} v={i}",
                     plot=[(i, None, "v", float(i))],
                 )
@@ -336,24 +339,24 @@ def test_export_bound_by_id_to_reanchors_its_last_ms_window(tmp_path) -> None:
 
             # The freeze alone: everything up to and including the bound.
             assert ids(id_to=6) == [1, 2, 3, 4, 5, 6]
-            # The freeze plus a window: 3.5 s ending at id 6, so 3..6 and never 7..10. The
-            # half second keeps the floor off a row's exact ts, or the elapsed time between
+            # The freeze plus a window: 3.5 minutes ending at id 6, so 3..6 and never 7..10. The
+            # half minute keeps the floor off a row's exact ts, or the elapsed time between
             # seeding and querying would decide whether the boundary row is in (class 21).
-            windowed = ids(id_to=6, last_ms=3500)
+            windowed = ids(id_to=6, last_ms=210_000)
             assert windowed == [3, 4, 5, 6], windowed
             assert 5 in windowed, "the transient the surface was paused on is not in the export"
             assert not any(i > 6 for i in windowed), "rows past the freeze were exported"
             # Unbounded, the window is still measured from now, so the freeze changes nothing
             # for a live surface.
-            assert ids(last_ms=3500) == [7, 8, 9, 10]
+            assert ids(last_ms=210_000) == [7, 8, 9, 10]
             assert ids() == list(range(1, 11))
 
             # /plot/series takes the same pair, and it is a separate call site of the
             # anchor (the coverage leg found this one uncovered while every other was hit).
-            assert [p["line_id"] for p in store.query_plot_series(name="v", last_ms=3500)] \
+            assert [p["line_id"] for p in store.query_plot_series(name="v", last_ms=210_000)] \
                 == [7, 8, 9, 10]
             assert [p["line_id"] for p in
-                    store.query_plot_series(name="v", last_ms=3500, id_to=6)] == [3, 4, 5, 6]
+                    store.query_plot_series(name="v", last_ms=210_000, id_to=6)] == [3, 4, 5, 6]
 
             # Class 20: the bound must extend the existing index seek, not sit beside a
             # scan, and the anchor lookup must be a single primary-key seek. Asserted
@@ -361,7 +364,7 @@ def test_export_bound_by_id_to_reanchors_its_last_ms_window(tmp_path) -> None:
             # passes on any SQLite that words its plan differently.
             seen: list[str] = []
             store._conn.set_trace_callback(seen.append)
-            list(store.iter_plot_export(names=["v"], id_to=6, last_ms=3500))
+            list(store.iter_plot_export(names=["v"], id_to=6, last_ms=210_000))
             store._conn.set_trace_callback(None)
             plans = [
                 [str(r[3]) for r in store._conn.execute("EXPLAIN QUERY PLAN " + q)]

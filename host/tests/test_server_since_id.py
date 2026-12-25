@@ -39,9 +39,9 @@ def test_a_line_older_than_the_call_matches(c) -> None:
     mark = _mark(c)
     first = _add(c, "ready 1")
     _add(c, "ready 2")
-    out = _post(c, "/wait", port="b", match="ready", since_id=mark)
+    out = _post(c, "/wait", port="b", match="ready", since_id=mark, timeout_ms=60_000)
     assert (out["status"], out["line"]["id"], out["trimmed"]) == ("match", first, False), out
-    assert out["waited_ms"] < 150
+    assert out["waited_ms"] < 30_000    # answered from what is stored: the window was not used
     # Positive control: without it the wait starts at the call.
     assert _post(c, "/wait", port="b", match="ready")["status"] == "timeout"
     # The cursor is exclusive.

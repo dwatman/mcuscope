@@ -42,12 +42,16 @@ def _add_lines(stack: Stack, rows: list[tuple[str, str]], gap_s: float = 0.0) ->
     stamps: list[float] = []
 
     async def go() -> None:
+        stored = []
         for chan, raw in rows:
             ts = time.time()
             stamps.append(ts)
-            await store.add_line(ts=ts, port=stack.alias, dir="rx", chan=chan, seq=None, raw=raw)
+            # Not awaited one by one, so they share commits: one each is 2300 disk writes.
+            stored.append(await store.submit_line(
+                ts=ts, port=stack.alias, dir="rx", chan=chan, seq=None, raw=raw))
             if gap_s:
                 await asyncio.sleep(gap_s)
+        await asyncio.gather(*stored)
 
     asyncio.run_coroutine_threadsafe(go(), stack.app.state.ports._loop).result(60)
     return stamps

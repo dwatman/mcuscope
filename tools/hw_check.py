@@ -936,7 +936,7 @@ def flood(daemon: Daemon, rate: float, seconds: float) -> int:
     began = time.monotonic()
 
     def one() -> int:
-        link, sent = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=10), 0
+        link, sent = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30), 0
         try:
             while (now := time.monotonic() - began) < seconds:
                 if sent > now * each:
@@ -1072,10 +1072,40 @@ def hears_gap(client: socket.socket) -> bool:
     return False
 
 
+def _windows_memory(pid: int) -> int:
+    """The working set of `pid` in bytes. Asked of Windows itself: starting PowerShell for it
+    took over 30 s on a busy computer."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):       # PROCESS_MEMORY_COUNTERS
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.OpenProcess(0x1000, False, pid)    # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        found = Counters(cb=ctypes.sizeof(Counters))
+        if not k32.K32GetProcessMemoryInfo(handle, ctypes.byref(found), found.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return found.WorkingSetSize
+    finally:
+        k32.CloseHandle(handle)
+
+
 def memory_mb(pid: int) -> float:
     if WINDOWS:
-        shell = ["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {pid}).WorkingSet64"]
-        return int(subprocess.check_output(shell, timeout=30)) / 1e6
+        return _windows_memory(pid) / 1e6
     with open(f"/proc/{pid}/statm", encoding="ascii") as fh:
         return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e6
 
@@ -1380,7 +1410,7 @@ def guided(ui: Ui, args: argparse.Namespace, only: list[str]) -> int:
         label = f"rehearsal-{args.rehearse}" if args.rehearse else what
         folder = args.results / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}"
         if args.rehearse:
-            facts |= {"kind": args.rehearse, "baud": 115200, "serial_number": None}
+            facts |= {"kind": args.rehearse, "baud": hw_check_sim.BAUD, "serial_number": None}
     if wrong := set(only) - {c.name for c in (checks_for(facts) if "kind" in facts else
                                              PC_CHECKS if facts["what"] == "pc" else
                                              BOARD_CHECKS)}:

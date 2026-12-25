@@ -31,7 +31,7 @@ def rehearse(tmp_path):
         board = hw_check_sim.Board(kind, faults)
         run = hw_check.Run(hw_check.Ui(auto=True), tmp_path / "run",
                            hw_check.base_facts("board", True)
-                           | {"kind": kind, "baud": 115200, "serial_number": None,
+                           | {"kind": kind, "baud": hw_check_sim.BAUD, "serial_number": None,
                               "device": board.device, "monitor": True, "ticks": True,
                               "mon": hw_check_sim.VERSION} | facts, board)
         run.patience = 8.0

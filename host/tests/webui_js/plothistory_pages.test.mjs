@@ -117,6 +117,7 @@ test("a detail page for a zoom the user has left is dropped", () => {
 
 test("a read that fails after a clear leaves no note", async (t) => {
   t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["Date"], now: 1e12 });   // or a slow runner's read is "loading"
   const h = fresh(), s = src();
   let fail;
   daemon(() => new Promise((ok) => { fail = () => ok(new Error("offline")); }));

@@ -369,6 +369,12 @@ def _repeating(stack: Stack) -> tuple[dict, int]:
     return r.json(), len(sent)
 
 
+def _all_counted(body: dict, received: int) -> bool:
+    """Every write the board received is in `sends`, and none is in `send_failures`. The
+    window can end while one more write is on its way out, after the answer was made up."""
+    return body["sends"] in (received, received - 1) and body["send_failures"] == 0
+
+
 def test_a_row_the_capture_refuses_is_no_failed_write(stack: Stack, monkeypatch) -> None:
     store = stack.app.state.store
     real = store._insert_batch
@@ -387,7 +393,7 @@ def test_a_row_the_capture_refuses_is_no_failed_write(stack: Stack, monkeypatch)
         m.setattr(store, "_insert", one)
         body, received = _repeating(stack)
     assert received >= 5
-    assert (body["sends"], body["send_failures"]) == (received, 0), body
+    assert _all_counted(body, received), (body, received)
     full[0] = False
     with stack_client(stack) as c:
         assert _tx_rows(c, SPRAY) == []
@@ -403,7 +409,7 @@ def test_a_locked_capture_does_not_end_the_repeats(stack: Stack, monkeypatch) ->
         lock.execute("BEGIN IMMEDIATE")
         body, received = _repeating(stack)
         assert received >= 5
-        assert (body["sends"], body["send_failures"]) == (received, 0), body
+        assert _all_counted(body, received), (body, received)
     finally:
         lock.close()
     with stack_client(stack) as c:      # stored once the lock is gone, and once
@@ -460,21 +466,21 @@ def test_a_blocked_write_is_not_followed_by_a_backfill_burst(
     async def slow_once(*args: object, **kwargs: object) -> None:
         starts.append(time.monotonic())
         if len(starts) == 1:
-            await asyncio.sleep(0.2)   # ten periods
+            await asyncio.sleep(1.0)   # fifty periods
 
     monkeypatch.setattr(port, "send_repeat", slow_once)
     with stack_client(stack) as c:
         r = c.post("/wait", json={
-            "match": NEVER, "timeout_ms": 600, "send": SPRAY,
+            "match": NEVER, "timeout_ms": 2500, "send": SPRAY,
             "send_mode": "raw", "repeat_ms": 20,
         }).json()
     assert r["status"] == "timeout"
     assert len(starts) >= 5, starts
-    # The stall ate ten periods. Re-anchored, the window holds about 600/20 - 10 writes; a
-    # backfill puts those ten back on the wire and lands near 30. Counted rather than
+    # The stall ate fifty periods. Re-anchored, the window holds about 2500/20 - 50 writes; a
+    # backfill puts those fifty back on the wire and lands near 125. Counted rather than
     # measured as gaps: time.monotonic has 15.6 ms ticks on Windows 3.10, so a short
     # re-anchor sleep rounds to zero and two honest writes read as one instant.
-    assert len(starts) <= 25, len(starts)
+    assert len(starts) <= 85, len(starts)
 
 
 def test_a_detach_mid_wait_is_counted_and_the_loop_survives_it(

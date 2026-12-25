@@ -84,6 +84,17 @@ jobs:
       - name: Lint (ruff)
         run: uv run --no-sync python -m ruff check .
 
+      # The tests keep hundreds of small captures in the temporary directory, which is on the
+      # system disk. A disk write there can stall for up to 6 s while others are waiting (the
+      # work disk: 0.4 s; both measured 2026-12-25), and the daemon under test stalls with it.
+      - name: Keep the tests' files on the work disk
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          dir=$(cygpath -w "$RUNNER_TEMP/tests")
+          printf 'TMP=%s\nTEMP=%s\n' "$dir" "$dir" >> "$GITHUB_ENV"
+
       # -rs and the tee'd report exist for the verify steps below: they read this run's
       # own skip report instead of re-running the C and JS suites, which used to double
       # their cost on every job.

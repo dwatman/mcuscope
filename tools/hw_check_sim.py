@@ -15,8 +15,11 @@ import time
 FIRST_LINE = "rehearsal firmware 1.0 boot"
 VERSION = "0.6.0"
 RING = 1024             # transmit buffer, in bytes
-BYTES_PER_S = 11520     # 115200 baud
-STEP_BYTES = 23         # what goes out in 2 ms
+# Half the usual speed: a check has to send faster than this to fill the buffer, and a busy
+# Windows computer manages about 250 commands a second.
+BAUD = 57600
+BYTES_PER_S = BAUD // 10
+STEP_BYTES = 12         # what goes out in 2 ms
 NATIVE_AWAY_S = 1.0     # how long a board's own USB is gone at a reset
 
 
