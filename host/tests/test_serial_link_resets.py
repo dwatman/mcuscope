@@ -109,7 +109,8 @@ async def test_a_reset_leaves_pending_as_its_row_commits(port, monkeypatch) -> N
 async def test_the_held_back_row_is_written_by_itself(port, monkeypatch) -> None:
     monkeypatch.setattr(serial_link, "RESET_ROW_GAP_S", 0.05)
     await _ingest(port, b"!p 900 v=1\n!p 1 v=1\n!p 900 v=1\n!p 1 v=1\n")
-    assert len(_resets(port)) == 1
+    # That it is held back at all is the boot loop test's: a slow runner can use up this gap
+    # before the ingest returns.
     await until(lambda: len(_resets(port)) == 2)
 
 
