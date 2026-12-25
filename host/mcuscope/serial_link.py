@@ -96,8 +96,8 @@ RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest,
 # RX_QUEUE_MAX already. Bytes this late (RX_STALL_LAG_S) show such a stall, and their lines
 # raise the queue's bound by their number, up to RX_STALL_MAX (about 30 MB of short ones). The
 # bound comes down by a line for every RX_STALL_DECAY stored: slower than the backlog of a port
-# that catches up, so nothing of that is lost, and yet to RX_QUEUE_MAX under a flood the
-# writer cannot keep up with. There a longer queue loses as much and only makes every line and
+# whose lines arrive at under 3/4 of the rate they are stored at, so nothing of that is lost,
+# and yet to RX_QUEUE_MAX under a flood the writer cannot keep up with. There a longer queue loses as much and only makes every line and
 # command answer later.
 RX_STALL_LAG_S = 0.25
 RX_STALL_MAX = 200_000
