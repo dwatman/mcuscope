@@ -151,6 +151,7 @@ test("the tick's gap holds across its wrap, and gives way to the host's after a 
   assert.ok(Math.abs(wrap.period - 20) < 0.01, `period ${wrap.period} across the wrap`);
   const reset = fed([[500000, 50], [500100, 50.1], [40, 50.2], [140, 50.3]]);
   assert.ok(Math.abs(reset.period - 100) < 1, `period ${reset.period} across the reset`);
+  assert.equal(reset.gaps, 3);
   const stuck = fed([[7, 50], [7, 50.1], [7, 50.2], [7, 50.3]]);
   assert.ok(Math.abs(stuck.period - 100) < 1, "a board with no clock behind its ticks");
 });
@@ -175,12 +176,12 @@ test("a stall at an id's first gap leaves no trace in its period", () => {
   assert.ok(Math.abs(e.period - 10000) < 1, `period ${e.period}`);
 });
 
-test("a stall is paid back once: frames sooner than that, or after one on time, go by the host", () => {
+test("a stall is paid back once: frames sooner than that, or after one on time, are not measured", () => {
   const base = [[900000, 50], [907000, 57], [914000, 80]];   // late by 16 s
   const spent = fed([...base, [921000, 80], [928000, 80], [935000, 80]]);   // two frames pay 14 s
-  assert.ok(Math.abs(spent.period - 4900) < 1, `period ${spent.period}`);
+  assert.deepEqual([spent.gaps, Math.round(spent.period)], [4, 7000]);
   const settled = fed([...base, [921000, 87], [928000, 87]]);
-  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100) * 0.7) < 1, `period ${settled.period}`);
+  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100)) < 1, `period ${settled.period}`);
 });
 
 test("a silence with a hole in the page's lines behind it is not taken for a stall", () => {
@@ -190,7 +191,7 @@ test("a silence with a hole in the page's lines behind it is not taken for a sta
   canIngest({ id: 10, ts: 90, port: "p1", chan: "event", raw: "!can 924000 - 123 00" });
   const was = e.period;
   canIngest({ id: 11, ts: 90, port: "p1", chan: "event", raw: "!can 931000 - 123 00" });
-  assert.ok(Math.abs(e.period - 0.7 * was) < 1, `period ${was} to ${e.period}, by the host's gap of 0`);
+  assert.equal(e.period, was, "its gap is not known");
 });
 
 test("a board whose clock stops while it sleeps keeps the host's period", () => {

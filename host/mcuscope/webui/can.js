@@ -290,7 +290,9 @@ function takeFrame(e, f) {
 // Where the two disagree by more than batching can explain, the board was reset or its clock stops
 // while it sleeps, and the host's gap is the one to believe. Or its frames were held up on the way
 // (computer suspended, capture locked): the first one is late by the host, and only then do the next
-// ones follow sooner than their ticks, by no more than that. The late gap is then taken back. An id faster than CAN_TICK_SLACK_MS shows no
+// ones follow sooner than their ticks, by no more than that. The late gap is then taken back.
+// Sooner than their ticks with no such late one before (it is in a hole of the page's lines, or
+// frames were lost): no gap is known, null. An id faster than CAN_TICK_SLACK_MS shows no
 // such difference: its late gap stays in, and fades over its next dozen frames.
 const CAN_TICK_SLACK_MS = 500;
 function frameGap(e, tick, ts) {
@@ -305,7 +307,7 @@ function frameGap(e, tick, ts) {
     e.held = { late, gap, was: { period: e.period, jitter: e.jitter, gaps: e.gaps } };
     return host;
   }
-  if (!held || -late > held.late + slack) return host;
+  if (!held || -late > held.late + slack) return tick > e.lastTick ? null : host;
   if (held.was) {
     Object.assign(e, held.was);
     notePeriod(e, held.gap);
@@ -332,7 +334,7 @@ function canIngest(row) {
   const e = canEntry(row.port || "-", f.bus, f.id, f.ext);
   if (e.lastTs !== null && !e.broken) {
     const dt = frameGap(e, f.tick, row.ts);
-    if (dt >= 0) notePeriod(e, dt);
+    if (dt !== null && dt >= 0) notePeriod(e, dt);
   } else {
     e.held = null;
   }

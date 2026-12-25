@@ -72,6 +72,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- Stopping or restarting the daemon at the moment a slow web page or other `/ws` client was disconnecting could crash it: the last lines received were lost, and the next start said that the previous run ended without a clean stop.
 - `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
 - `mcu wait` timed out as if the board had been silent when received lines were lost before they were stored. They count in `dropped`, with the warning to retry.
 - A running `mcu wait`, live `mcu assert` or `mcu tail -f` went on in silence after the capture had stopped for good. It ends at once with the reason, exit 1.

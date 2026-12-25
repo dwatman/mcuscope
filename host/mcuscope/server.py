@@ -211,6 +211,35 @@ def _enable_ws_backpressure() -> None:
     proto.pause_writing = pause_writing
     proto.resume_writing = resume_writing
 
+
+def _tolerate_closing_ws() -> None:
+    """Keep a /ws client that is leaving from crashing the daemon's stop.
+
+    A client that stopped reading and then closed leaves its connection half closed until the
+    write buffer drains. uvicorn's shutdown sends every open connection a close frame, and
+    websockets raises InvalidState for such a one. That escaped from the server's shutdown, so the
+    lifespan finaliser never ran: rows not yet stored were lost and no `daemon stop` was written.
+    """
+    try:
+        from uvicorn.protocols.websockets.websockets_sansio_impl import (
+            WebSocketsSansIOProtocol as proto,
+        )
+        from websockets.exceptions import InvalidState
+    except ImportError:   # as above: another impl
+        return
+    if proto.shutdown.__module__ == __name__:   # create_app ran before in this process
+        return
+    original = proto.shutdown
+
+    def shutdown(self) -> None:
+        try:
+            original(self)
+        except InvalidState:
+            self.transport.abort()   # the client has left: a close would wait on its full buffer
+
+    proto.shutdown = shutdown
+
+
 # Failed-token rate limiting (see _TokenGuard): after TOKEN_FAIL_MAX wrong tokens from one
 # client address within TOKEN_FAIL_WINDOW_S, further attempts from that address are refused
 # for TOKEN_LOCKOUT_S without even comparing, throttling online brute force to a rate at
@@ -543,6 +572,7 @@ def create_app(
     `start_id`, the id `mcu daemon start` handed this daemon, is echoed on every response.
     """
     _enable_ws_backpressure()
+    _tolerate_closing_ws()
     identity = [*_VERSION_HEADERS]
     if start_id is not None:
         identity.append((START_ID_HEADER.lower().encode(), start_id.encode()))
