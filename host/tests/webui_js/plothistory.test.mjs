@@ -278,6 +278,7 @@ test("a trimmed stretch is taken whole or not at all, however many pages it is",
 
 test("a failed page is noted, waits, and is asked for again", async (t) => {
   t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["Date"], now: 1e12 });   // or a slow runner's read is "loading"
   const h = fresh(), s = src();
   let up = false;
   const urls = daemon(() => (up ? { rows: range(500, 999), from_id: 500, more: false } : new Error("offline")));

@@ -381,6 +381,7 @@ When a round confirms a new class, add it here with its sweep, and run that swee
   Sweep: `grep -n "Timer(\|time.sleep(\|asyncio.sleep(0\.[0-9]" host/tests`; for each, the sleep is a poll interval under a hang guard, a lower bound that load only widens, or it is gated.
 - A stalled disk is a stalled daemon (2026-12-25): commits run on the daemon's loop, and on the Windows runner's system disk they took up to 6 s with four test processes writing. 3 of 10 unchanged runs of the suite failed there, and 0 of 10 with the temporary directory on the work disk, where CI now puts it.
   Sweep: run the suite with a `sqlite3.connect` factory whose `commit` sleeps 0.6 s in 4% of calls. What fails has a window, a count or a 0.5 s margin the stall uses up; a test that only commits thousands of times runs into its own timeout and is no finding.
+  The web UI tests have the same class on their own clock: preload a module (`node --import`) that moves `Date.now` and `performance.now` on by 150 ms at each timer that fires. Three of 1,543 took a slow run for a wrong answer.
 
 ### 22. A stdlib predicate standing in for a wire grammar
 - Invariant: a value arriving from the wire, the CLI, a URL or a hand-editable config file is matched against the grammar it is documented to have.

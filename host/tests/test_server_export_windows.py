@@ -322,10 +322,13 @@ def test_export_bound_by_id_to_reanchors_its_last_ms_window(tmp_path) -> None:
         await store.start()
         try:
             now = time.time()
-            # ids 1..10, one minute apart, oldest first. id 5 is the "transient".
+            # ids 1..10, one minute apart, oldest first. id 5 is the "transient". id 2 is 2 s
+            # outside the frozen window below: inside the id floor's 10 s of slack, so only the
+            # exact bound on ts leaves it out.
             for i in range(1, 11):
                 fut = await store.submit_line(
-                    ts=now - (10 - i) * 60, port="p", dir="rx", chan="event", seq=None,
+                    ts=now - (452 if i == 2 else (10 - i) * 60), port="p", dir="rx",
+                    chan="event", seq=None,
                     raw=f"!p {i} v={i}",
                     plot=[(i, None, "v", float(i))],
                 )
