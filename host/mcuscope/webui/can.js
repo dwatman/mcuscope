@@ -286,15 +286,18 @@ function takeFrame(e, f) {
 
 // The ms between an id's last frame and one at (tick, ts). Host stamps are the arrival of a read,
 // so frames delivered in batches (a USB adapter's 16 ms timer) read 0, 0, 16: the board's own ticks
-// give the gap, across a wrap too. Where the two disagree by more than delivery can explain, the
-// board was reset, and the host's gap is the one to believe. The wire protocol has ticks in ms.
+// give the gap, across a wrap too. The wire protocol has ticks in ms.
+// Where the two disagree by more than batching can explain, either the frames were held up on the
+// way (computer suspended, capture locked: one long host gap, then none) or the ticks were (a reset,
+// a clock that stops in the board's sleep). The gap nearer the period so far is the one to believe.
 const CAN_TICK_SLACK_MS = 500;
 function frameGap(e, tick, ts) {
   const host = (ts - e.lastTs) * 1000;
   if (e.lastTick === null) return host;
   const gap = (tick - e.lastTick) >>> 0;
   if (gap === 0) return host;   // a board with no clock behind its ticks
-  return Math.abs(gap - host) <= CAN_TICK_SLACK_MS + 0.1 * Math.abs(host) ? gap : host;
+  if (Math.abs(gap - host) <= CAN_TICK_SLACK_MS + 0.1 * Math.abs(host)) return gap;
+  return e.period !== null && Math.abs(gap - e.period) < Math.abs(host - e.period) ? gap : host;
 }
 
 function canIngest(row) {

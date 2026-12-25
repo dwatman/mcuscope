@@ -154,3 +154,17 @@ test("the tick's gap holds across its wrap, and gives way to the host's after a 
   const stuck = fed([[7, 50], [7, 50.1], [7, 50.2], [7, 50.3]]);
   assert.ok(Math.abs(stuck.period - 100) < 1, "a board with no clock behind its ticks");
 });
+
+test("frames held up by a stall and delivered at once keep the period of their ticks", () => {
+  // Every 7 s; the capture is locked from 71 s to 92 s and hands over what waited with one stamp.
+  const at = [50, 57, 64, 71, 92, 92, 92, 99, 106];
+  const e = fed(at.map((ts, i) => [900000 + i * 7000, ts]));
+  assert.ok(Math.abs(e.period - 7000) < 1, `period ${e.period}`);
+  assert.ok(e.jitter < 1, `jitter ${e.jitter}`);
+});
+
+test("a board whose clock stops while it sleeps keeps the host's period", () => {
+  // Awake 100 ms of every 10 s, and its tick counts only those.
+  const e = fed(Array.from({ length: 6 }, (_, i) => [5000 + i * 100, 50 + i * 10]));
+  assert.ok(Math.abs(e.period - 10000) < 1, `period ${e.period}`);
+});
