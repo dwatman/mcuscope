@@ -72,6 +72,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- A disk write that hung for a few seconds lost lines of a fast port: about 2 s was enough at 921600 baud with short lines, 17 s at 115200. The loss was counted and announced, but the lines had been received. They are kept now, up to 200,000 per port, while the capture catches up.
 - `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
 - `mcu wait` timed out as if the board had been silent when received lines were lost before they were stored. They count in `dropped`, with the warning to retry.
 - A running `mcu wait`, live `mcu assert` or `mcu tail -f` went on in silence after the capture had stopped for good. It ends at once with the reason, exit 1.
