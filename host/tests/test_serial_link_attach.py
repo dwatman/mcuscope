@@ -778,3 +778,21 @@ async def test_a_device_moved_off_while_an_attach_compares_is_free(
     monkeypatch.setattr(serial_link.asyncio, "to_thread", then_move)
     await mgr.attach("b", usb, identify=False)
     assert moved
+
+
+async def test_a_port_that_fails_to_stop_does_not_keep_the_others_from_stopping(
+        mgr, monkeypatch, caplog) -> None:
+    for alias in ("a", "b", "c"):
+        await mgr.attach(alias, f"/dev/mcuscope-nonexistent-{alias}", identify=False)
+    stop, stopped = SerialPort.stop, []
+
+    async def failing(self, cause="detach") -> None:
+        await stop(self, cause)
+        if self.alias == "a":
+            raise RuntimeError("stop broke")
+        stopped.append(self.alias)
+
+    monkeypatch.setattr(SerialPort, "stop", failing)
+    await mgr.stop_all()
+    assert stopped == ["b", "c"]
+    assert "port a: stopping it failed" in caplog.text

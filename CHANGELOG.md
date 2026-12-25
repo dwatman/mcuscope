@@ -72,6 +72,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- Stopping or restarting the daemon at the moment a slow web page or other `/ws` client was disconnecting could crash it: the last lines received were lost, and the next start said that the previous run ended without a clean stop.
 - A disk write that hung for a few seconds lost lines of a fast port: about 2 s was enough at 921600 baud with short lines, 17 s at 115200. The loss was counted and announced, but the lines had been received. They are kept now, up to 200,000 per port, while the capture catches up.
 - `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
 - `mcu wait` timed out as if the board had been silent when received lines were lost before they were stored. They count in `dropped`, with the warning to retry.
@@ -86,6 +87,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: when a flood made the live stream skip lines, or a page came back after missing too many to load, a CAN id whose newest frame was among them kept its old age and data until its next frame. The table now asks the capture for them.
 - Web UI: the same skipped lines threw off the period of every CAN id, so a live id's age could stay uncoloured, or a silent one's turn amber late.
 - Web UI: after another program held the capture locked for more than 10 s, the CAN table could show every id's age too old by the length of the lock.
+- Web UI: after the computer was suspended, or another program held the capture locked, the CAN table showed wrong periods for ids slower than about two frames a second until a dozen more frames of each had arrived.
 - A daemon killed while a port was sending faster than it could store lost the count of the lines dropped so far, up to the whole flood; the count is now stored every 5 s, not only when the flood ends, also when the board goes silent in the middle of one.
 - `-o /dev/stdout` failed with `No such file or directory` when stdout was a pipe, and with stdout redirected to a file (`>> log.txt`) it replaced that file.
 - `mcu assert` printed the backslashes of a pattern twice.

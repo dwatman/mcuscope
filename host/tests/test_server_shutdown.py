@@ -7,8 +7,11 @@ ordering is fixed rather than hoped for."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import signal
+import socket
+import sqlite3
 import threading
 import time
 
@@ -426,3 +429,53 @@ def test_an_export_scanning_for_its_first_row_at_shutdown_answers_503(
     t.join(15)
     assert out and out[0].status_code == 503, out
     assert out[0].json()["error"] == "daemon is shutting down; the read was cut short"
+
+
+# -- a /ws client that is leaving as the daemon stops -------------------------------------
+
+
+def test_a_client_closing_behind_a_full_buffer_does_not_crash_the_stop() -> None:
+    """uvicorn's shutdown raised on a connection whose close frame had arrived while its write
+    buffer was still full, so the finaliser never ran and `daemon stop` was never written."""
+    stack = Stack()
+    sock = socket.socket()
+    try:
+        store, server = stack.app.state.store, stack._server
+        before = len(store._subscribers)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sock.settimeout(10)
+        sock.connect(("127.0.0.1", stack.http_port))
+        sock.sendall(
+            f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{stack.http_port}\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
+        assert sock.recv(64).startswith(b"HTTP/1.1 101")
+        _await_subscriber(store, before)
+        conn = next((c for c in server.server_state.connections if hasattr(c, "writable")), None)
+        if conn is None:
+            pytest.skip("this uvicorn picks its legacy websockets protocol, which closes itself")
+
+        # Never read again: rows until the pump waits on the full buffer.
+        rows = iter(range(10**9, 2 * 10**9, 100))
+        deadline = time.monotonic() + 30
+        while conn.writable.is_set():
+            assert time.monotonic() < deadline, "the write buffer never filled"
+            n = next(rows)
+            _call_on_loop(stack, lambda n=n: store._broadcast_batch(
+                [_row(n + i, "x" * 4000) for i in range(100)]))
+            time.sleep(0.01)
+        sock.sendall(b"\x88\x82\x00\x00\x00\x00\x03\xe8")   # close, code 1000, masked with zeros
+        while conn.conn.state.name != "CLOSING":
+            assert time.monotonic() < deadline, "the close frame was not read"
+            time.sleep(0.01)
+        assert conn in server.server_state.connections, "nothing left to shut down"
+
+        server.should_exit = True
+        stack._server_thread.join(30)
+        assert not stack._server_thread.is_alive()
+        with contextlib.closing(sqlite3.connect(store._db_path)) as db:
+            last = db.execute("SELECT raw FROM lines ORDER BY id DESC LIMIT 1").fetchone()
+        assert last == ("daemon stop",)
+    finally:
+        sock.close()
+        stack.close()

@@ -8,7 +8,7 @@ import { installDom, webuiUrl } from "./dom_stub.mjs";
 const env = installDom();
 globalThis.fetch = async () => { throw new Error("offline in tests"); };
 
-const { canIngest, renderCan, clearAllCan, initCan, canRows, canAgeClass, canPeriodic } = await import(webuiUrl("can.js"));
+const { canIngest, canBreak, renderCan, clearAllCan, initCan, canRows, canAgeClass, canPeriodic } = await import(webuiUrl("can.js"));
 
 env.byId("sidebar").setAttribute("data-view", "both");   // the tick idles while CAN is hidden
 env.byId("sidebar").clientWidth = 300;                    // and while the sidebar has no width
@@ -151,6 +151,73 @@ test("the tick's gap holds across its wrap, and gives way to the host's after a 
   assert.ok(Math.abs(wrap.period - 20) < 0.01, `period ${wrap.period} across the wrap`);
   const reset = fed([[500000, 50], [500100, 50.1], [40, 50.2], [140, 50.3]]);
   assert.ok(Math.abs(reset.period - 100) < 1, `period ${reset.period} across the reset`);
+  assert.equal(reset.gaps, 3);
   const stuck = fed([[7, 50], [7, 50.1], [7, 50.2], [7, 50.3]]);
   assert.ok(Math.abs(stuck.period - 100) < 1, "a board with no clock behind its ticks");
+});
+
+test("frames held up by a stall and delivered at once keep the period of their ticks", () => {
+  // Every 7 s; the capture is locked from 71 s to 92 s and hands over what waited with one stamp.
+  const at = [50, 57, 64, 71, 92, 92, 92, 99, 106];
+  const e = fed(at.map((ts, i) => [900000 + i * 7000, ts]));
+  assert.ok(Math.abs(e.period - 7000) < 1, `period ${e.period}`);
+  assert.ok(e.jitter < 1, `jitter ${e.jitter}`);
+});
+
+test("a stall that held up a single frame is taken back by the next one", () => {
+  // Every 60 s, the frame due at 170 s came at 200 s.
+  const e = fed([50, 110, 200, 230, 290].map((ts, i) => [900000 + i * 60000, ts]));
+  assert.ok(Math.abs(e.period - 60000) < 1, `period ${e.period}`);
+  assert.equal(e.gaps, 4);
+});
+
+test("a stall at an id's first gap leaves no trace in its period", () => {
+  const e = fed([50, 80, 80, 80, 90].map((ts, i) => [900000 + i * 10000, ts]));
+  assert.ok(Math.abs(e.period - 10000) < 1, `period ${e.period}`);
+});
+
+test("a stall is paid back once: frames sooner than that, or after one on time, go by the host", () => {
+  const base = [[900000, 50], [907000, 57], [914000, 80]];   // late by 16 s
+  const spent = fed([...base, [921000, 80], [928000, 80], [935000, 80]]);   // two frames pay 14 s
+  assert.deepEqual([spent.gaps, Math.round(spent.period)], [5, 4900]);
+  const settled = fed([...base, [921000, 87], [928000, 87]]);
+  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100) * 0.7) < 1, `period ${settled.period}`);
+});
+
+test("a silence with a hole in the page's lines behind it is not taken for a stall", () => {
+  fed([[900000, 50], [907000, 57], [914000, 80]]);   // late by 16 s
+  canBreak();
+  const e = canRows.values().next().value;
+  canIngest({ id: 10, ts: 90, port: "p1", chan: "event", raw: "!can 924000 - 123 00" });
+  const was = e.period;
+  canIngest({ id: 11, ts: 90, port: "p1", chan: "event", raw: "!can 931000 - 123 00" });
+  assert.equal(e.period, was, "its gap is not known");
+});
+
+test("a board whose ticks run fast keeps the host's period, a hole in the page's lines included", () => {
+  const frames = Array.from({ length: 80 }, (_, i) => [5000 + i * 1650, 50 + i]);   // every second
+  assert.ok(Math.abs(fed(frames).period - 1000) < 1);
+  fed(frames.slice(0, 1));
+  canBreak();
+  const e = canRows.values().next().value;
+  frames.slice(1).forEach(([t, ts], i) => canIngest({ id: 10 + i, ts, port: "p1", chan: "event", raw: `!can ${t} - 123 00` }));
+  assert.ok(Math.abs(e.period - 1000) < 1, `period ${e.period}`);
+});
+
+test("a board whose clock stops while it sleeps keeps the host's period", () => {
+  // Awake for 20 frames, then its tick counts 100 ms of every 10 s.
+  const awake = Array.from({ length: 20 }, (_, i) => [5000 + i * 100, 50 + i * 0.1]);
+  const e = fed([...awake, ...Array.from({ length: 30 }, (_, i) => [7000 + i * 100, 62 + i * 10])]);
+  assert.ok(Math.abs(e.period - 10000) < 50, `period ${e.period}`);
+});
+
+test("a board that resets again and again keeps the host's period", () => {
+  // Three seconds apart, each at tick 100 to 102.
+  const e = fed(Array.from({ length: 30 }, (_, i) => [100 + i % 3, 50 + i * 3]));
+  assert.ok(Math.abs(e.period - 3000) < 50, `period ${e.period}`);
+});
+
+test("a reset during a stall gives no gap from the ticks across it", () => {
+  const e = fed([[900000, 50], [907000, 57], [914000, 80], [500, 80.1], [7500, 87.1]]);
+  assert.ok(e.period < 20000, `period ${e.period}`);
 });
