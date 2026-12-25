@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import sqlite3
+import threading
 import time
 
 from mcuscope import serial_link
@@ -257,6 +259,85 @@ def test_rx_queue_overflow_drops_oldest(tmp_path) -> None:
             await store.stop()
 
     asyncio.run(run())
+
+
+def _numbered(first: int, count: int) -> bytes:
+    return b"".join(b"line %d\n" % i for i in range(first, first + count))
+
+
+async def test_what_arrived_while_the_loop_was_stalled_is_kept(tmp_path, monkeypatch) -> None:
+    """A stuck commit blocks the loop while the reader goes on, so seconds of lines reach the
+    queue at once. They are kept past RX_QUEUE_MAX, up to RX_STALL_MAX, until
+    RX_STALL_KEEP_S after the last late burst."""
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 10)
+    monkeypatch.setattr(serial_link, "RX_STALL_MAX", 100)
+    monkeypatch.setattr(serial_link, "RX_STALL_KEEP_S", 60.0)
+    store = Store(str(tmp_path / "stall.db"))
+    await store.start()
+    try:
+        port = SerialPort(store, asyncio.get_running_loop(), "board")
+        late = time.time() - serial_link.RX_STALL_LAG_S - 1.0
+        port._on_bytes(late, _numbered(0, 50))
+        port._on_bytes(time.time(), _numbered(50, 40))   # on time, behind the backlog
+        assert (len(port._rx_lines), port.rx_dropped) == (90, 0)
+        port._on_bytes(late, _numbered(90, 30))          # bounded all the same, and counted
+        assert (len(port._rx_lines), port.rx_dropped) == (100, 20)
+        assert port._rx_lines[0][1] == "line 20"
+
+        port._stall_until = time.monotonic()             # RX_STALL_KEEP_S has passed
+        port._on_bytes(time.time(), _numbered(120, 1))
+        assert (len(port._rx_lines), port.rx_dropped) == (10, 111)
+        assert port._rx_lines[-1][1] == "line 120"
+    finally:
+        await store.stop()
+
+
+async def test_a_stalled_commit_loses_no_lines(tmp_path, monkeypatch) -> None:
+    """End to end: a reader thread posting through a commit that blocks the loop."""
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 100)
+    stalled, released = threading.Event(), threading.Event()
+
+    class SlowDisk(sqlite3.Connection):
+        def commit(self) -> None:
+            if armed and not stalled.is_set():
+                stalled.set()
+                released.wait(10.0)
+            super().commit()
+
+    armed: list[bool] = []
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda *a, **kw: connect(*a, **{"factory": SlowDisk, **kw}))
+    store = Store(str(tmp_path / "slow.db"))
+    await store.start()
+    port = SerialPort(store, asyncio.get_running_loop(), "board")
+    port._consumer_task = asyncio.get_running_loop().create_task(port._consume())
+
+    def reader() -> None:
+        assert stalled.wait(10.0)
+        for i in range(10):
+            port._post(port._on_bytes, time.time(), _numbered(1 + 90 * i, 90))
+        time.sleep(serial_link.RX_STALL_LAG_S + 0.2)
+        released.set()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        armed.append(True)
+        port._on_bytes(time.time(), _numbered(0, 1))
+        deadline = time.monotonic() + 20.0
+        while port._rx_out < 901 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert stalled.is_set()
+        assert port.rx_dropped == 0
+        rows, _more = store.query_lines(limit=1000, order="asc")
+        assert sorted(int(r["raw"][5:]) for r in rows if r["raw"].startswith("line ")) \
+            == list(range(901))
+    finally:
+        released.set()
+        thread.join()
+        await port.stop()
+        await store.stop()
 
 
 LONG = b"x" * (RX_SAFETY_CAP + 1)

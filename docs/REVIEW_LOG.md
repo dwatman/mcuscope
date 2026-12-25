@@ -1,5 +1,15 @@
 # Review round log
 
+## 2026-12-25 - What a slow disk does to a capture, Linux and a Windows CI runner
+
+One write of the capture's `-wal` was held up for 1 to 15 s (an `LD_PRELOAD` shim) while boards on ptys sent numbered lines.
+
+- The reader threads kept reading: no byte was refused by the pty in any stall. All of the loss was the daemon's own queue bound of 10,000 lines, met when the loop came back: 7,647 lines in 6 s at 92 kB/s and 32-byte lines, 4,591 in 15 s at 11.5 kB/s and 12-byte ones. Each was counted and announced.
+- Fixed by a bound of 200,000 lines after a stall. The same runs, 10 s at 184 kB/s, and 5 s with three ports lose nothing. A flood of 75,000 lines/s sheds as before.
+- Windows Server on GitHub, 12 processes writing beside it: commits of up to 17 s, with another thread of the process running through them.
+
+Not run: a real serial port, on either system.
+
 ## 2026-12-24 - The merged code as a whole, Linux
 
 Ten agents of two models, split by what joins the parts rather than by area: the API contract, daemon features in pairs, the protocol in Python, JavaScript, simulator and firmware, the web UI while the daemon changes, long-lived data, failures from end to end, duplicated Python, duplicated JavaScript and tests, docs, comments.

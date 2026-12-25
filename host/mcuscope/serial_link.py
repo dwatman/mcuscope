@@ -91,6 +91,15 @@ _PENDING_CTL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x07\x08]")   # colour, curs
 LOSS_ROW_EVERY_S = 5.0  # an open episode's further losses get a row this often
 CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (see _carried)
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
+# A commit stuck on a slow disk blocks the loop, not the reader thread, so what arrived
+# meanwhile reaches the queue in one go: 2.2 s at 921600 baud and 20-byte lines is
+# RX_QUEUE_MAX already. Bytes this late (RX_STALL_LAG_S) show such a stall, and the queue may
+# hold RX_STALL_MAX lines (about 30 MB of short ones) for RX_STALL_KEEP_S after the last of
+# them, to catch up. Not the bound at all times: under a flood the writer cannot keep up
+# with, a longer queue loses as much and only makes every line and command answer later.
+RX_STALL_LAG_S = 0.5
+RX_STALL_MAX = 200_000
+RX_STALL_KEEP_S = 60.0
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
 RX_BATCH_POINTS = 10_000   # and plot points, as the store's own batch (_MAX_BATCH_POINTS)
 STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already has
@@ -612,6 +621,7 @@ class SerialPort:
         # an asyncio.Queue would - without its per-item getter/waiter bookkeeping, which
         # is pure overhead on the hottest path in the daemon.
         self._rx_lines: deque[tuple[float, str]] = deque()
+        self._stall_until = -math.inf   # monotonic; RX_STALL_MAX is the queue's bound to here
         self._rx_wake = asyncio.Event()
         self._consumer_task: asyncio.Task | None = None
         self._last_burst = False   # stop(): finish the burst in hand and exit
@@ -1324,6 +1334,8 @@ class SerialPort:
     def _on_bytes(self, ts: float, data: bytes) -> None:
         self.rx_bytes += len(data)
         self.last_rx_ts, self._last_rx_at = ts, time.monotonic()
+        if time.time() - ts > RX_STALL_LAG_S:
+            self._stall_until = self._last_rx_at + RX_STALL_KEEP_S
         end = data.rfind(b"\n")
         self._rx_open = self._rx_open + len(data) if end < 0 else len(data) - end - 1
         if self._rx_discarding is not None:
@@ -1394,7 +1406,8 @@ class SerialPort:
             ), self._oversized)
         else:
             self._oversized.clear()
-        excess = len(queue) - RX_QUEUE_MAX
+        bound = RX_STALL_MAX if self._last_rx_at < self._stall_until else RX_QUEUE_MAX
+        excess = len(queue) - bound
         if excess > 0:
             # Storage cannot keep up: shed the oldest lines, keep the newest, and record
             # the loss once per overflow episode (plus a running counter).

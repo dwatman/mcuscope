@@ -167,7 +167,8 @@ MATCH_BUDGET_S = 30.0
 # and how far past its anchor a `last_ms` window reaches. `ts` is stamped
 # before the line queues (the port's rx queue, RX_QUEUE_MAX, then the store's write queue,
 # _WRITE_QUEUE_MAX), so a row can commit after a later-stamped one: at the writer's ~15k
-# lines/s both queues full drain in about 1.4 s per port. The window is exact while that
+# lines/s both queues full drain in about 1.4 s per port (the rx queue holds more after a
+# stalled disk, RX_STALL_MAX). The window is exact while that
 # inversion, or a backwards clock step, stays under this; past it the writer announces the
 # episode in a sys row (Store._check_stamp_order). The cost is reading up to this many
 # seconds of rows below the floor when the window holds fewer than `limit` rows (0.2 ms per
