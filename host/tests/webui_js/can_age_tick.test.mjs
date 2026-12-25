@@ -175,6 +175,14 @@ test("a stall at an id's first gap leaves no trace in its period", () => {
   assert.ok(Math.abs(e.period - 10000) < 1, `period ${e.period}`);
 });
 
+test("a stall is paid back once: frames sooner than that, or after one on time, go by the host", () => {
+  const base = [[900000, 50], [907000, 57], [914000, 80]];   // late by 16 s
+  const spent = fed([...base, [921000, 80], [928000, 80], [935000, 80]]);   // two frames pay 14 s
+  assert.ok(Math.abs(spent.period - 4900) < 1, `period ${spent.period}`);
+  const settled = fed([...base, [921000, 87], [928000, 87]]);
+  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100) * 0.7) < 1, `period ${settled.period}`);
+});
+
 test("a silence with a hole in the page's lines behind it is not taken for a stall", () => {
   fed([[900000, 50], [907000, 57], [914000, 80]]);   // late by 16 s
   canBreak();

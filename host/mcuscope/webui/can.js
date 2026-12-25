@@ -290,7 +290,8 @@ function takeFrame(e, f) {
 // Where the two disagree by more than batching can explain, the board was reset or its clock stops
 // while it sleeps, and the host's gap is the one to believe. Or its frames were held up on the way
 // (computer suspended, capture locked): the first one is late by the host, and only then do the next
-// ones follow sooner than their ticks, by no more than that. The late gap is then taken back.
+// ones follow sooner than their ticks, by no more than that. The late gap is then taken back. An id faster than CAN_TICK_SLACK_MS shows no
+// such difference: its late gap stays in, and fades over its next dozen frames.
 const CAN_TICK_SLACK_MS = 500;
 function frameGap(e, tick, ts) {
   const host = (ts - e.lastTs) * 1000, held = e.held;

@@ -85,7 +85,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - Web UI: when a flood made the live stream skip lines, or a page came back after missing too many to load, a CAN id whose newest frame was among them kept its old age and data until its next frame. The table now asks the capture for them.
 - Web UI: the same skipped lines threw off the period of every CAN id, so a live id's age could stay uncoloured, or a silent one's turn amber late.
 - Web UI: after another program held the capture locked for more than 10 s, the CAN table could show every id's age too old by the length of the lock.
-- Web UI: after the computer was suspended, or another program held the capture locked, the CAN table showed wrong periods until several more frames of each id had arrived.
+- Web UI: after the computer was suspended, or another program held the capture locked, the CAN table showed wrong periods for ids slower than about two frames a second until a dozen more frames of each had arrived.
 - A daemon killed while a port was sending faster than it could store lost the count of the lines dropped so far, up to the whole flood; the count is now stored every 5 s, not only when the flood ends, also when the board goes silent in the middle of one.
 - `-o /dev/stdout` failed with `No such file or directory` when stdout was a pipe, and with stdout redirected to a file (`>> log.txt`) it replaced that file.
 - `mcu assert` printed the backslashes of a pattern twice.
