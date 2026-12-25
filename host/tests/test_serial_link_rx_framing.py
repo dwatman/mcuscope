@@ -10,6 +10,8 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from mcuscope import serial_link
 from mcuscope.link import SourceLink
 from mcuscope.serial_link import RX_QUEUE_MAX, RX_SAFETY_CAP, SerialPort
@@ -267,11 +269,10 @@ def _numbered(first: int, count: int) -> bytes:
 
 async def test_what_arrived_while_the_loop_was_stalled_is_kept(tmp_path, monkeypatch) -> None:
     """A stuck commit blocks the loop while the reader goes on, so seconds of lines reach the
-    queue at once. Late bytes raise its bound to hold them, up to RX_STALL_MAX; lines on time
-    never do, so a flood behind a stall cannot grow the queue."""
+    queue at once. Late lines raise its bound by their number, up to RX_STALL_MAX, on a full
+    queue too; lines on time do not."""
     monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 10)
     monkeypatch.setattr(serial_link, "RX_STALL_MAX", 100)
-    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 20)
     store = Store(str(tmp_path / "stall.db"))
     await store.start()
     try:
@@ -280,20 +281,35 @@ async def test_what_arrived_while_the_loop_was_stalled_is_kept(tmp_path, monkeyp
         port._on_bytes(late, _numbered(0, 50))
         port._on_bytes(time.time(), _numbered(50, 10))      # the usual room, behind the backlog
         assert (len(port._rx_lines), port.rx_dropped) == (60, 0)
-        port._on_bytes(time.time(), _numbered(60, 30))      # on time, so no more than that
+        port._on_bytes(time.time(), _numbered(60, 30))
         assert (len(port._rx_lines), port.rx_dropped) == (60, 30)
+        port._on_bytes(late, _numbered(90, 20))             # a second stall: its own lines only
+        port._on_bytes(time.time(), _numbered(110, 20))
+        assert (len(port._rx_lines), port.rx_dropped) == (80, 50)
+        port._on_bytes(late, _numbered(130, 70))            # RX_STALL_MAX, late or not
+        assert (len(port._rx_lines), port.rx_dropped) == (100, 100)
+    finally:
+        await store.stop()
 
-        await port._consume_burst()                         # 40 left: the bound follows
-        port._on_bytes(time.time(), _numbered(90, 30))
-        assert (len(port._rx_lines), port.rx_dropped) == (50, 50)
 
-        port._on_bytes(late, _numbered(120, 80))            # RX_STALL_MAX, late or not
-        assert (len(port._rx_lines), port.rx_dropped) == (100, 80)
-
-        port._stall_until = time.monotonic()                # RX_STALL_KEEP_S has passed
-        port._on_bytes(time.time(), _numbered(200, 1))
-        assert (len(port._rx_lines), port.rx_dropped) == (10, 171)
-        assert port._rx_lines[-1][1] == "line 200"
+@pytest.mark.parametrize(("arriving", "shed"), [(14, False), (40, True)])
+async def test_the_bound_a_stall_raised_comes_down(
+    tmp_path, monkeypatch, arriving: int, shed: bool
+) -> None:
+    """Slower than the queue of a port that catches up (14 lines in for 20 out), which loses
+    nothing, but under a flood (40 for 20) back to RX_QUEUE_MAX."""
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 20)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 20)
+    store = Store(str(tmp_path / "decay.db"))
+    await store.start()
+    try:
+        port = SerialPort(store, asyncio.get_running_loop(), "board")
+        port._on_bytes(time.time() - 60.0, _numbered(0, 200))
+        for i in range(50):
+            await port._consume_burst()
+            port._on_bytes(time.time(), _numbered(200 + arriving * i, arriving))
+        assert (port.rx_dropped > 0) is shed
+        assert len(port._rx_lines) <= 20
     finally:
         await store.stop()
 

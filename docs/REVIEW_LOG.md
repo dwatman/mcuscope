@@ -5,8 +5,8 @@
 One write of the capture's `-wal` was held up for 1 to 15 s (an `LD_PRELOAD` shim) while boards on ptys sent numbered lines.
 
 - The reader threads kept reading: no byte was refused by the pty in any stall. All of the loss was the daemon's own queue bound of 10,000 lines, met when the loop came back: 7,647 lines in 6 s at 92 kB/s and 32-byte lines, 4,591 in 15 s at 11.5 kB/s and 12-byte ones. Each was counted and announced.
-- Fixed by raising the bound after a stall to hold what arrived meanwhile, up to 200,000 lines. The same runs, 10 s at 184 kB/s, and 5 s with three ports lose nothing. A flood of 75,000 lines/s sheds as before, and a stall in a flood adds its own lines to the queue once, not the flood behind it.
-- Windows Server on GitHub, 12 processes writing beside it: commits of up to 17 s, with another thread of the process running through them.
+- Fixed by raising the bound after a stall to hold what arrived meanwhile, up to 200,000 lines. The same runs, 10 s at 184 kB/s, and 5 s with three ports lose nothing. A flood of 75,000 lines/s sheds as before, and what a stall in a flood adds to the queue is gone again within seconds.
+- Windows Server on GitHub, 12 processes writing beside it: commits of up to 17 s, with another thread of the process running through them. That thread still paused for 0.2 to 0.75 s once or twice a minute, during a commit or not; pyserial asks Windows for a 4096-byte receive buffer, which 115200 baud fills in 0.36 s, so a line could be lost there unseen. Not tried on a port.
 
 Not run: a real serial port, on either system.
 

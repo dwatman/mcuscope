@@ -93,14 +93,15 @@ CARRIED_MAX = 256       # detached-alias counters kept for a later re-attach (se
 RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest, counted
 # A commit stuck on a slow disk blocks the loop, not the reader thread, so what arrived
 # meanwhile reaches the queue in one go: 2.2 s at 921600 baud and 20-byte lines is
-# RX_QUEUE_MAX already. Bytes this late (RX_STALL_LAG_S) show such a stall and raise the
-# queue's bound to hold them, up to RX_STALL_MAX lines (about 30 MB of short ones). It comes
-# down as they are stored, and at the latest RX_STALL_KEEP_S after the last late bytes. Lines
-# that arrive on time never raise it: under a flood the writer cannot keep up with, a longer
-# queue loses as much and only makes every line and command answer later.
+# RX_QUEUE_MAX already. Bytes this late (RX_STALL_LAG_S) show such a stall, and their lines
+# raise the queue's bound by their number, up to RX_STALL_MAX (about 30 MB of short ones). The
+# bound comes down by a line for every RX_STALL_DECAY stored: slower than the backlog of a port
+# that catches up, so nothing of that is lost, and yet to RX_QUEUE_MAX under a flood the
+# writer cannot keep up with. There a longer queue loses as much and only makes every line and
+# command answer later.
 RX_STALL_LAG_S = 0.25
 RX_STALL_MAX = 200_000
-RX_STALL_KEEP_S = 60.0
+RX_STALL_DECAY = 4
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
 RX_BATCH_POINTS = 10_000   # and plot points, as the store's own batch (_MAX_BATCH_POINTS)
 STOP_BURST_S = 1.0      # how long stop() waits for the burst the store already has
@@ -623,7 +624,6 @@ class SerialPort:
         # is pure overhead on the hottest path in the daemon.
         self._rx_lines: deque[tuple[float, str]] = deque()
         self._stall_bound = 0           # lines the queue may hold after a stall (RX_STALL_LAG_S)
-        self._stall_until = -math.inf   # monotonic, when that ends
         self._rx_wake = asyncio.Event()
         self._consumer_task: asyncio.Task | None = None
         self._last_burst = False   # stop(): finish the burst in hand and exit
@@ -1408,10 +1408,8 @@ class SerialPort:
         else:
             self._oversized.clear()
         if late:
-            self._stall_bound = min(len(queue) + RX_QUEUE_MAX, RX_STALL_MAX)
-            self._stall_until = self._last_rx_at + RX_STALL_KEEP_S
-        elif self._last_rx_at >= self._stall_until:
-            self._stall_bound = 0
+            self._stall_bound = min(
+                max(self._stall_bound, RX_QUEUE_MAX) + len(parts) - oversized, RX_STALL_MAX)
         excess = len(queue) - max(self._stall_bound, RX_QUEUE_MAX)
         if excess > 0:
             # Storage cannot keep up: shed the oldest lines, keep the newest, and record
@@ -1502,7 +1500,6 @@ class SerialPort:
             take = min(take, max(1, ends - first))
         batch = [queue.popleft() for _ in range(take)]
         self._burst_ts = (batch[0][0], batch[-1][0])
-        self._stall_bound = min(self._stall_bound, len(queue) + RX_QUEUE_MAX)
         if self._queue_overflow.triggered and len(queue) < RX_QUEUE_MAX // 2:
             self._queue_overflow.clear()   # drained: re-arm the overflow sys row
         try:
@@ -1513,6 +1510,8 @@ class SerialPort:
             # The lines are lost to storage; say so instead of dropping them silently.
             log.warning("port %s: failed to store rx lines: %s", self.alias, exc)
         self._rx_out += len(batch)
+        self._stall_bound = min(self._stall_bound - len(batch) // RX_STALL_DECAY,
+                                len(queue) + RX_QUEUE_MAX)
         self._reach_marks(first, before)
         self._burst, self._burst_lost = [], 0
         self._record_losses(draining=True)

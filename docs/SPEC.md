@@ -504,7 +504,7 @@ This keeps IRQ context out of the monitor entirely.
    While a live `/wait` or `/assert` is open the interval is 10 ms.
    Nothing is held for a row its caller waits for (a command, a send, a marker, a session boundary), while a command waits for its response, or while a port has more lines queued than the batch it handed over.
    A port keeps at most 10,000 lines the capture has not taken yet; past that the oldest are dropped, counted in `rx_dropped` and announced by a `sys` row.
-   A slow disk that holds one write up stops the whole daemon, but not the reading of the ports: after a stall over 0.25 s the bound is raised by what arrived meanwhile, up to 200,000 lines per port, and comes down as the capture catches up or 60 s after the stall.
+   A slow disk that holds one write up stops the whole daemon, but not the reading of the ports: after a stall over 0.25 s the bound is raised by what arrived meanwhile, up to 200,000 lines per port, and comes down by one line for every four stored.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
    - **Resets.** A tick more than 100 ms below the previous one of the same line type on the same port counts as a reset of the target (`resets`, 3.4), with one sys row: `port X: tick went back A -> B (target reset?)`.
