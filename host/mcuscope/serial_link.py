@@ -2620,4 +2620,8 @@ class PortManager:
         self._closed = True
         while self._ports:
             async with self._lock:
-                await self._detach_locked(next(iter(self._ports), ""), "shutdown")
+                alias = next(iter(self._ports), "")
+                try:
+                    await self._detach_locked(alias, "shutdown")
+                except Exception:   # its queued lines are lost; the other ports' need not be
+                    log.exception("port %s: stopping it failed", alias)
