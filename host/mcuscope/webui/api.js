@@ -1,6 +1,6 @@
 import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, backgroundToken,
          clearPortColors, hooks } from "./state.js";
-import { canIngest, clearAllCan, canClearGen, canSeed, MAX_CAN_IDS } from "./can.js";
+import { canIngest, clearAllCan, canClearGen, canSeed, canBreak, canFillHole, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
 import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
@@ -264,7 +264,7 @@ function handleWsRow(row, canCleared, chartsCleared) {
     return;
   }
   if (row.id <= state.maxId) return;   // already have it (backfill overlap / duplicate late response)
-  if (pendingGap) markShed(row, chartsCleared);
+  if (pendingGap) markShed(row, canCleared, chartsCleared);
   routeLiveRow(row, canCleared, chartsCleared);
 }
 
@@ -275,7 +275,7 @@ function handleWsRow(row, canCleared, chartsCleared) {
 let pendingGap = 0;
 let gapUnfetched = false;   // the hole is a reconnect backfill that failed, not a shed
 
-function markShed(row, chartsCleared) {
+function markShed(row, canCleared, chartsCleared) {
   // A notice staged while the backfill ran can name rows the backfill then fetched: those are
   // no hole, and a hole is at most the ids between the newest row held and this one.
   const n = Math.min(pendingGap, row.id - 1 - state.maxId);
@@ -283,6 +283,7 @@ function markShed(row, chartsCleared) {
   pendingGap = 0;
   gapUnfetched = false;
   if (n <= 0) return;
+  if (!canCleared) canHole(state.maxId, row.id - 1);
   const g = gapRow(row, n, why);
   pushRow(g, chartsCleared);
   breakCharts();
@@ -507,6 +508,46 @@ async function fetchCanIds(firstId) {
     console.error("CAN table seed failed:", e);
     return [];
   }
+}
+
+// Lines `since` < id <= `to` never reached the page. An id whose newest frame is among them would
+// keep its old age and data until its next frame, a minute or more for a slow one, so the daemon is
+// asked for the ids of the hole. A flood opens one after another: they are asked for as one span,
+// a second apart and one request at a time.
+const CAN_HOLE_MS = 1000;
+let hole = null;        // {since, to, token} still to ask for
+let holeTimer = null;   // set from the first hole until the request it leads to is answered
+
+function canHole(since, to) {
+  canBreak();
+  const token = canClearGen();
+  if (hole && hole.token === token) hole.to = to;
+  else hole = { since: Math.max(since, canFloor), to, token };   // a clear covers the holes before it
+  holeTimer ??= setTimeout(fillHole, CAN_HOLE_MS);
+}
+
+async function fillHole() {
+  const h = hole;
+  hole = null;
+  const stale = () => h.token !== canClearGen();   // cleared, or another capture (resetForDbReset)
+  // A long absence can hold more frames than the daemon will count: then its last minutes alone.
+  let answered = false;
+  for (const last of [null, CAN_SEED_MS]) {
+    if (answered || stale()) break;
+    const q = new URLSearchParams({ since_id: h.since, id_to: h.to, limit: MAX_CAN_IDS });
+    if (last !== null) q.set("last_ms", last);
+    try {
+      const body = await api("GET", "/can/ids?" + q.toString(), ...BG);
+      answered = true;
+      if (!stale()) canFillHole((body && body.ids) || []);
+    } catch (e) {
+      console.error("CAN ids of the missed lines could not be read:", e);
+      if (e.status !== 400) break;   // 400: the count took too long
+    }
+  }
+  holeTimer = hole ? setTimeout(fillHole, CAN_HOLE_MS) : null;
+  // Not answered: the next hole or reconnect asks for this one too.
+  if (!answered && !stale()) hole = { ...h, to: hole ? hole.to : h.to };
 }
 
 // ---- reconnect backfill paging -------------------------------------------------------
@@ -735,9 +776,11 @@ async function runBackfill(gen) {
     // The divider goes in ahead of the rows it precedes, in capture order, so the panes show
     // it exactly where the missing lines were. Only the buffer: it is not a captured line, so
     // the CAN table and the charts never see it.
+    // The CAN table asks for the ids in the hole (canHole).
     // The charts and lanes break there, or the last level before the absence is drawn held
     // across it (as for a shed notice, markShed).
     if (gap > 0 && rows.length && typeof rows[0].id === "number") {
+      if (clears.can === canClearGen()) canHole(since, rows[0].id - 1);
       try { pushBuffer(gapRow(rows[0], gap)); breakCharts(); breakLanes(); } catch (err) { bad = err; }
     }
     if (!firstConnect) ingest(rows, clears.can, chartsToken);
@@ -747,6 +790,7 @@ async function runBackfill(gen) {
       const was = clears.panes.get(p) ?? clears.all;
       if (p.clearGen !== was) p.clearId = Math.max(p.clearId, state.maxId);
     }
+    if (hole) holeTimer ??= setTimeout(fillHole, CAN_HOLE_MS);   // one left unanswered
     if (bad) console.error("backfill: some rows were dropped, last error:", bad);
   } catch (e) {
     // The socket is already open by the time this runs, so a failure here leaves a

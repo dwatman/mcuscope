@@ -88,24 +88,24 @@ def child_env(data_home: str | None = None, **extra: str) -> dict[str, str]:
 
 
 def free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    """A port nothing listens on, for a daemon to bind or a client to find dead.
 
-
-def dead_port() -> int:
-    """A free port that stays dead: below the range (from 32768 on Linux, 49152 on Windows)
-    that binding port 0 draws from, where the next listener a test opens can get free_port's."""
+    Below the range (from 32768 on Linux, 49152 on Windows) that binding port 0 and outgoing
+    connections draw from: a port from it can be taken by a parallel test before it is used.
+    """
     while True:
-        port = random.randrange(20000, 30000)
+        port = _PORTS.randrange(20000, 30000)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
             except OSError:
                 continue
             return port
+
+
+# Not the `random` module's own: pytest-randomly seeds that alike in every worker, so tests in
+# parallel would draw the same ports.
+_PORTS = random.SystemRandom()
 
 
 class SpyLink(SourceLink):

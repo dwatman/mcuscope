@@ -92,6 +92,7 @@ from .protocol import MAX_MATCH_LEN, MAX_MS, MAX_TIMEOUT_MS
 from .render import fmt_line, fmt_local, same_day, without_sgr
 from .serial_link import (
     PLOT_DEF_LOOKBACK,
+    TX_ROW_WAIT_S,
     CaptureHeld,
     PortDropped,
     PortError,
@@ -1899,6 +1900,7 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
     async def start_session(request: Request, body: SessionBody):
         # `closed` comes from the start itself: a client reading the running session first
         # would miss one that another client started in between.
+        await _refuse_unrecorded(_store(request), "no session was started")
         session, closed = await _store(request).replace_session(body.name.strip(), body.note)
         named = closed is not None and not closed["auto"]
         return {"session": session,
@@ -1910,6 +1912,13 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # stop: it belongs to the daemon run and closes with it. Reporting "no session is
         # running" keeps `session start` / `session stop` a matched pair.
         store = _store(request)
+        active = store.active_session()
+        wanted = body.id if body is not None else None
+        if active is not None and not active["auto"]:
+            # The run this stop is for, or it could end one started during the wait below.
+            wanted = active["id"] if wanted is None else wanted
+            # Ahead of the lock below too: a stop the write lock caught midway holds it.
+            await _refuse_unrecorded(store, "the session was not stopped")
         async with request.app.state.session_stop_lock:
             active = store.active_session()
             if active is not None and active["auto"]:
@@ -1920,7 +1929,6 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             # Reopened under the same lock hold, so the automatic session abuts the named
             # run and the retention floor keeps protecting everything after it.
             reopen = auto_session_name() if request.app.state.config.storage.auto_session else None
-            wanted = body.id if body is not None else None
             session = await store.stop_session(reopen_auto=reopen, only_id=wanted)
             if session is None:
                 active = store.active_session()
@@ -1949,6 +1957,12 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         # and then delete a different session's lines (the route deletes by the raw path
         # id, so the label was left behind pointing at the deleted range). The path param
         # is typed int, so the contract here is "address by id".
+        session = store.get_session(session_id)
+        if session is None:
+            return _bad_request(f"no such session: {session_id}")
+        await _refuse_unrecorded(store, "nothing was deleted")
+        # Read again: another client can have ended or deleted it during that wait, and lines
+        # past its end are another session's.
         session = store.get_session(session_id)
         if session is None:
             return _bad_request(f"no such session: {session_id}")
@@ -2729,15 +2743,24 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
             return _bad_request(f"invalid port: {body.port[:64]!r}")
         if bad := _unknown_port(request, body.port or None):
             return bad
-        row = await _store(request).add_line(
+        store = _store(request)
+        await _refuse_unrecorded(store, "no marker was stored")
+        row = asyncio.ensure_future(store.add_line(
             ts=time.time(),
             port=body.port or "",
             dir="-",
             chan="marker",
             seq=None,
             raw=body.text,
-        )
-        return {"line_id": row["id"]}
+        ))
+        row.add_done_callback(lambda f: f.cancelled() or f.exception())   # nobody may read it
+        # A lock that began with this row holds it for as long as it lasts, past any client's
+        # patience. The row is queued by then, so the answer says that it will be stored.
+        while not (await asyncio.wait({row}, timeout=TX_ROW_WAIT_S))[0]:
+            if why := store.lock_text():
+                raise StarletteHTTPException(
+                    503, f"{why}; the marker is queued and is stored once it is released")
+        return {"line_id": row.result()["id"]}
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket, port: str | None = None):
@@ -3143,6 +3166,17 @@ def _refuse_if_locked(store: Store) -> None:
         raise CaptureHeld(f"{why}; nothing was sent")
 
 
+async def _refuse_unrecorded(store: Store, outcome: str) -> None:
+    """Refuse a write to the capture itself while another process holds the write lock: it
+    would wait for the lock, and be carried out after the client had given up on it. A lock
+    that is gone within LOCK_PATIENCE_S, one short write of another program, refuses nothing."""
+    deadline = time.monotonic() + LOCK_PATIENCE_S
+    while why := store.find_lock():
+        if time.monotonic() >= deadline:
+            raise StarletteHTTPException(503, f"{why}; {outcome}")
+        await asyncio.sleep(0.05)
+
+
 def _send_refused(exc: PortError) -> JSONResponse:
     """A send's failure: a 503 when the capture is what failed it, else the request's 400."""
     if isinstance(exc, CaptureHeld):
@@ -3231,6 +3265,8 @@ def _in_rows(row: dict[str, Any], terms: dict[str, Any]) -> bool:
 # How long past its end a live window waits until what the ports had received by then is
 # stored: two commit holds of the store, with room for a slow disk.
 WINDOW_SETTLE_S = 0.5
+# How long a marker or session change waits for another program's write lock on the capture.
+LOCK_PATIENCE_S = 0.5
 _SETTLE_POLL_S = 0.01
 # A port settles its marks a loop pass or two after its rows are broadcast: a row is kept
 # back that long before it is handed out behind later ones.
