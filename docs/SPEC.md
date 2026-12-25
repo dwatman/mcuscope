@@ -504,7 +504,7 @@ This keeps IRQ context out of the monitor entirely.
    While a live `/wait` or `/assert` is open the interval is 10 ms.
    Nothing is held for a row its caller waits for (a command, a send, a marker, a session boundary), while a command waits for its response, or while a port has more lines queued than the batch it handed over.
    A port keeps at most 10,000 lines the capture has not taken yet; past that the oldest are dropped, counted in `rx_dropped` and announced by a `sys` row.
-   A slow disk that holds one write up stops the whole daemon, but not the reading of the ports: what arrives meanwhile is kept, up to 200,000 lines per port, for 60 s after the last such stall while the capture catches up.
+   A slow disk that holds one write up stops the whole daemon, but not the reading of the ports: after a stall over 0.25 s the bound is raised by what arrived meanwhile, up to 200,000 lines per port, and comes down as the capture catches up or 60 s after the stall.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
    - **Resets.** A tick more than 100 ms below the previous one of the same line type on the same port counts as a reset of the target (`resets`, 3.4), with one sys row: `port X: tick went back A -> B (target reset?)`.
@@ -1240,7 +1240,7 @@ A non-finite `since_ts` or `until_ts` (`inf`, `nan`) is a 400 naming the field (
 The upper bound is exact over the rows, whatever the wall clock did: an `until_ts` above every stored `ts` selects the whole capture even where a backwards clock step left `ts` out of id order.
 `ts` is stamped on arrival and the id at commit, after the line has queued, so ids and times can disagree.
 The lower bound is exact while no row is stamped more than 10 s after a row with a higher id.
-Without a stall a saturated port queues about 1.4 s of lines at the writer's full rate, so the 10 s bound breaks only on a stall over 10 s (a loop stall while a port keeps sending, the computer suspended, the capture locked by another program), a writer draining a port below 1000 lines/s for a sustained period (a slow disk), or a backwards clock step over 10 s.
+Without a stall a saturated port queues about 1.4 s of lines at the writer's full rate, so the 10 s bound breaks only on a stall that takes over 10 s, catching up included (a loop stall while a port keeps sending, the computer suspended, the capture locked by another program), a writer draining a port below 1000 lines/s for a sustained period (a slow disk), or a backwards clock step over 10 s.
 Beyond it, a row whose time is inside a `since_ts`/`last_ms` window can fall outside it, and such rows are announced in the capture with `sys` rows:
 
 - `storage: rows are committing up to <s> s behind newer timestamps, past the 10 s window slack; time windows (since_ts, until_ts, last_ms) that reach across them select by a clock that went back, so they can miss rows or include rows from before the step` when the first one commits;
