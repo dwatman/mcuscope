@@ -22,7 +22,7 @@ const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the perio
 export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
-// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken, held}; `moved` is a
+// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken, held, unsure}; `moved` is a
 // bit per byte that changed in any frame since the table last painted this row, and `base` the
 // last data frame's payload it is diffed against (a remote frame shows no payload and has none).
 const canRows = new Map();
@@ -211,7 +211,7 @@ function canEntry(port, bus, id, ext) {
       console.warn(`can: id cap (${MAX_CAN_IDS}) reached, evicting least-recently-seen rows`);
     }
   }
-  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null };
+  e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null, unsure: 0 };
   canRows.set(key, e);
   canRowsVersion += 1;
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
@@ -291,10 +291,12 @@ function takeFrame(e, f) {
 // while it sleeps, and the host's gap is the one to believe. Or its frames were held up on the way
 // (computer suspended, capture locked): the first one is late by the host, and only then do the next
 // ones follow sooner than their ticks, by no more than that. The late gap is then taken back.
-// Sooner than their ticks with no such late one before (it is in a hole of the page's lines, or
-// frames were lost): no gap is known, null. An id faster than CAN_TICK_SLACK_MS shows no
-// such difference: its late gap stays in, and fades over its next dozen frames.
+// Behind a hole in the page's lines that late one may be missing: no gap is known then, null. Only
+// for CAN_UNSURE frames, since ticks can also run fast for good (a wrong crystal frequency).
+// An id faster than CAN_TICK_SLACK_MS shows no such difference: its late gap stays in, and fades
+// over its next dozen frames.
 const CAN_TICK_SLACK_MS = 500;
+const CAN_UNSURE = 20;
 function frameGap(e, tick, ts) {
   const host = (ts - e.lastTs) * 1000, held = e.held;
   e.held = null;
@@ -302,12 +304,19 @@ function frameGap(e, tick, ts) {
   const gap = (tick - e.lastTick) >>> 0;
   if (gap === 0) return host;   // a board with no clock behind its ticks
   const late = host - gap, slack = CAN_TICK_SLACK_MS + 0.1 * Math.abs(host);
-  if (Math.abs(late) <= slack) return gap;
+  if (Math.abs(late) <= slack) {
+    e.unsure = 0;
+    return gap;
+  }
   if (late > 0) {
     e.held = { late, gap, was: { period: e.period, jitter: e.jitter, gaps: e.gaps } };
     return host;
   }
-  if (!held || -late > held.late + slack) return tick > e.lastTick ? null : host;
+  if (!held || -late > held.late + slack) {
+    if (!e.unsure || tick < e.lastTick) return host;
+    e.unsure -= 1;
+    return null;
+  }
   if (held.was) {
     Object.assign(e, held.was);
     notePeriod(e, held.gap);
@@ -337,6 +346,7 @@ function canIngest(row) {
     if (dt !== null && dt >= 0) notePeriod(e, dt);
   } else {
     e.held = null;
+    e.unsure = e.broken ? CAN_UNSURE : 0;
   }
   e.broken = false;
   takeFrame(e, f);

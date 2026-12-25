@@ -217,14 +217,14 @@ def _tolerate_closing_ws() -> None:
 
     A client that stopped reading and then closed leaves its connection half closed until the
     write buffer drains. uvicorn's shutdown sends every open connection a close frame, and
-    websockets raises InvalidState for such a one. That escaped from the server's shutdown, so the
+    websockets raises InvalidState for such a one (uvicorn 0.50 to 0.54 also fail an assertion on
+    a refused handshake). That escaped from the server's shutdown, so the
     lifespan finaliser never ran: rows not yet stored were lost and no `daemon stop` was written.
     """
     try:
         from uvicorn.protocols.websockets.websockets_sansio_impl import (
             WebSocketsSansIOProtocol as proto,
         )
-        from websockets.exceptions import InvalidState
     except ImportError:   # as above: another impl
         return
     if proto.shutdown.__module__ == __name__:   # create_app ran before in this process
@@ -234,8 +234,8 @@ def _tolerate_closing_ws() -> None:
     def shutdown(self) -> None:
         try:
             original(self)
-        except InvalidState:
-            self.transport.abort()   # the client has left: a close would wait on its full buffer
+        except Exception:   # whatever it is, one connection must not cost the clean stop
+            self.transport.abort()   # nobody reads it: a close would wait on its full buffer
 
     proto.shutdown = shutdown
 

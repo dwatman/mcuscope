@@ -176,12 +176,12 @@ test("a stall at an id's first gap leaves no trace in its period", () => {
   assert.ok(Math.abs(e.period - 10000) < 1, `period ${e.period}`);
 });
 
-test("a stall is paid back once: frames sooner than that, or after one on time, are not measured", () => {
+test("a stall is paid back once: frames sooner than that, or after one on time, go by the host", () => {
   const base = [[900000, 50], [907000, 57], [914000, 80]];   // late by 16 s
   const spent = fed([...base, [921000, 80], [928000, 80], [935000, 80]]);   // two frames pay 14 s
-  assert.deepEqual([spent.gaps, Math.round(spent.period)], [4, 7000]);
+  assert.deepEqual([spent.gaps, Math.round(spent.period)], [5, 4900]);
   const settled = fed([...base, [921000, 87], [928000, 87]]);
-  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100)) < 1, `period ${settled.period}`);
+  assert.ok(Math.abs(settled.period - (11800 * 0.7 + 2100) * 0.7) < 1, `period ${settled.period}`);
 });
 
 test("a silence with a hole in the page's lines behind it is not taken for a stall", () => {
@@ -192,6 +192,16 @@ test("a silence with a hole in the page's lines behind it is not taken for a sta
   const was = e.period;
   canIngest({ id: 11, ts: 90, port: "p1", chan: "event", raw: "!can 931000 - 123 00" });
   assert.equal(e.period, was, "its gap is not known");
+});
+
+test("a board whose ticks run fast keeps the host's period, a hole in the page's lines included", () => {
+  const frames = Array.from({ length: 80 }, (_, i) => [5000 + i * 1650, 50 + i]);   // every second
+  assert.ok(Math.abs(fed(frames).period - 1000) < 1);
+  fed(frames.slice(0, 1));
+  canBreak();
+  const e = canRows.values().next().value;
+  frames.slice(1).forEach(([t, ts], i) => canIngest({ id: 10 + i, ts, port: "p1", chan: "event", raw: `!can ${t} - 123 00` }));
+  assert.ok(Math.abs(e.period - 1000) < 1, `period ${e.period}`);
 });
 
 test("a board whose clock stops while it sleeps keeps the host's period", () => {
