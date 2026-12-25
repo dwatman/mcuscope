@@ -1,5 +1,18 @@
 # Review round log
 
+## 2026-12-25 - Three hours of simulated use, with sleeping pages and foreign locks, Linux
+
+The harness of 2026-12-24 with new load: CAN ids sent every 7 to 97 s, markers and sessions whose every answer is kept, another program taking many short write locks or holding a read open for minutes, ports detached and attached, old sessions deleted with their lines, and a second web page whose browser is stopped for 3 to 300 s and woken.
+
+Two faults, both fixed with tests that fail without the fix:
+
+- The daemon crashed at a restart (class 121). A `/ws` client that had stopped reading was closing, websockets refused uvicorn's close frame for it with `InvalidState`, and the error left `Server.shutdown` before the lifespan finaliser: the last lines were not stored and no `daemon stop` was written.
+- After a stall the CAN table took the late frames' ticks for a reset and measured the period from the host times, one long gap and then none.
+
+The first fix of the CAN period (believe the gap nearer the period so far) failed its review: a board whose clock stops while it sleeps would have kept a wrong period for good. A second review found that a tick running fast would have shown no period at all. The third version passed.
+
+Left as they are: an id faster than about two frames a second shows the late gap for a dozen frames, and the first gap an id ever has can be short by the time its first frame was held up.
+
 ## 2026-12-24 - The merged code as a whole, Linux
 
 Ten agents of two models, split by what joins the parts rather than by area: the API contract, daemon features in pairs, the protocol in Python, JavaScript, simulator and firmware, the web UI while the daemon changes, long-lived data, failures from end to end, duplicated Python, duplicated JavaScript and tests, docs, comments.

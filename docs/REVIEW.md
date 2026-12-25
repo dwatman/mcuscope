@@ -1200,6 +1200,11 @@ When a round confirms a new class, add it here with its sweep, and run that swee
 - Bit: 2026-12-24, decoded exports gave a column the name of another stream's channel; the Settings dialog deleted a session of a new capture by an old id; `daemon restart -c OTHER` stopped the default config's daemon.
 - Sweep: every map or request keyed by `name`, `sid`, `alias` or `id` alone, and every page state that keeps an id across `captureGen`.
 
+### 121. One connection's failure that skips the finaliser
+- Invariant: whatever state a client, a port or a task is in at a stop, the lifespan finaliser runs: queued rows are stored and `daemon stop` is written.
+- Bit: 2026-12-25, uvicorn's `Server.shutdown` calls each connection's `shutdown()` with no guard, and one `/ws` client closing behind a full write buffer raised out of it.
+- Sweep: every loop over connections, ports or tasks on the way to and inside the finaliser, uvicorn's included: what each step raises for a member that is half closed, already closed or failed, and who catches it.
+
 ## Fix batches
 
 When fixes are delegated to parallel agents, partition batches by file so no two agents touch one file; each batch's new tests go in its own file; shared documents (SPEC) are assigned by section, with re-read-and-retry on a failed edit anchor; the fix-diff leg runs after every batch has landed, over the round's whole diff.
