@@ -105,6 +105,17 @@ def test_an_assert_that_fails_stays_a_fail(c, monkeypatch) -> None:
     assert out["status"] == "fail", out
 
 
+def test_a_pattern_slow_on_an_earlier_line_cannot_undo_a_fail(c, monkeypatch) -> None:
+    _store(c, "a" * 40 + "!", age_s=0.5)
+    slow = "^(a|aa)+$"
+    _arrives(c, monkeypatch, "aa")
+    out = _post(c, "/assert", expect=[slow, "never"], fresh_ms=2000)
+    assert out["status"] == "fail", out
+    _arrives(c, monkeypatch, "aa")
+    r = c.post("/wait", json={"timeout_ms": 300, "match": slow, "fresh_ms": 2000})
+    assert r.status_code == 400 and "fresh_ms" in r.json()["error"], r.text
+
+
 def test_an_assert_over_a_new_line_passes(c, monkeypatch) -> None:
     _arrives(c, monkeypatch, NEW)
     out = _post(c, "/assert", expect=["state=RUN"], fresh_ms=2000)

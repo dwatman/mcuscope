@@ -1062,7 +1062,7 @@ Closing only the sending half of the connection counts as disconnecting.
   - The line that matched counts only if no line of its port matched the same pattern in the `fresh_ms` before the window opened. Otherwise the status is `stale`, and `before` is the newest such line.
   - It looks back once the match is in, over the same rows the window judges (`chan`, `dir` `rx`), so the call waits no longer and the `send` goes out either way. Give it more than the line's period.
   - Only stored lines are seen: one that was lost, or sent while the port was disconnected, is not.
-  - On `/assert` it covers every `expect`, whose entries carry `before`, and turns only a `pass` into `stale`.
+  - On `/assert` it covers every `expect`, whose entries carry `before`, and turns only a `pass` into `stale`: a verdict that fails anyway is not looked back for.
   - It needs a live window, does not combine with `since_id`, and on `/assert` needs an `expect` (400 each).
 
   Both `/wait` and `/assert` also report `dropped`: rows the live feed shed for that request while a match was running.

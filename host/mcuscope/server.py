@@ -3481,9 +3481,14 @@ class CaptureWatch:
             before = start.queued.result()
         else:
             before = self._start_id
-        rows, _ = await self._store.query_lines_safe(
-            match=pattern, limit=1, order="desc", port=hit["port"], id_to=before,
-            since_ts=start.ts - fresh_ms / 1000.0, **self._rows)
+        try:
+            rows, _ = await self._store.query_lines_safe(
+                match=pattern, limit=1, order="desc", port=hit["port"], id_to=before,
+                since_ts=start.ts - fresh_ms / 1000.0, **self._rows)
+        except MatchBudgetExceeded as exc:
+            raise MatchBudgetExceeded(
+                "the match came, and fresh_ms's search of the lines before the window took too "
+                "long; shorten fresh_ms or simplify the regex") from exc
         return rows[0] if rows else None
 
     async def open_after(
@@ -3943,7 +3948,9 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     unjudged = len(candidates)
                     break
                 if idx is not None:
+                    # Both before the look back: what is shed during it is no hole.
                     waited_ms = (loop.time() - started) * 1000.0
+                    dropped = watch.dropped_total()
                     before = None if body.fresh_ms is None else await watch.already_there(
                         body.match, candidates[idx], body.fresh_ms)
                     return {
@@ -3951,7 +3958,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                         "line": candidates[idx],
                         "waited_ms": waited_ms,
                         "cmd_result": cmd_result,
-                        "dropped": watch.dropped_total(),
+                        "dropped": dropped,
                         "trimmed": trimmed,
                         "before": before,
                         "sends": tally.sends,
@@ -4729,13 +4736,16 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             seen = watch.end.seen
             seen[1].update(losses.at_end(seen[1]))
         elapsed_ms, dropped = (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged
-        if body.fresh_ms is not None:
+        resets = reset_count()
+        # Only for what would be a pass: nothing it finds, or runs into, changes a fail.
+        if (body.fresh_ms is not None and all(h is not None for h in expect_hits)
+                and all(h is None for h in forbid_hits)):
             for i, hit in enumerate(expect_hits):
                 if hit is not None:
                     before[i] = await watch.already_there(body.expect[i], hit, body.fresh_ms)
         return verdict(
             checked, elapsed_ms, dropped,
-            cmd_result, live_gaps(seen), reset_count(), seen[0],
+            cmd_result, live_gaps(seen), resets, seen[0],
         )
     finally:
         watch.close()
