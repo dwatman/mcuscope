@@ -18,9 +18,9 @@ const { charts, plotIngest, clearAllCharts } = await import(webuiUrl("plots.js")
 const { canIngest, clearAllCan } = await import(webuiUrl("can.js"));
 
 await import(webuiUrl("app.js"));   // runs initPlots and initCan, and adds its own visibilitychange handler
-const tickFn = env.intervals.find((i) => i.ms === 200).fn;
+const tickFn = env.intervals.find((i) => i.ms === 200 && !String(i.fn).includes("canVisible")).fn;
 const plotTick = () => { tickFn(); env.runFrames(); };   // the tick draws in a frame
-const canTick = env.intervals.find((i) => i.ms === 1000 && String(i.fn).includes("canVisible")).fn;
+const canTick = env.intervals.find((i) => i.ms === 200 && String(i.fn).includes("canVisible")).fn;
 const workspace = env.byId("workspace");
 
 // The three layouts, as the browser lays them out (style.css .workspace.collapsed and the

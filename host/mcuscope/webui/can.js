@@ -16,6 +16,9 @@ import { breakBuses, clearBuses, noteBusFrame, renderBuses, restartBuses, seeBus
 // Rows are grouped by (port, bus) under a clickable divider once there is more than one
 // group (SPEC 9.1); a single group is the plain table.
 
+const REPAINT_MS = 200;        // the table's repaint while frames arrive
+const AGE_TICKS = 5;           // repaints to one tick of the ages alone, on a quiet bus
+const LIT_MS = 1000;           // how long a changed byte stays highlighted
 const CAN_ALPHA = 0.3;         // EWMA weight on the newest inter-arrival sample
 const CAN_STALE_MIN_S = 0.25;  // floor under 5 periods: browser and WebSocket delivery jitter
 const CAN_PERIODIC_GAPS = 3;   // gaps measured before an id can count as periodic
@@ -23,8 +26,9 @@ const CAN_JITTER_MAX = 0.5;    // mean gap deviation, as a fraction of the perio
 export const MAX_CAN_IDS = 256;   // cap on distinct (port, bus, id) rows, so a device emitting
                                // rotating or garbage CAN ids cannot grow the table/heap forever
 const COLLAPSED_KEY = "canCollapsed";   // localStorage: JSON array of collapsed group labels
-// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken, held, unsure}; `moved` is a
-// bit per byte that changed in any frame since the table last painted this row, and `base` the
+// key -> {port, bus, id, ext, rtr, dlc, hex, base, moved, count, period, jitter, gaps, lastTs, lastTick, lastId, broken, held, unsure, lit}; `moved` is a
+// bit per byte that changed in any frame since the table last painted this row, `lit` when each
+// byte's highlight ends (see litMask), and `base` the
 // last data frame's payload it is diffed against (a remote frame shows no payload and has none).
 const canRows = new Map();
 // Bumped wherever the ROW SET changes (insert, eviction, clear). A tick compares this instead
@@ -37,6 +41,7 @@ let canDirty = false;
 let canLit = false;        // some painted byte is highlighted: the tick repaints to clear it
 let canCapWarned = false;
 let canFilter = "";        // the head's id filter, upper-case hex with any 0x stripped
+let canRange = null;       // its [low, high] when it reads as a range (200-2FF)
 
 // ---- freeze (SPEC 9.1 pause-all) -----------------------------------------------------
 //
@@ -281,7 +286,7 @@ function takeFrame(e, f) {
     if (e.base && f.hex && e.base.length === f.hex.length) {
       changedBytes(e.base, f.hex).forEach((c, i) => { if (c) e.moved |= 1 << i; });
     } else {
-      e.moved = 0;   // first data frame or a dlc change: a new shape, nothing "moved"
+      e.moved = 0; e.lit = null;   // first data frame or a dlc change: a new shape, nothing "moved"
     }
     e.base = f.hex;
   }
@@ -524,11 +529,17 @@ const CAN_EMPTY_TITLE = "One line per frame: !can <tick> <flags> <id> <data>, fo
   + "!can 1234 - 100 DEADBEEF (flags -, x or r; !can2 for bus 2). The firmware monitor does it "
   + "for you: firmware/monitor/INTEGRATION.md; the grammar is docs/SPEC.md section 2.5.";
 
-function canIdMatches(e) { return !canFilter || fmtCanId(e).includes(canFilter); }
+function canIdMatches(e) {
+  if (canRange) return e.id >= canRange[0] && e.id <= canRange[1];
+  return !canFilter || fmtCanId(e).includes(canFilter);
+}
 
-// Substring of the id as shown (zero-padded hex), so "100" finds 0x100 and 0x1000 alike.
+// Substring of the id as shown (zero-padded hex), so "100" finds 0x100 and 0x1000 alike; or an
+// inclusive range, as `mcu can dump --id` takes it. "200-", a range being typed, still reads "200".
 function setCanFilter(text) {
-  canFilter = String(text).trim().toUpperCase().replace(/^0X/, "");
+  canFilter = String(text).trim().toUpperCase().replace(/^0X/, "").replace(/-$/, "");
+  const ends = /^([0-9A-F]{1,8})-(?:0X)?([0-9A-F]{1,8})$/.exec(canFilter);
+  canRange = ends && [parseInt(ends[1], 16), parseInt(ends[2], 16)];
   renderCan();
 }
 
@@ -562,7 +573,7 @@ function buildCanTable(wrap, entries, multi, version) {
   let group = null;
   if (!entries.length) {
     const tr = document.createElement("tr");
-    const td = cell("l dim", `no id contains ${canFilter}`);
+    const td = cell("l dim", `no id ${canRange ? "in" : "contains"} ${canFilter}`);
     td.setAttribute("colspan", String(cols.length));
     tr.appendChild(td);
     tbody.appendChild(tr);
@@ -618,7 +629,7 @@ function buildCanTable(wrap, entries, multi, version) {
 const COL_TITLES = {
   id: "CAN id in hex; ext is a 29-bit id, rtr a remote request. Click an id to filter the last pane to it",
   dlc: "Payload length in bytes",
-  data: "Latest payload in hex; highlighted bytes changed in a frame since the last repaint",
+  data: "Latest payload in hex; highlighted bytes changed in a frame within the last second",
   period: "Estimated period: an EWMA of the time between frames",
   age: "Since the last frame. A periodic id is amber past 5 missed periods and red past 10; an irregular or new id is never coloured",
 };
@@ -663,13 +674,25 @@ function fillCanId(idc, e) {
   if (e.rtr) { const f = document.createElement("span"); f.className = "flag"; f.textContent = "rtr"; idc.appendChild(f); }
 }
 
-// Formatting is done only where a raw field moved: this runs for every row twice a second,
+// The bytes to highlight now, as a mask: each for LIT_MS from the first paint after it changed, since
+// one repaint is too short to see. Consumes `moved`.
+function litMask(e) {
+  const now = performance.now();
+  if (e.moved) e.lit ??= [];
+  for (let i = 0; e.moved >> i; i++) if ((e.moved >> i) & 1) e.lit[i] = now + LIT_MS;
+  e.moved = 0;
+  let mask = 0;
+  (e.lit || []).forEach((end, i) => { if (end > now) mask |= 1 << i; });
+  return mask;
+}
+
+// Formatting is done only where a raw field moved: this runs for every row at each repaint,
 // and on a quiet bus nothing but the age column has anything new to say.
 function updateCanRow(r, e, now) {
   if (!r) {
     // Hidden by the filter or a collapsed group: consume the mask as a paint would, or revealing
     // the row lights every byte that moved while it was hidden.
-    if (!canPaused) e.moved = 0;
+    if (!canPaused) { e.moved = 0; e.lit = null; }
     return;
   }
   const L = r.last;
@@ -679,17 +702,15 @@ function updateCanRow(r, e, now) {
     L.ext = e.ext; L.rtr = e.rtr;
   }
   if (L.dlc !== e.dlc) { r.dlc.textContent = String(e.dlc); L.dlc = e.dlc; }
-  // The mask is consumed by the paint, so a paint with no frame since clears the highlight
-  // rather than leaving it on a quiet id for the life of the page. A frozen snapshot keeps its
+  // A frozen snapshot keeps its
   // mask, so a paused table (rebuilt by a collapse or a filter) does not lose or churn it.
-  const mask = e.moved || 0;
+  const mask = canPaused ? e.moved : litMask(e);
   if (flags || L.hex !== e.hex || L.mask !== mask) {
     fillCanData(r.data, e, mask);
     L.hex = e.hex;
     L.mask = mask;
   }
   if (mask) canLit = true;
-  if (!canPaused) e.moved = 0;
   if (L.count !== e.count) {
     r.tr.title = `${e.count} frame${e.count === 1 ? "" : "s"} counted`;
     L.count = e.count;
@@ -743,7 +764,7 @@ function setCanPaused(paused) {
   canPaused = paused;
   if (paused) {
     canFrozenNow = canNow();
-    canFrozen = new Map([...canRows].map(([k, e]) => [k, { ...e }]));
+    canFrozen = new Map([...canRows].map(([k, e]) => [k, { ...e, moved: litMask(e) }]));
     canFrozenVersion = canRowsVersion;
     // Rows are written in id order, so state.maxId is the last line this table has seen.
     // Same shape as terminal.js's pane.frozenId and digital.js's digitalFrozenId.
@@ -754,7 +775,7 @@ function setCanPaused(paused) {
     canFrozenNow = null;
     // What moved while frozen is measured against a payload nobody saw; lighting it on resume
     // would light nearly every byte of a busy id.
-    for (const e of canRows.values()) e.moved = 0;
+    for (const e of canRows.values()) { e.moved = 0; e.lit = null; }
   }
   const btn = $("canPause");
   if (btn) {
@@ -922,11 +943,13 @@ function initCan() {
   // when the CAN view is hidden (frames still ingest and set canDirty; switching back to a CAN
   // view repaints once via setView, and a tab returning to visible repaints via app.js's
   // visibilitychange handler).
+  let ticks = 0;
   setInterval(() => {
+    ticks += 1;
     if (document.hidden || !canVisible() || canPaused) return;   // frozen: nothing moves
     if (canDirty || canLit) renderCan();
-    else { ageCan(); renderBusStrip(); }
-  }, 1000);
+    else if (ticks % AGE_TICKS === 0) { ageCan(); renderBusStrip(); }
+  }, REPAINT_MS);
 }
 
 export { canIngest, renderCan, canRows, clearAllCan, initCan, csvField, setCanPaused, setCanFilter,

@@ -14,10 +14,12 @@ env.byId("sidebar").setAttribute("data-view", "both");   // the tick idles while
 env.byId("sidebar").clientWidth = 300;                    // and while the sidebar has no width
 const before = env.intervals.length;
 initCan();
-const timer = env.intervals.slice(before).find((t) => t.ms === 1000);
+const timer = env.intervals.slice(before).find((t) => t.ms === 200);
+// The ages alone move on every fifth tick.
+const fiveTicks = () => { for (let i = 0; i < 5; i++) timer.fn(); };
 
-test("the CAN tick runs once a second", () => {
-  assert.ok(timer, `no 1000 ms interval registered: ${env.intervals.slice(before).map((t) => t.ms)}`);
+test("the CAN tick runs 5 times a second", () => {
+  assert.ok(timer, `no 200 ms interval registered: ${env.intervals.slice(before).map((t) => t.ms)}`);
 });
 
 test("an idle tick updates the age cells without rebuilding the table", () => {
@@ -34,7 +36,7 @@ test("an idle tick updates the age cells without rebuilding the table", () => {
   const t0 = performance.now.bind(performance);
   performance.now = () => t0() + 5000;   // five seconds later, no frame in between
   try {
-    timer.fn();
+    fiveTicks();
   } finally {
     performance.now = t0;
   }
@@ -122,7 +124,7 @@ test("the rendered age cell takes the period's class as the tick ages it", () =>
   const t0 = performance.now.bind(performance);
   performance.now = () => t0() + 2500;
   try {
-    timer.fn();
+    fiveTicks();
   } finally {
     performance.now = t0;
   }

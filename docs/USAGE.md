@@ -240,6 +240,7 @@ mcu can tx --bus 2 610 AABB       # second controller (bus 1 is the default)
 mcu can stat                      # -> rx=614 tx=1 err=0 state=active
 mcu can dump -n 20                # the 20 newest received frames
 mcu can dump --id 100 -f          # follow one id live
+mcu can dump --id 200-2FF         # a range of ids
 mcu can dump --csv --last-ms 60000 -o can.csv
 mcu can ids                       # every id seen: frames, period, last seen
 mcu can ids --gap-ms 150          # and its longest gap, when, and how many over 150 ms
@@ -380,6 +381,7 @@ PASS  47 lines checked in 573 ms
 - Exit 0 is a pass and 1 is a fail.
 - A window with no lines at all fails as `EMPTY`, because a `--forbid` over nothing proves nothing. `--allow-empty` accepts it.
 - A window with a gap answers `INCOMPLETE`, exit 1: lines were lost, or the port was disconnected for part of it. `--allow-dropped` judges it anyway.
+- A board that repeats a status line passes an `--expect` for it whatever you send. `--fresh-ms 2000` answers `STALE`, exit 1, when the line was already there in the 2 s before. `mcu wait` takes it too.
 - A board whose own USB is the serial port disconnects at every reset. For a reset you planned, add `--expect-reset`:
   - `mcu assert --send reboot --expect-reset --expect 'boot ok' --forbid 'PANIC' --timeout 15000`
   - It accepts one disconnect that begins after the assert starts and is over within 10 s. A second one, such as a bootloader that opens a serial port of its own, is still `INCOMPLETE`.

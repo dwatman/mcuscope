@@ -11,7 +11,7 @@ import { installDom, webuiUrl } from "./dom_stub.mjs";
 const env = installDom();
 globalThis.fetch = async () => { throw new Error("offline in tests"); };
 
-const { changedBytes, canIngest, renderCan, clearAllCan, initCan, setCanPaused, setCanFilter } =
+const { changedBytes, canIngest, renderCan: paint, clearAllCan, initCan, setCanPaused, setCanFilter } =
   await import(webuiUrl("can.js"));
 const { initExportDialog } = await import(webuiUrl("exportdlg.js"));
 initExportDialog();
@@ -19,7 +19,14 @@ env.byId("sidebar").setAttribute("data-view", "both");   // the tick idles while
 env.byId("sidebar").clientWidth = 300;                    // and while the sidebar has no width
 const before = env.intervals.length;
 initCan();
-const tickFn = env.intervals.slice(before).find((t) => t.ms === 1000).fn;
+const tickFn = env.intervals.slice(before).find((t) => t.ms === 200).fn;
+// A highlight lasts a second, so each paint here is a second and more after the last; a test that
+// paints sooner calls `paint` itself.
+const realNow = performance.now.bind(performance);
+let skew = 0;
+performance.now = () => realNow() + skew;
+const later = (ms) => { skew += ms; };
+const renderCan = () => { later(1001); paint(); };
 
 test("equal payloads flag nothing, and one byte differing flags exactly that index", () => {
   assert.deepEqual(changedBytes("DEADBEEF", "DEADBEEF"), [false, false, false, false]);
@@ -120,8 +127,45 @@ test("a lit byte clears on the next tick even when the id has gone silent", () =
   send("AB");
   renderCan();
   assert.deepEqual(litNow(), [true]);
+  later(1001);
   tickFn();   // no frame since: canDirty is false, so only the lit flag can repaint it
   assert.deepEqual(litNow(), [false], "the highlight stuck on a silent bus");
+});
+
+test("a changed byte stays lit for a second of repaints, and another change lights it again", () => {
+  clearAllCan();
+  send("AA");
+  renderCan();
+  send("AB");
+  paint();
+  for (const at of [200, 400, 600, 800]) {
+    later(200);
+    tickFn();
+    assert.deepEqual(litNow(), [true], `dark ${at} ms after it changed`);
+  }
+  send("AC");
+  tickFn();
+  later(600);
+  tickFn();
+  assert.deepEqual(litNow(), [true], "the second change did not start its own second");
+  later(401);
+  tickFn();
+  assert.deepEqual(litNow(), [false]);
+});
+
+test("a pause keeps a byte lit that lit before it", () => {
+  clearAllCan();
+  send("AA");
+  renderCan();
+  send("AB");
+  paint();
+  later(300);
+  setCanPaused(true);
+  later(5000);
+  paint();
+  assert.deepEqual(litNow(), [true]);
+  setCanPaused(false);
+  assert.deepEqual(litNow(), [false]);
 });
 
 test("a dlc change lights nothing, and the new shape diffs from its own first frame", () => {

@@ -3818,6 +3818,7 @@ class Store:
         bus: int | None = None,
         can_id: int | None = None,
         can_ids: list[int] | None = None,
+        can_ranges: list[tuple[int, int]] | None = None,
         last_ms: int | None = None,
         since_ts: float | None = None,
         until_ts: float | None = None,
@@ -3841,7 +3842,15 @@ class Store:
         ids = list(can_ids) if can_ids else ([can_id] if can_id is not None else [])
         # A single id stays `= ?` rather than a one-element IN, so the plan for the common
         # case is exactly what it was (as `chans` does in _window_terms).
-        if len(ids) == 1:
+        if can_ranges:
+            # `+` as below: a range, too, would pull the planner off the line_id order.
+            terms = ["+cf.can_id BETWEEN ? AND ?"] * len(can_ranges)
+            params.extend(end for ends in can_ranges for end in ends)
+            if ids:
+                terms.append(f"+cf.can_id IN ({','.join('?' * len(ids))})")
+                params.extend(ids)
+            clauses.append(f"({' OR '.join(terms)})")
+        elif len(ids) == 1:
             clauses.append("cf.can_id = ?")
             params.append(ids[0])
         elif ids:

@@ -1367,6 +1367,11 @@ SINCE_ID_OPTION = typer.Option(
     help="Start after this line id: judge the lines stored since, then go on live. "
          "`mcu mark` prints an id to use.",
 )
+FRESH_MS_OPTION = typer.Option(
+    None, "--fresh-ms", min=1, max=MAX_TIMEOUT_MS,
+    help="Do not accept a line that was already there in the N ms before the window: a status "
+         "line the board repeats anyway proves nothing ('stale', exit 1).",
+)
 MATCH_OPTION = typer.Option(
     None, "--match", help="Only lines matching this regex, applied to the line as captured, "
                           "not to --decode text.",
@@ -2008,6 +2013,7 @@ def wait(
         help="Resend --send every N ms until the match (implies --raw).",
     ),
     since_id: int | None = SINCE_ID_OPTION,
+    fresh_ms: int | None = FRESH_MS_OPTION,
 ) -> None:
     """Wait for a line matching a regex, optionally sending first."""
     s = settings_of(ctx)
@@ -2028,6 +2034,8 @@ def wait(
     if raw and send_cmd is None:
         die("error: --raw applies to --send; give --send too", 1)
     _refuse_since_id_send(since_id, send_cmd)
+    if fresh_ms is not None and since_id is not None:
+        die("error: --fresh-ms does not combine with --since-id", 1)
     body: dict[str, Any] = {"port": s.port, "match": match, "timeout_ms": timeout, "chan": chan}
     if since_id is not None:
         body["since_id"] = since_id
@@ -2037,9 +2045,11 @@ def wait(
         body["eol"] = eol
     if repeat_ms is not None:
         body["repeat_ms"] = repeat_ms
+    if fresh_ms is not None:
+        body["fresh_ms"] = fresh_ms
     client = Client(s)
     # The look through the stored lines has the daemon's match budget, on top of the wait.
-    stored = MATCH_BUDGET_S if since_id is not None else 0.0
+    stored = MATCH_BUDGET_S if since_id is not None or fresh_ms is not None else 0.0
     res = client.post("/wait", body, timeout=timeout / 1000 + 5 + stored)
     # A wait whose feed shed rows has not seen the whole window, so a "timeout" from it is
     # not a clean negative. Always to stderr, so --json stdout stays one document (SPEC 4).
@@ -2070,6 +2080,11 @@ def wait(
         if not s.json_out:
             print(fmt_line(res["line"], _port_column(s)))
         raise typer.Exit(0)
+    if res["status"] == "stale":
+        if not s.json_out:
+            err(f"stale: a line matching {match!r} was there before the wait, so this match "
+                f"proves nothing: {fmt_line(_field(res, 'before'), _port_column(s))}")
+        raise typer.Exit(1)
     if not s.json_out:
         # What was waited for, where, for how long and what was sent, so the reader needs
         # no second command. Built from what is in hand; no wire field is added.
@@ -2137,6 +2152,7 @@ def assert_(
         None, "--last-ms", min=1, max=MAX_MS, help="Judge the last N ms."
     ),
     since_id: int | None = SINCE_ID_OPTION,
+    fresh_ms: int | None = FRESH_MS_OPTION,
     send_cmd: str | None = typer.Option(None, "--send", help="Send this first (live mode)."),
     chan: str | None = JUDGED_CHAN_OPTION,
     raw: bool = typer.Option(False, "--raw", help="Treat --send as a raw line, not a command."),
@@ -2184,12 +2200,19 @@ def assert_(
             die("error: --min-window needs a live window (give --timeout too)", 1)
         if min_window > timeout:
             die("error: --min-window cannot exceed --timeout", 1)
+    if fresh_ms is not None:
+        if timeout <= 0:
+            die("error: --fresh-ms needs a live window (give --timeout too)", 1)
+        if not expect:
+            die("error: --fresh-ms applies to --expect; give --expect too", 1)
     # An eol the path never reads is bad usage, and the CLI otherwise dropped it silently.
     if eol is not None and send_cmd is None:
         die("error: --eol applies to --send; give --send too", 1)
     if raw and send_cmd is None:
         die("error: --raw applies to --send; give --send too", 1)
     _refuse_since_id_send(since_id, send_cmd)
+    if fresh_ms is not None and since_id is not None:
+        die("error: --fresh-ms does not combine with --since-id", 1)
     body: dict[str, Any] = {
         "expect": list(expect), "forbid": list(forbid),
         "timeout_ms": timeout, "min_window_ms": min_window, "chan": chan, "port": s.port,
@@ -2200,6 +2223,8 @@ def assert_(
         body["allow_dropped"] = True
     if expect_reset:
         body["expect_reset"] = True
+    if fresh_ms is not None:
+        body["fresh_ms"] = fresh_ms
     if session:
         body["session"] = session
     if last_ms is not None:
@@ -2216,6 +2241,8 @@ def assert_(
     budget = timeout / 1000
     if not timeout or since_id is not None:
         budget += (len(expect) + len(forbid)) * MATCH_BUDGET_S
+    elif fresh_ms is not None:
+        budget += len(expect) * MATCH_BUDGET_S
     res = client.post("/assert", body, timeout=budget + READ_TIMEOUT_S)
     # Same as `wait`: a window with holes in it has not been judged over that window, and a
     # forbid that "did not match" over it is the dangerous direction.
@@ -2236,7 +2263,10 @@ def assert_(
                 else f"no response (timeout){silence_text(sent)}"
             err(f"  FAILED  send {send_cmd!r}: {why}; the window judged no stimulus")
         for check in _list_field(res, "expect"):
-            if check["matched"]:
+            if old := check.get("before"):
+                err(f"  STALE   expect {_quoted(check['pattern'])}: already there before the "
+                    f"window: {one_line(old['raw'])} (line {old['id']}, {fmt_ts(old['ts'])})")
+            elif check["matched"]:
                 print(f"  ok      expect {_quoted(check['pattern'])}: "
                       f"{one_line(_field(check, 'line')['raw'])}")
             else:
@@ -2255,6 +2285,9 @@ def assert_(
         if res["status"] == "empty":
             print("EMPTY  the window held no lines, so nothing was judged (wrong -p, --session "
                   "or --chan, or a silent board?); --allow-empty accepts it")
+        elif res["status"] == "stale":
+            print("STALE  an expected line was already there before the window, so seeing it "
+                  "again proves nothing; expect a line only the new state prints")
         elif res["status"] == "incomplete":
             lost = [f"{res['dropped']} lines were shed unjudged"] if res.get("dropped") else []
             if gaps:
@@ -2917,7 +2950,8 @@ def can_filter(
 def can_dump(
     ctx: typer.Context,
     can_id: list[str] = typer.Option(  # noqa: B008 - typer option factory
-        [], "-i", "--id", help="Only this CAN id (hex). Repeatable.", callback=refuse_empty,
+        [], "-i", "--id", help="Only this CAN id or range (hex: 100, 200-2FF). Repeatable.",
+        callback=refuse_empty,
     ),
     bus: int | None = typer.Option(
         None, "--bus", min=p.CAN_BUS_MIN, max=p.CAN_BUS_MAX, help="Only this bus."

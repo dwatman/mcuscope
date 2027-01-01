@@ -14,6 +14,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - A capture that would fill its disk within 3 days, at the rate it is growing, is warned about: `mcu status` says `DISK FILLING UP` with the time left, the web UI shows a badge, and a `sys` row records it once a day (`disk_full_in_s` and `disk_free_bytes` on `/status`). Nothing is deleted for it.
 - **Upgrade:** `mcu ai-guide` prints one page, with the rules and a list of topics, instead of the whole 40 KB guide, which many agents' tools cut off. `mcu ai-guide TOPIC` prints a page on `flash`, `crash`, `console`, `cmd`, `read`, `can`, `plot`, `assert`, `session`, `health` or `daemon`; `mcu ai-guide all` prints everything. New are recipes for a shell or bootloader console, a CAN frame that sometimes stops, comparing two runs, and a check script for every build.
 - The guide and `CLAUDE_SNIPPET.md` now advise `--json` for answers to parse and text for reading log lines, which is about a third of the size.
+- `mcu wait --fresh-ms N` and `mcu assert --fresh-ms N` do not accept a line that was already there in the N ms before the window: a status line the board repeats anyway answers `stale`, exit 1, instead of a match or a pass (`fresh_ms` on `/wait` and `/assert`).
+- `mcu can dump --id 200-2FF` selects a range of ids (`id` on `/can/frames`), and the web UI's CAN id filter takes one too.
 - `mcu can ids --gap-ms N` shows each id's longest gap, when it ended, and how many gaps were longer than N ms (`gap_ms` on `/can/ids`).
 - `mcu wait` says at a timeout when the port holds a prompt with no line ending, which no pattern can match.
 - `ERR 1 badcmd` is followed by a note that the board's firmware has no such command, a failed `--forbid` of `mcu assert` gives the line's id and time, and `mcu plot export --wide` over several streams lists the channels of each.
@@ -218,6 +220,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Changed
 
+- Web UI: lines that every terminal pane hides no longer slow the panes down, so text and command replies show at once while a board streams thousands of data lines a second.
+- Web UI: the CAN table repaints 5 times a second instead of once. A changed byte stays highlighted for a second.
 - `mcu` starts faster: short commands take about a quarter less time.
 - **Upgrade (Linux):** a serial port MCUscope has open is refused to other programs as "busy", as on Windows. Before, both opened it and each lost part of the bytes with no sign of it.
   - A flasher on the same UART (esptool, a UART bootloader) needs `mcu release ALIAS` first and `mcu reconnect ALIAS` after. A debug probe (SWD) is not affected.

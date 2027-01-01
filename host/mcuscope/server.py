@@ -131,6 +131,8 @@ from .update_check import UpdateChecker, in_daemon_thread
 
 log = logging.getLogger("mcuscope.server")
 
+# Most id ranges in one /can/frames `id`: each is a term of one SQL OR, whose depth is bounded.
+MAX_CAN_RANGES = 100
 # Most patterns accepted on one /assert call. Each pattern costs a query (retrospective)
 # or a per-line search (live), so the count is bounded like the pattern length is.
 MAX_ASSERT_PATTERNS = 16
@@ -366,6 +368,8 @@ class WaitBody(_Body):
     # out-of-range value gets a 400 naming the bound it broke (the ceiling is timeout_ms,
     # which a Field cannot see), not a 422 the caller has to decode.
     repeat_ms: int | None = None
+    # A match that was already there this many ms before the window answers `stale`.
+    fresh_ms: int | None = Field(default=None, gt=0, le=MAX_TIMEOUT_MS)
 
 
 class AssertBody(_Body):
@@ -391,6 +395,8 @@ class AssertBody(_Body):
     allow_dropped: bool = False
     # Accept one disconnect: a board whose own USB is the port drops it at a planned reset.
     expect_reset: bool = False
+    # A pass whose expected line was already there this many ms before the window is `stale`.
+    fresh_ms: int | None = Field(default=None, gt=0, le=MAX_TIMEOUT_MS)
 
 
 class PurgeBody(_Body):
@@ -2460,23 +2466,35 @@ def _register_routes(app: FastAPI) -> None:  # noqa: C901 - one function per end
         if format == "candump" and port is None and _several_ports(request):
             return _bad_request("format=candump has no port column, and this capture has several "
                                 "ports: choose one with port=")
-        can_ids = []
+        can_ids: list[int] = []
+        can_ranges: list[tuple[int, int]] = []
         if id is not None:
             for element in id.split(","):
                 if not element:
                     return _bad_request("empty can id in list")
+                ends = element.split("-")
                 try:
-                    can_id = p.parse_hex_int(element)
+                    if len(ends) > 2:
+                        raise p.ProtocolError("more than one dash")
+                    low, high = p.parse_hex_int(ends[0]), p.parse_hex_int(ends[-1])
                 except p.ProtocolError:
                     return _bad_request(f"bad can id: {_excerpt(element)}")
-                if can_id > p.CAN_ID_MAX_EXT:
+                if max(low, high) > p.CAN_ID_MAX_EXT:
                     return _bad_request(f"can id out of range: {element}")
-                can_ids.append(can_id)
+                if low > high:
+                    return _bad_request(f"can id range is reversed: {element}")
+                if len(ends) == 1:
+                    can_ids.append(low)
+                else:
+                    can_ranges.append((low, high))
+            if len(can_ranges) > MAX_CAN_RANGES:
+                return _bad_request(f"at most {MAX_CAN_RANGES} can id ranges")
         store = _store(request)
         win = await _resolve_window(
             store, session, id_to, since_ts, until_ts, last_ms, freeze=format in _CAN_EXPORT
         )
-        window = dict(port=port, bus=bus, can_ids=can_ids, since_id=since_id, **win.scope)
+        window = dict(port=port, bus=bus, can_ids=can_ids, can_ranges=can_ranges,
+                      since_id=since_id, **win.scope)
         if format in _CAN_EXPORT:
             win = await _named_by_ids(store, win, since_id)
             frames = await store.open_can_export(**window)
@@ -3309,6 +3327,7 @@ class _WindowStart(NamedTuple):
     marks: dict[str, RxMark]         # per port, what it had received
     queued: asyncio.Future | None    # Store.barrier: the rows already handed to the store
     cuts: dict[str, int]             # PortManager.cuts then
+    ts: float                        # the host clock then
 
 
 class _WindowEnd(NamedTuple):
@@ -3409,7 +3428,7 @@ class CaptureWatch:
         ports = self._ports
         self.start = _WindowStart(
             ports.mark_rx(self.port) if ports is not None else {}, self._store.barrier(),
-            ports.cuts(self.port) if ports is not None else {})
+            ports.cuts(self.port) if ports is not None else {}, time.time())
 
     def reopen(self) -> None:
         """The window opens only now (a queued command got its turn): what came since open()
@@ -3446,6 +3465,31 @@ class CaptureWatch:
             return None if mark.cut is None else row["id"] > mark.cut
         queued = self.start.queued
         return queued is None or (queued.done() and row["id"] > queued.result())
+
+    async def already_there(
+        self, pattern: str, hit: dict[str, Any], fresh_ms: int
+    ) -> dict[str, Any] | None:
+        """The newest line of `hit`'s port that matched `pattern` in the `fresh_ms` before the
+        window opened, None if there is none. `hit` came in the window, so what its port had
+        received before is stored."""
+        start = self.start
+        assert start is not None
+        mark = start.marks.get(hit["port"]) if hit["dir"] == "rx" else None
+        if mark is not None and mark.cut is not None:
+            before = mark.cut
+        elif start.queued is not None and start.queued.done():
+            before = start.queued.result()
+        else:
+            before = self._start_id
+        try:
+            rows, _ = await self._store.query_lines_safe(
+                match=pattern, limit=1, order="desc", port=hit["port"], id_to=before,
+                since_ts=start.ts - fresh_ms / 1000.0, **self._rows)
+        except MatchBudgetExceeded as exc:
+            raise MatchBudgetExceeded(
+                "the match came, and fresh_ms's search of the lines before the window took too "
+                "long; shorten fresh_ms or simplify the regex") from exc
+        return rows[0] if rows else None
 
     async def open_after(
         self, since_id: int, search: Callable[[dict[str, Any]], Awaitable[bool]]
@@ -3695,6 +3739,20 @@ def _since_id_refusal(store: Store, body: WaitBody | AssertBody) -> str | None:
     return None
 
 
+def _fresh_refusal(body: WaitBody | AssertBody) -> str | None:
+    """Why this `fresh_ms` is unacceptable, or None if it is fine or not given."""
+    if body.fresh_ms is None:
+        return None
+    if body.timeout_ms == 0:
+        return "fresh_ms needs a live window (set timeout_ms too; --timeout on the CLI)"
+    if body.since_id is not None:
+        # That window begins at a line, and what came before it is what the caller left out.
+        return "fresh_ms does not combine with since_id"
+    if isinstance(body, AssertBody) and not body.expect:
+        return "fresh_ms applies to expect; set expect too"
+    return None
+
+
 async def _stored_match(
     store: Store, watch: CaptureWatch, body: WaitBody
 ) -> dict[str, Any] | None:
@@ -3767,7 +3825,8 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
         return _bad_request('only since="now" is supported; since_id names a line')
     if body.since_id is not None and "since" in body.model_fields_set:
         return _bad_request('since="now" and since_id contradict each other; give one')
-    if refusal := _send_only_fields(body) or _since_id_refusal(store, body):
+    if refusal := (_send_only_fields(body) or _since_id_refusal(store, body)
+                   or _fresh_refusal(body)):
         return _bad_request(refusal)
     if body.repeat_ms is not None:
         refusal = p.repeat_refusal(
@@ -3804,6 +3863,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                 "cmd_result": None,
                 "dropped": 0,   # nothing the feed shed is older than this line
                 "trimmed": store.trimmed_above(body.since_id),
+                "before": None,
                 "sends": 0,
                 "send_failures": 0,
             }
@@ -3865,6 +3925,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                         "cmd_result": cmd_result,
                         "dropped": watch.dropped_total(),
                         "trimmed": trimmed,
+                        "before": None,
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
@@ -3887,13 +3948,19 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
                     unjudged = len(candidates)
                     break
                 if idx is not None:
+                    # Both before the look back: what is shed during it is no hole.
+                    waited_ms = (loop.time() - started) * 1000.0
+                    dropped = watch.dropped_total()
+                    before = None if body.fresh_ms is None else await watch.already_there(
+                        body.match, candidates[idx], body.fresh_ms)
                     return {
-                        "status": "match",
+                        "status": "match" if before is None else "stale",
                         "line": candidates[idx],
-                        "waited_ms": (loop.time() - started) * 1000.0,
+                        "waited_ms": waited_ms,
                         "cmd_result": cmd_result,
-                        "dropped": watch.dropped_total(),
+                        "dropped": dropped,
                         "trimmed": trimmed,
+                        "before": before,
                         "sends": tally.sends,
                         "send_failures": tally.failures,
                     }
@@ -3910,6 +3977,7 @@ async def _do_wait(request: Request, body: WaitBody, watch: CaptureWatch) -> Any
             "cmd_result": cmd_result,
             "dropped": watch.dropped_total() + unjudged + sum(watch.unsettled.values()) + lost,
             "trimmed": trimmed,
+            "before": None,
             "sends": tally.sends,
             "send_failures": tally.failures,
         }
@@ -4336,7 +4404,8 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         # Only the live branch sends, so a retrospective assert was quietly judging a board
         # that had never been given the command it was being judged on.
         return _bad_request("send needs a live window (set timeout_ms too; --timeout on the CLI)")
-    if refusal := _send_only_fields(body) or _since_id_refusal(store, body):
+    if refusal := (_send_only_fields(body) or _since_id_refusal(store, body)
+                   or _fresh_refusal(body)):
         return _bad_request(refusal)
     expect_pats, err_msg = await _compile_patterns(body.expect)
     if expect_pats is None:
@@ -4347,6 +4416,7 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
 
     expect_hits: list[dict[str, Any] | None] = [None] * len(body.expect)
     forbid_hits: list[dict[str, Any] | None] = [None] * len(body.forbid)
+    before: list[dict[str, Any] | None] = [None] * len(body.expect)   # fresh_ms's look back
 
     def accepts(down: list[Disconnect]) -> bool:
         return body.expect_reset and disconnects.planned_reset(down)
@@ -4383,12 +4453,17 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
             status = "incomplete"
             shed = [f"{dropped} lines were dropped unjudged; retry, or set allow_dropped"]
             reason = "; ".join([*gaps, *(shed if dropped else [])])
+        elif ok and (old := [pat for pat, row in zip(body.expect, before, strict=True) if row]):
+            # The expected line says nothing about what the window did.
+            status = "stale"
+            reason = (f"already there in the {body.fresh_ms} ms before the window: "
+                      + ", ".join(old))
         return {
             "status": status,
             "reason": reason,
             "expect": [
-                {"pattern": pat, "matched": hit is not None, "line": hit}
-                for pat, hit in zip(body.expect, expect_hits, strict=True)
+                {"pattern": pat, "matched": hit is not None, "line": hit, "before": row}
+                for pat, hit, row in zip(body.expect, expect_hits, before, strict=True)
             ],
             "forbid": [
                 {"pattern": pat, "matched": hit is not None, "line": hit}
@@ -4660,9 +4735,17 @@ async def _do_assert(request: Request, body: AssertBody, watch: CaptureWatch) ->
         else:       # as the window ended, and what was lost since of the lines it had
             seen = watch.end.seen
             seen[1].update(losses.at_end(seen[1]))
+        elapsed_ms, dropped = (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged
+        resets = reset_count()
+        # Only for what would be a pass: nothing it finds, or runs into, changes a fail.
+        if (body.fresh_ms is not None and all(h is not None for h in expect_hits)
+                and all(h is None for h in forbid_hits)):
+            for i, hit in enumerate(expect_hits):
+                if hit is not None:
+                    before[i] = await watch.already_there(body.expect[i], hit, body.fresh_ms)
         return verdict(
-            checked, (loop.time() - started) * 1000.0, watch.dropped_total() + unjudged,
-            cmd_result, live_gaps(seen), reset_count(), seen[0],
+            checked, elapsed_ms, dropped,
+            cmd_result, live_gaps(seen), resets, seen[0],
         )
     finally:
         watch.close()
