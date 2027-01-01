@@ -217,6 +217,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Changed
 
+- Web UI: lines that every terminal pane hides no longer slow the panes down, so text and command replies show at once while a board streams thousands of data lines a second.
+- Web UI: the CAN table repaints 5 times a second instead of once. A changed byte stays highlighted for a second.
 - `mcu` starts faster: short commands take about a quarter less time.
 - **Upgrade (Linux):** a serial port MCUscope has open is refused to other programs as "busy", as on Windows. Before, both opened it and each lost part of the bytes with no sign of it.
   - A flasher on the same UART (esptool, a UART bootloader) needs `mcu release ALIAS` first and `mcu reconnect ALIAS` after. A debug probe (SWD) is not affected.

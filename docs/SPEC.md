@@ -2110,9 +2110,11 @@ Panels:
     A surface that can freeze without one is a defect.
   - The high-rate guard below is deliberately **not** part of this state.
     It is automatic rather than intent, and folding it in would let a burst relabel the button "resume all" when the user had paused nothing.
-- **Busy stream**: from 200 lines/s a live pane repaints 4 times a second instead of ~30; below that, a new line shows at once.
+- **Busy stream**: when some live pane shows 200 lines/s or more, the panes repaint 4 times a second instead of ~30; below that, a new line shows at once.
+  - Lines every pane hides (data lines by default) do not count, here or in the guard below, so a quiet pane stays immediate on a busy board.
   - Each repaint at that rate replaces a whole screenful, so the repaint rate sets the browser's CPU cost.
-- **High-rate guard**: the status bar shows a live lines/s readout, and above 2000 lines/s the panes stop being fed row by row.
+- **High-rate guard**: the status bar shows a live lines/s readout of all lines received, and once some live pane shows 2000 lines/s the panes stop being fed row by row.
+  - So do they when the panes' patterns take 250 ms of a second to match; the once-a-second pass then drops a pattern that is too slow.
   - A live pane takes in the second's new lines at once instead, keeping those it had; a paused pane stays frozen.
     When more arrived than the shared buffer holds, the pane is rebuilt from that buffer, so it shows the newest lines with no hole.
   - The rate is measured over the larger of the window's wall time and the capture-time span of its rows, so a backlog delivered after a stalled page does not read as a flood.
@@ -2160,10 +2162,10 @@ Panels:
   - Lines the page never got (a shed notice, a reconnect with more lines missing than it loads) are made up for the same way: within about a second the table asks `GET /can/ids` for the ids among them, and takes the frame of each id it holds no newer one of.
     Where the daemon refuses to count so many frames, the last 5 minutes of them are asked for instead; an answer that fails is asked for again with the next such hole or reconnect.
     The time across such a hole is not counted into a period. The message count in the hover stays the frames the page received.
-  - The table repaints once a second.
-    A byte is highlighted when it changed in any frame of that id since the last repaint, so a byte that changed and changed back still lights.
+  - The table repaints 5 times a second while frames arrive; on a quiet bus the ages alone move, once a second.
+    A byte is highlighted for a second from the repaint after it changed in any frame of that id, so a byte that changed and changed back still lights.
     A payload length change or a remote frame lights nothing; a data frame after a remote frame is diffed against the last data frame.
-    The next repaint with no change clears it; a paused table keeps the highlight it froze with, and resuming lights nothing that moved while frozen.
+    A paused table keeps the highlight it froze with, and resuming lights nothing that moved while frozen.
   - `age` counts from the daemon's clock (`now` in `/status`), or from the newest row seen when the daemon sends none.
   - `age` is plain text while fresh; only a periodic id takes a colour.
     - Periodic: at least 3 gaps measured, with a mean deviation (EWMA) of at most half the period.

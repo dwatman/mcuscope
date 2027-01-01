@@ -6,8 +6,8 @@ import { raiseHistoryFloor } from "./plothistory.js";
 import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
 import { clearAllDigital, breakLanes } from "./digital.js";
 import { VIEW_MAX, panes, matches, refresh, catchUp, render, updateJump,
-         scheduleFlush, setLineRate, refillRegexBudget, watchRegex, resetHistory, clearAllGen } from "./terminal.js";
-import { gapRow } from "./pane.js";
+         scheduleFlush, setLineRate, takeRegexMs, refillRegexBudget, watchRegex, resetHistory, clearAllGen } from "./terminal.js";
+import { gapRow, REGEX_BUDGET_MS } from "./pane.js";
 import { preferSession } from "./exportrange.js";
 
 // The trailing api() arguments of a request no user action makes (the stream's seeds and
@@ -43,11 +43,14 @@ function setAuthFailed() {
 // Everything the daemon captures arrives here. At ordinary rates that costs nothing, but a
 // saturated link can deliver thousands of rows a second, and the terminal panes are by far
 // the most expensive consumer: every row is filter-tested against every pane and joins a
-// render queue. Above HIGH_RATE_ON rows/s the panes stop being fed row by row: each live pane
+// render queue. Once some live pane shows HIGH_RATE_ON rows/s the panes stop being fed row by row: each live pane
 // instead takes in the shared buffer's new rows once per rate window, so it still shows the newest
 // lines, and the readout says so. CAN and plots keep updating, because those are bounded
 // aggregations that do not grow with the line count. Coming back down uses a lower threshold
-// so a burst cannot flap the mode.
+// so a burst cannot flap the mode. Rows every pane hides do not count: testing them is cheap, and
+// counting them held a quiet pane to one update a second on a busy board. Testing them against a
+// pattern may not be cheap, so a second that spends REGEX_BUDGET_MS in patterns sheds too: the
+// once-a-second pass then has one budget for all its rows, and drops a pattern that is too slow.
 const RATE_WINDOW_MS = 1000;
 const HIGH_RATE_ON = 2000;
 const HIGH_RATE_OFF = 800;
@@ -106,12 +109,16 @@ function tickRate() {
   rateStart = now;
   rateTsMin = Infinity;
   rateTsMax = -Infinity;
-  setLineRate(lineRate);
-  if (lineRate >= HIGH_RATE_ON) setHighRate(true);
-  else if (lineRate <= HIGH_RATE_OFF) setHighRate(false);
   // A paused pane stays frozen; a live one takes in the second's rows at once, which costs a
   // screenful of DOM a second instead of every row's.
   if (highRate) panes.forEach((p) => { if (p.autoscroll) catchUp(p); });
+  const perS = (n) => (dt > 0 ? (n * 1000) / dt : 0);
+  const shown = perS(Math.max(0, ...panes.map((p) => p.taken)));   // the busiest pane's rows/s
+  const matching = perS(takeRegexMs());
+  for (const p of panes) p.taken = 0;
+  setLineRate(shown);
+  if (shown >= HIGH_RATE_ON || matching >= REGEX_BUDGET_MS) setHighRate(true);
+  else if (shown <= HIGH_RATE_OFF) setHighRate(false);
   renderRate();
 }
 // Nobody is reading the readout in a hidden tab, and rows keep arriving; skip the work and
@@ -121,6 +128,8 @@ setInterval(() => { if (!document.hidden) tickRate(); }, RATE_WINDOW_MS);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   rateCount = 0;
+  for (const p of panes) p.taken = 0;
+  takeRegexMs();
   rateStart = performance.now();
   rateTsMin = Infinity;
   rateTsMax = -Infinity;
@@ -166,6 +175,7 @@ function feedPanes(row) {
     // anything older than that is already certain to be discarded. Trimmed in blocks, as
     // pushBuffer is: a hidden tab never flushes, so a per-row trim is O(VIEW_MAX) per row.
     p.queue.push(row);
+    p.taken += 1;
     if (p.queue.length > VIEW_MAX + BUFFER_SLACK) p.queue.splice(0, p.queue.length - VIEW_MAX);
     need = true;
   }

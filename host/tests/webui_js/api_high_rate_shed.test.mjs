@@ -138,6 +138,7 @@ test("a frame carrying non-row elements still measures and delivers its rows", a
 test("while shed, a pane keeps the lines it loaded from the capture, each once and in order", async () => {
   await stream();
   live.data = false;
+  panes.push(makePane());   // one that shows the samples, which is what sheds
   feed(10, 0.01);
   rateTick();
   live.rows.unshift(makeRow(-2), makeRow(-1));   // a page terminal.js fillPane loaded
@@ -167,6 +168,7 @@ test("a second that outruns the buffer shows the newest lines with no hole in th
 test("a flood's end and a reconnect leave a paused pane's rows alone, and a live one's text", async () => {
   await stream();
   live.data = paused.data = false;
+  panes.push(makePane());   // one that shows the samples, which is what sheds
   feed(10, 0.01);
   for (const p of [live, paused]) p.rows = [makeRow(0.2), makeRow(0.5), ...buffer];   // text older than the buffer
   live.queue.length = 0;
@@ -187,4 +189,57 @@ test("a flood's end and a reconnect leave a paused pane's rows alone, and a live
   setAutoscroll(paused, true);   // the buffer no longer reaches the freeze: start over from it
   assert.equal(paused.rows[0].id > 10, true);
   assert.equal(paused.rows.at(-1).id, live.rows.at(-1).id);
+});
+
+test("lines every pane hides do not trip the shed, and a shown one is fed at once", async () => {
+  await stream();
+  live.data = paused.data = false;
+  const busy = (id) => (id % 1000 ? { chan: "event", raw: "!p v=1" } : {});
+  feed(9000, 0.0001, busy);
+  rateTick();
+  assert.equal(warn.hidden, true, "a quiet pane was held to one update a second");
+  assert.match(document.getElementById("lineRate").textContent, /^rx \d{4,}\/s$/, "the readout lost the lines");
+  feed(1000, 0.0001, busy);
+  assert.equal(lastShown(live), 10000);
+  assert.equal(paused.pending, 10);
+});
+
+test("the shed lets go once the flood is hidden, while it goes on", async () => {
+  await stream();
+  const busy = () => ({ chan: "event", raw: "!p v=1" });
+  feed(3000, 0.0001, busy);
+  rateTick();
+  assert.equal(warn.hidden, false, "setup: the shed did not trip");
+  live.data = false;
+  feed(3000, 0.0001, busy);
+  rateTick();
+  assert.equal(warn.hidden, true);
+});
+
+test("a paused pane's lines do not trip it: nothing of them is drawn", async () => {
+  await stream();
+  live.data = false;
+  feed(3000, 0.0001, () => ({ chan: "event", raw: "!p v=1" }));
+  rateTick();
+  assert.equal(warn.hidden, true);
+  assert.equal(paused.pending, 3000);
+});
+
+test("a pattern slow over a second's lines trips it, and is then dropped", async () => {
+  await stream();
+  live.regexSrc = "slow";
+  const real = performance.now.bind(performance);
+  let spent = 0;
+  live.regex = { test: () => { spent += 0.2; return false; } };   // 0.2 ms a line, matching none
+  performance.now = () => real() + spent;
+  try {
+    feed(3000, 0.0001);
+    rateTick();
+    assert.equal(warn.hidden, false, "patterns took 600 ms of the second, unbounded");
+    feed(3000, 0.0001);
+    rateTick();
+    assert.equal(live.regex, null, "the one pass had no budget");
+  } finally {
+    performance.now = real;
+  }
 });
