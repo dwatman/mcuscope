@@ -16,6 +16,8 @@ const STAT_TIMEOUT_MS = 1000;
 
 const buses = new Map();   // "<port>|<bus>" -> {port, bus, secs: Map(second -> bits), first, hole, win, stat, el}
 let streamUp = true;       // with the stream down or catching up, silence says nothing of the bus
+let everUp = false;        // setBusStream(true) was called: a later one ends an outage
+let capturing = null;      // ports whose lines are being stored (/status), null before the first answer
 let wasPaused = false;
 
 // Bits a classic CAN frame holds the bus for, stuff bits and the 3-bit gap after it included.
@@ -89,14 +91,29 @@ export function restartBuses(now) {
   }
 }
 
-export function setBusStream(up) { streamUp = up; }
+// `now` as of the stream's return: what came while it was down may not have been fetched.
+export function setBusStream(up, now) {
+  if (up && !streamUp && everUp) breakBuses(now);
+  everUp ||= up;
+  streamUp = up;
+}
+
+// A /status answer: a port that is not connected, or whose lines another program's lock holds up,
+// says nothing of its bus, and its first seconds back are a lower bound.
+export function noteBusPorts(ports, locked, now) {
+  const was = capturing;
+  capturing = new Set(locked ? [] : ports.filter((p) => p.connected).map((p) => p.alias));
+  for (const b of buses.values()) {
+    if (was && !was.has(b.port) && capturing.has(b.port)) b.hole = now;
+  }
+}
 
 // The bits received in the window that ends at `now`: {bits, secs, atLeast}, or null before a
-// whole second has been seen and while the stream is down.
+// whole second has been seen and while the stream is down or the port is not being captured.
 function windowAt(b, now) {
   b.first ??= Math.floor(now);
   const end = Math.floor(now - LATE_S), from = Math.max(end - SPAN_S, b.first + 1);
-  if (end <= from || !streamUp) return null;
+  if (end <= from || !streamUp || (capturing && !capturing.has(b.port))) return null;
   let bits = 0;
   for (let s = from; s < end; s++) bits += b.secs.get(s) || 0;
   return { bits, secs: end - from, atLeast: b.hole >= from };

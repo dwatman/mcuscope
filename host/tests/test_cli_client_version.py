@@ -18,7 +18,7 @@ from mcuscope.cli_client import VERSION_HEADER, Client, Settings
 from tests.support import _REAL_OPEN, STATUS, UNREACHABLE, ScriptedWS
 
 MISSING = "is not an mcuscope daemon (no version header)"
-OLDER = f"is mcuscope 0.4.0, this mcu needs >= {__version__}"
+OLDER = f"is mcuscope 0.4.0, this mcu needs >= {__version__}; run 'mcu daemon restart'"
 
 
 def _serve(monkeypatch, headers: dict, body=None) -> list[str]:

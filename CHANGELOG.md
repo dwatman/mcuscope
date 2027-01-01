@@ -31,10 +31,11 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
   Under the MCU tick time base a marker with no tick of its own is placed by estimate and drawn dashed.
 - Firmware: `info` reports the MCUscope release the monitor files came from (`mon=0.6.0`, `MONITOR_VERSION` in `monitor.h`), and the number of lines that did not fit the TX buffer (`txdrop=<n>`, only when not zero).
 - Firmware: lines that did not fit the TX buffer are announced in the log as `!e txdrop <n>` once there is room. While losses go on, one notice every 1 to 16 s carries the count. Before, they left a silent gap. Copy the monitor files into your project again to get it.
+- **Upgrade:** Firmware: `uart_write` must return true exactly when the whole line was queued. A reply, notice or definition it refuses is now tried again, so a port that sends a line and returns false (`return HAL_UART_Transmit(...)`, where `HAL_OK` is 0) fills the link with repeats. Before, a wrong return value did no harm. It matters only when you copy the new monitor files in; the old ones keep working.
 - Firmware: `monitor.h` can be included from C++; before, a C++ application or an Arduino sketch did not link.
 - Docs: the integration guide covers use under an RTOS, a bus function the linker ignores, and a table-driven `var` command that changes variables while the firmware runs.
 - `mcu status` shows the web UI address, the capture's size (and what counts against its cap), config warnings, and lines that could not be saved.
-- `mcu daemon start --open` opens the web UI when the daemon is already running, exit 0; exit 1 if `--sim` or `--config` asked for a different daemon.
+- **Upgrade:** `mcu daemon start --open` opens the web UI when the daemon is already running, exit 0; exit 1 if `--sim` or `--config` asked for a different daemon.
 - `mcu session stop NAME` refuses when another session is the running one, and `mcu session start` names the session it ended (`closed` under `--json`).
 - `--chan` (on `lines`, `tail`, `log export`), `--names` and `--deadband` can be repeated.
 - `mcu lines` and `mcu log export` take `-n` for `--limit`.
@@ -75,6 +76,8 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
+- `mcu break --ms N` on Linux held the line for about 100 ms whatever N was from 250 to 1000. It now holds it for N ms.
+- A command refused because the daemon is older than `mcu` (after an upgrade) says to run `mcu daemon restart`, and that the old daemon may have carried it out.
 - Stopping or restarting the daemon at the moment a slow web page or other `/ws` client was disconnecting could crash it: the last lines received were lost, and the next start said that the previous run ended without a clean stop.
 - A disk write that hung for a few seconds lost lines of a fast port: about 2 s was enough at 921600 baud with short lines, 17 s at 115200. The loss was counted and announced, but the lines had been received. They are kept now, up to 200,000 per port, while the capture catches up.
 - `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
@@ -101,9 +104,9 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - `mcu --json plot export --wide` refuses a channel called `ts` or `tick_ms`, which replaced the sample's own time.
 - `mcu session delete --data` gave up after 30 s on a long delete that the daemon went on to finish.
 - `mcu purge --before-days` and `mcu plot channels` took ages by this computer's clock, which is wrong for a daemon on another machine whose clock differs: a purge could delete newer lines than asked.
-- `--json` errors for a port that dropped, was busy or failed a write said `"kind": "usage"`, as if the command were wrong. They are `port_disconnected` and `daemon_error` now.
+- **Upgrade:** `--json` errors for a port that dropped, was busy or failed a write said `"kind": "usage"`, as if the command were wrong. They are `port_disconnected` and `daemon_error` now.
 - `mcu can dump -f` that gives up on a daemon in trouble says the daemon's reason instead of a bare HTTP status.
-- An export that failed part way in a running daemon, such as on a `--match` pattern too slow for a later line, was reported as "daemon unreachable", exit 3. It is exit 1 now.
+- **Upgrade:** An export that failed part way in a running daemon, such as on a `--match` pattern too slow for a later line, was reported as "daemon unreachable", exit 3. It is exit 1 now.
 - After `[server] port` or `host` was changed in the settings or in the config file, `mcu` could no longer find the running daemon, and `mcu daemon restart` failed. `daemon stop` and `daemon restart` (also with `--config`) find it now, and other commands say where it runs.
 - `mcu daemon start` on a full disk says so and what to do, instead of only an exit status.
 - `mcu log export --limit N` with `--names` or `--changes` counts the lines it read in its note about older matches.
@@ -115,7 +118,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - **Upgrade:** an empty value for `--session`, `--from`, `--to`, `--expect`, `--forbid`, `wait --match`, `can dump --id`, `attach --alias` or `daemon start --config` is refused, exit 1. `mcu assert --session "$RUN"` with `RUN` unset judged the whole capture, and `--expect ""` always passed.
 - With `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` set, `mcu` sent its requests to the daemon on this machine through the proxy, and reported the daemon as not running. A daemon on `127.0.0.1` or `localhost` is now reached directly.
 - A stale `SSL_CERT_FILE` crashed every `mcu` command, though the daemon's address is plain `http://`.
-- A hung daemon was "not running" to `mcu daemon status`, `start` and `restart`; they now say that it stopped answering and name its pid, exit 1. `mcu tail -f` on one is exit 1 too, not 3.
+- **Upgrade:** A hung daemon was "not running" to `mcu daemon status`, `start` and `restart`; they now say that it stopped answering and name its pid, exit 1. `mcu tail -f` on one is exit 1 too, not 3.
 - `mcu daemon start` with an address such as `--url 127.0.0.1:8560` (no `http://`) started the daemon on another port, waited 20 s and stopped it; the address is now refused.
 - `mcu daemon start` never showed the warning about a daemon open to the network without a token.
 - `mcu tail -f --decode` could keep naming fields by an old definition when the firmware sent a new one as the command started.
@@ -240,7 +243,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - **Upgrade:** `can tx`, `i2c wr` and `spi xfer` refuse data that is not whole hex bytes (exit 1) instead of sending it for the monitor to refuse.
 - `mcu tail` no longer ends with a "results truncated" note in text output; `--json` keeps it.
 - Docs: the README and the PyPI page are rewritten for newcomers. Detail moved to new pages under `docs/`: `INSTALL.md`, `USAGE.md`, `CONFIGURATION.md`, `FIRMWARE.md` and `DEVELOPMENT.md`.
-- Python 3.14 is tested and listed as supported. The lowest `pydantic` accepted is 2.1.
+- Python 3.14 is tested and listed as supported. The lowest `pydantic` accepted is 2.1, and the lowest `websockets` 15.
 
 ## [0.5.0] - 2026-11-25
 

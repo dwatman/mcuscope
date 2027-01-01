@@ -3484,7 +3484,9 @@ class CaptureWatch:
         try:
             rows, _ = await self._store.query_lines_safe(
                 match=pattern, limit=1, order="desc", port=hit["port"], id_to=before,
-                since_ts=start.ts - fresh_ms / 1000.0, **self._rows)
+                since_ts=start.ts - fresh_ms / 1000.0,
+                # Lines stamped before the clock stepped back are not recent ones.
+                until_ts=start.ts + p.WINDOW_TS_SLACK_S, **self._rows)
         except MatchBudgetExceeded as exc:
             raise MatchBudgetExceeded(
                 "the match came, and fresh_ms's search of the lines before the window took too "

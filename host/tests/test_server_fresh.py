@@ -68,6 +68,13 @@ def test_what_is_no_earlier_match_leaves_it_a_match(c, monkeypatch, old) -> None
     assert (out["status"], out["before"]) == ("match", None), out
 
 
+def test_a_line_stamped_before_the_clock_stepped_back_is_not_recent(c, monkeypatch) -> None:
+    _store(c, OLD, age_s=-3000.0)
+    _arrives(c, monkeypatch, NEW)
+    out = _post(c, "/wait", match="state=RUN", fresh_ms=2000)
+    assert (out["status"], out["before"]) == ("match", None), out
+
+
 def test_a_second_match_inside_the_window_is_not_an_earlier_one(c, monkeypatch) -> None:
     _arrives(c, monkeypatch, OLD, NEW)
     out = _post(c, "/wait", match="state=RUN", fresh_ms=2000)

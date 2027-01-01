@@ -42,7 +42,7 @@ This installs three commands: `mcuscoped` (the daemon), `mcu` (the CLI) and `mcu
 
 If `mcuscoped` is not found, run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
 
-To upgrade later: `uv tool upgrade mcuscope`, or `pipx upgrade mcuscope`.
+To upgrade later: `uv tool upgrade mcuscope`, or `pipx upgrade mcuscope`, then `mcu daemon restart` if the daemon is running.
 
 ## Try it with no hardware
 

@@ -199,6 +199,9 @@ class SerialLink(Link):
         if _is_win32_serial(self._ser):
             _win32_break(self._ser, seconds)
             return True
+        if _is_posix_serial(self._ser):
+            _posix_break(self._ser, seconds)
+            return True
         self._ser.send_break(seconds)
         return True
 
@@ -244,6 +247,26 @@ def _is_win32_serial(ser: object) -> bool:
     from serial import serialwin32
 
     return isinstance(ser, serialwin32.Serial)
+
+
+def _is_posix_serial(ser: object) -> bool:
+    if os.name != "posix":
+        return False
+    from serial import serialposix
+
+    return isinstance(ser, serialposix.Serial)
+
+
+def _posix_break(ser: Any, seconds: float) -> None:
+    """A break of `seconds`, which pyserial's send_break is not: it goes through tcsendbreak,
+    whose duration Linux reads in units of 100 ms, so 250 and 1000 ms were both 100 ms."""
+    if not ser.is_open:                 # the setter below would do nothing, and say nothing
+        raise serial.SerialException("the port is closed")
+    try:
+        ser.break_condition = True
+        time.sleep(seconds)
+    finally:
+        ser.break_condition = False     # a line left in break is a held reset
 
 
 def _win32_break(ser: Any, seconds: float) -> None:
