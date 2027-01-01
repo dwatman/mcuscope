@@ -5,9 +5,9 @@
 Four agents on `develop` at 455fcb3: the daemon and the web UI since 2026-12-24, the built package (clean installs, upgrade from 0.5.0, the documents followed word for word), and what a real board or port could show that the simulator cannot.
 No release blocker. Fixed, each with a test that fails without it:
 
-- A disk where every commit takes over 0.25 s made every line count as held up by a stall, so the queue bound climbed to 200,000 and the capture ran 40 s behind (4 ports of 5000 lines/s, commits slowed on purpose). It is no longer raised while the queue is 10 s behind: 12 s at most in the same run. The first fix (only a stall that met a short queue) failed its review: two stalls of 5 s in a row lost 12,000 lines that had been kept.
+- A disk where every commit takes over 0.25 s made every line count as held up by a stall, so the queue bound climbed to 200,000 and the capture ran 40 s behind (4 ports of 5000 lines/s, commits slowed on purpose). It is no longer raised while the queue is 10 s behind: about 13 s at most in the same run. The first fix (only a stall that met a short queue) failed its review: two stalls of 5 s in a row lost 12,000 lines that had been kept.
 - `fresh_ms` took lines stamped before a backward clock step for recent ones, and answered `stale`. A step forward still hides the old line.
-- `mcu break --ms N` on Linux: 100 ms for anything from 250 to 1000, as in 0.5.0 (strace on a pty).
+- `mcu break --ms N` on Linux: 100 ms for anything of 250 or more, as in 0.5.0 (strace on a pty).
 - The CAN bus load read an unplugged port, a daemon restart and a locked capture as an idle bus. It learns of an unplug at the next status poll, so for up to 5 s the load still falls.
 - "display rate limited" showed for a second after a slow page load.
 
