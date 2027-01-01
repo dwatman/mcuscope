@@ -657,7 +657,6 @@ function catchUp(pane, from = pane.fedId) { watchRegex(() => takeIn(pane, from))
 function takeIn(pane, from) {
   if (!buffer.length || buffer[0].id > from || pane.regexDropped) {
     if (pane.regex) rebuild(pane); else refill(pane);
-    for (let i = pane.rows.length; i > 0 && pane.rows[i - 1].id > from; i--) pane.taken += 1;
     return;
   }
   refillRegexBudget(pane);
@@ -667,7 +666,6 @@ function takeIn(pane, from) {
   const fresh = buffer.slice(i).filter((row) => row.id > pane.clearId && matches(pane, row));
   if (hadRegex && pane.regex === null) { rebuild(pane); return; }   // dropped part-way: unfiltered now
   pane.fedId = state.maxId;
-  pane.taken += fresh.length;
   for (const row of fresh) pane.queue.push(row);
   drain(pane);
 }
@@ -695,7 +693,7 @@ function refresh(pane, since = Infinity) {
 // so resuming rebuilds the full set), and no DOM work happens at all while paused.
 let flushTimer = null;
 let flushMs = FLUSH_MS;
-// The rate of the busiest pane's own lines (api.js tickRate, once a second) picks the flush interval.
+// The rate of the busiest pane's lines (api.js tickRate, once a second) picks the flush interval.
 function setLineRate(rate) { flushMs = rate >= BUSY_RATE ? FLUSH_BUSY_MS : FLUSH_MS; }
 function scheduleFlush() {
   if (flushTimer) return;
@@ -790,12 +788,7 @@ function regexExec(pane, text) {
   return m;
 }
 
-// The time every pane's pattern has taken since the last call (api.js tickRate).
-let regexMs = 0;
-function takeRegexMs() { const ms = regexMs; regexMs = 0; return ms; }
-
 function spendRegex(pane, ms) {
-  regexMs += ms;
   pane.regexBudget -= ms;
   if (pane.regexBudget < 0) {
     pane.regexSlow = pane.regexSrc;   // remember it, so no later call re-runs this source
@@ -1853,6 +1846,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, takeRegexMs, refillRegexBudget, watchRegex,
+         panes, matches, inScope, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget, watchRegex,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment, setTimeMode, fillPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

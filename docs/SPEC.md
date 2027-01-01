@@ -2110,11 +2110,12 @@ Panels:
     A surface that can freeze without one is a defect.
   - The high-rate guard below is deliberately **not** part of this state.
     It is automatic rather than intent, and folding it in would let a burst relabel the button "resume all" when the user had paused nothing.
-- **Busy stream**: when some live pane shows 200 lines/s or more, the panes repaint 4 times a second instead of ~30; below that, a new line shows at once.
-  - Lines every pane hides (data lines by default) do not count, here or in the guard below, so a quiet pane stays immediate on a busy board.
+- **Busy stream**: when a pane has 200 lines/s or more to handle, the panes repaint 4 times a second instead of ~30; below that, a new line shows at once.
+  - The rate, here and in the guard below, is that of the busiest pane: the lines its port, channels and DATA let through, for a live pane or one with a pattern.
+    Lines they all hide (data lines by default) do not count, so a quiet pane stays immediate on a busy board.
+    A pattern does not lower the count, since each line must be matched.
   - Each repaint at that rate replaces a whole screenful, so the repaint rate sets the browser's CPU cost.
-- **High-rate guard**: the status bar shows a live lines/s readout of all lines received, and once some live pane shows 2000 lines/s the panes stop being fed row by row.
-  - So do they when the panes' patterns take 250 ms of a second to match; the once-a-second pass then drops a pattern that is too slow.
+- **High-rate guard**: the status bar shows a live lines/s readout of all lines received, and once a pane has 2000 lines/s to handle the panes stop being fed row by row.
   - A live pane takes in the second's new lines at once instead, keeping those it had; a paused pane stays frozen.
     When more arrived than the shared buffer holds, the pane is rebuilt from that buffer, so it shows the newest lines with no hole.
   - The rate is measured over the larger of the window's wall time and the capture-time span of its rows, so a backlog delivered after a stalled page does not read as a flood.

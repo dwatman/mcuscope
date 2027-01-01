@@ -225,21 +225,37 @@ test("a paused pane's lines do not trip it: nothing of them is drawn", async () 
   assert.equal(paused.pending, 3000);
 });
 
-test("a pattern slow over a second's lines trips it, and is then dropped", async () => {
+test("a pane with a pattern counts every line it must match, paused or not, and holds steady", async () => {
   await stream();
-  live.regexSrc = "slow";
-  const real = performance.now.bind(performance);
-  let spent = 0;
-  live.regex = { test: () => { spent += 0.2; return false; } };   // 0.2 ms a line, matching none
-  performance.now = () => real() + spent;
-  try {
-    feed(3000, 0.0001);
+  const busy = () => ({ chan: "event", raw: "!p v=1" });
+  live.data = false;
+  paused.regexSrc = "x";
+  paused.regex = /x/;
+  for (let w = 0; w < 4; w++) {
+    feed(3000, 0.0001, busy);
     rateTick();
-    assert.equal(warn.hidden, false, "patterns took 600 ms of the second, unbounded");
-    feed(3000, 0.0001);
-    rateTick();
-    assert.equal(live.regex, null, "the one pass had no budget");
-  } finally {
-    performance.now = real;
+    assert.equal(warn.hidden, false, `window ${w}: the shed let go under load`);
   }
+  paused.data = false;   // its filters now hide them, so there is nothing to match
+  feed(3000, 0.0001, busy);
+  rateTick();
+  assert.equal(warn.hidden, true);
+});
+
+test("the backlog a resumed or reconnected pane takes in is not a rate", async () => {
+  await stream();
+  setAutoscroll(live, false);
+  for (let w = 0; w < 5; w++) { feed(1000, 0.001); rateTick(); }
+  setAutoscroll(live, true);
+  feed(1000, 0.001);
+  rateTick();
+  assert.equal(lastShown(live), 6000);
+  assert.equal(warn.hidden, true, "resuming tripped the shed, which then holds above 800 lines/s");
+  connectWs();
+  sock = env.sockets.at(-1);
+  sock.onopen();
+  feed(4000, 0.001);
+  await tick(5);
+  rateTick();
+  assert.equal(warn.hidden, true);
 });

@@ -36,7 +36,7 @@ export function newPaneModel(cfg = {}, els = {}) {
     regexTimer: null,
     rows: [],             // this pane's filtered lines (data, not DOM); virtualized on render
     queue: [],            // rows waiting for the next flush
-    taken: 0,             // rows taken in since the rate window opened (api.js tickRate)
+    load: 0,              // rows it had to draw or match since the rate window opened (api.js countLoad)
     pending: 0,           // matching rows seen while paused (shown on the jump button)
     pendingDirty: false,  // `pending` moved since the last flush; refresh the jump button
     winFirst: 0,          // index range currently rendered into the DOM

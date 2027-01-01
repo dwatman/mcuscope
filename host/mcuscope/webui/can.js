@@ -614,7 +614,7 @@ function buildCanTable(wrap, entries, multi, version) {
 const COL_TITLES = {
   id: "CAN id in hex; ext is a 29-bit id, rtr a remote request. Click an id to filter the last pane to it",
   dlc: "Payload length in bytes",
-  data: "Latest payload in hex; highlighted bytes changed in a frame since the last repaint",
+  data: "Latest payload in hex; highlighted bytes changed in a frame within the last second",
   period: "Estimated period: an EWMA of the time between frames",
   age: "Since the last frame. A periodic id is amber past 5 missed periods and red past 10; an irregular or new id is never coloured",
 };
