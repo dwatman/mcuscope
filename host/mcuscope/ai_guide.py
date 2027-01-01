@@ -257,6 +257,10 @@ SEND, THEN WAIT FOR THE EFFECT
                                   Refused with --send, and when N is above the newest line.
                                   "trimmed": true (a stderr warning): the lines after N
                                   are gone, so a timeout proves nothing
+  mcu wait --send "start" --match "state=RUN" --fresh-ms 2000   not a line that was there anyway:
+                                  if one matched in the 2 s before, the status is "stale",
+                                  exit 1. Use it when the board repeats the line; N must
+                                  be longer than its period. Also on assert, per --expect
   --raw                           with wait/assert --send: write the line verbatim instead
                                   of as a monitor command (no seq, no response matching);
                                   refused without --send, as --eol is
@@ -423,9 +427,10 @@ FRAMES
                                   failing for 30 s end it: exit 3 unreachable, 1 if it kept
                                   erroring
   mcu can dump -i 100 -i 200 --from 19:53 --to 19:54 --csv -o frames.csv
-                                  -i/--id repeatable, hex; --csv streams every matching
-                                  frame (no -n, no follow): time, id (the line id, not the
-                                  frame's), ts, tick_ms, bus, can_id (DECIMAL: 256 is 100),
+                                  -i/--id repeatable, hex, or a range (200-2FF); --csv
+                                  streams every matching frame (no -n, no follow): time,
+                                  id (the line id, not the frame's), ts, tick_ms, bus,
+                                  can_id (DECIMAL: 256 is 100),
                                   ext, rtr, dlc, data, port, frame ("100#1E05", hex)
   --candump                       instead writes the log can-utils, python-can and SavvyCAN
                                   read (one port, -p)
@@ -535,7 +540,11 @@ A PATTERN READS THE RAW LINE, not what --decode prints
   match that form (`plot` explains it), or have the firmware print the state as text. A
   --decode --match query that finds no line says so on stderr.
 
-VERDICTS (--json "status"): pass (exit 0); fail, empty, incomplete (exit 1); "reason" says why
+VERDICTS (--json "status"): pass (exit 0); fail, empty, incomplete, stale (exit 1); "reason"
+  says why
+  - "stale" (only with --fresh-ms N, live windows): every pattern held, but an --expect had
+    also matched in the N ms before the window ("before" is that line), so the board may not
+    have reacted at all. Expect a line only the new state prints.
   - "empty": the window held no lines (a --forbid over nothing proves nothing);
     --allow-empty accepts it. Your own --send, earlier tx rows, markers and sys notices do
     not count unless --chan names their channel, so a silent board plus a `mcu mark` is still
@@ -575,7 +584,7 @@ A CHECK SCRIPT FOR EVERY BUILD (sh; "start", state, vbat and the limits are exam
        mcu plot export --session check --names vbat -o vbat.csv
        python3 -c "import csv;v=[float(r['value']) for r in csv.DictReader(open('vbat.csv'))];assert v and max(v)<=4.25,v and max(v)"
   An --expect that already holds passes at once: if the board can still be in its end state from
-  the run before, reset it first and wait for it.
+  the run before, reset it first and wait for it, or add --fresh-ms 2000 to be told.
   Try it on a build that is broken on purpose: a check that never failed proves little. A
   hang shows only at the end (ping), and firmware without ticks needs its boot banner
   forbidden instead of "target reset".

@@ -36,6 +36,7 @@ let canDirty = false;
 let canLit = false;        // some painted byte is highlighted: the tick repaints to clear it
 let canCapWarned = false;
 let canFilter = "";        // the head's id filter, upper-case hex with any 0x stripped
+let canRange = null;       // its [low, high] when it reads as a range (200-2FF)
 
 // ---- freeze (SPEC 9.1 pause-all) -----------------------------------------------------
 //
@@ -516,11 +517,17 @@ const CAN_EMPTY_TITLE = "One line per frame: !can <tick> <flags> <id> <data>, fo
   + "!can 1234 - 100 DEADBEEF (flags -, x or r; !can2 for bus 2). The firmware monitor does it "
   + "for you: firmware/monitor/INTEGRATION.md; the grammar is docs/SPEC.md section 2.5.";
 
-function canIdMatches(e) { return !canFilter || fmtCanId(e).includes(canFilter); }
+function canIdMatches(e) {
+  if (canRange) return e.id >= canRange[0] && e.id <= canRange[1];
+  return !canFilter || fmtCanId(e).includes(canFilter);
+}
 
-// Substring of the id as shown (zero-padded hex), so "100" finds 0x100 and 0x1000 alike.
+// Substring of the id as shown (zero-padded hex), so "100" finds 0x100 and 0x1000 alike; or an
+// inclusive range, as `mcu can dump --id` takes it. "200-", a range being typed, still reads "200".
 function setCanFilter(text) {
-  canFilter = String(text).trim().toUpperCase().replace(/^0X/, "");
+  canFilter = String(text).trim().toUpperCase().replace(/^0X/, "").replace(/-$/, "");
+  const ends = /^([0-9A-F]{1,8})-(?:0X)?([0-9A-F]{1,8})$/.exec(canFilter);
+  canRange = ends && [parseInt(ends[1], 16), parseInt(ends[2], 16)];
   renderCan();
 }
 
@@ -554,7 +561,7 @@ function buildCanTable(wrap, entries, multi, version) {
   let group = null;
   if (!entries.length) {
     const tr = document.createElement("tr");
-    const td = cell("l dim", `no id contains ${canFilter}`);
+    const td = cell("l dim", `no id ${canRange ? "in" : "contains"} ${canFilter}`);
     td.setAttribute("colspan", String(cols.length));
     tr.appendChild(td);
     tbody.appendChild(tr);

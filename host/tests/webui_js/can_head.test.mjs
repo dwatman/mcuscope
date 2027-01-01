@@ -136,6 +136,19 @@ test("the filter input narrows the table by id substring, 0x prefix and case ign
   assert.equal(env.byId("canCount").textContent, "3 ids");
 });
 
+test("a typed range shows the ids in it, its ends included", () => {
+  reset();
+  for (const id of ["1FF", "200", "250", "2FF", "300"]) ingest(`!can 1 - ${id} DE`);
+  setCanFilter("0x200-0x2ff");
+  assert.deepEqual(shownIds(), ["200", "250", "2FF"]);
+  setCanFilter("200-");
+  assert.deepEqual(shownIds(), ["200"], "a range being typed emptied the table");
+  setCanFilter("400-4FF");
+  assert.deepEqual(shownIds(), ["no id in 400-4FF"]);
+  setCanFilter("2F");
+  assert.deepEqual(shownIds(), ["2FF"], "the range outlived its text");
+});
+
 test("a filter with no match says so in the table and keeps the section open", () => {
   reset();
   ingest("!can 1 - 100 DE");

@@ -38,6 +38,14 @@ async def test_every_frame_row_carries_its_lines_port(tmp_path) -> None:
         assert any("idx_can_id_line" in r for r in plan), plan
         assert any("l USING INTEGER PRIMARY KEY" in r for r in plan), plan
         assert not any("TEMP B-TREE" in r for r in plan), plan
+
+        # A range keeps the line_id order too: it must not sort every match before LIMIT.
+        seen.clear()
+        store._conn.set_trace_callback(seen.append)
+        store.query_can_frames(can_ranges=[(0x100, 0x1FF)], limit=10)
+        store._conn.set_trace_callback(None)
+        plan = [str(r[3]) for r in store._conn.execute("EXPLAIN QUERY PLAN " + seen[-1])]
+        assert not any("TEMP B-TREE" in r for r in plan), plan
     finally:
         await store.stop()
 

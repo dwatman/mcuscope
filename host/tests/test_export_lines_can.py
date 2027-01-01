@@ -214,6 +214,32 @@ def test_can_id_list_selects_every_listed_id_and_no_other(client) -> None:
     )
 
 
+def test_can_id_range_selects_its_ends_and_what_lies_between(client) -> None:
+    for i, can_id in enumerate((0x1FF, 0x200, 0x250, 0x2FF, 0x300, 0x400)):
+        _can(client, T0 + i, can_id)
+
+    def got(spec: str) -> list[int]:
+        frames = client.get("/can/frames", params={"id": spec}).json()["frames"]
+        return sorted(f["can_id"] for f in frames)
+
+    assert got("200-2FF") == [0x200, 0x250, 0x2FF]
+    assert got("0x200-0x250,2ff-300") == [0x200, 0x250, 0x2FF, 0x300]
+    assert got("200-250,400") == [0x200, 0x250, 0x400], "a range beside a single id"
+    csv = client.get("/can/frames", params={"id": "200-2FF", "format": "csv"}).text
+    assert len(csv.splitlines()) == 4, "the export takes the range too"
+
+
+def test_can_id_range_refusals_name_it(client) -> None:
+    for bad, msg in (("2FF-200", "can id range is reversed: 2FF-200"),
+                     ("200-", "bad can id: 200-"), ("-200", "bad can id: -200"),
+                     ("1-2-3", "bad can id: 1-2-3"),
+                     ("0-FFFFFFFF", "can id out of range: 0-FFFFFFFF"),
+                     (",".join(["1-2"] * 101), "at most 100 can id ranges")):
+        r = client.get("/can/frames", params={"id": bad})
+        assert (r.status_code, r.json()["error"]) == (400, msg), bad
+    assert client.get("/can/frames", params={"id": ",".join(["1-2"] * 100)}).status_code == 200
+
+
 def test_can_id_list_refuses_an_empty_or_unparsable_element(client) -> None:
     for bad, msg in (("100,", "empty can id in list"), ("100,zz", "bad can id: zz"),
                      (",100", "empty can id in list")):
