@@ -7,6 +7,10 @@ While the major version is 0, the interfaces in `docs/SPEC.md` (wire protocol, R
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+Tested against the simulator, and by CI on Linux and Windows. It has not been run on a real board or serial port yet; please report what behaves differently there.
+
 Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Added
@@ -1133,7 +1137,8 @@ First public release.
 - Hardware-free simulator (`mcu-sim`, or in-process via `mcuscoped --sim --open`): fake I2C, SPI, GPIO, ADC and a CAN heartbeat, so the full stack runs and is tested with no board attached.
 - Cross-platform: Linux and Windows 10/11, `COMx`, `/dev/tty*` and `socket://host:port` device strings.
 
-[Unreleased]: https://github.com/dwatman/mcuscope/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dwatman/mcuscope/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/dwatman/mcuscope/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dwatman/mcuscope/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/dwatman/mcuscope/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dwatman/mcuscope/compare/v0.2.0...v0.3.0
