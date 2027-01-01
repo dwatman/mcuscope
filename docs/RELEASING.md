@@ -31,17 +31,17 @@ In `0.x` a bad release costs nothing but the next patch number, which is cheaper
 Day-to-day work is committed on `develop`; `main` moves only at a release (below), so it always matches the version on PyPI.
 That is why `host/README.md` links and images point at `/main/` and never need pinning.
 
-After a release `develop` keeps its version number: whether the next one is a patch or a minor release depends on the work, which is not known yet.
-Set the number once it is known, in a commit of its own, and before a change that the CLI's version gate has to tell apart (a new request parameter):
+Right after a release, `develop` takes the next patch number (0.6.0, then 0.6.1), so its builds are never mistaken for the release.
+What comes next is not known yet; raise the number to the next minor one (0.7.0) when the work turns out to need it (see the checklist below).
 
-- [ ] Bump `host/mcuscope/__init__.py` (`__version__`) to the next release.
+- [ ] Set `host/mcuscope/__init__.py` (`__version__`) to the next patch release, as the first commit on `develop` after tagging.
   The wheel name, `mcu --version` and the PyPI metadata all derive from it.
-  The gate (`DAEMON_MIN_VERSION` in `cli_client.py`) can then tell a daemon with that parameter from the last release.
+  The CLI's version gate (`DAEMON_MIN_VERSION` in `cli_client.py`) can then tell a daemon with a parameter added since from the last release.
 - [ ] Set `MONITOR_VERSION` in `firmware/monitor/monitor.h` and `VERSION` in `tools/hw_check_sim.py` to the same version in that commit; a test fails while they differ.
 
 ## Per-release checklist
 
-- [ ] Confirm the version, or set it now (above).
+- [ ] Confirm the version, and raise it if the work since the last release needs more than a patch number.
   Stay on `0.x` while `docs/SPEC.md` can still change: the REST API, wire protocol and CLI exit codes are a published contract, and `1.0.0` is a promise to freeze them.
   An interface change (a new refusal, a changed exit code, a renamed file) needs a minor bump.
 All of this is done on `develop`.

@@ -34,7 +34,7 @@ extern "C" {
 #define MONITOR_LINE_MAX 255
 #define MONITOR_PROTO_VERSION 1
 // The MCUscope release these files were copied from; `info` reports it as mon=<version>.
-#define MONITOR_VERSION "0.6.0"
+#define MONITOR_VERSION "0.6.1"
 
 // Largest OK payload a command handler can return and still fit on the wire as
 // "<SEQ OK <payload>\n" (the prefix is up to 10 bytes at seq 65535). A variable-length

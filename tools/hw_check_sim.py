@@ -13,7 +13,7 @@ import threading
 import time
 
 FIRST_LINE = "rehearsal firmware 1.0 boot"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 RING = 1024             # transmit buffer, in bytes
 # Half the usual speed: a check has to send faster than this to fill the buffer, and a busy
 # Windows computer manages about 250 commands a second.
