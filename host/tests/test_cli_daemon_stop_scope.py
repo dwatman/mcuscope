@@ -994,7 +994,8 @@ def test_a_parent_status_still_names_after_the_grace_is_signalled(win32, victim,
                                                                   capsys) -> None:
     """Positive control: the daemon refuses /shutdown and keeps naming the parent, which is
     then signalled (and the daemon, a shim's child, goes with it)."""
-    fake = _ppid_daemon(lambda n: victim.pid, lambda: victim.poll() is None, accept=False)
+    # Not victim.poll(): while the reaper waits it says None, for a moment after the exit too.
+    fake = _ppid_daemon(lambda n: victim.pid, lambda: pid_running(victim.pid), accept=False)
     try:
         _write_record(fake.url, victim.pid)
         rc = _stop(fake.url)
