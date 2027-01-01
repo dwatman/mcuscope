@@ -45,6 +45,9 @@ class Board:
         self._silent = False
         self._boot()
         self.plug()
+        if "slow-boot" not in faults:
+            # Up for a while: a reset within 2 s of the boot can come back with a tick no lower.
+            self._t0 -= 20
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
