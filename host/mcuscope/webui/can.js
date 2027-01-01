@@ -3,6 +3,7 @@ import { openExportDialog } from "./exportdlg.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
 import { makeSpanButton } from "./digital.js";
 import { HOST_STEP_S, stampedBy } from "./timewindow.js";
+import { breakBuses, clearBuses, noteBusFrame, renderBuses, seeBus } from "./canbus.js";
 
 // ---- CAN table (sidebar): latest-per-id view built from !can events -----------------
 //
@@ -214,6 +215,7 @@ function canEntry(port, bus, id, ext) {
   e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null, unsure: 0 };
   canRows.set(key, e);
   canRowsVersion += 1;
+  seeBus(port, bus);
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
   return e;
 }
@@ -239,6 +241,7 @@ export function canSeed(ids) {
 // time since the last one held is not a period.
 export function canBreak() {
   for (const e of canRows.values()) e.broken = true;
+  breakBuses(liveNow());
 }
 
 // The newest frames of such a hole, from /can/ids. Rows after the hole are in the table already, so
@@ -355,6 +358,7 @@ function canIngest(row) {
   e.lastId = row.id;
   e.count += 1;
   canDirty = true;
+  noteBusFrame(e.port, f.bus, f, row.ts);
 }
 
 function fmtCanId(e) {
@@ -466,8 +470,11 @@ function toggleCollapsed(label) {
 // and the column layout all follow the row set, so they are rebuilt only when it changes.
 let canView = null;
 
+function renderBusStrip() { renderBuses(canNow(), canPaused, renderBusStrip); }
+
 function renderCan() {
   canDirty = false;
+  renderBusStrip();
   const wrap = $("canWrap");
   const rows = canModel();
   // In the Both view an empty table folds to its head (style.css), so a board with no CAN bus
@@ -878,6 +885,7 @@ export function canClearGen() { return clearGen; }   // a backfill in flight ski
 function clearAllCan() {
   clearGen++;
   canRows.clear();
+  clearBuses();
   canRowsVersion += 1;
   canCapWarned = false;
   // Clearing empties the table; it does not resume it (SPEC 9.1). The snapshot is emptied
@@ -916,7 +924,7 @@ function initCan() {
   setInterval(() => {
     if (document.hidden || !canVisible() || canPaused) return;   // frozen: nothing moves
     if (canDirty || canLit) renderCan();
-    else ageCan();
+    else { ageCan(); renderBusStrip(); }
   }, 1000);
 }
 

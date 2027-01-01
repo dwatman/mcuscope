@@ -2171,6 +2171,12 @@ Panels:
     - An irregular id, or one with fewer than 3 gaps, is never coloured: silence from an event-driven or one-off id is not a fault.
   - This gives the classic CAN-tool "latest state per id" view.
   - A filter box in the head shows only ids whose displayed hex contains the typed text (case and a `0x` prefix ignored); it applies to a paused table's snapshot and survives `clear`.
+  - A strip between the head and the table has one line per (port, bus): a bitrate choice, the bus load, and a `check` button for the controller's state.
+    - The load is the share of the last 5 whole seconds that the received frames held the bus at the chosen bitrate, stuff bits and the gap between frames counted; `load -` without a bitrate, since the monitor reports none.
+      It is an estimate from below: frames the board sent, filtered out or could not print are not in it, and it reads `≥` while lines the page never got fall in those seconds.
+    - The bitrate is kept per (port, bus) in `localStorage` (`canBitrates`).
+    - `check` sends `can stat` (`can<n> stat`) to that port and shows the state and `err`, `--warn` when passive and `--crit` when bus off, with the whole answer and its time in the tooltip. The page never sends it unasked: each one is a command in the capture.
+    - A paused table's loads stand still.
   - Clicking an id filters the last terminal pane to that id's raw frames (the pane's regex, in `!can` grammar: either id case, `!can1` for bus 1, runs of spaces, and standard told from extended).
     The click also sets that pane's port to the row's port and turns DATA on, and its event channel with it, since the frames are data lines of that port.
     - `unfilter` in the panel head restores the pattern, port, event channel and DATA state the first click replaced, on each pane still showing the clicked pattern, including a pane added as a copy of one, and after a reload.

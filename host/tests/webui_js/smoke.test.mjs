@@ -17,7 +17,7 @@ globalThis.fetch = async () => { throw new Error("offline in tests"); };
 
 // Leaves first, then the modules that import them, so a failure names the module that broke
 // rather than the first importer of it.
-const ORDER = ["timewindow.js", "pane.js", "freeze.js", "layout.js", "chrome.js", "state.js", "markers.js", "theme.js", "plothistory.js", "digital.js", "plots.js", "can.js", "cmdbar.js",
+const ORDER = ["timewindow.js", "pane.js", "freeze.js", "layout.js", "chrome.js", "state.js", "markers.js", "theme.js", "plothistory.js", "digital.js", "plots.js", "canbus.js", "can.js", "cmdbar.js",
                "terminal.js", "settings.js", "statusbar.js", "api.js", "exportrange.js", "exportdlg.js", "app.js"];
 
 test("ORDER covers every shipped webui module", () => {
