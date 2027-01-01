@@ -1,5 +1,6 @@
 import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, backgroundToken,
          clearPortColors, hooks } from "./state.js";
+import { setBusStream } from "./canbus.js";
 import { canIngest, clearAllCan, canClearGen, canSeed, canBreak, canFillHole, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
@@ -21,6 +22,7 @@ let streamOnline = null;   // null: no handshake has opened or failed yet, so th
 const STREAM_WARN_DEFAULT = "stream reconnecting...";
 
 function setStreamOnline(online) {
+  if (!online) setBusStream(false);   // up again once the missed rows are in (drainStaging)
   if (streamOnline === online) return;
   streamOnline = online;
   document.body.classList.toggle("stream-down", !online);
@@ -966,6 +968,7 @@ function armStaging(gen) {
   dropStaging();
   pendingGap = 0;   // a shed notice names rows of the socket or capture being replaced
   gapUnfetched = false;
+  setBusStream(false);
   staging = { gen, rows: [], at: [], count: 0, lastId: 0, dropped: 0, seen: clearTokens(),
               allNoted: clearAllGen(),
               cut: { panes: new Map(), all: 0, can: 0, charts: 0 },
@@ -1062,6 +1065,7 @@ function drainStaging(gen, own = staging) {
     else seg.push(i);
   });
   flushSegment();
+  if (!staging && streamOnline) setBusStream(true);   // a token above can have armed another area
 }
 
 // One staged row, with the same per-row guard the live path has (see onmessage): one malformed

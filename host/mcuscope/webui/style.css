@@ -286,6 +286,18 @@ input.mini::placeholder { color: var(--text-faint); }
 .sub-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .sub-head h3, .cfg-sec h4 { margin: 0; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-faint); font-weight: 600; }
 
+.can-bus { flex: none; border-bottom: 1px solid var(--border); font-size: 11px; max-height: 40%; overflow: auto; }
+.can-bus-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 3px 10px; white-space: nowrap; }
+.can-bus-row .name { color: var(--text-faint); max-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
+.can-bus-row .num { color: var(--text-faint); }
+.can-bus.multi .num { margin-left: -4px; }
+.can-bus-row select.mini { padding: 1px 3px; font-size: 11px; }
+.can-bus-row .load { font-family: var(--font-mono); min-width: 9ch; flex: none; }
+/* last, so a long answer wraps to its own line and leaves the button and the name in place */
+.can-bus-row .stat { margin-left: auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.can-bus-row .stat.warn { color: var(--warn); }
+.can-bus-row .stat.crit { color: var(--crit); }
+.can-bus-row .iconbtn { flex: none; padding: 1px 6px; }
 .can-wrap { flex: 1 1 auto; overflow: auto; min-height: 0; }
 table.can { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 11.5px; }
 table.can th { position: sticky; top: 0; text-align: right; font-weight: 500; color: var(--text-faint); background: var(--panel); padding: 6px 5px; border-bottom: 1px solid var(--border); font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
@@ -499,6 +511,11 @@ table.cfg-ports td:last-child { width: 70px; }
 .theme-toggle { background: transparent; border: 1px solid var(--border); color: var(--text-dim); border-radius: 6px; width: 30px; height: 28px; cursor: pointer; font-size: 13px; }
 .theme-toggle:hover { color: var(--text); border-color: var(--border-strong); }
 
+/* Where the Both view leaves the CAN table a few rows, the bus strip would take them: it is in
+   the CAN view there. */
+@media (max-width: 860px), (max-height: 560px) {
+  .sidebar[data-view="both"] .can-bus { display: none; }
+}
 @media (max-width: 860px) {
   .workspace { grid-template-columns: minmax(0, 1fr) !important; grid-template-rows: 1fr 40%; }
   .terminal-col { grid-template-columns: minmax(0, 1fr); }

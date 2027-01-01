@@ -22,6 +22,7 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 - A board that restarts unnoticed is now pointed out: when its tick goes back, a `sys` row says `tick went back A -> B (target reset?)`, `mcu status` and `mcu ports` show `resets=`, and `mcu assert` reports `resets` with a note after a `PASS`. The verdict does not change. It needs firmware that sends ticks (`!p`, `!ps`, `!can` or `!m @tick`).
 - `mcu wait --since-id N` and `mcu assert --since-id N` look through the lines stored after line N before they go on live, so a board that booted before the command started is still seen. `mcu mark` before the flash prints the N to use. `since_id` on `/wait` and `/assert`.
 - `mcu lines --match RE -C N` shows N lines before and after each match (`context` on `/lines`).
+- Web UI: the CAN panel shows each bus's load, estimated from the received frames once you pick the bitrate, and a `check` button asks the board for the controller's state and error count.
 - Web UI: a pane shows the firmware's own colours, and tints a line that names an error or a warning (a fixed list of words and logger prefixes).
 - Web UI: each channel chip says in its tooltip what its channel holds.
 - `--no-data` on `mcu lines`, `tail` and `log export` leaves out plot and CAN data lines, and `data=0` on `/lines` and `/lines/export`.

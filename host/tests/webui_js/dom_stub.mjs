@@ -181,6 +181,7 @@ export class FakeEl {
     return c;
   }
   insertBefore(c, ref) {
+    if (!ref) { this.appendChild(c); return c; }
     const after = this.children.splice(this.children.indexOf(ref));
     this.appendChild(c);
     this.children.push(...after);
