@@ -7,7 +7,7 @@ It is not a debug probe or an oscilloscope: it does not flash, halt or single-st
 
 <!-- Absolute URLs on purpose: PyPI does not resolve repo-relative paths. -->
 
-![MCUscope web UI](https://raw.githubusercontent.com/dwatman/mcuscope/main/docs/img/webui.png)
+![MCUscope web UI](https://raw.githubusercontent.com/dwatman/mcuscope/v0.6.0/docs/img/webui.png)
 
 In the web UI you can:
 
