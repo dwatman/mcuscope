@@ -43,6 +43,7 @@ test("every module exposes its documented exports", async () => {
                   "buildWindowButtons"],
     "api.js": ["connectWs", "setAuthFailed", "reconnectStream"],
     "plots.js": ["charts", "plotIngest", "clearAllCharts", "initPlots"],
+    "canbus.js": ["frameBits", "noteBusFrame", "renderBuses", "clearBuses"],
     "can.js": ["canIngest", "renderCan", "canRows", "clearAllCan", "initCan"],
     "terminal.js": ["VIEW_MAX", "panes", "matches", "rebuild", "render", "scheduleFlush"],
     "statusbar.js": ["refreshStatus", "fmtBytes", "flashDaemonError", "deriveAlias"],

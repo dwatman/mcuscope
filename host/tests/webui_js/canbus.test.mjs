@@ -13,7 +13,7 @@ globalThis.fetch = async (path, opt) => {
 };
 
 const { state } = await import(webuiUrl("state.js"));
-const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, statView } =
+const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, setBusStream, statView } =
   await import(webuiUrl("canbus.js"));
 const { canIngest, renderCan, clearAllCan, setCanPaused } = await import(webuiUrl("can.js"));
 
@@ -60,11 +60,13 @@ test("there is no load before one whole second, and then only whole ones count",
   assert.ok(Math.abs(busLoad("p", 1, 500, 102.6).load - (100 * BITS) / 500000) < 1e-9);
 });
 
-test("a host clock that steps back starts the load again", () => {
+test("with the stream down there is no load, rather than an idle bus", () => {
   clearBuses();
-  fill(1000, 1010, 100);
-  fill(500, 503, 100);
-  assert.ok(Math.abs(busLoad("p", 1, 500, 503.6).load - (100 * BITS) / 500000) < 1e-9);
+  fill(100, 110, 100);
+  setBusStream(false);
+  assert.equal(busLoad("p", 1, 500, 110.6), null);
+  setBusStream(true);
+  assert.ok(busLoad("p", 1, 500, 110.6).load > 0);
 });
 
 test("lines the page never got make it a lower bound until they are out of the window", () => {
@@ -92,7 +94,14 @@ function ingest(raw, ts, port = "p1") {
   canIngest({ id: seq++, ts, port, chan: "event", raw });
 }
 const strip = () => env.byId("canBus");
-const rows = () => strip().children.map((r) => r.children.map((c) => c.textContent));
+const rows = () => strip().children.map(({ children: [name, num, , load, stat] }) =>
+  [name.hidden ? num.textContent : `${name.textContent} ${num.textContent}`, load.textContent, stat.textContent]);
+const pick = (kbps) => {
+  const rate = strip().children[0].children[2];
+  rate.value = String(kbps);
+  rate.emit("change");
+};
+const DATA = "!can 1 - 100 0123456789ABCDEF";
 const fresh = () => { setCanPaused(false); clearAllCan(); localStorage.clear?.(); calls.length = 0; };
 
 test("the strip has a line per bus, and goes with a clear", () => {
@@ -113,18 +122,52 @@ test("picking a bitrate shows the load, paused too, and it then stands still", (
   fresh();
   for (let i = 0; i <= 400; i++) ingest("!can 1 - 100 0123456789ABCDEF", 1000 + i / 100);
   renderCan();
-  assert.equal(rows()[0][2], "load -");
+  assert.equal(rows()[0][1], "load -");
+  pick(250);
   setCanPaused(true);
-  const rate = strip().children[0].children[1];
-  rate.value = "500";
-  rate.emit("change");
-  const shown = rows()[0][2];
+  for (let i = 0; i < 2000; i++) ingest(DATA, 1004 + i / 100);
+  pick(500);
+  const shown = rows()[0][1];
   assert.match(shown, /^load 2\.\d%$/);
-  for (let i = 0; i < 900; i++) ingest("!can 1 - 100 0123456789ABCDEF", 1004 + i / 300);
+  for (let i = 0; i < 3000; i++) ingest(DATA, 1024 + i / 300);
   renderCan();
-  assert.equal(rows()[0][2], shown, "a paused load moved");
+  assert.equal(rows()[0][1], shown, "a paused load moved");
   setCanPaused(false);
-  assert.notEqual(rows()[0][2], shown);
+  assert.notEqual(rows()[0][1], shown);
+});
+
+test("a host clock that steps back starts the load again", () => {
+  fresh();
+  for (let i = 0; i <= 1000; i++) ingest(DATA, 5000 + i / 100);
+  renderCan();
+  pick(500);
+  const steady = rows()[0][1];
+  breakBuses(5010);
+  for (let i = 0; i <= 400; i++) ingest(DATA, 4900 + i / 100);
+  renderCan();
+  assert.equal(rows()[0][1], steady, "the old clock's seconds, or its hole, were still counted");
+});
+
+test("a bitrate the strip does not offer is no bitrate", () => {
+  for (const junk of ['{"p1|1":"abc"}', '{"p1|1":-5}', '{"p1|1":true}', '{"p1|1":501}', "[1]", "x"]) {
+    fresh();
+    localStorage.setItem("canBitrates", junk);
+    for (let i = 0; i <= 400; i++) ingest(DATA, 1000 + i / 100);
+    renderCan();
+    assert.equal(rows()[0][1], "load -", junk);
+  }
+  localStorage.setItem("canBitrates", "{}");
+});
+
+test("a new bus leaves the lines already there in place", () => {
+  fresh();
+  ingest("!can2 1 - 100 DE", 1000);
+  renderCan();
+  const was = strip().children[0];
+  ingest("!can 1 - 100 DE", 1000);
+  renderCan();
+  assert.deepEqual(rows().map((r) => r[0]), ["p1 CAN1", "p1 CAN2"]);
+  assert.equal(strip().children[1], was, "an open bitrate list would have closed");
 });
 
 test("check asks that bus of that port once, and nothing is asked without it", async () => {
@@ -134,9 +177,10 @@ test("check asks that bus of that port once, and nothing is asked without it", a
   renderCan();
   assert.equal(calls.length, 0, "the strip polled the board");
   answer = () => ({ status: "ok", data: "rx=1 tx=0 err=0 state=active" });
-  strip().children[0].children[4].emit("click");
+  strip().children[0].children[5].emit("click");
+  strip().children[0].children[5].emit("click");   // one at a time
   for (let i = 0; i < 5; i++) await tick();
   assert.equal(calls.length, 1);
   assert.deepEqual([calls[0][1].port, calls[0][1].cmd], ["left", "can2 stat"]);
-  assert.equal(rows()[0][3], "active, 0 err");
+  assert.equal(rows()[0][2], "active, 0 err");
 });

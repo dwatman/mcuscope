@@ -3,7 +3,7 @@ import { openExportDialog } from "./exportdlg.js";
 import { freezeChanged, registerSurface } from "./freeze.js";
 import { makeSpanButton } from "./digital.js";
 import { HOST_STEP_S, stampedBy } from "./timewindow.js";
-import { breakBuses, clearBuses, noteBusFrame, renderBuses, seeBus } from "./canbus.js";
+import { breakBuses, clearBuses, noteBusFrame, renderBuses, restartBuses, seeBus } from "./canbus.js";
 
 // ---- CAN table (sidebar): latest-per-id view built from !can events -----------------
 //
@@ -161,6 +161,7 @@ function hostStepBack(ts) {
     if (at >= newestRowTs) { newestRowTs = at; newestRowId = id; }
   }
   tsAnchor = { ts: Math.max(ts, newestRowTs ?? ts), at: performance.now() };
+  restartBuses(liveNow());
   canDirty = true;
 }
 
@@ -215,7 +216,7 @@ function canEntry(port, bus, id, ext) {
   e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null, unsure: 0 };
   canRows.set(key, e);
   canRowsVersion += 1;
-  seeBus(port, bus);
+  seeBus(port, bus, liveNow());
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
   return e;
 }

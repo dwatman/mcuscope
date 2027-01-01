@@ -14,8 +14,9 @@ const SPAN_S = 5;                    // the load is over the last this many whol
 const LATE_S = 0.5;                  // a second is counted this long after it ended: rows lag
 const STAT_TIMEOUT_MS = 1000;
 
-const buses = new Map();   // "<port>|<bus>" -> {port, bus, secs: Map(second -> bits), first, hole, stat, el}
-let shown = "";            // the key list the DOM was built for
+const buses = new Map();   // "<port>|<bus>" -> {port, bus, secs: Map(second -> bits), first, hole, win, stat, el}
+let streamUp = true;       // with the stream down, silence says nothing of the bus
+let wasPaused = false;
 
 // Bits a classic CAN frame holds the bus for, stuff bits and the 3-bit gap after it included.
 // f: {id, ext, rtr, dlc, hex}, as can.js parses it.
@@ -51,20 +52,19 @@ export function frameBits(f) {
 
 const busKey = (port, bus) => `${port}|${bus}`;
 
-export function seeBus(port, bus) {
+// `first` is the second this page began to count: only whole ones after it are in a load.
+export function seeBus(port, bus, now) {
   const key = busKey(port, bus);
   let b = buses.get(key);
-  if (!b) buses.set(key, b = { port, bus, secs: new Map(), first: null, hole: -Infinity, stat: null, el: null });
+  if (!b) {
+    buses.set(key, b = { port, bus, secs: new Map(), first: Math.floor(now), hole: -Infinity,
+      win: null, stat: null, el: null });
+  }
   return b;
 }
 
 export function noteBusFrame(port, bus, f, ts) {
-  const b = seeBus(port, bus), sec = Math.floor(ts);
-  const newest = Math.max(...b.secs.keys());
-  if (b.first === null || sec < newest - SPAN_S) {   // the first frame, or the host clock went back
-    b.secs.clear();
-    b.first = sec;
-  }
+  const b = seeBus(port, bus, ts), sec = Math.floor(ts);
   for (const s of b.secs.keys()) if (s < sec - 2 * SPAN_S) b.secs.delete(s);
   b.secs.set(sec, (b.secs.get(sec) || 0) + frameBits(f));
 }
@@ -78,15 +78,34 @@ export function clearBuses() {
   buses.clear();
 }
 
-// The load at `now` as a fraction of `kbps`, or null before a whole second has been seen.
-export function busLoad(port, bus, kbps, now) {
-  const b = buses.get(busKey(port, bus));
-  if (!b || b.first === null || !kbps) return null;
+// The host clock stepped back to `now` (can.js hostStepBack): the seconds counted are of the old one.
+export function restartBuses(now) {
+  for (const b of buses.values()) {
+    b.secs.clear();
+    b.first = Math.floor(now);
+    b.hole = -Infinity;
+  }
+}
+
+export function setBusStream(up) { streamUp = up; }
+
+// The bits received in the window that ends at `now`: {bits, secs, atLeast}, or null before a
+// whole second has been seen and while the stream is down.
+function windowAt(b, now) {
   const end = Math.floor(now - LATE_S), from = Math.max(end - SPAN_S, b.first + 1);
-  if (end <= from) return null;
+  if (end <= from || !streamUp) return null;
   let bits = 0;
   for (let s = from; s < end; s++) bits += b.secs.get(s) || 0;
-  return { load: bits / ((end - from) * kbps * 1000), atLeast: b.hole >= from };
+  return { bits, secs: end - from, atLeast: b.hole >= from };
+}
+
+const loadOf = (win, kbps) =>
+  (win && kbps ? { load: win.bits / (win.secs * kbps * 1000), atLeast: win.atLeast } : null);
+
+// The load at `now` as a fraction of `kbps`, or null when it is not known.
+export function busLoad(port, bus, kbps, now) {
+  const b = buses.get(busKey(port, bus));
+  return b ? loadOf(windowAt(b, now), kbps) : null;
 }
 
 // Read each time, as can.js reads its collapsed set; `held` is for a page that cannot store.
@@ -94,7 +113,8 @@ let held = {};
 function bitrates() {
   try {
     const v = JSON.parse(localStorage.getItem(BITRATE_KEY) || "{}");
-    return { ...(v && typeof v === "object" ? v : {}), ...held };
+    const all = { ...(v && typeof v === "object" ? v : {}), ...held };
+    return Object.fromEntries(Object.entries(all).filter(([, r]) => BITRATES.includes(r)));
   } catch { return held; }
 }
 
@@ -125,6 +145,8 @@ export function statView(r, at) {
 }
 
 async function check(b, repaint) {
+  if (b.asking) return;
+  b.asking = true;
   const cmd = b.bus === 1 ? "can stat" : `can${b.bus} stat`;
   b.stat = { text: "...", cls: "", title: "" };
   repaint();
@@ -135,15 +157,20 @@ async function check(b, repaint) {
   } catch (e) { error = e.message; }
   b.stat = statView(r, new Date().toLocaleTimeString());
   if (error) b.stat = { text: "failed", cls: "warn", title: error };
+  b.asking = false;
   repaint();
 }
 
-function buildRow(b, multi, repaint) {
+function buildRow(b, repaint) {
   const key = busKey(b.port, b.bus), row = document.createElement("div");
   row.className = "can-bus-row";
   const name = document.createElement("span");
   name.className = "name";
-  name.textContent = multi ? `${b.port} CAN${b.bus}` : `CAN${b.bus}`;
+  name.textContent = b.port;
+  name.title = b.port;
+  const num = document.createElement("span");
+  num.className = "num";
+  num.textContent = `CAN${b.bus}`;
   const rate = document.createElement("select");
   rate.className = "mini";
   rate.title = "The bus's bitrate in bit/s, which the load is worked out for. Kept in this browser";
@@ -155,7 +182,7 @@ function buildRow(b, multi, repaint) {
     rate.appendChild(o);
   }
   rate.value = String(bitrates()[key] ?? "");
-  rate.addEventListener("change", () => { setBitrate(key, +rate.value || null); b.reload = true; repaint(); });
+  rate.addEventListener("change", () => { setBitrate(key, +rate.value || null); repaint(); });
   const load = document.createElement("span");
   load.className = "load";
   load.title = `Share of the last ${SPAN_S} s the received frames held the bus. Frames the board sent, `
@@ -167,32 +194,33 @@ function buildRow(b, multi, repaint) {
   btn.textContent = "check";
   btn.title = "Ask the board for the controller's state and error count (can stat)";
   btn.addEventListener("click", () => check(b, repaint));
-  row.append(name, rate, load, stat, btn);
-  b.el = { load, stat };
+  row.append(name, num, rate, load, stat, btn);
+  b.el = { row, name, load, stat };
   return row;
 }
 
-// Paint the strip. Paused, the loads stand still like the table; a `check` still shows.
+// Paint the strip. Paused, the loads are those of the moment it froze, whatever bitrate is picked
+// since; a `check` still shows.
 export function renderBuses(now, paused, repaint) {
   const wrap = $("canBus");
   const list = [...buses.values()].sort((a, b) =>
     (a.port < b.port ? -1 : a.port > b.port ? 1 : a.bus - b.bus));
-  const keys = list.map((b) => busKey(b.port, b.bus)).join("\n");
   wrap.hidden = !list.length;
-  const rebuilt = keys !== shown || list.some((b) => !b.el);
-  if (rebuilt) {
-    shown = keys;
-    wrap.replaceChildren(...list.map((b) => buildRow(b, list.length > 1, repaint)));
-  }
+  wrap.classList.toggle("multi", list.length > 1);
+  for (const b of list) if (!b.el) buildRow(b, repaint);
+  // A row in place stays there: taking it out would close its bitrate list and lose the focus.
+  const rows = list.map((b) => b.el.row);
+  for (const old of [...wrap.children]) if (!rows.includes(old)) old.remove();
+  rows.forEach((row, i) => { if (wrap.children[i] !== row) wrap.insertBefore(row, wrap.children[i] || null); });
   const rates = bitrates();
   for (const b of list) {
-    if (!paused || rebuilt || b.reload) {
-      b.el.load.textContent = fmtLoad(busLoad(b.port, b.bus, rates[busKey(b.port, b.bus)], now));
-      b.reload = false;
-    }
+    if (!paused || !wasPaused) b.win = windowAt(b, now);
+    b.el.name.hidden = list.length < 2;
+    b.el.load.textContent = fmtLoad(loadOf(b.win, rates[busKey(b.port, b.bus)]));
     const s = b.stat;
     b.el.stat.textContent = s ? s.text : "";
     b.el.stat.className = s && s.cls ? `stat ${s.cls}` : "stat";
     b.el.stat.title = s ? s.title : "";
   }
+  wasPaused = paused;
 }

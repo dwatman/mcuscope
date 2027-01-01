@@ -1,5 +1,6 @@
 import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, backgroundToken,
          clearPortColors, hooks } from "./state.js";
+import { setBusStream } from "./canbus.js";
 import { canIngest, clearAllCan, canClearGen, canSeed, canBreak, canFillHole, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
@@ -21,6 +22,7 @@ let streamOnline = null;   // null: no handshake has opened or failed yet, so th
 const STREAM_WARN_DEFAULT = "stream reconnecting...";
 
 function setStreamOnline(online) {
+  setBusStream(online);
   if (streamOnline === online) return;
   streamOnline = online;
   document.body.classList.toggle("stream-down", !online);
