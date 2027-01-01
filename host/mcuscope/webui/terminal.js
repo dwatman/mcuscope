@@ -693,7 +693,7 @@ function refresh(pane, since = Infinity) {
 // so resuming rebuilds the full set), and no DOM work happens at all while paused.
 let flushTimer = null;
 let flushMs = FLUSH_MS;
-// The stream's measured rate (api.js tickRate, once a second) picks the flush interval.
+// The rate of the busiest pane's lines (api.js tickRate, once a second) picks the flush interval.
 function setLineRate(rate) { flushMs = rate >= BUSY_RATE ? FLUSH_BUSY_MS : FLUSH_MS; }
 function scheduleFlush() {
   if (flushTimer) return;
@@ -1846,6 +1846,6 @@ export function focusFilter() {
 }
 
 export { VIEW_MAX, REGEX_BUDGET_MS,
-         panes, matches, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget, watchRegex,
+         panes, matches, inScope, rebuild, refill, refresh, catchUp, render, updateJump, scheduleFlush, setLineRate, refillRegexBudget, watchRegex,
          applyRegex, setAutoscroll, loadHistory, searchOlder, resetHistory, exportPane, seekPane, seekBack, loadNewer, goTo, showMoment, setTimeMode, fillPane,
          setKnownPorts, updateShared, initTerminal, clearAllGen };

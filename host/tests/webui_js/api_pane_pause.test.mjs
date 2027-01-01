@@ -69,6 +69,7 @@ test("a sparse filter paused after rows it skipped keeps them: widened, it shows
 test("rows the high-rate shed never fed to the pane still count as new", async () => {
   await stream();
   markerOnly();
+  panes.push(makePane());   // one that shows the flood, which is what sheds
   send([makeRow(1, { chan: "marker", raw: "!m x" })]);
   await flushed();
   arrive(2, 2600);
