@@ -139,3 +139,19 @@ test("so is the answer to a start", async () => {
   for (let i = 0; i < 4; i++) await tick();
   assert.equal(plain(button().textContent), "■ run-c");
 });
+
+test("a port out of the capture has no bus load", async () => {
+  const { noteBusFrame, busLoad, clearBuses } = await import(webuiUrl("canbus.js"));
+  const F = { id: 0x100, ext: false, rtr: false, dlc: 1, hex: "00" };
+  clearBuses();
+  for (let s = 1000; s < 1016; s++) noteBusFrame("p", 1, F, s);
+  const p = (connected) => [{ alias: "p", connected }];
+  await poll({ now: 1009, ports: p(true) });
+  assert.ok(busLoad("p", 1, 500, 1010.6).load > 0);
+  for (const over of [{ ports: p(false) }, { ports: p(true), db_locked_since: 1011 }]) {
+    await poll({ now: 1011, ...over });
+    assert.equal(busLoad("p", 1, 500, 1012.6), null);
+    await poll({ now: 1014, ports: p(true) });
+    assert.equal(busLoad("p", 1, 500, 1016.6).atLeast, true);
+  }
+});

@@ -252,3 +252,16 @@ test("a full table keeps a held id's history when the same answer brings a new i
   assert.equal(row(0x700).hex, "01");
   assert.equal(C.canRows.size, n);
 });
+
+test("the bus load is a lower bound after a reconnect", async () => {
+  const { busLoad, clearBuses } = await import(webuiUrl("canbus.js"));
+  clearBuses();
+  await connect();
+  const now = Math.floor(C.liveNow());
+  const first = state.maxId + 1;
+  for (let i = 0; i < 20; i++) send(can(first + i, now + i, "100", "DE"));
+  const at = C.liveNow();
+  await connect();
+  assert.equal(busLoad("p1", 1, 500, at + 1).atLeast, true);
+  assert.equal(busLoad("p1", 1, 500, at + 9).atLeast, false);
+});

@@ -76,10 +76,10 @@ Entries marked **Upgrade:** change behaviour a script may rely on.
 
 ### Fixed
 
-- `mcu break --ms N` on Linux held the line for about 100 ms whatever N was from 250 to 1000. It now holds it for N ms.
+- `mcu break --ms N` on Linux held the line for about 100 ms for an N from 250 to 1999, and for the system's default time below that. It now holds it for N ms.
 - A command refused because the daemon is older than `mcu` (after an upgrade) says to run `mcu daemon restart`, and that the old daemon may have carried it out.
 - Stopping or restarting the daemon at the moment a slow web page or other `/ws` client was disconnecting could crash it: the last lines received were lost, and the next start said that the previous run ended without a clean stop.
-- A disk write that hung for a few seconds lost lines of a fast port: about 2 s was enough at 921600 baud with short lines, 17 s at 115200. The loss was counted and announced, but the lines had been received. They are kept now, up to 200,000 per port, while the capture catches up.
+- A disk write that hung for a few seconds lost lines of a fast port: about 2 s was enough at 921600 baud with short lines, 17 s at 115200. The loss was counted and announced, but the lines had been received. They are kept now, up to 200,000 per port, while the capture catches up, unless it is already more than 10 s behind.
 - `mcu assert` over stored lines passed while the newest lines received were held up by another program's write lock. It is `incomplete` then, naming the lock.
 - `mcu wait` timed out as if the board had been silent when received lines were lost before they were stored. They count in `dropped`, with the warning to retry.
 - A running `mcu wait`, live `mcu assert` or `mcu tail -f` went on in silence after the capture had stopped for good. It ends at once with the reason, exit 1.

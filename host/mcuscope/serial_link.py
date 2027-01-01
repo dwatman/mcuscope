@@ -98,9 +98,11 @@ RX_QUEUE_MAX = 10_000   # bound the loop-side line queue; overflow drops oldest,
 # bound comes down by a line for every RX_STALL_DECAY stored: slower than the backlog of a port
 # whose lines arrive at under 3/4 of the rate they are stored at, so nothing of that is lost,
 # and yet to RX_QUEUE_MAX under a flood the writer cannot keep up with. There a longer queue
-# loses as much and only makes every line and command answer later. Only a stall that met a
-# queue within RX_QUEUE_MAX raises it: where each commit takes this long, every line is late.
+# loses as much and only makes every line and command answer later. Nor is it raised
+# while the queue is over RX_QUEUE_MAX and RX_STALL_BEHIND_S behind: where every commit takes this
+# long every line is late, and the queue would climb to RX_STALL_MAX. A few stalls in a row pass.
 RX_STALL_LAG_S = 0.25
+RX_STALL_BEHIND_S = 10.0
 RX_STALL_MAX = 200_000
 RX_STALL_DECAY = 4
 RX_BATCH_MAX = 1000     # lines handed to the store per consumer pass (one commit each)
@@ -625,7 +627,7 @@ class SerialPort:
         # is pure overhead on the hottest path in the daemon.
         self._rx_lines: deque[tuple[float, str]] = deque()
         self._stall_bound = 0           # lines the queue may hold after a stall (RX_STALL_LAG_S)
-        self._keeping_up = True         # the last batch came from a queue within RX_QUEUE_MAX
+        self._keeping_up = True         # not far behind at the last batch (RX_STALL_BEHIND_S)
         self._rx_wake = asyncio.Event()
         self._consumer_task: asyncio.Task | None = None
         self._last_burst = False   # stop(): finish the burst in hand and exit
@@ -1496,7 +1498,8 @@ class SerialPort:
         first, before = self._rx_in - len(queue), self._newest_line()
         self._burst, self._burst_lost = [], 0
         self._shed_in_pass = False
-        self._keeping_up = len(queue) <= RX_QUEUE_MAX
+        self._keeping_up = (len(queue) <= RX_QUEUE_MAX
+                            or time.time() - queue[0][0] < RX_STALL_BEHIND_S)
         take = min(len(queue), RX_BATCH_MAX)
         ends = next((h.behind for h in self._holes if h.is_link), None)
         if ends is not None:        # not past the lines a link row waits for
