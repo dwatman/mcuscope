@@ -13,7 +13,7 @@ globalThis.fetch = async (path, opt) => {
 };
 
 const { state } = await import(webuiUrl("state.js"));
-const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, setBusStream, statView } =
+const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, setBusStream, statView, seeBus } =
   await import(webuiUrl("canbus.js"));
 const { canIngest, renderCan, clearAllCan, setCanPaused } = await import(webuiUrl("can.js"));
 
@@ -69,6 +69,17 @@ test("with the stream down there is no load, rather than an idle bus", () => {
   assert.ok(busLoad("p", 1, 500, 110.6).load > 0);
 });
 
+test("seconds before the page's first frame of a bus known from the id list are not idle", () => {
+  clearBuses();
+  seeBus("p", 1);
+  fill(100, 103, 200);
+  assert.ok(Math.abs(busLoad("p", 1, 500, 103.6).load - (200 * BITS) / 500000) < 1e-9);
+  clearBuses();
+  seeBus("p", 1);   // and a bus with no frame counts from its first paint
+  assert.equal(busLoad("p", 1, 500, 200), null);
+  assert.equal(busLoad("p", 1, 500, 203).load, 0);
+});
+
 test("lines the page never got make it a lower bound until they are out of the window", () => {
   clearBuses();
   fill(100, 120, 100);
@@ -94,7 +105,7 @@ function ingest(raw, ts, port = "p1") {
   canIngest({ id: seq++, ts, port, chan: "event", raw });
 }
 const strip = () => env.byId("canBus");
-const rows = () => strip().children.map(({ children: [name, num, , load, stat] }) =>
+const rows = () => strip().children.map(({ children: [name, num, , load, , stat] }) =>
   [name.hidden ? num.textContent : `${name.textContent} ${num.textContent}`, load.textContent, stat.textContent]);
 const pick = (kbps) => {
   const rate = strip().children[0].children[2];
@@ -134,6 +145,16 @@ test("picking a bitrate shows the load, paused too, and it then stands still", (
   assert.equal(rows()[0][1], shown, "a paused load moved");
   setCanPaused(false);
   assert.notEqual(rows()[0][1], shown);
+});
+
+test("a bitrate picked in another tab shows in the list as well as in the load", () => {
+  fresh();
+  for (let i = 0; i <= 400; i++) ingest(DATA, 1000 + i / 100);
+  renderCan();
+  pick(500);
+  localStorage.setItem("canBitrates", '{"p1|1":125}');
+  renderCan();
+  assert.equal(strip().children[0].children[2].value, "125");
 });
 
 test("a host clock that steps back starts the load again", () => {
@@ -177,8 +198,8 @@ test("check asks that bus of that port once, and nothing is asked without it", a
   renderCan();
   assert.equal(calls.length, 0, "the strip polled the board");
   answer = () => ({ status: "ok", data: "rx=1 tx=0 err=0 state=active" });
-  strip().children[0].children[5].emit("click");
-  strip().children[0].children[5].emit("click");   // one at a time
+  strip().children[0].children[4].emit("click");
+  strip().children[0].children[4].emit("click");   // one at a time
   for (let i = 0; i < 5; i++) await tick();
   assert.equal(calls.length, 1);
   assert.deepEqual([calls[0][1].port, calls[0][1].cmd], ["left", "can2 stat"]);

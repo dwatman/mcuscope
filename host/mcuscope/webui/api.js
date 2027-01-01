@@ -22,7 +22,7 @@ let streamOnline = null;   // null: no handshake has opened or failed yet, so th
 const STREAM_WARN_DEFAULT = "stream reconnecting...";
 
 function setStreamOnline(online) {
-  setBusStream(online);
+  if (!online) setBusStream(false);   // up again once the missed rows are in (drainStaging)
   if (streamOnline === online) return;
   streamOnline = online;
   document.body.classList.toggle("stream-down", !online);
@@ -955,6 +955,7 @@ function armStaging(gen) {
   dropStaging();
   pendingGap = 0;   // a shed notice names rows of the socket or capture being replaced
   gapUnfetched = false;
+  setBusStream(false);
   staging = { gen, rows: [], at: [], count: 0, lastId: 0, dropped: 0, seen: clearTokens(),
               allNoted: clearAllGen(),
               cut: { panes: new Map(), all: 0, can: 0, charts: 0 },
@@ -1051,6 +1052,7 @@ function drainStaging(gen, own = staging) {
     else seg.push(i);
   });
   flushSegment();
+  if (!staging && streamOnline) setBusStream(true);   // a token above can have armed another area
 }
 
 // One staged row, with the same per-row guard the live path has (see onmessage): one malformed

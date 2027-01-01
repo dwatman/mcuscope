@@ -15,7 +15,7 @@ const LATE_S = 0.5;                  // a second is counted this long after it e
 const STAT_TIMEOUT_MS = 1000;
 
 const buses = new Map();   // "<port>|<bus>" -> {port, bus, secs: Map(second -> bits), first, hole, win, stat, el}
-let streamUp = true;       // with the stream down, silence says nothing of the bus
+let streamUp = true;       // with the stream down or catching up, silence says nothing of the bus
 let wasPaused = false;
 
 // Bits a classic CAN frame holds the bus for, stuff bits and the 3-bit gap after it included.
@@ -52,19 +52,21 @@ export function frameBits(f) {
 
 const busKey = (port, bus) => `${port}|${bus}`;
 
-// `first` is the second this page began to count: only whole ones after it are in a load.
-export function seeBus(port, bus, now) {
+// `first` is the second this page began to count, only whole ones after it being in a load: that of
+// the first frame noted, or of the first paint for a bus known from /can/ids alone.
+export function seeBus(port, bus) {
   const key = busKey(port, bus);
   let b = buses.get(key);
   if (!b) {
-    buses.set(key, b = { port, bus, secs: new Map(), first: Math.floor(now), hole: -Infinity,
+    buses.set(key, b = { port, bus, secs: new Map(), first: null, hole: -Infinity,
       win: null, stat: null, el: null });
   }
   return b;
 }
 
 export function noteBusFrame(port, bus, f, ts) {
-  const b = seeBus(port, bus, ts), sec = Math.floor(ts);
+  const b = seeBus(port, bus), sec = Math.floor(ts);
+  b.first ??= sec;
   for (const s of b.secs.keys()) if (s < sec - 2 * SPAN_S) b.secs.delete(s);
   b.secs.set(sec, (b.secs.get(sec) || 0) + frameBits(f));
 }
@@ -92,6 +94,7 @@ export function setBusStream(up) { streamUp = up; }
 // The bits received in the window that ends at `now`: {bits, secs, atLeast}, or null before a
 // whole second has been seen and while the stream is down.
 function windowAt(b, now) {
+  b.first ??= Math.floor(now);
   const end = Math.floor(now - LATE_S), from = Math.max(end - SPAN_S, b.first + 1);
   if (end <= from || !streamUp) return null;
   let bits = 0;
@@ -181,7 +184,6 @@ function buildRow(b, repaint) {
     o.textContent = v === "" ? "bitrate?" : v === 1000 ? "1M" : `${Math.round(v * 10) / 10}k`;
     rate.appendChild(o);
   }
-  rate.value = String(bitrates()[key] ?? "");
   rate.addEventListener("change", () => { setBitrate(key, +rate.value || null); repaint(); });
   const load = document.createElement("span");
   load.className = "load";
@@ -194,8 +196,8 @@ function buildRow(b, repaint) {
   btn.textContent = "check";
   btn.title = "Ask the board for the controller's state and error count (can stat)";
   btn.addEventListener("click", () => check(b, repaint));
-  row.append(name, num, rate, load, stat, btn);
-  b.el = { row, name, load, stat };
+  row.append(name, num, rate, load, btn, stat);
+  b.el = { row, name, rate, load, stat };
   return row;
 }
 
@@ -216,7 +218,9 @@ export function renderBuses(now, paused, repaint) {
   for (const b of list) {
     if (!paused || !wasPaused) b.win = windowAt(b, now);
     b.el.name.hidden = list.length < 2;
-    b.el.load.textContent = fmtLoad(loadOf(b.win, rates[busKey(b.port, b.bus)]));
+    const kbps = rates[busKey(b.port, b.bus)], picked = String(kbps ?? "");
+    if (b.el.rate.value !== picked) b.el.rate.value = picked;   // another tab can have changed it
+    b.el.load.textContent = fmtLoad(loadOf(b.win, kbps));
     const s = b.stat;
     b.el.stat.textContent = s ? s.text : "";
     b.el.stat.className = s && s.cls ? `stat ${s.cls}` : "stat";

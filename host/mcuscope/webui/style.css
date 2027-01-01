@@ -287,13 +287,14 @@ input.mini::placeholder { color: var(--text-faint); }
 .sub-head h3, .cfg-sec h4 { margin: 0; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-faint); font-weight: 600; }
 
 .can-bus { flex: none; border-bottom: 1px solid var(--border); font-size: 11px; max-height: 40%; overflow: auto; }
-.can-bus-row { display: flex; align-items: center; gap: 8px; padding: 3px 10px; white-space: nowrap; }
-.can-bus-row .name { color: var(--text-faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.can-bus-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 3px 10px; white-space: nowrap; }
+.can-bus-row .name { color: var(--text-faint); max-width: 12ch; overflow: hidden; text-overflow: ellipsis; }
 .can-bus-row .num { color: var(--text-faint); }
 .can-bus.multi .num { margin-left: -4px; }
 .can-bus-row select.mini { padding: 1px 3px; font-size: 11px; }
 .can-bus-row .load { font-family: var(--font-mono); min-width: 9ch; flex: none; }
-.can-bus-row .stat { flex: 0 0 auto; margin-left: auto; }
+/* last, so a long answer wraps to its own line and leaves the button and the name in place */
+.can-bus-row .stat { margin-left: auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .can-bus-row .stat.warn { color: var(--warn); }
 .can-bus-row .stat.crit { color: var(--crit); }
 .can-bus-row .iconbtn { flex: none; padding: 1px 6px; }

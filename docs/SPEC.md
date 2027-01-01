@@ -2172,7 +2172,7 @@ Panels:
   - This gives the classic CAN-tool "latest state per id" view.
   - A filter box in the head shows only ids whose displayed hex contains the typed text (case and a `0x` prefix ignored); it applies to a paused table's snapshot and survives `clear`.
   - A strip between the head and the table has one line per (port, bus): a bitrate choice, the bus load, and a `check` button for the controller's state.
-    - The load is the share of the last 5 whole seconds that the received frames held the bus at the chosen bitrate, stuff bits and the gap between frames counted; `load -` without a bitrate, since the monitor reports none, and while the page's stream is down.
+    - The load is the share of the last 5 whole seconds that the received frames held the bus at the chosen bitrate, stuff bits and the gap between frames counted; `load -` without a bitrate, since the monitor reports none, and while the page's stream is down or still fetching the lines it missed.
       It is an estimate from below: frames the board sent, filtered out or could not print are not in it, and it reads `≥` while lines the page never got fall in those seconds.
     - The bitrate is kept per (port, bus) in `localStorage` (`canBitrates`).
     - `check` sends `can stat` (`can<n> stat`) to that port and shows the state and `err`, `--warn` when passive and `--crit` when bus off, with the whole answer and its time in the tooltip. The page never sends it unasked: each one is a command in the capture.

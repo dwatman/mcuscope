@@ -216,7 +216,7 @@ function canEntry(port, bus, id, ext) {
   e = { port, bus, id, moved: 0, count: 0, period: null, jitter: 0, gaps: 0, lastTs: null, lastTick: null, broken: false, held: null, unsure: 0 };
   canRows.set(key, e);
   canRowsVersion += 1;
-  seeBus(port, bus, liveNow());
+  seeBus(port, bus);
   if (canRows.size === 1) freezeChanged();   // the first row makes a live table a live surface
   return e;
 }

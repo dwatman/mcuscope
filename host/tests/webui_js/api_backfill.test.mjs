@@ -84,6 +84,23 @@ test("a rejected backfill still drains staging and the rows reach the pane", asy
   assert.equal(pane.queue.length, 0);
 });
 
+test("the bus load waits for the rows a reconnect missed", async () => {
+  const { noteBusFrame, busLoad, clearBuses } = await import(webuiUrl("canbus.js"));
+  const sock = await drained([1, 2]);
+  for (let t = 100; t < 110; t++) {
+    noteBusFrame("p", 1, { id: 1, ext: false, rtr: false, dlc: 0, hex: "" }, t);
+  }
+  const load = () => busLoad("p", 1, 500, 110.6);
+  assert.ok(load().load > 0);
+  sock.onclose({});
+  assert.equal(load(), null);
+  connectWs();
+  env.sockets.at(-1).onopen();
+  assert.equal(load(), null, "the seconds of the outage read as an idle bus");
+  await tick(0);
+  assert.ok(load().load > 0);
+});
+
 test("rows arriving after the drain route straight through", async () => {
   const sock = await drained([1, 2]);
   frame(sock, [makeRow(3)]);
