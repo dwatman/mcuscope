@@ -187,3 +187,43 @@ def test_a_capture_gap_is_named_beside_a_verdict_it_did_not_change(monkeypatch, 
                                   _answer(_verdict("pass", gaps=["session x lost lines"]), [UP]),
                                   "assert", "--forbid", "PANIC", "--allow-dropped")
     assert rc == 0 and "PASS" in out and "session x lost lines" in err
+
+
+# -- a match that was already there before the window ----------------------------------------
+
+EARLIER = {**LINE, "id": 3, "raw": "BOOT OK (old)"}
+
+
+def test_a_stale_wait_exits_1_and_shows_the_earlier_line(monkeypatch, capsys) -> None:
+    seen: list = []
+    body = {**TIMEOUT, "status": "stale", "line": LINE, "before": EARLIER}
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, _answer(body, [UP], seen),
+                                  "wait", "--match", "BOOT", "--fresh-ms", "2000")
+    assert (rc, out) == (1, "") and seen[0]["fresh_ms"] == 2000
+    assert "proves nothing" in err and "BOOT OK (old)" in err, err
+
+
+def test_a_stale_assert_exits_1_and_names_the_expectation(monkeypatch, capsys) -> None:
+    seen: list = []
+    body = {"status": "stale", "reason": "r", "forbid": [], "checked_lines": 1,
+            "elapsed_ms": 3.0, "dropped": 0, "gaps": [], "disconnects": [], "resets": 0,
+            "cmd_result": None, "expect": [
+                {"pattern": "BOOT", "matched": True, "line": LINE, "before": EARLIER}]}
+    rc, out, err = run_mcu_canned(monkeypatch, capsys, _answer(body, [UP], seen), "assert",
+                                  "--expect", "BOOT", "--timeout", "500", "--fresh-ms", "2000")
+    assert rc == 1 and seen[0]["fresh_ms"] == 2000
+    assert out.startswith("STALE"), out
+    assert "STALE   expect 'BOOT'" in err and "BOOT OK (old) (line 3," in err, err
+
+
+@pytest.mark.parametrize("args", [
+    ("wait", "--match", "x", "--since-id", "1"),
+    ("assert", "--expect", "x", "--timeout", "9", "--since-id", "1"),
+    ("assert", "--expect", "x"),
+    ("assert", "--forbid", "x", "--timeout", "9"),
+])
+def test_fresh_ms_is_refused_where_it_means_nothing(monkeypatch, capsys, args) -> None:
+    seen: list = []
+    rc, _, err = run_mcu_canned(monkeypatch, capsys, _answer(TIMEOUT, [UP], seen),
+                                *args, "--fresh-ms", "100")
+    assert rc == 1 and "--fresh-ms" in err and not seen, err

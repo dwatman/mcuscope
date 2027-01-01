@@ -200,7 +200,8 @@ def die_bad_url(url: str, exc: Exception) -> NoReturn:
 # The daemon's request field names (server.py bodies and queries) as the CLI spells them.
 _CLI_FLAGS = {
     "timeout_ms": "--timeout", "min_window_ms": "--min-window", "last_ms": "--last-ms",
-    "repeat_ms": "--repeat-ms", "expect": "--expect", "forbid": "--forbid", "chan": "--chan",
+    "repeat_ms": "--repeat-ms", "fresh_ms": "--fresh-ms", "expect": "--expect",
+    "forbid": "--forbid", "chan": "--chan",
     "match": "--match", "send": "--send", "eol": "--eol", "session": "--session",
     "port": "-p", "since_id": "--since-id", "since_ts": "--from", "until_ts": "--to",
     "limit": "--limit", "ms": "--ms", "baud": "--baud", "alias": "--alias",
