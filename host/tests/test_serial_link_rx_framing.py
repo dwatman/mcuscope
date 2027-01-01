@@ -314,6 +314,46 @@ async def test_the_bound_a_stall_raised_comes_down(
         await store.stop()
 
 
+async def test_a_disk_always_slow_does_not_raise_the_bound_again(tmp_path, monkeypatch) -> None:
+    """Every commit holding the loop up makes every line late. Each one raising the bound let the
+    queue climb to RX_STALL_MAX, and every line and answer came tens of seconds behind."""
+    monkeypatch.setattr(serial_link, "RX_STALL_BEHIND_S", 0.5)
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 20)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 20)
+    store = Store(str(tmp_path / "slow.db"))
+    await store.start()
+    try:
+        port = SerialPort(store, asyncio.get_running_loop(), "board")
+        longest = 0
+        for i in range(50):
+            port._on_bytes(time.time() - 1.0, _numbered(40 * i, 40))   # 40 in for 20 out
+            longest = max(longest, len(port._rx_lines))
+            await port._consume_burst()
+        assert longest <= 20 + 2 * 40
+        while port._rx_lines:                       # caught up: the next stall is kept again
+            await port._consume_burst()
+        lost = port.rx_dropped
+        port._on_bytes(time.time() - 1.0, _numbered(5000, 200))
+        assert port.rx_dropped == lost
+    finally:
+        await store.stop()
+
+
+async def test_a_second_stall_behind_the_first_is_kept_too(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 20)
+    monkeypatch.setattr(serial_link, "RX_BATCH_MAX", 20)
+    store = Store(str(tmp_path / "twice.db"))
+    await store.start()
+    try:
+        port = SerialPort(store, asyncio.get_running_loop(), "board")
+        for i in range(3):
+            port._on_bytes(time.time() - 2.0, _numbered(200 * i, 200))
+            await port._consume_burst()     # its commit is the next stall
+        assert (port.rx_dropped, len(port._rx_lines)) == (0, 540)
+    finally:
+        await store.stop()
+
+
 async def test_a_stalled_commit_loses_no_lines(tmp_path, monkeypatch) -> None:
     """End to end: a reader thread posting through a commit that blocks the loop."""
     monkeypatch.setattr(serial_link, "RX_QUEUE_MAX", 100)

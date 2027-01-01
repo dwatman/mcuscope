@@ -259,3 +259,21 @@ test("the backlog a resumed or reconnected pane takes in is not a rate", async (
   rateTick();
   assert.equal(warn.hidden, true);
 });
+
+test("rows held through a slow page load are not a rate once they are released", async () => {
+  await stream();
+  const quick = globalThis.fetch;
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  globalThis.fetch = async (...a) => { await slow; return quick(...a); };
+  try {
+    connectWs();
+    sock = env.sockets.at(-1);
+    sock.onopen();
+    for (let w = 0; w < 4; w++) { feed(1000, 0.001); rateTick(); }   // staged, a second at a time
+  } finally { release(); globalThis.fetch = quick; }
+  await tick(20);
+  rateTick();
+  assert.equal(lastShown(live), 4000);
+  assert.equal(warn.hidden, true);
+});

@@ -505,6 +505,7 @@ This keeps IRQ context out of the monitor entirely.
    Nothing is held for a row its caller waits for (a command, a send, a marker, a session boundary), while a command waits for its response, or while a port has more lines queued than the batch it handed over.
    A port keeps at most 10,000 lines the capture has not taken yet; past that the oldest are dropped, counted in `rx_dropped` and announced by a `sys` row.
    A slow disk that holds one write up stops the whole daemon, but not the reading of the ports: after a stall over 0.25 s the bound is raised by what arrived meanwhile, up to 200,000 lines per port, and comes down by one line for every four stored, and to 10,000 above the lines still waiting.
+   While more than 10,000 lines wait and the oldest is over 10 s old, a stall does not raise it: on a disk where every write takes that long, the queue would only grow.
    Opening an older capture builds any index it lacks before the daemon answers (about 2.5 s per million lines), logged as `building index <names>` and `built index <names> in <s> s`.
    `mcu daemon start` waits for the build rather than timing out, for up to 600 s of building (SPEC 4).
    - **Resets.** A tick more than 100 ms below the previous one of the same line type on the same port counts as a reset of the target (`resets`, 3.4), with one sys row: `port X: tick went back A -> B (target reset?)`.
@@ -1482,7 +1483,7 @@ A command or option people try that `mcu` spells another way (`mcu grep`, `mcu t
 Every numeric option and argument is ASCII decimal: `0`-`9` with an optional leading `-`, and for a number of seconds a decimal point and exponent too.
 Other scripts' digits, `_`, `+`, padding, `nan` and `inf` are usage errors (exit `1`), refused before any request.
 
-The CLI refuses a daemon older than itself: every response and the `/ws` handshake must carry `X-Mcuscope-Version` (3.4) of the CLI's own version or newer, or the command exits `1` with `daemon at URL is mcuscope X, this mcu needs >= Y`, or `URL is not an mcuscope daemon (no version header)`.
+The CLI refuses a daemon older than itself: every response and the `/ws` handshake must carry `X-Mcuscope-Version` (3.4) of the CLI's own version or newer, or the command exits `1` with `daemon at URL is mcuscope X, this mcu needs >= Y` and the advice to restart it, or `URL is not an mcuscope daemon (no version header)`.
 A pre-release (`a`, `b`, `rc`) orders before its release; any other version (a dev or local build) passes only when it equals the CLI's.
 The check reads the first answer, so a write sent to an older daemon has already reached it.
 The `mcu daemon` subcommands are exempt, so an older daemon can still be stopped and replaced.
@@ -2183,7 +2184,7 @@ Panels:
   - This gives the classic CAN-tool "latest state per id" view.
   - A filter box in the head shows only ids whose displayed hex contains the typed text (case and a `0x` prefix ignored), or lies in a typed range (`200-2FF`, inclusive); it applies to a paused table's snapshot and survives `clear`.
   - A strip between the head and the table has one line per (port, bus): a bitrate choice, the bus load, and a `check` button for the controller's state.
-    - The load is the share of the last 5 whole seconds that the received frames held the bus at the chosen bitrate, stuff bits and the gap between frames counted; `load -` without a bitrate, since the monitor reports none, and while the page's stream is down or still fetching the lines it missed.
+    - The load is the share of the last 5 whole seconds that the received frames held the bus at the chosen bitrate, stuff bits and the gap between frames counted; `load -` without a bitrate, since the monitor reports none, and while the page's stream is down or still fetching the lines it missed, and while the last status poll (every 5 s) had the port not connected or the capture locked by another program. For the 5 s after such an interruption it is a lower bound, `≥`.
       It is an estimate from below: frames the board sent, filtered out or could not print are not in it, and it reads `≥` while lines the page never got fall in those seconds.
     - The bitrate is kept per (port, bus) in `localStorage` (`canBitrates`).
     - `check` sends `can stat` (`can<n> stat`) to that port and shows the state and `err`, `--warn` when passive and `--crit` when bus off, with the whole answer and its time in the tooltip. The page never sends it unasked: each one is a command in the capture.

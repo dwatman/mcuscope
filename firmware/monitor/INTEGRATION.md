@@ -138,6 +138,11 @@ static bool port_uart_write(const uint8_t *buf, size_t len) {
 }
 ```
 
+**The return value must be right.**
+`true` means the whole line was queued, `false` that nothing of it was.
+The monitor tries a refused reply, notice or plot definition again, so a port that sends the line and returns `false`, or queues a part of it, fills the link with repeats.
+`return HAL_UART_Transmit(...);` is that mistake: `HAL_OK` is 0, which reads as `false`. Write `== HAL_OK`.
+
 **Line atomicity is a hard requirement.**
 The monitor emits each response and event as one `uart_write`.
 If your application also prints debug text over the same UART, that printf must likewise enqueue whole lines atomically, or a response can end up interleaved mid-line and the daemon will misparse it.
@@ -161,7 +166,7 @@ It wraps at 2^32; the monitor's timers use unsigned subtraction so the wrap is h
 - `info` reports `up=0`.
 
 Wire up a tick unless you truly have none, and then set `.tick_ms = NULL`.
-A callback that returns a constant is worse: the monitor takes it for a clock that never advances, so the definition is never repeated and no second `!e txdrop` goes out.
+A callback that returns a constant is worse: the monitor takes it for a clock that never advances, so the definition is never repeated, no second `!e txdrop` goes out, and a reply that never fits the TX ring blocks every later command.
 
 ```c
 volatile uint32_t g_systick_ms;   // incremented by SysTick_Handler (declare it `extern` there if that lives in another file)
@@ -715,6 +720,7 @@ monitor_mark("calibration start");      // -> "!m @<tick> calibration start"
    - Or run `mcu daemon start`, then `mcu attach <device> --baud 115200 --alias board`.
 3. `mcu status` -> the port shows `connected`, `rx` climbing if you print anything.
 4. `mcu cmd ping` -> `monitor 1 myboard`.
+   - `mcu lines` then shows one reply to it. The same reply again and again, or a steady run of `!e txdrop`, means `uart_write` returns `false` for lines it sent.
 5. `mcu cmd info` -> `up=<ms> can=<n> mon=<version> ...`.
    - A `txdrop=<n>` here, or `!e txdrop <n>` in the log, means that many lines did not fit your TX ring: send less, raise the baud rate, or enlarge the ring.
 6. `mcu cmd 'i2c scan'` -> the addresses that actually ACK on your bus.

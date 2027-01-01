@@ -46,7 +46,7 @@ mcu daemon stop                 # stop the daemon when you are done
 ```
 
 - On Windows, run the examples in PowerShell: they use single quotes.
-- To upgrade later: `uv tool upgrade mcuscope`, or `pipx upgrade mcuscope`.
+- To upgrade later: `uv tool upgrade mcuscope`, or `pipx upgrade mcuscope`, then `mcu daemon restart` if the daemon is running.
 - [Installing](docs/INSTALL.md) covers getting uv, an old or missing Python, and uninstalling.
 
 ## Use it with your board

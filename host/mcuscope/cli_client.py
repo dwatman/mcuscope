@@ -258,7 +258,8 @@ def check_daemon_version(url: str, headers: Any) -> None:
     have, need = _version_key(version), _version_key(DAEMON_MIN_VERSION)
     if version != DAEMON_MIN_VERSION and (have is None or need is None or have < need):
         die_daemon(f"error: daemon at {url} is mcuscope {version}, this mcu needs "
-                   f">= {DAEMON_MIN_VERSION}")
+                   f">= {DAEMON_MIN_VERSION}; run 'mcu daemon restart'. If this command sends or "
+                   f"changes something, the old daemon may have done it already")
 
 
 @contextlib.contextmanager

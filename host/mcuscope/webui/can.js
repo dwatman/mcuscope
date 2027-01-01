@@ -537,7 +537,7 @@ function canIdMatches(e) {
 // Substring of the id as shown (zero-padded hex), so "100" finds 0x100 and 0x1000 alike; or an
 // inclusive range, as `mcu can dump --id` takes it. "200-", a range being typed, still reads "200".
 function setCanFilter(text) {
-  canFilter = String(text).trim().toUpperCase().replace(/^0X/, "").replace(/-$/, "");
+  canFilter = String(text).trim().toUpperCase().replace(/\s*-\s*/, "-").replace(/^0X/, "").replace(/-$/, "");
   const ends = /^([0-9A-F]{1,8})-(?:0X)?([0-9A-F]{1,8})$/.exec(canFilter);
   canRange = ends && [parseInt(ends[1], 16), parseInt(ends[2], 16)];
   renderCan();
@@ -953,4 +953,4 @@ function initCan() {
 }
 
 export { canIngest, renderCan, canRows, clearAllCan, initCan, csvField, setCanPaused, setCanFilter,
-         noteDaemonNow, canNow };
+         noteDaemonNow, canNow, liveNow };

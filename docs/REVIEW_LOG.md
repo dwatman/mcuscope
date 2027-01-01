@@ -1,5 +1,23 @@
 # Review round log
 
+## 2027-01-01 - Before the 0.6.0 release, Linux
+
+Four agents on `develop` at 455fcb3: the daemon and the web UI since 2026-12-24, the built package (clean installs, upgrade from 0.5.0, the documents followed word for word), and what a real board or port could show that the simulator cannot.
+No release blocker. Fixed, each with a test that fails without it:
+
+- A disk where every commit takes over 0.25 s made every line count as held up by a stall, so the queue bound climbed to 200,000 and the capture ran 40 s behind (4 ports of 5000 lines/s, commits slowed on purpose). It is no longer raised while the queue is 10 s behind: about 13 s at most in the same run. The first fix (only a stall that met a short queue) failed its review: two stalls of 5 s in a row lost 12,000 lines that had been kept.
+- `fresh_ms` took lines stamped before a backward clock step for recent ones, and answered `stale`. A step forward still hides the old line.
+- `mcu break --ms N` on Linux: 100 ms for anything of 250 or more, as in 0.5.0 (strace on a pty).
+- The CAN bus load read an unplugged port, a daemon restart and a locked capture as an idle bus. It learns of an unplug at the next status poll, so for up to 5 s the load still falls.
+- "display rate limited" showed for a second after a slow page load.
+
+Documents: a `uart_write` that returns false for a line it sent did no harm in 0.5.0 and fills the link now (41,028 bytes against 36 in 10 s).
+
+Held up: 20,000 random CAN frames against a second bit counter; 355,000 fuzz runs of the firmware with sanitizers; its tests as Cortex-M0 code in QEMU and on an emulated ATmega2560; 0.5.0 and 0.6.0 monitors and daemons crosswise over a pty; installs on Python 3.10, 3.13 and 3.14 and with the lowest dependencies; a 0.5.0 capture and config after the upgrade.
+
+Left as they are: a microsecond tick reads as a reset at each 32-bit wrap; a forward clock step within `fresh_ms`.
+Not run: a real board or serial port, Windows other than in CI.
+
 ## 2026-12-25 - Three hours of simulated use, with sleeping pages and foreign locks, Linux
 
 The harness of 2026-12-24 with new load: CAN ids sent every 7 to 97 s, markers and sessions whose every answer is kept, another program taking many short write locks or holding a read open for minutes, ports detached and attached, old sessions deleted with their lines, and a second web page whose browser is stopped for 3 to 300 s and woken.

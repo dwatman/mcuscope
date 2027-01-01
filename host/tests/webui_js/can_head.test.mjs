@@ -143,6 +143,8 @@ test("a typed range shows the ids in it, its ends included", () => {
   assert.deepEqual(shownIds(), ["200", "250", "2FF"]);
   setCanFilter("200-");
   assert.deepEqual(shownIds(), ["200"], "a range being typed emptied the table");
+  setCanFilter("200 - 2FF");
+  assert.deepEqual(shownIds(), ["200", "250", "2FF"], "spaces around the dash");
   setCanFilter("400-4FF");
   assert.deepEqual(shownIds(), ["no id in 400-4FF"]);
   setCanFilter("2F");

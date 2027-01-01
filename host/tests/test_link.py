@@ -49,6 +49,35 @@ def test_send_break_over_a_native_port_is_sent() -> None:
     assert ser.breaks == [0.01]
 
 
+@pytest.mark.skipif(not hasattr(os, "openpty"), reason="POSIX pty")
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_posix_break_is_held_for_its_time_and_always_released(monkeypatch, fails) -> None:
+    """pyserial's own is tcsendbreak, 100 ms on Linux for 250 and for 1000."""
+    master, slave = os.openpty()
+    ser = serial.Serial(os.ttyname(slave))
+    events: list = []
+    monkeypatch.setattr(ser, "_update_break_state", lambda: events.append(ser._break_state))
+
+    def sleep(seconds: float) -> None:
+        events.append(seconds)
+        if fails:
+            raise OSError("gone")
+
+    monkeypatch.setattr("mcuscope.link.time.sleep", sleep)
+    try:
+        link = SerialLink(ser, os.ttyname(slave))
+        if fails:
+            with pytest.raises(OSError, match="gone"):
+                link.send_break(1.0)
+        else:
+            assert link.send_break(1.0) is True
+        assert events == [True, 1.0, False]
+    finally:
+        ser.close()
+        os.close(master)
+        os.close(slave)
+
+
 def test_source_link_break_on_a_closed_link_raises() -> None:
     """The same refusal a write gets: the handle is gone, so say so."""
     link = SourceLink(Scripted(idle_after=True))

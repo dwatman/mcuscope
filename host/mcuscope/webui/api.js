@@ -1,7 +1,7 @@
 import { $, api, state, buffer, BUFFER_MAX, BUFFER_SLACK, pushBuffer, tickAnchors, backgroundToken,
          clearPortColors, hooks } from "./state.js";
 import { setBusStream } from "./canbus.js";
-import { canIngest, clearAllCan, canClearGen, canSeed, canBreak, canFillHole, MAX_CAN_IDS } from "./can.js";
+import { canIngest, clearAllCan, canClearGen, canSeed, canBreak, canFillHole, liveNow, MAX_CAN_IDS } from "./can.js";
 import { plotIngest, plotSeed, plotSeedGen, clearAllCharts, breakCharts } from "./plots.js";
 import { raiseHistoryFloor } from "./plothistory.js";
 import { PLOT_WINDOW_DEFAULT, showsSession, widestWindow } from "./chrome.js";
@@ -1065,7 +1065,8 @@ function drainStaging(gen, own = staging) {
     else seg.push(i);
   });
   flushSegment();
-  if (!staging && streamOnline) setBusStream(true);   // a token above can have armed another area
+  for (const p of panes) p.load = 0;   // a backlog released at once is not a rate
+  if (!staging && streamOnline) setBusStream(true, liveNow());   // a token above can have armed another area
 }
 
 // One staged row, with the same per-row guard the live path has (see onmessage): one malformed

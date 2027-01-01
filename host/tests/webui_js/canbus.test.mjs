@@ -13,7 +13,7 @@ globalThis.fetch = async (path, opt) => {
 };
 
 const { state } = await import(webuiUrl("state.js"));
-const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, setBusStream, statView, seeBus } =
+const { frameBits, noteBusFrame, busLoad, breakBuses, clearBuses, setBusStream, noteBusPorts, statView, seeBus } =
   await import(webuiUrl("canbus.js"));
 const { canIngest, renderCan, clearAllCan, setCanPaused } = await import(webuiUrl("can.js"));
 
@@ -67,6 +67,24 @@ test("with the stream down there is no load, rather than an idle bus", () => {
   assert.equal(busLoad("p", 1, 500, 110.6), null);
   setBusStream(true);
   assert.ok(busLoad("p", 1, 500, 110.6).load > 0);
+});
+
+test("the first page load is no outage", async () => {
+  const fresh = await import(webuiUrl("canbus.js") + "?first");
+  for (let s = 100; s < 120; s++) fresh.noteBusFrame("p", 1, F, s);
+  fresh.setBusStream(false);
+  fresh.setBusStream(true, 108);
+  assert.equal(fresh.busLoad("p", 1, 500, 110.6).atLeast, false);
+});
+
+test("after the stream was down the load is a lower bound for its first seconds", () => {
+  clearBuses();
+  setBusStream(true, 100);
+  fill(100, 120, 100);
+  setBusStream(false);
+  setBusStream(true, 108);
+  assert.equal(busLoad("p", 1, 500, 110.6).atLeast, true);
+  assert.equal(busLoad("p", 1, 500, 119.6).atLeast, false);
 });
 
 test("seconds before the page's first frame of a bus known from the id list are not idle", () => {
@@ -204,4 +222,28 @@ test("check asks that bus of that port once, and nothing is asked without it", a
   assert.equal(calls.length, 1);
   assert.deepEqual([calls[0][1].port, calls[0][1].cmd], ["left", "can2 stat"]);
   assert.equal(rows()[0][2], "active, 0 err");
+});
+
+test("a port that is not captured has no load, and a lower bound once it is back", () => {
+  const up = [{ alias: "p", connected: true }], down = [{ alias: "p", connected: false }];
+  for (const [ports, locked] of [[down, false], [[], false], [up, true]]) {
+    clearBuses();
+    fill(100, 130, 100);
+    noteBusPorts(up, false, 109);
+    assert.equal(busLoad("p", 1, 500, 110.6).atLeast, false);
+    noteBusPorts(ports, locked, 111);
+    assert.equal(busLoad("p", 1, 500, 112.6), null, "an idle bus");
+    noteBusPorts(up, false, 115);
+    assert.equal(busLoad("p", 1, 500, 117.6).atLeast, true);
+    assert.equal(busLoad("p", 1, 500, 126.6).atLeast, false);
+  }
+});
+
+test("a port no status answer named yet is not taken for one that is down", () => {
+  clearBuses();
+  for (let s = 100; s < 120; s++) noteBusFrame("new", 1, F, s);
+  noteBusPorts([{ alias: "p", connected: true }], false, 109);
+  assert.ok(busLoad("new", 1, 500, 110.6).load > 0);
+  noteBusPorts([{ alias: "new", connected: true }], false, 111);
+  assert.equal(busLoad("new", 1, 500, 112.6).atLeast, false);
 });

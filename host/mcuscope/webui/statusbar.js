@@ -6,6 +6,7 @@ import { saveAttachedPortToConfig } from "./settings.js";
 import { scheduleResizeRedraw } from "./plots.js";
 import { enterSubmits } from "./chrome.js";
 import { noteDaemonNow } from "./can.js";
+import { noteBusPorts } from "./canbus.js";
 import { preferSession, preferredSession } from "./exportrange.js";
 
 // ---- status / setup bar ------------------------------------------------------------
@@ -765,6 +766,7 @@ async function pollStatus() {
     state.portTarget = aliasMap("target");
     setKnownPorts((s.ports || []).map((p) => p.alias));
     noteDaemonNow(s.now);
+    noteBusPorts(s.ports || [], Number.isFinite(s.db_locked_since), s.now);
     setCmdOffline(false);
     syncCmdEol();
     syncCmdMode();

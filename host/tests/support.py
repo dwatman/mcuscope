@@ -284,7 +284,8 @@ class Stack:
         app = create_app(config, config_path=self.config_path, open_link_fn=self.sim.open)
         self.app = app   # tests that must reach the live store/ports go through here
         uconfig = uvicorn.Config(
-            app, host="127.0.0.1", port=self.http_port, log_level="warning"
+            app, host="127.0.0.1", port=self.http_port, log_level="warning",
+            timeout_graceful_shutdown=daemon_mod.GRACEFUL_SHUTDOWN_S,
         )
         self._server = daemon_mod.Server(uconfig)
         self._server_thread = threading.Thread(
